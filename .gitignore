@@ -6,7 +6,13 @@
 /firmware/
 
 # device dumps (may hold serials, Wi-Fi/Bluetooth keys, personal library data)
-/dumps/
+# Only checksums and sanitized inventory notes are tracked.
+/dumps/*
+!/dumps/README.md
+!/dumps/2027-01-01-stock/
+/dumps/2027-01-01-stock/*
+!/dumps/2027-01-01-stock/SHA256SUMS
+!/dumps/2027-01-01-stock/INVENTORY.md
 
 .env*
 .claude/settings.local.json
