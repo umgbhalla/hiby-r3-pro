@@ -20,6 +20,7 @@
 #include "halo_diagnostics.h"
 #include "halo_system.h"
 #include "halo_ui_data.h"
+#include "ui2_demo.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -4153,6 +4154,14 @@ static void reset_to_home(void) {
   halo_nav_bottom_back(false);
 }
 
+// Round 7: the hidden "ui2_demo" test screen is not part of the normal UI.
+static void leave_ui2_demo(void) {
+  if (ui2_demo_active()) {
+    ui2_demo_reset();
+    halo_damage_all();
+  }
+}
+
 static void open_catalog_screen(int screen) {
   Slot &n = g_slots[1];
   n.pend_screen_id = screen;
@@ -4356,6 +4365,7 @@ extern "C" const char *halo_music_ui_screen_name(int index) {
 }
 
 extern "C" int halo_music_ui_screen_current(void) {
+  if (ui2_demo_active()) return -1;  // hidden test screen, not in the catalogue
   int depth = halo_nav_depth();
   if (depth < 0 || depth > 4) return -1;
   return g_slots[depth].screen_id;
@@ -4363,6 +4373,7 @@ extern "C" int halo_music_ui_screen_current(void) {
 
 extern "C" int halo_music_ui_screen_show(int index) {
   if (index < 0 || index >= SCR_COUNT) return -1;
+  leave_ui2_demo();
   reset_to_home();
   if (index == SCR_HOME) return 0;
   if (index == SCR_QUEUE || index == SCR_NOW_PLAYING) {
@@ -4419,6 +4430,14 @@ static void diag_scroll_bottom(void) {
 
 extern "C" int halo_music_ui_test_state(const char *name) {
   if (!name) return -1;
+  if (strcmp(name, "ui2_demo") == 0) {
+    // Hidden depth demo (claude #663 item 5): test-only, never in the catalogue.
+    leave_ui2_demo();
+    reset_to_home();
+    ui2_demo_enter();
+    return 0;
+  }
+  leave_ui2_demo();
   if (strcmp(name, "home") == 0) return halo_music_ui_screen_show(SCR_HOME);
   if (strcmp(name, "home_page1") == 0 || strcmp(name, "home_page2") == 0) {
     reset_to_home();
@@ -4686,6 +4705,7 @@ extern "C" int halo_music_ui_test_slider_row(void) {
 }
 
 extern "C" void halo_music_ui_setup(void) {
+  ui2_demo_reset();
   hui_init();
   memset(&g_pb, 0, sizeof(g_pb));
   memset(&g_tr, 0, sizeof(g_tr));
@@ -4738,17 +4758,28 @@ extern "C" void halo_music_ui_setup(void) {
 
 extern "C" void halo_music_ui_tick(float dt) {
   halo_finger_update();  // core calls tick() directly; finger must be first
+  if (ui2_demo_active()) {
+    ui2_demo_tick(dt);
+    return;
+  }
   app_tick(dt);
   halo_nav_update(dt);
 }
 
-extern "C" void halo_music_ui_draw(void) { halo_nav_draw(); }
+extern "C" void halo_music_ui_draw(void) {
+  if (ui2_demo_active()) {
+    ui2_demo_draw();
+    return;
+  }
+  halo_nav_draw();
+}
 
 extern "C" void halo_music_ui_loop(void) {
   // No per-loop work: data is polled in tick, keys arrive via halo_music_ui_key().
 }
 
 extern "C" void halo_music_ui_key(uint8_t mask) {
+  if (ui2_demo_active()) return;  // hidden test screen ignores media keys
   if (mask & HALO_MUSIC_KEY_PLAYPAUSE) {
     hui_toggle();
     refresh_playback();
@@ -4771,4 +4802,15 @@ extern "C" void halo_music_ui_key(uint8_t mask) {
     hui_set_volume((int)g_pb.volume - 5);
     refresh_playback();
   }
+}
+
+// Round 7 hidden depth demo hooks (test_state("ui2_demo") only).
+extern "C" int halo_music_ui_test_ui2_demo_active(void) { return ui2_demo_active() ? 1 : 0; }
+extern "C" float halo_music_ui_test_ui2_demo_offset(void) { return ui2_demo_offset(); }
+extern "C" void halo_music_ui_test_ui2_demo_set_offset(float off) { ui2_demo_set_offset(off); }
+extern "C" void halo_music_ui_test_ui2_demo_stats_reset(void) { ui2_demo_stats_reset(); }
+extern "C" void halo_music_ui_test_ui2_demo_stats(uint32_t *px_written, uint32_t *px_skipped,
+                                                  uint32_t *runs_opaque, uint32_t *runs_alpha,
+                                                  uint32_t *calls) {
+  ui2_demo_stats_get(px_written, px_skipped, runs_opaque, runs_alpha, calls);
 }

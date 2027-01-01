@@ -1124,3 +1124,248 @@ the device**):
   transitions.
 - Existing round-3 sheet transport tap finding remains logged by the old checks; no new
   motion bug remains in the final tree.
+
+---
+
+# Round 7 (#663): UI2 depth helpers, compact art and hidden demo verification
+
+Owner: `halo-ui2-hosttest` (round 7). Date: 2027-01-02. Base: main `1c1cca3` +
+uncommitted round-7 work. Static host only: **no device, adb or emulator was used**.
+No UI, helper, asset, data, core or vendor file was edited; no commit/push.
+
+Files written by this role only:
+
+- `app/halo/port/hosttest/hosttest.cpp` - added round-7 checks (184 new checks:
+  `checks=2755 -> 2939`), includes for `ui2_draw.h`, `ui2_art.h`, `ui2_art_adapt.h`,
+  `ui2_demo.h`. Existing checks/motion code unchanged.
+- `app/halo/port/reports/halo-hosttest.md` - this section.
+- `app/halo/port/reports/ui2-demo/state_ui2_demo_{off_000,off_250,off_500,off_750,off_1000,pressed}.png`
+  - 6 original generated demo renders copied from the hosttest output (no Apple art).
+
+## R7.1 What was added
+
+All helpers were compared against an independent slow per-pixel reference written from
+the `ui2_draw.h` contract (straight RGB565 + A8, `(pa*ga+127)/255`, per-channel
+`dst + (((src-dst)*A + 128) >> 8)`, tint `(src*(256-amt)+tint*amt+128)>>8`, Bayer 4x4
+gradient, 9-slice edge-repeat mapping, `halo_text` two-pass text contract). Every full
+comparison is 360x480 assembled from 16-row Halo bands, plus split band spans (x=137
+and x=1/359) and a narrow direct-band sentinel buffer that fails on any write outside
+`hb.x0..x1` / `hb.rows`. Clipping is exercised at top, bottom, left, right and all
+corners/off-screen; scenes cross 16-row band boundaries.
+
+| Helper / item | Coverage added in hosttest | Result |
+|---|---|---|
+| `ui2_fill` / `ui2_fill_565` opaque fast path | all 8 x alignments, lengths 1..40, rects clipped all edges, split/narrow bands, direct band sentinel, stats 20x4 = 80 px / 1 call | exact, 0 diff |
+| `ui2_pic_draw` / `_alpha` (A8+565 whole-pixel) | mixed clear/opaque/A8 picture + opaque-only picture, clipped all edges, band sentinel, ga=0/1/128/255, ga=0 writes 0 px | exact, 0 diff |
+| tint / pressed / disabled | tint amounts 0/37/128/256 (white/red/green/0x123456, ga 200/255), NORMAL/PRESSED/DISABLED with ga 0/200/255, opaque and A8 pics, clipped tint | exact, 0 diff |
+| `ui2_nine_draw` / `ui2_panel_draw` soft shadow | art `panel_light`/`panel_glass` slice 20 + `shadow_panel` slice 28 pad 24, synthetic 24/28 face+shadow with dx=2/dy=4, smaller-than-slices, global alpha 160/200, clipped all edges, band sentinel | exact, 0 diff |
+| `ui2_gradient_v` ordered dither | full-screen 360x480 bands + split + 1px split, all-edge clipped rects, flat endpoints, x1<x0/y1<y0 no-op, band sentinel; no-bands metrics | exact, 0 diff; metrics below |
+| `ui2_text` shadow / light edge | SHADOW, EDGE, PLAIN, align 0/1/2, spacing, bg, alpha 0.7/0, fit ellipsis, top/left/right/bottom clips, split band, sentinel; reference = direct `halo_text` pass sequence | exact, 0 diff |
+| fixed wallpaper + cover skip | 4 art icons over `Ui2Wall` at shift 0 and 37, clipped all edges, split bands; uncovered wallpaper sample points unchanged; old-icon area no ghost; direct cover stats equal independent opaque-cover pixel count; opaque pixel untouched by wall (`0x5A5A`), alpha-edge pixel gets wall, final band exact; cover overflow fallback exact | exact, 0 diff |
+| `ui2_pic_from_art` vs `Ui2Sprite` decode | all 12 sprites: sizes, adapted runs decoded vs independent span decode (all pixels), FNV-1a RGBA8 hash vs stored hash, `opaque` flag, all 12 drawn clipped vs independent decoder; too-small arena rejected | exact, 0 diff / 12/12 |
+| art size < 2 MB | runtime/static sizes from `ui2_art.h/.cpp` + `check_ui2_art.sh` | below |
+
+Gradient no-bands measured on the full 480-row 360x480 gradient (not just a spot check):
+
+```text
+ui2_gradient no-bands: max_row_avg_g6_step=0.500, nonuniform_rows=472/480, max_adjacent_channel_step=(r5=1,g6=1,b5=1)
+```
+
+Art binary/data size (also enforced by the generated `static_assert` and the tool):
+
+```text
+ui2_art: sprites=12 spans=3295 data=477520 B sprites_tbl=336 B spans_tbl=39540 B
+         total=517396 B (505.3 KiB) budget=2097152 B (2048 KiB) headroom=1579756 B
+```
+
+## R7.2 Damage equals full redraw (shadow/fb vs fresh full redraw)
+
+Each helper scene was run through the real host display band backend (`hiby_display_band`,
+same upright `host_fb` + rotated XRGB8888 `shadow` as the port): paint scene A, redraw only
+the damaged 16-row bands/x span with scene B, compare `host_fb` and `host_shadow` against
+a fresh full B and compare damaged-vs-full buffers. All 7 scenes are 0/0/0:
+
+```text
+ui2 damage-scene fill       damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(0,21)-(359,455)
+ui2 damage-scene pic_alpha  damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(37,13)-(295,125)
+ui2 damage-scene tint_state damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(30,50)-(248,66)
+ui2 damage-scene nine_panel damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(6,16)-(117,127)
+ui2 damage-scene gradient   damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(13,21)-(337,455)
+ui2 damage-scene text       damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(0,21)-(359,150)
+ui2 damage-scene wall_fixed damaged-vs-full=0 host_fb=0 host_shadow=0 rect=(0,70)-(155,175)
+```
+
+The hidden demo goes through the real Halo damage path (`pause` + `redraw` full 30-band
+redraw vs incremental frame, comparing both `host_fb` and `host_shadow`): offsets
+0.00, 0.25, 0.50, 0.75, 1.00 and leave-to-Home all `shadow_diff=0 fb_diff=0`.
+Overall suite damage checks: `checks=1777 total_shadow_mismatch=0 total_fb_mismatch=0`
+(was 1771; +6 demo checks).
+
+## R7.3 Hidden `ui2_demo` screen verification and metrics
+
+Entry/route: `halo_music_ui_test_state("ui2_demo")` returns 0, active=1,
+`halo_music_ui_screen_current()==-1`, catalogue still 38 screens without `ui2_demo`,
+media keys ignored (active/offset/current unchanged), leaving via `"home"` restores
+screen 0, inactive and damage 0/0. Idle at rest page 0 and page 1: single frame
+`bands=0 px_written=0`, 60 idle frames `dirty=0 presents=0 display_presents=0`.
+Content: icon interior boxes at rest, 0.25/0.50/0.75/1.00 and every slide frame match
+the fixed page rest snapshots exactly; 6 fixed wallpaper sample points (top/bottom
+margins) match the gradient every frame. Both pages visible halfway (offset 0.50):
+page 0 left-side icons (right column) 5,043/5,043 px and page 1 right-side icons (left
+column) 5,043/5,043 px of the 3 x 41x41 interiors (`both pages visible`). Pressed icon
+box luma 299,783 -> 240,501 (darker) and PNG saved.
+
+### Page-slide pixels touched per frame (12-step sweep, 12 icons over wallpaper)
+
+`px_written`/`px_skipped`/runs/calls from `Ui2Stats`; `band_px` from `HaloHibyStats`;
+`fb_changed` from exact host framebuffer diff (new in this report):
+
+| off | shift | px_written | px_skipped | opaque | alpha | calls | band_px | spans | fb_changed | bands |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.00 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 0.08 | 30 | 114,904 | 50,640 | 492 | 1,026 | 750 | 105,920 | 30 | 52,210 | 30 |
+| 0.17 | 60 | 115,308 | 50,640 | 582 | 1,044 | 1,612 | 106,240 | 52 | 52,268 | 52 |
+| 0.25 | 90 | 115,754 | 50,640 | 738 | 1,044 | 1,674 | 106,496 | 54 | 52,449 | 54 |
+| 0.33 | 120 | 115,758 | 50,640 | 702 | 1,047 | 1,674 | 106,496 | 54 | 52,436 | 54 |
+| 0.42 | 150 | 116,002 | 50,640 | 492 | 1,026 | 1,350 | 106,496 | 54 | 52,508 | 54 |
+| 0.50 | 180 | 104,386 | 50,640 | 492 | 1,026 | 1,250 | 94,880 | 50 | 52,665 | 50 |
+| 0.58 | 210 | 104,386 | 50,640 | 492 | 1,026 | 1,250 | 94,880 | 50 | 52,662 | 50 |
+| 0.67 | 240 | 116,570 | 50,640 | 702 | 1,047 | 1,674 | 107,040 | 54 | 52,666 | 54 |
+| 0.75 | 270 | 116,464 | 50,640 | 738 | 1,044 | 1,674 | 107,040 | 54 | 52,597 | 54 |
+| 0.83 | 300 | 116,376 | 50,640 | 582 | 1,044 | 1,674 | 107,040 | 54 | 52,279 | 54 |
+| 0.92 | 330 | 116,378 | 50,640 | 492 | 1,026 | 1,275 | 107,072 | 51 | 52,198 | 51 |
+| 1.00 | 360 | 116,314 | 50,640 | 492 | 1,026 | 750 | 107,008 | 30 | 52,177 | 30 |
+
+```text
+ui2_demo slide summary: moving_frames=12 px_written max=116570 avg=114050.0 min=104386
+(66.0% of 172800) px_skipped max=50640 band_px max=107072 avg=104717.3
+fb_changed max=52666 avg=52426.2
+```
+
+Comparison with `app/halo/port/reports/ui2-draw.md`: **identical** per-frame `px_written`
+(max 116,570, avg 114,050.0), `px_skipped` (50,640), `damaged band px` max 107,072 /
+avg 104,717.3, runs and calls; the offset-0 row is idle (0). New exact fb diff:
+max 52,666 changed pixels (30.5% of 172,800), avg 52,426.2; fb changed is lower than
+band area because damaged bands include unchanged pixels and wallpaper gaps. Each moving
+frame had `fb_changed>0`, `band_px>0`, `px_written>0`, so 0 frames without motion.
+
+Finger drag (slow 180 px drag, release): 62 frames, 40 active drag frames, 1 release,
+rendered whole-pixel content matched `round(320 - fx)` with `max_follow_err=0.0 px`,
+final offset 1.000, `zero=0` motion-less frames, released idle clean.
+
+### Re-grab continuity (bug found, fixed by halo-ui2-draw, verified final)
+
+The first round-7 run caught a real demo bug: `ui2_demo_tick()` called vendor
+`halo_pager_update(g.pager, dt, true)` directly. After a 50% release, `halo_pager_go`
+set `pager.page = 1`; a new touch-down 50 ms later mid-settle made
+`halo_pager_update` compute `off = page - (fx - fx0)/360` from the new `fx0`, jumping
+50 px on the first drag frame. `halo-ui2-draw` fixed it in `ui2_demo.cpp` with a
+UI-owned demo pager (freeze-on-press, continuous re-anchor on drag-start, 1:1 follow
+and release spring, same as the home pager; not edited by this role). The rerun on
+the fixed tree passes the continuity check and all other checks:
+
+```text
+// ui2_demo regrab frames=74 releases=2 dragstart_jump=0px follow_err=0.4px final_off=0.000
+```
+
+The mid-settle re-grab jumps 0 px on drag-start (expected <=3 px), follows the new
+finger with 0.4 px error (<=2 px), has 0 content mismatches and 0 motion-less frames,
+and settles cleanly at page 0 (the test's second drag moves right past 1/3; final
+offset 0.000). All 2,755 existing checks and 22 motion tests still pass.
+
+## R7.4 Saved PNGs
+
+Written by hosttest into the run output and copied to `app/halo/port/reports/ui2-demo/`
+(original generated renders only; each 518,983 B, 360x480 RGB8 stored-DEFLATE, sha256
+prefix):
+
+```text
+state_ui2_demo_off_000.png  e6d90b07c3837c1b
+state_ui2_demo_off_250.png  20c13d2f32133e11
+state_ui2_demo_off_500.png  4292deb0a705cd04
+state_ui2_demo_off_750.png  a5ab2fd2d2a10e4a
+state_ui2_demo_off_1000.png d60b105c74a191a7
+state_ui2_demo_pressed.png  3337f95aadab8519
+```
+
+New hosttest output PNG names (6): `state_ui2_demo_off_000`, `_250`, `_500`, `_750`,
+`_1000`, `state_ui2_demo_pressed`. All 174 PNGs generated by the harness (168 existing +
+6 new) were validated with a stdlib Python PNG reader: signature, IHDR 360x480 depth 8
+colour type 2, every chunk CRC, zlib inflate, raw length 480*(1+360*3), row filter 0 for
+all rows, non-blank -> `png_validated=174 bad=0`. The 6 saved `reports/ui2-demo/` PNGs
+are byte-identical to the final regenerated output (hashes above match). No new
+`run_state` entries were added (98 old screen/state PNGs unchanged); demo states are
+rendered by the dedicated round-7 check.
+
+## R7.5 Exact commands and outputs (Hyperion, nice -n 10, via third_party/remote/run)
+
+All heavy runs used
+`third_party/remote/run nice -n 10 env HIBY_HOSTTEST_WORK=<scratch>/hibybuild-hosttest-r7-final/work HIBY_BUILD_DIR=<scratch>/hibybuild-hosttest-r7-final/build sh -c ...`
+(scratch under `/private/tmp/claude-501/s/856056528683/scratchpad/claude/`; final rerun
+after the `ui2_demo.cpp` pager fix).
+
+1) Harness build + full existing/new suite (final tree):
+
+```text
+$ ./app/halo/port/hosttest/build.sh
+  patch 0001..0004 applied; only pre-existing HALO_INLINE warning
+build.sh: compiled 18 sources for host
+build.sh: linked .../hibybuild-hosttest-r7-final/work/halo-hosttest
+$ .../work/halo-hosttest .../hibybuild-hosttest-r7-final/out
+HOSTTEST_RC=0
+motion draw cost entries=22 active_entries=22
+states_rendered=98 pngs=174
+damage: checks=1777 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=6000 static_states=75 static_dirty=0 live_states=23 live_dirty=16 live_presents=47
+frames=51914 checks=2939 fails=0
+```
+
+All 2,755 existing checks + 184 new checks (2,939 total) and all 22 motion tests pass;
+0 failures. Output PNG count 168 -> 174, all 174 validated (`png_validated=174 bad=0`).
+Demo metrics unchanged: slide max 116,570 / avg 114,050.0 written, skipped 50,640,
+band max 107,072 / avg 104,717.3, fb_changed max 52,666 / avg 52,426.2; finger drag
+follow 0.0 px; regrab `dragstart_jump=0px follow_err=0.4px final_off=0.000`.
+
+2) Compact art check:
+
+```text
+$ nice -n 10 ./app/halo/port/tools/check_ui2_art.sh
+ui2_assets: 12 sprites, 3295 spans, payload 477520 B, tables 336+39540 B,
+            total 517396 B (505.3 KiB) / budget 2097152 B (2048 KiB)
+ui2_art.h and ui2_art.cpp match the generator output
+verify_ui2_art: ... total=517396 B (budget 2097152 B, headroom 1579756 B)
+verify_ui2_art: pixels=262144 opaque_px=181125 alpha_px=54487 solid_spans=248 word_spans=1043
+RESULT: PASS (host + sanitizers + mips compile; ui2_art_mipsel.o size=521336)
+ART_RC=0
+```
+
+3) Default port build (reconfirmed on the fixed tree):
+
+```text
+$ nice -n 10 ./app/halo/port/build.sh all
+build.sh: compiled 18 sources for host; linked .../host/halo_host
+build.sh: compiled 18 sources for mips; linked .../mips/hibyui
+BUILD_DEFAULT_RC=0   (only pre-existing HALO_INLINE warning)
+```
+
+4) Core build (reconfirmed on the fixed tree):
+
+```text
+$ nice -n 10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 ./app/halo/port/build.sh all
+build.sh: compiled 17 sources for host; building app/core plain (262 objects, 8 programs);
+linked .../host/halo_host
+build.sh: compiled 17 sources for mips; building app/core mips (262 objects, 8 programs);
+linked .../mips/hibyui
+BUILD_CORE_RC=0
+```
+
+## R7.6 Limits
+
+- Host-only: no device/adb/emulator; draw time in ms and panel timing were not measured
+  (pixel/band/stat counts only). `hosttest` final exit code is 0, all 2,939 checks and
+  22 motion tests pass; the demo re-grab bug found in the first run was fixed by
+  halo-ui2-draw in `ui2_demo.cpp` and re-verified here.
+- Helper damage scenes use the host display backend directly (real `hiby_display_band`
+  shadow/fb path); demo damage/idle/motion uses the real Halo frame/damage/input stack.
+- No Apple captures or crops were opened or copied; saved demo PNGs are the hidden
+  demo's original procedural renders. No GPL/LGPL code was used.

@@ -24,6 +24,10 @@
 #include "halo_ui_data.h"
 #include "halo_assets.h"
 #include "hiby_display.h"
+#include "ui2_draw.h"
+#include "ui2_art.h"
+#include "ui2_art_adapt.h"
+#include "ui2_demo.h"
 
 #include <errno.h>
 #include <math.h>
@@ -5350,6 +5354,1583 @@ static void check_motion_round6(void) {
   motion_print_cost_summary();
 }
 
+// ===========================================================================
+// ROUND 7 (#663): UI2 depth helpers, compact art and hidden demo verification
+// ===========================================================================
+// Independent slow per-pixel references written from the ui2_draw.h contract.
+// Every helper is compared on full 360x480 band output, split/narrow band spans and
+// clipping at all four screen edges. Helper damage scenes are fed through the real
+// host display band backend (host_fb + rotated XRGB shadow) and compared with a fresh
+// full redraw; the hidden demo is checked through the real Halo damage path.
+static uint16_t g_u2_ref[W * H];
+static uint16_t g_u2_got[W * H];
+static uint16_t g_u2_got2[W * H];
+static uint16_t g_u2_buf[16 * W];
+static uint16_t g_u2_plain[W * H];
+static uint16_t g_u2_da[W * H], g_u2_db[W * H], g_u2_dd[W * H];
+static uint32_t g_u2_rows[1024];
+static Ui2Run g_u2_runs[32768];
+static uint16_t g_u2_px[32768];
+static uint8_t g_u2_al[32768];
+static Ui2Arena g_u2_arena;
+static bool g_u2_arena_ready = false;
+static uint16_t g_u2_scratch_px[64 * 64];
+static uint8_t g_u2_scratch_a[64 * 64];
+
+static inline uint16_t u2_pat(int x, int y) {
+  uint32_t v = (uint32_t)(x * 73 + y * 151 + 0x1234);
+  v = v * 2654435761u + (uint32_t)(x * 31 + y * 17);
+  return (uint16_t)(v >> 13);
+}
+static void u2_pat_fill(uint16_t *img) {
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++) img[y * W + x] = u2_pat(x, y);
+}
+static void u2_set_band(uint16_t *img, int y, int rows, int x0, int x1) {
+  hb.buf = img + y * W;
+  hb.y = y;
+  hb.rows = rows;
+  hb.x0 = x0;
+  hb.x1 = x1;
+  hb.bx = 0;
+  hb.w = W;
+}
+template <typename F>
+static void u2_render_full(uint16_t *img, F draw, int split) {
+  for (int y = 0; y < H; y += 16) {
+    const int rows = (y + 16 <= H) ? 16 : H - y;
+    if (split < 0) {
+      u2_set_band(img, y, rows, 0, W - 1);
+      draw();
+    } else {
+      int s = split;
+      if (s < 1) s = 1;
+      if (s > W - 1) s = W - 1;
+      u2_set_band(img, y, rows, 0, s - 1);
+      draw();
+      u2_set_band(img, y, rows, s, W - 1);
+      draw();
+    }
+  }
+}
+static int u2_diff_buf(const char *label, const uint16_t *got, const uint16_t *want, const char *what) {
+  int bad = 0, fx = -1, fy = -1;
+  for (int i = 0; i < W * H; i++) {
+    if (got[i] != want[i]) {
+      if (!bad) {
+        fx = i % W;
+        fy = i / W;
+      }
+      bad++;
+    }
+  }
+  check(bad == 0, "%s: %s %d px differ first (%d,%d) got=%04x want=%04x", label, what, bad, fx, fy,
+        bad ? got[fy * W + fx] : 0, bad ? want[fy * W + fx] : 0);
+  return bad;
+}
+
+// ---- slow reference primitives (from ui2_draw.h) ---------------------------
+static inline void u2ref_blend(uint16_t &d, uint16_t src, int A) {
+  if (A <= 0) return;
+  if (A >= 255) {
+    d = src;
+    return;
+  }
+  const int dr = d >> 11, dg = (d >> 5) & 63, db = d & 31;
+  const int sr = src >> 11, sg = (src >> 5) & 63, sb = src & 31;
+  const int r = dr + (((sr - dr) * A + 128) >> 8);
+  const int g = dg + (((sg - dg) * A + 128) >> 8);
+  const int b = db + (((sb - db) * A + 128) >> 8);
+  d = (uint16_t)((r << 11) | (g << 5) | b);
+}
+static inline int u2ref_eff(int pa, int ga) {
+  if (pa <= 0 || ga <= 0) return 0;
+  if (ga >= 255) return pa;
+  return (pa * ga + 127) / 255;
+}
+static inline uint16_t u2ref_tintc(uint16_t c, uint16_t tint, int amt) {
+  if (amt <= 0) return c;
+  if (amt >= 256) return tint;
+  const int inv = 256 - amt;
+  int r = (((c >> 11) & 31) * inv + ((tint >> 11) & 31) * amt + 128) >> 8;
+  int g = (((c >> 5) & 63) * inv + ((tint >> 5) & 63) * amt + 128) >> 8;
+  int b = ((c & 31) * inv + (tint & 31) * amt + 128) >> 8;
+  if (r > 31) r = 31;
+  if (g > 63) g = 63;
+  if (b > 31) b = 31;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+static void u2ref_fill(int x0, int y0, int x1, int y1, uint16_t c) {
+  const int xa = x0 < 0 ? 0 : x0, xb = x1 > W - 1 ? W - 1 : x1;
+  const int ya = y0 < 0 ? 0 : y0, yb = y1 > H - 1 ? H - 1 : y1;
+  for (int y = ya; y <= yb; y++)
+    for (int x = xa; x <= xb; x++) g_u2_ref[y * W + x] = c;
+}
+static void u2ref_pic(const Ui2Pic &p, int x, int y, int ga = 255, uint32_t tint_rgb = 0, int amt = 0) {
+  if (ui2_pic_empty(p)) return;
+  const uint16_t tint = halo_565(tint_rgb);
+  for (int sy = 0; sy < p.h; sy++) {
+    int ri = (int)p.row_off[sy], ri1 = (int)p.row_off[sy + 1];
+    for (int sx = 0; sx < p.w; sx++) {
+      const int dx = x + sx, dy = y + sy;
+      if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
+      while (ri < ri1 && sx >= (int)p.runs[ri].x + (int)p.runs[ri].len) ri++;
+      if (ri >= ri1 || sx < (int)p.runs[ri].x) continue;  // clear, skipped
+      const Ui2Run &ru = p.runs[ri];
+      const int k = sx - (int)ru.x;
+      uint16_t c = p.px[ru.px + k];
+      if (amt) c = u2ref_tintc(c, tint, amt);
+      const int pa = ru.a == UI2_A_OPAQUE ? 255 : p.alpha[ru.a + k];
+      u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(pa, ga));
+    }
+  }
+}
+// Gradient reference; img may be g_u2_ref or a separate buffer.
+static void u2ref_gradient_to(uint16_t *img, int x0, int y0, int x1, int y1, uint32_t top,
+                              uint32_t bot) {
+  if (x1 < x0 || y1 < y0) return;
+  static const uint8_t B[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  auto lv5 = [](int v) { return v * 2 > 496 ? 496 : v * 2; };
+  auto lv6 = [](int v) { return v * 4 > 1008 ? 1008 : v * 4; };
+  auto rdiv = [](int n, int d) { return n >= 0 ? (n + d / 2) / d : -((-n + d / 2) / d); };
+  const int rt = lv5((int)((top >> 16) & 255)), gt = lv6((int)((top >> 8) & 255)),
+            bt = lv5((int)(top & 255));
+  const int rb = lv5((int)((bot >> 16) & 255)), gb = lv6((int)((bot >> 8) & 255)),
+            bb = lv5((int)(bot & 255));
+  const int den = y1 - y0;
+  const int ya = y0 < 0 ? 0 : y0, yb = y1 > H - 1 ? H - 1 : y1;
+  const int xa = x0 < 0 ? 0 : x0, xb = x1 > W - 1 ? W - 1 : x1;
+  for (int y = ya; y <= yb; y++) {
+    int rr, gg, b2;
+    if (den <= 0) {
+      if (y <= y0) rr = rt, gg = gt, b2 = bt;
+      else rr = rb, gg = gb, b2 = bb;
+    } else if (y <= y0) {
+      rr = rt, gg = gt, b2 = bt;
+    } else if (y >= y1) {
+      rr = rb, gg = gb, b2 = bb;
+    } else {
+      const int dy = y - y0;
+      rr = rt + rdiv((rb - rt) * dy, den);
+      gg = gt + rdiv((gb - gt) * dy, den);
+      b2 = bt + rdiv((bb - bt) * dy, den);
+    }
+    if (rr < 0) rr = 0;
+    if (rr > 496) rr = 496;
+    if (gg < 0) gg = 0;
+    if (gg > 1008) gg = 1008;
+    if (b2 < 0) b2 = 0;
+    if (b2 > 496) b2 = 496;
+    for (int x = xa; x <= xb; x++) {
+      const int t = B[y & 3][x & 3];
+      int r = (rr + t) >> 4, g = (gg + t) >> 4, b = (b2 + t) >> 4;
+      if (r > 31) r = 31;
+      if (g > 63) g = 63;
+      if (b > 31) b = 31;
+      img[y * W + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+  }
+}
+static void u2ref_gradient(int x0, int y0, int x1, int y1, uint32_t top, uint32_t bot) {
+  u2ref_gradient_to(g_u2_ref, x0, y0, x1, y1, top, bot);
+}
+static bool u2ref_lookup(const Ui2Pic &p, int sr, int sx, uint16_t *c, int *a) {
+  if (sr < 0 || sr >= p.h || sx < 0 || sx >= p.w) return false;
+  const int ri0 = (int)p.row_off[sr], ri1 = (int)p.row_off[sr + 1];
+  for (int ri = ri0; ri < ri1; ri++) {
+    const Ui2Run &ru = p.runs[ri];
+    if (sx < (int)ru.x) return false;
+    if (sx < (int)ru.x + (int)ru.len) {
+      const int k = sx - (int)ru.x;
+      *c = p.px[ru.px + k];
+      *a = ru.a == UI2_A_OPAQUE ? 255 : p.alpha[ru.a + k];
+      return true;
+    }
+  }
+  return false;
+}
+static void u2ref_nine(const Ui2Pic &pic, int x, int y, int w, int h, int l, int r, int t, int b,
+                       int ga = 255) {
+  if (ui2_pic_empty(pic) || w <= 0 || h <= 0 || ga <= 0) return;
+  if (l < 0) l = 0;
+  if (r < 0) r = 0;
+  if (t < 0) t = 0;
+  if (b < 0) b = 0;
+  if (l + r > pic.w) r = pic.w - l > 0 ? pic.w - l : 0;
+  if (t + b > pic.h) b = pic.h - t > 0 ? pic.h - t : 0;
+  const int lt = l < w ? l : w, rt = r < w - lt ? r : w - lt;
+  const int tt = t < h ? t : h, bt = b < h - tt ? b : h - tt;
+  const int mc = l < pic.w - r ? l : pic.w - 1;
+  const int mr = t < pic.h - b ? t : pic.h - 1;
+  for (int ty = 0; ty < h; ty++) {
+    int sr;
+    if (ty < tt) sr = ty;
+    else if (ty >= h - bt) sr = pic.h - bt + (ty - (h - bt));
+    else sr = mr;
+    if (sr < 0) sr = 0;
+    if (sr >= pic.h) sr = pic.h - 1;
+    for (int tx = 0; tx < w; tx++) {
+      int sx;
+      if (tx < lt) sx = tx;
+      else if (tx >= w - rt) sx = pic.w - rt + (tx - (w - rt));
+      else sx = mc;
+      const int dx = x + tx, dy = y + ty;
+      if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
+      uint16_t c;
+      int a;
+      if (!u2ref_lookup(pic, sr, sx, &c, &a)) continue;
+      u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(a, ga));
+    }
+  }
+}
+static void u2ref_panel(const Ui2Panel &p, int x, int y, int w, int h, int ga = 255) {
+  if (!ui2_pic_empty(p.shadow)) {
+    const int sx = x - p.pad_l + p.sh_dx, sy = y - p.pad_t + p.sh_dy;
+    u2ref_nine(p.shadow, sx, sy, w + p.pad_l + p.pad_r, h + p.pad_t + p.pad_b, p.sl, p.sr, p.st,
+               p.sb, ga);
+  }
+  u2ref_nine(p.face, x, y, w, h, p.l, p.r, p.t, p.b, ga);
+}
+
+// ---- independent Ui2Sprite span decode / art adapter helpers ----------------
+static void u2_art_decode(const Ui2Sprite &s, std::vector<uint16_t> &rgb, std::vector<uint8_t> &a) {
+  const bool mono = (s.flags & UI2_SPRITE_MONO) != 0;
+  const size_t n = (size_t)s.w * s.h;
+  rgb.assign(n, 0);
+  a.assign(n, 0);
+  const uint8_t *d = ui2_art_data;
+  for (uint32_t i = 0; i < s.span_count; i++) {
+    const Ui2Span &sp = ui2_art_spans[s.span_off + i];
+    for (int k = 0; k < sp.len; k++) {
+      const size_t o = (size_t)sp.y * s.w + sp.x + k;
+      uint16_t c = 0;
+      uint8_t al = 0;
+      switch (sp.kind) {
+        case UI2_SPAN_OPAQUE_SOLID:
+          c = mono ? 0 : (uint16_t)(sp.data & 0xFFFF);
+          al = 255;
+          break;
+        case UI2_SPAN_OPAQUE_RAW:
+        case UI2_SPAN_OPAQUE_WORD:
+          c = mono ? 0 : (uint16_t)(d[sp.data + 2 * k] | (d[sp.data + 2 * k + 1] << 8));
+          al = 255;
+          break;
+        case UI2_SPAN_ALPHA_RAW:
+          if (mono) {
+            c = 0;
+            al = d[sp.data + k];
+          } else {
+            c = (uint16_t)(d[sp.data + 2 * k] | (d[sp.data + 2 * k + 1] << 8));
+            al = d[sp.data + (((uint32_t)sp.len * 2 + 3) & ~3u) + k];
+          }
+          break;
+        case UI2_SPAN_ALPHA_CONST:
+          c = mono ? 0 : (uint16_t)(d[sp.data + 2 * k] | (d[sp.data + 2 * k + 1] << 8));
+          al = sp.aux;
+          break;
+        default:
+          break;
+      }
+      if (o < n) {
+        rgb[o] = c;
+        a[o] = al;
+      }
+    }
+  }
+}
+static void u2ref_art_pic(const Ui2Sprite &s, int x, int y, int ga = 255) {
+  std::vector<uint16_t> rgb;
+  std::vector<uint8_t> a;
+  u2_art_decode(s, rgb, a);
+  for (int sy = 0; sy < s.h; sy++) {
+    for (int sx = 0; sx < s.w; sx++) {
+      const size_t o = (size_t)sy * s.w + sx;
+      if (!a[o]) continue;
+      const int dx = x + sx, dy = y + sy;
+      if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
+      u2ref_blend(g_u2_ref[dy * W + dx], rgb[o], u2ref_eff(a[o], ga));
+    }
+  }
+}
+struct U2ArtSet {
+  Ui2Pic pic[UI2_SPR_COUNT];
+  std::vector<uint32_t> rows[UI2_SPR_COUNT];
+  std::vector<Ui2Run> runs[UI2_SPR_COUNT];
+  std::vector<uint16_t> px[UI2_SPR_COUNT];
+  std::vector<uint8_t> al[UI2_SPR_COUNT];
+  bool ok = false;
+};
+static U2ArtSet g_u2_art;
+static bool u2_adapt_sprite(int idx, Ui2Pic &out, std::vector<uint32_t> &rows,
+                            std::vector<Ui2Run> &runs, std::vector<uint16_t> &px,
+                            std::vector<uint8_t> &al) {
+  const Ui2Sprite &s = ui2_art_sprites[idx];
+  uint32_t nr = 0, np = 0, na = 0;
+  ui2_art_pic_sizes(s, &nr, &np, &na);
+  rows.resize((size_t)s.h + 1);
+  runs.resize(nr ? nr : 1);
+  px.resize(np ? np : 1);
+  al.resize(na ? na : 1);
+  Ui2Arena ar{};
+  ar.row_off = rows.data();
+  ar.row_cap = (int)rows.size();
+  ar.runs = runs.data();
+  ar.run_cap = (int)runs.size();
+  ar.px = px.data();
+  ar.px_cap = (int)px.size();
+  ar.alpha = al.data();
+  ar.a_cap = (int)al.size();
+  return ui2_pic_from_art(s, out, ar);
+}
+static void u2_adapt_all(void) {
+  if (g_u2_art.ok) return;
+  for (int i = 0; i < UI2_SPR_COUNT; i++) {
+    const bool ok = u2_adapt_sprite(i, g_u2_art.pic[i], g_u2_art.rows[i], g_u2_art.runs[i],
+                                    g_u2_art.px[i], g_u2_art.al[i]);
+    check(ok, "ui2_pic_from_art sprite %d (%ux%u)", i, (unsigned)ui2_art_sprites[i].w,
+          (unsigned)ui2_art_sprites[i].h);
+  }
+  g_u2_art.ok = true;
+}
+static void u2_arena_init(void) {
+  if (g_u2_arena_ready) return;
+  memset(&g_u2_arena, 0, sizeof g_u2_arena);
+  g_u2_arena.row_off = g_u2_rows;
+  g_u2_arena.row_cap = (int)(sizeof g_u2_rows / sizeof g_u2_rows[0]);
+  g_u2_arena.runs = g_u2_runs;
+  g_u2_arena.run_cap = (int)(sizeof g_u2_runs / sizeof g_u2_runs[0]);
+  g_u2_arena.px = g_u2_px;
+  g_u2_arena.px_cap = (int)(sizeof g_u2_px / sizeof g_u2_px[0]);
+  g_u2_arena.alpha = g_u2_al;
+  g_u2_arena.a_cap = (int)(sizeof g_u2_al / sizeof g_u2_al[0]);
+  g_u2_arena_ready = true;
+}
+static Ui2Pic u2_build_pic(const char *label, int w, int h, uint32_t seed, int mode) {
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      const uint32_t v = (uint32_t)(x * 131 + y * 71 + seed * 9973);
+      g_u2_scratch_px[y * w + x] = (uint16_t)((v * 2654435761u) >> 16);
+      uint8_t a = 0;
+      if (mode == 0) {
+        const int k = (x * 3 + y * 5 + (int)seed * 7) % 9;
+        if (k == 0) a = 0;
+        else if (k == 1) a = 255;
+        else a = (uint8_t)(20 + k * 25 + seed * 3);
+      } else if (mode == 1) {
+        a = 255;
+      } else if (mode == 2) {
+        const float dx = x + 0.5f - w * 0.5f, dy = y + 0.5f - h * 0.5f;
+        const float d = sqrtf(dx * dx + dy * dy), r = w * 0.30f;
+        const int ai = (int)((r + 3.0f - d) / 6.0f * 200.0f);
+        a = (uint8_t)(ai < 0 ? 0 : ai > 255 ? 255 : ai);
+      } else {
+        a = ((x + y + (int)seed) % 5 == 0) ? 0 : 255;
+      }
+      g_u2_scratch_a[y * w + x] = a;
+    }
+  }
+  Ui2Pic p{};
+  const bool ok = ui2_pic_build(p, w, h, g_u2_scratch_px, g_u2_scratch_a, g_u2_arena);
+  check(ok, "ui2_pic_build(%s %dx%d)", label, w, h);
+  return p;
+}
+template <typename F>
+static void u2_band_sentinel(const char *label, int y0, int rows, int x0, int x1, F draw) {
+  for (int i = 0; i < 16 * W; i++) g_u2_buf[i] = 0x5A5A;
+  for (int r = 0; r < rows; r++)
+    for (int x = x0; x <= x1; x++) g_u2_buf[r * W + x] = u2_pat(x, y0 + r);
+  hb.buf = g_u2_buf;
+  hb.y = y0;
+  hb.rows = rows;
+  hb.x0 = x0;
+  hb.x1 = x1;
+  hb.bx = 0;
+  hb.w = W;
+  draw();
+  int bad = 0, fx = -1, fy = -1;
+  uint16_t fg = 0, fw = 0;
+  for (int r = 0; r < 16; r++) {
+    for (int x = 0; x < W; x++) {
+      uint16_t want = 0x5A5A;
+      if (r < rows && x >= x0 && x <= x1) want = g_u2_ref[(y0 + r) * W + x];
+      if (g_u2_buf[r * W + x] != want) {
+        if (!bad) {
+          fx = x;
+          fy = y0 + r;
+          fg = g_u2_buf[r * W + x];
+          fw = want;
+        }
+        bad++;
+      }
+    }
+  }
+  check(bad == 0, "%s: band sentinel y=%d rows=%d x=%d..%d bad=%d first (%d,%d) got=%04x want=%04x",
+        label, y0, rows, x0, x1, bad, fx, fy, fg, fw);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: compact art budget + adapter vs independent Ui2Sprite decode
+// ---------------------------------------------------------------------------
+static uint32_t u2_fnv1a(const uint8_t *p, size_t n) {
+  uint32_t h = 0x811C9DC5u;
+  for (size_t i = 0; i < n; i++) {
+    h ^= p[i];
+    h *= 0x01000193u;
+  }
+  return h;
+}
+static void u2_test_art(void) {
+  const uint32_t computed =
+      (uint32_t)(sizeof(ui2_art_sprites) + sizeof(ui2_art_spans) + sizeof(ui2_art_data));
+  logf("ui2_art: sprites=%u spans=%u data=%u B sprites_tbl=%zu B spans_tbl=%zu B total=%u B budget=%u B headroom=%u B\n",
+       (unsigned)ui2_art_sprite_count, (unsigned)ui2_art_span_count, (unsigned)ui2_art_data_size,
+       sizeof(ui2_art_sprites), sizeof(ui2_art_spans), (unsigned)ui2_art_total_bytes,
+       (unsigned)UI2_ART_BUDGET, (unsigned)(UI2_ART_BUDGET - ui2_art_total_bytes));
+  check(UI2_ART_BUDGET == 2u * 1024u * 1024u, "ui2 art budget macro %u", (unsigned)UI2_ART_BUDGET);
+  check(ui2_art_total_bytes < UI2_ART_BUDGET, "ui2 art total %u not under 2 MB budget %u",
+        (unsigned)ui2_art_total_bytes, (unsigned)UI2_ART_BUDGET);
+  check(ui2_art_total_bytes == computed, "ui2 art total %u != computed %u",
+        (unsigned)ui2_art_total_bytes, computed);
+  check(ui2_art_data_size == sizeof(ui2_art_data), "ui2 art data size %u != %zu",
+        (unsigned)ui2_art_data_size, sizeof(ui2_art_data));
+  check(ui2_art_sprite_count == UI2_SPR_COUNT, "ui2 art sprite count %u != %d",
+        (unsigned)ui2_art_sprite_count, (int)UI2_SPR_COUNT);
+  check(ui2_art_span_count == sizeof(ui2_art_spans) / sizeof(ui2_art_spans[0]),
+        "ui2 art span count %u != sizeof table", (unsigned)ui2_art_span_count);
+  check(ui2_art_budget == UI2_ART_BUDGET, "ui2 art exported budget %u", (unsigned)ui2_art_budget);
+
+  u2_adapt_all();
+  for (int i = 0; i < UI2_SPR_COUNT; i++) {
+    const Ui2Sprite &s = ui2_art_sprites[i];
+    const Ui2Pic &pic = g_u2_art.pic[i];
+    check(pic.w == (int)s.w && pic.h == (int)s.h, "art adapter %d dims %dx%d != %ux%u", i, pic.w, pic.h,
+          (unsigned)s.w, (unsigned)s.h);
+    std::vector<uint16_t> rgb;
+    std::vector<uint8_t> a;
+    u2_art_decode(s, rgb, a);
+    // Independent RGBA8 FNV-1a hash (565 expanded) against the generated hash.
+    std::vector<uint8_t> rgba((size_t)s.w * s.h * 4);
+    bool any_partial = false;
+    for (size_t k = 0; k < rgb.size(); k++) {
+      const uint16_t c = rgb[k];
+      rgba[k * 4 + 0] = (uint8_t)r8of(c);
+      rgba[k * 4 + 1] = (uint8_t)g8of(c);
+      rgba[k * 4 + 2] = (uint8_t)b8of(c);
+      rgba[k * 4 + 3] = a[k];
+      if (a[k] > 0 && a[k] < 255) any_partial = true;
+    }
+    check(u2_fnv1a(rgba.data(), rgba.size()) == s.hash, "art sprite %d hash mismatch got %08x want %08x", i,
+          u2_fnv1a(rgba.data(), rgba.size()), s.hash);
+    // Decode the adapted Ui2Pic runs back to 565+A8 and compare every pixel.
+    std::vector<uint16_t> got((size_t)pic.w * pic.h, 0);
+    std::vector<uint8_t> gota((size_t)pic.w * pic.h, 0);
+    for (int y = 0; y < pic.h; y++) {
+      for (uint32_t ri = pic.row_off[y]; ri < pic.row_off[y + 1]; ri++) {
+        const Ui2Run &ru = pic.runs[ri];
+        for (int k = 0; k < ru.len; k++) {
+          const size_t o = (size_t)y * pic.w + ru.x + k;
+          if (o >= got.size()) continue;
+          got[o] = pic.px[ru.px + k];
+          gota[o] = ru.a == UI2_A_OPAQUE ? 255 : pic.alpha[ru.a + k];
+        }
+      }
+    }
+    int diff = 0;
+    for (size_t k = 0; k < rgb.size(); k++)
+      if (rgb[k] != got[k] || a[k] != gota[k]) diff++;
+    check(diff == 0, "art adapter sprite %d: %d px differ from span decode", i, diff);
+    check(pic.opaque == (any_partial ? 0 : 1), "art adapter sprite %d opaque=%d want %d", i, (int)pic.opaque,
+          any_partial ? 0 : 1);
+  }
+  // Draw all 12 adapted sprites over a pattern, clipped at edges, vs the independent decoder.
+  u2_pat_fill(g_u2_ref);
+  u2ref_art_pic(ui2_art_sprites[UI2_SPR_WALL], 0, 0);
+  for (int i = 0; i < UI2_SPR_COUNT; i++) {
+    if (i == UI2_SPR_WALL) continue;
+    const int x = (i % 3) * 97 - 13, y = (i * 41) % 390 - 7;
+    u2ref_art_pic(ui2_art_sprites[i], x, y);
+  }
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, [] {
+    ui2_pic_draw(g_u2_art.pic[UI2_SPR_WALL], 0, 0);
+    for (int i = 0; i < UI2_SPR_COUNT; i++) {
+      if (i == UI2_SPR_WALL) continue;
+      const int x = (i % 3) * 97 - 13, y = (i * 41) % 390 - 7;
+      ui2_pic_draw(g_u2_art.pic[i], x, y);
+    }
+  }, -1);
+  u2_diff_buf("art adapter draw", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, [] {
+    ui2_pic_draw(g_u2_art.pic[UI2_SPR_WALL], 0, 0);
+    for (int i = 0; i < UI2_SPR_COUNT; i++) {
+      if (i == UI2_SPR_WALL) continue;
+      const int x = (i % 3) * 97 - 13, y = (i * 41) % 390 - 7;
+      ui2_pic_draw(g_u2_art.pic[i], x, y);
+    }
+  }, 137);
+  u2_diff_buf("art adapter draw split", g_u2_got2, g_u2_ref, "split band");
+
+  // Adapter rejects too-small arena and leaves the picture empty.
+  {
+    const Ui2Sprite &s = ui2_art_sprites[UI2_SPR_GLASS_MUSIC];
+    uint32_t nr = 0, np = 0, na = 0;
+    ui2_art_pic_sizes(s, &nr, &np, &na);
+    std::vector<uint32_t> rows((size_t)s.h + 1);
+    std::vector<Ui2Run> runs(nr + 1);
+    std::vector<uint16_t> px(np + 1);
+    std::vector<uint8_t> al(na + 1);
+    Ui2Arena ar{};
+    ar.row_off = rows.data();
+    ar.row_cap = (int)rows.size();
+    ar.runs = runs.data();
+    ar.run_cap = (int)nr - 1;
+    ar.px = px.data();
+    ar.px_cap = (int)px.size();
+    ar.alpha = al.data();
+    ar.a_cap = (int)al.size();
+    Ui2Pic bad{};
+    check(!ui2_pic_from_art(s, bad, ar) && ui2_pic_empty(bad), "art adapter small arena not rejected");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: each drawing helper vs slow reference + damage == full redraw
+// ---------------------------------------------------------------------------
+static void u2_test_fill(void) {
+  auto draw = [] {
+    ui2_fill(-13, 5, 50, 40, 0x3A7BC8);
+    ui2_fill_565(300, -9, 420, 70, 0xE720);
+    ui2_fill(40, 450, 130, 520, 0x228833);
+    ui2_fill_565(-5, 200, 365, 230, 0x1234);
+    ui2_fill(180, 100, 180, 130, 0xFF00FF);
+    for (int off = 0; off < 8; off++)
+      ui2_fill(3 + off, 300 + off * 2, 203 + off * 3, 300 + off * 2, 0xABCDEF);
+    for (int len = 1; len <= 40; len++)
+      ui2_fill_565(20 + len * 7, 180, 20 + len * 7 + len - 1, 180, (uint16_t)(len * 1234));
+  };
+  u2_pat_fill(g_u2_ref);
+  u2ref_fill(-13, 5, 50, 40, halo_565(0x3A7BC8));
+  u2ref_fill(300, -9, 420, 70, 0xE720);
+  u2ref_fill(40, 450, 130, 520, halo_565(0x228833));
+  u2ref_fill(-5, 200, 365, 230, 0x1234);
+  u2ref_fill(180, 100, 180, 130, halo_565(0xFF00FF));
+  for (int off = 0; off < 8; off++)
+    u2ref_fill(3 + off, 300 + off * 2, 203 + off * 3, 300 + off * 2, halo_565(0xABCDEF));
+  for (int len = 1; len <= 40; len++)
+    u2ref_fill(20 + len * 7, 180, 20 + len * 7 + len - 1, 180, (uint16_t)(len * 1234));
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, draw, -1);
+  u2_diff_buf("fill full", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, draw, 137);
+  u2_diff_buf("fill split", g_u2_got2, g_u2_ref, "split band");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, draw, 359);
+  u2_diff_buf("fill narrow split", g_u2_got2, g_u2_ref, "narrow band span");
+
+  u2_pat_fill(g_u2_ref);
+  u2ref_fill(60, 30, 180, 45, halo_565(0x55AA55));
+  u2ref_fill(74, 38, 150, 38, 0xF81F);
+  u2_band_sentinel("fill", 32, 16, 70, 150, [] {
+    ui2_fill(60, 30, 180, 45, 0x55AA55);
+    ui2_fill_565(74, 38, 150, 38, 0xF81F);
+  });
+
+  // Stats: 20x4 opaque fill writes exactly 80 pixels in 1 call.
+  for (int i = 0; i < 16 * W; i++) g_u2_buf[i] = 0;
+  ui2_stats_reset();
+  u2_set_band(g_u2_buf, 0, 16, 0, W - 1);
+  ui2_fill(10, 2, 29, 5, 0xFFFFFF);
+  Ui2Stats st;
+  ui2_stats_get(&st);
+  check(st.px_written == 80 && st.calls == 1, "fill stats px=%u calls=%u want 80/1", st.px_written,
+        st.calls);
+}
+
+static void u2_test_pic(const Ui2Pic &p, const Ui2Pic &op) {
+  auto hdraw = [&] {
+    ui2_pic_draw(p, 61, 13);
+    ui2_pic_draw(p, -8, -5);
+    ui2_pic_draw(p, W - 10, H - 8);
+    ui2_pic_draw(p, W - 15, 30);
+    ui2_pic_draw(p, 30, H - 9);
+    ui2_pic_draw(op, 3, 101);
+    ui2_pic_draw(op, 220, 200);
+    ui2_pic_draw(op, W - 6, 250);
+    ui2_pic_draw_alpha(p, 100, 40, 128);
+    ui2_pic_draw_alpha(p, 130, 40, 1);
+    ui2_pic_draw_alpha(p, 160, 40, 0);
+    ui2_pic_draw_alpha(p, 190, 40, 255);
+    ui2_pic_draw_tint(p, 20, 220, 0xFFFFFF, 128, 255);
+    ui2_pic_draw_tint(p, 60, 220, 0xFF0000, 256, 255);
+    ui2_pic_draw_tint(p, 100, 220, 0x00FF00, 0, 255);
+    ui2_pic_draw_tint(p, 140, 220, 0x123456, 37, 200);
+    ui2_pic_draw_state(p, 180, 220, UI2_STATE_NORMAL, 255);
+    ui2_pic_draw_state(p, 220, 220, UI2_STATE_PRESSED, 255);
+    ui2_pic_draw_state(p, 260, 220, UI2_STATE_DISABLED, 255);
+    ui2_pic_draw_state(p, 300, 220, UI2_STATE_PRESSED, 200);
+    ui2_pic_draw_state(op, 20, 300, UI2_STATE_DISABLED, 200);
+    ui2_pic_draw_state(op, 60, 300, UI2_STATE_PRESSED, 0);
+    ui2_pic_draw_tint(p, -6, 330, 0xFFFFFF, 128, 255);
+  };
+  auto rdraw = [&] {
+    u2ref_pic(p, 61, 13);
+    u2ref_pic(p, -8, -5);
+    u2ref_pic(p, W - 10, H - 8);
+    u2ref_pic(p, W - 15, 30);
+    u2ref_pic(p, 30, H - 9);
+    u2ref_pic(op, 3, 101);
+    u2ref_pic(op, 220, 200);
+    u2ref_pic(op, W - 6, 250);
+    u2ref_pic(p, 100, 40, 128);
+    u2ref_pic(p, 130, 40, 1);
+    u2ref_pic(p, 160, 40, 0);
+    u2ref_pic(p, 190, 40, 255);
+    u2ref_pic(p, 20, 220, 255, 0xFFFFFF, 128);
+    u2ref_pic(p, 60, 220, 255, 0xFF0000, 256);
+    u2ref_pic(p, 100, 220, 255, 0x00FF00, 0);
+    u2ref_pic(p, 140, 220, 200, 0x123456, 37);
+    u2ref_pic(p, 180, 220, 255);
+    u2ref_pic(p, 220, 220, 255, 0x000000, 51);
+    u2ref_pic(p, 260, 220, (255 * 128 + 127) / 255, 0x808080, 128);
+    u2ref_pic(p, 300, 220, 200, 0x000000, 51);
+    u2ref_pic(op, 20, 300, (200 * 128 + 127) / 255, 0x808080, 128);
+    u2ref_pic(op, 60, 300, 0, 0x000000, 51);
+    u2ref_pic(p, -6, 330, 255, 0xFFFFFF, 128);
+  };
+  u2_pat_fill(g_u2_ref);
+  rdraw();
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, hdraw, -1);
+  u2_diff_buf("pic full", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, hdraw, 137);
+  u2_diff_buf("pic split", g_u2_got2, g_u2_ref, "split band");
+
+  // Band clipping / sentinel: mixed alpha picture crossing band row 16.
+  u2_pat_fill(g_u2_ref);
+  u2ref_pic(p, 61, 10);
+  u2_band_sentinel("pic alpha", 16, 16, 80, 120, [&] { ui2_pic_draw(p, 61, 10); });
+  // Opaque fast path at odd x, near both edges and a full band.
+  u2_pat_fill(g_u2_ref);
+  u2ref_pic(op, 3, 100);
+  u2_band_sentinel("pic opaque", 96, 16, 0, W - 1, [&] { ui2_pic_draw(op, 3, 100); });
+
+  // ga == 0 writes nothing at all.
+  for (int i = 0; i < 16 * W; i++) g_u2_buf[i] = 0x1234;
+  ui2_stats_reset();
+  u2_set_band(g_u2_buf, 0, 16, 0, W - 1);
+  ui2_pic_draw_alpha(p, 10, 2, 0);
+  Ui2Stats st;
+  ui2_stats_get(&st);
+  int changed = 0;
+  for (int i = 0; i < 16 * W; i++)
+    if (g_u2_buf[i] != 0x1234) changed++;
+  check(st.px_written == 0 && changed == 0, "pic ga=0 wrote %u px (%d changed)", st.px_written, changed);
+}
+
+static void u2_test_gradient(void) {
+  auto draw_full = [] { ui2_gradient_v(0, 0, W - 1, H - 1, 0x14213D, 0x16697A); };
+  u2_pat_fill(g_u2_ref);
+  u2ref_gradient(0, 0, W - 1, H - 1, 0x14213D, 0x16697A);
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, draw_full, -1);
+  u2_diff_buf("gradient full", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, draw_full, 137);
+  u2_diff_buf("gradient split", g_u2_got2, g_u2_ref, "split band");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, draw_full, 1);
+  u2_diff_buf("gradient 1px split", g_u2_got2, g_u2_ref, "narrow band span");
+
+  // No-bands metric over the full 480 rows: 6-bit green row mean step, per-channel
+  // adjacent-row step at the same x, and how many rows are dithered (not one colour).
+  double prev_avg = -1, max_row_step = 0;
+  int nonuniform_rows = 0, max_ch_step[3] = {0, 0, 0};
+  for (int y = 0; y < H; y++) {
+    double sum = 0;
+    bool nonuni = false;
+    const uint16_t first = g_u2_ref[y * W];
+    for (int x = 0; x < W; x++) {
+      const uint16_t c = g_u2_ref[y * W + x];
+      sum += (c >> 5) & 63;  // 6-bit green level
+      if (c != first) nonuni = true;
+      if (y > 0) {
+        const uint16_t p = g_u2_ref[(y - 1) * W + x];
+        const int d0 = abs((int)((c >> 11) & 31) - (int)((p >> 11) & 31));
+        const int d1 = abs((int)((c >> 5) & 63) - (int)((p >> 5) & 63));
+        const int d2 = abs((int)(c & 31) - (int)(p & 31));
+        if (d0 > max_ch_step[0]) max_ch_step[0] = d0;
+        if (d1 > max_ch_step[1]) max_ch_step[1] = d1;
+        if (d2 > max_ch_step[2]) max_ch_step[2] = d2;
+      }
+    }
+    if (nonuni) nonuniform_rows++;
+    const double avg = sum / W;
+    if (prev_avg >= 0) {
+      const double st = fabs(avg - prev_avg);
+      if (st > max_row_step) max_row_step = st;
+    }
+    prev_avg = avg;
+  }
+  logf("ui2_gradient no-bands: max_row_avg_g6_step=%.3f, nonuniform_rows=%d/%d, "
+       "max_adjacent_channel_step=(r5=%d,g6=%d,b5=%d)\n",
+       max_row_step, nonuniform_rows, H, max_ch_step[0], max_ch_step[1], max_ch_step[2]);
+  check(max_row_step <= 1.0, "gradient rows band: max row avg green step %.3f > 1.0", max_row_step);
+  check(nonuniform_rows >= 450, "gradient dither missing: only %d/%d nonuniform rows", nonuniform_rows, H);
+  check(max_ch_step[0] <= 1 && max_ch_step[1] <= 1 && max_ch_step[2] <= 1,
+        "gradient adjacent row channel step (%d,%d,%d) > 1", max_ch_step[0], max_ch_step[1],
+        max_ch_step[2]);
+
+  auto draw_clip = [] {
+    ui2_gradient_v(-10, -5, 400, 520, 0xFF4020, 0x2040FF);
+    ui2_gradient_v(13, 17, 321, 333, 0x000000, 0x00FF00);
+    ui2_gradient_v(0, 400, 359, 460, 0x336699, 0x336699);
+    ui2_gradient_v(10, 10, 9, 20, 0xFFFFFF, 0x000000);  // x1 < x0: no-op
+    ui2_gradient_v(10, 20, 20, 19, 0xFFFFFF, 0x000000); // y1 < y0: no-op
+  };
+  u2_pat_fill(g_u2_ref);
+  u2ref_gradient(-10, -5, 400, 520, 0xFF4020, 0x2040FF);
+  u2ref_gradient(13, 17, 321, 333, 0x000000, 0x00FF00);
+  u2ref_gradient(0, 400, 359, 460, 0x336699, 0x336699);
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, draw_clip, -1);
+  u2_diff_buf("gradient clipped", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, draw_clip, 137);
+  u2_diff_buf("gradient clipped split", g_u2_got2, g_u2_ref, "split band");
+
+  u2_pat_fill(g_u2_ref);
+  u2ref_gradient(40, 60, 200, 90, 0x14213D, 0x16697A);
+  u2_band_sentinel("gradient", 64, 16, 50, 180,
+                   [] { ui2_gradient_v(40, 60, 200, 90, 0x14213D, 0x16697A); });
+}
+
+static void u2_test_nine(void) {
+  const Ui2Pic &face_light = g_u2_art.pic[UI2_SPR_PANEL_LIGHT];
+  const Ui2Pic &face_glass = g_u2_art.pic[UI2_SPR_PANEL_GLASS];
+  const Ui2Pic &shadow_panel = g_u2_art.pic[UI2_SPR_SHADOW_PANEL];
+  Ui2Panel pan{};
+  pan.face = face_light;
+  pan.l = pan.r = pan.t = pan.b = 20;
+  pan.shadow = shadow_panel;
+  pan.sl = pan.sr = pan.st = pan.sb = 28;
+  pan.pad_l = pan.pad_r = pan.pad_t = pan.pad_b = 24;
+  pan.sh_dx = pan.sh_dy = 0;
+  Ui2Panel pglass = pan;
+  pglass.face = face_glass;
+
+  Ui2Pic sface = u2_build_pic("synth face", 24, 24, 2, 0);
+  Ui2Pic ssh = u2_build_pic("synth shadow", 28, 28, 3, 2);
+  Ui2Panel psyn{};
+  psyn.face = sface;
+  psyn.l = psyn.r = psyn.t = psyn.b = 6;
+  psyn.shadow = ssh;
+  psyn.sl = psyn.sr = psyn.st = psyn.sb = 8;
+  psyn.pad_l = psyn.pad_r = psyn.pad_t = psyn.pad_b = 6;
+  psyn.sh_dx = 2;
+  psyn.sh_dy = 4;
+
+  auto hdraw = [&] {
+    ui2_panel_draw(pan, 20, 13, 64, 64);
+    ui2_panel_draw(pglass, 200, 200, 100, 120);
+    ui2_panel_draw(pan, -10, -7, 64, 64);
+    ui2_panel_draw(pglass, W - 30, H - 25, 90, 90);
+    ui2_panel_draw(pan, 150, 80, 10, 10);
+    ui2_panel_draw(pglass, 120, 300, 80, 50, 160);
+    ui2_nine_draw(face_light, 20, 400, 90, 50, 20, 20, 20, 20);
+    ui2_nine_draw(face_glass, -15, 420, 80, 40, 20, 20, 20, 20, 200);
+    ui2_nine_draw(face_light, 200, 420, 12, 14, 20, 20, 20, 20);
+    ui2_panel_draw(psyn, 50, 180, 70, 60);
+  };
+  auto rdraw = [&] {
+    u2ref_panel(pan, 20, 13, 64, 64);
+    u2ref_panel(pglass, 200, 200, 100, 120);
+    u2ref_panel(pan, -10, -7, 64, 64);
+    u2ref_panel(pglass, W - 30, H - 25, 90, 90);
+    u2ref_panel(pan, 150, 80, 10, 10);
+    u2ref_panel(pglass, 120, 300, 80, 50, 160);
+    u2ref_nine(face_light, 20, 400, 90, 50, 20, 20, 20, 20);
+    u2ref_nine(face_glass, -15, 420, 80, 40, 20, 20, 20, 20, 200);
+    u2ref_nine(face_light, 200, 420, 12, 14, 20, 20, 20, 20);
+    u2ref_panel(psyn, 50, 180, 70, 60);
+  };
+  u2_pat_fill(g_u2_ref);
+  rdraw();
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, hdraw, -1);
+  u2_diff_buf("nine/panel full", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, hdraw, 137);
+  u2_diff_buf("nine/panel split", g_u2_got2, g_u2_ref, "split band");
+
+  u2_pat_fill(g_u2_ref);
+  u2ref_panel(pan, 20, 20, 64, 64);
+  u2_band_sentinel("nine/panel", 32, 16, 0, 150, [&] { ui2_panel_draw(pan, 20, 20, 64, 64); });
+}
+
+struct U2TextCase {
+  const char *s;
+  int x, y;
+  uint32_t rgb;
+  int depth, align, spacing;
+  int32_t bg;
+  float fit;
+  uint32_t shadow_rgb;
+  float shadow_alpha, alpha;
+};
+static inline uint32_t u2_edge_hi(uint32_t rgb) {
+  return ((((rgb >> 16) & 255) + 255) / 2 << 16) | ((((rgb >> 8) & 255) + 255) / 2 << 8) |
+         (((rgb & 255) + 255) / 2);
+}
+static void u2ref_text(const U2TextCase &c) {
+  if (!c.s || c.alpha <= 0) return;
+  if (c.depth == UI2_TEXT_SHADOW) {
+    halo_text(inter_18, c.s, (float)c.x, (float)(c.y + 1), c.shadow_rgb, c.shadow_alpha, c.align, 1.0f,
+              c.spacing, -1, c.fit);
+  } else if (c.depth == UI2_TEXT_EDGE) {
+    halo_text(inter_18, c.s, (float)c.x, (float)(c.y + 1), u2_edge_hi(c.rgb), c.alpha, c.align, 1.0f,
+              c.spacing, -1, c.fit);
+  }
+  halo_text(inter_18, c.s, (float)c.x, (float)c.y, c.rgb, c.alpha, c.align, 1.0f, c.spacing, c.bg, c.fit);
+}
+static void u2_test_text(void) {
+  static const U2TextCase cs[] = {
+      {"Shadow Text", 40, 20, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Centred", 180, 20, 0xF2F6F8, UI2_TEXT_SHADOW, 1, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Right", 340, 20, 0xF2F6F8, UI2_TEXT_SHADOW, 2, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Light edge", 40, 60, 0xF2F6F8, UI2_TEXT_EDGE, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Plain", 40, 100, 0xF2F6F8, UI2_TEXT_PLAIN, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"On solid bg", 10, 140, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, 0x303030, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Spacing", 40, 180, 0xFFFFFF, UI2_TEXT_EDGE, 0, 3, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Alpha", 40, 220, 0xFF8000, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x0000FF, 0.8f, 0.7f},
+      {"Right edge clip", 330, 260, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Left edge clip", -8, 300, 0xF2F6F8, UI2_TEXT_EDGE, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Bottom edge clip", 180, 456, 0xF2F6F8, UI2_TEXT_SHADOW, 1, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Long fit", 100, 340, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 120.0f, 0x000000, 0.5f, 1.0f},
+      {"Top clip", 40, -6, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f},
+      {"Hidden alpha", 40, 240, 0xFFFFFF, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 0.0f},
+  };
+  auto hdraw = [&] {
+    for (const U2TextCase &c : cs) {
+      ui2_text(inter_18, c.s, c.x, c.y, c.rgb, c.depth, c.align, c.spacing, c.bg, c.fit, c.shadow_rgb,
+               c.shadow_alpha, c.alpha);
+    }
+  };
+  auto rdraw = [&] {
+    for (const U2TextCase &c : cs) u2ref_text(c);
+  };
+  u2_pat_fill(g_u2_ref);
+  u2_render_full(g_u2_ref, rdraw, -1);
+  u2_pat_fill(g_u2_got);
+  u2_render_full(g_u2_got, hdraw, -1);
+  u2_diff_buf("text full", g_u2_got, g_u2_ref, "full");
+  u2_pat_fill(g_u2_got2);
+  u2_render_full(g_u2_got2, hdraw, 137);
+  u2_diff_buf("text split", g_u2_got2, g_u2_ref, "split band");
+
+  const U2TextCase span = {"Span clip text", 100, 300, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f,
+                           0x000000, 0.5f, 1.0f};
+  u2_pat_fill(g_u2_ref);
+  u2_render_full(g_u2_ref, [&] { u2ref_text(span); }, -1);
+  u2_band_sentinel("text", 304, 16, 90, 150, [&] {
+    ui2_text(inter_18, span.s, span.x, span.y, span.rgb, span.depth, span.align, span.spacing, span.bg,
+             span.fit, span.shadow_rgb, span.shadow_alpha, span.alpha);
+  });
+}
+
+static uint64_t u2_pic_opaque_cover_count(const Ui2Pic &p, int x, int y, int y0, int rows, int x0, int x1) {
+  uint64_t n = 0;
+  const int ya = y0 > y ? y0 : y;
+  const int yb = (y0 + rows - 1) < (y + p.h - 1) ? (y0 + rows - 1) : (y + p.h - 1);
+  for (int dy = ya; dy <= yb; dy++) {
+    const int sr = dy - y;
+    const int ri0 = (int)p.row_off[sr], ri1 = (int)p.row_off[sr + 1];
+    for (int ri = ri0; ri < ri1; ri++) {
+      const Ui2Run &ru = p.runs[ri];
+      if (ru.a != UI2_A_OPAQUE) continue;
+      const int a = x + ru.x, b = a + ru.len - 1;
+      const int ca = a > x0 ? a : x0, cb = b < x1 ? b : x1;
+      if (ca <= cb) n += (uint64_t)(cb - ca + 1);
+    }
+  }
+  return n;
+}
+
+static void u2_test_wall(void) {
+  const Ui2Wall wall{0x14213D, 0x16697A, 0, H - 1};
+  const Ui2Pic &i0 = g_u2_art.pic[UI2_SPR_GLASS_MUSIC];
+  const Ui2Pic &i1 = g_u2_art.pic[UI2_SPR_GLASS_LIST];
+  const Ui2Pic &i2 = g_u2_art.pic[UI2_SPR_GLASS_RADIO];
+  const Ui2Pic &i3 = g_u2_art.pic[UI2_SPR_GLASS_GEAR];
+  struct Item { const Ui2Pic *p; int x, y; };
+  auto make_items = [&](int shift, Item out[4]) {
+    out[0] = {&i0, 30 - shift, 70};
+    out[1] = {&i1, 60 - shift, 76};
+    out[2] = {&i2, -30 - shift, -20};
+    out[3] = {&i3, W - 40 - shift, H - 50};
+  };
+  auto draw_scene = [&](int shift) {
+    Item items[4];
+    make_items(shift, items);
+    Ui2Cover c;
+    ui2_cover_begin(c);
+    for (auto &it : items) ui2_cover_add_pic(c, *it.p, it.x, it.y);
+    ui2_wall_draw(wall, c);
+    for (auto &it : items) ui2_pic_draw(*it.p, it.x, it.y);
+  };
+  for (int pass = 0; pass < 2; pass++) {
+    const int shift = pass == 0 ? 0 : 37;
+    Item items[4];
+    make_items(shift, items);
+    u2_pat_fill(g_u2_ref);
+    u2ref_gradient(0, 0, W - 1, H - 1, wall.top_rgb, wall.bottom_rgb);
+    for (auto &it : items) u2ref_pic(*it.p, it.x, it.y);
+    u2_pat_fill(g_u2_got);
+    u2_render_full(g_u2_got, [&] { draw_scene(shift); }, -1);
+    u2_diff_buf(pass == 0 ? "wall full" : "wall shift37", g_u2_got, g_u2_ref, "full");
+    if (pass == 0) {
+      u2_pat_fill(g_u2_got2);
+      u2_render_full(g_u2_got2, [&] { draw_scene(shift); }, 137);
+      u2_diff_buf("wall split", g_u2_got2, g_u2_ref, "split band");
+    }
+    // Fixed wallpaper samples at uncovered screen points must equal the same gradient.
+    u2ref_gradient_to(g_u2_plain, 0, 0, W - 1, H - 1, wall.top_rgb, wall.bottom_rgb);
+    const int pts[4][2] = {{340, 200}, {180, 40}, {10, 300}, {180, 300}};
+    int fixed_bad = 0;
+    for (auto &pt : pts)
+      if (g_u2_got[pt[1] * W + pt[0]] != g_u2_plain[pt[1] * W + pt[0]]) fixed_bad++;
+    check(fixed_bad == 0, "wall wallpaper shifted/moved at %d uncovered sample points", fixed_bad);
+    if (pass == 1) {
+      // Old icon i0 right edge (x 119..125 at row 120) is now uncovered by both icons
+      // and must show the fixed wallpaper, not a ghost.
+      check(g_u2_got[120 * W + 124] == g_u2_plain[120 * W + 124],
+            "wall old icon ghost at (124,120) got=%04x wall=%04x", g_u2_got[120 * W + 124],
+            g_u2_plain[120 * W + 124]);
+    }
+  }
+
+  // Direct cover test: wallpaper skips opaque cover pixels, draws under alpha edges,
+  // and the final image after drawing the icon equals wallpaper + picture everywhere.
+  u2ref_gradient_to(g_u2_plain, 0, 0, W - 1, H - 1, wall.top_rgb, wall.bottom_rgb);
+  for (int i = 0; i < 16 * W; i++) g_u2_buf[i] = 0x5A5A;
+  const int y0 = 80, rows = 16;  // icon rows 14..29: both clear/alpha and opaque spans
+  hb.buf = g_u2_buf;
+  hb.y = y0;
+  hb.rows = rows;
+  hb.x0 = 0;
+  hb.x1 = W - 1;
+  hb.bx = 0;
+  hb.w = W;
+  Ui2Cover c;
+  ui2_cover_begin(c);
+  ui2_cover_add_pic(c, i0, 30, 66);
+  ui2_stats_reset();
+  ui2_wall_draw(wall, c);
+  Ui2Stats st;
+  ui2_stats_get(&st);
+  const uint64_t want_skip = u2_pic_opaque_cover_count(i0, 30, 66, y0, rows, 0, W - 1);
+  check(st.px_skipped == want_skip, "wall cover skipped=%u want=%llu", st.px_skipped,
+        (unsigned long long)want_skip);
+  check(st.px_written == (uint32_t)(rows * W) - (uint32_t)want_skip,
+        "wall cover written=%u want=%u", st.px_written, rows * W - (uint32_t)want_skip);
+  // Find one opaque and one alpha picture pixel inside the band.
+  int opx = -1, opy = -1, apx = -1, apy = -1;
+  for (int sr = 0; sr < i0.h && opy < 0; sr++) {
+    const int dy = 66 + sr;
+    if (dy < y0 || dy >= y0 + rows) continue;
+    for (uint32_t ri = i0.row_off[sr]; ri < i0.row_off[sr + 1]; ri++) {
+      const Ui2Run &ru = i0.runs[ri];
+      for (int k = 0; k < ru.len; k++) {
+        const int dx = 30 + ru.x + k;
+        if (dx < 0 || dx >= W) continue;
+        if (ru.a == UI2_A_OPAQUE && opy < 0) {
+          opx = dx;
+          opy = dy;
+        } else if (ru.a != UI2_A_OPAQUE && apy < 0) {
+          apx = dx;
+          apy = dy;
+        }
+      }
+    }
+  }
+  check(opy >= 0 && apy >= 0, "wall cover test pixels missing op=(%d,%d) alpha=(%d,%d)", opx, opy, apx, apy);
+  if (opy >= 0)
+    check(g_u2_buf[(opy - y0) * W + opx] == 0x5A5A,
+          "wall drew under opaque picture pixel (%d,%d)", opx, opy);
+  if (apy >= 0)
+    check(g_u2_buf[(apy - y0) * W + apx] == g_u2_plain[apy * W + apx],
+          "wall not drawn under alpha picture pixel (%d,%d) got=%04x wall=%04x", apx, apy,
+          g_u2_buf[(apy - y0) * W + apx], g_u2_plain[apy * W + apx]);
+  check(g_u2_buf[0] == g_u2_plain[y0 * W], "wall uncovered (0,%d) wrong", y0);
+  ui2_pic_draw(i0, 30, 66);
+  u2_pat_fill(g_u2_ref);
+  u2ref_gradient(0, 0, W - 1, H - 1, wall.top_rgb, wall.bottom_rgb);
+  u2ref_pic(i0, 30, 66);
+  int band_bad = 0;
+  for (int r = 0; r < rows; r++)
+    for (int x = 0; x < W; x++)
+      if (g_u2_buf[r * W + x] != g_u2_ref[(y0 + r) * W + x]) band_bad++;
+  check(band_bad == 0, "wall band after cover+pic differs in %d px", band_bad);
+
+  // Cover overflow falls back to full wallpaper (exact).
+  for (int i = 0; i < 16 * W; i++) g_u2_buf[i] = 0x5A5A;
+  hb.buf = g_u2_buf;
+  hb.y = y0;
+  hb.rows = rows;
+  hb.x0 = 0;
+  hb.x1 = W - 1;
+  hb.bx = 0;
+  hb.w = W;
+  Ui2Cover oc;
+  ui2_cover_begin(oc);
+  for (int x = 0; x < 20; x++) ui2_cover_add_rect(oc, x * 17, y0, x * 17 + 3, y0 + rows - 1);
+  check(oc.overflow == 1, "wall cover overflow flag not set");
+  ui2_stats_reset();
+  ui2_wall_draw(wall, oc);
+  ui2_stats_get(&st);
+  int ov_bad = 0;
+  for (int r = 0; r < rows; r++)
+    for (int x = 0; x < W; x++)
+      if (g_u2_buf[r * W + x] != g_u2_plain[(y0 + r) * W + x]) ov_bad++;
+  check(ov_bad == 0 && st.px_written == (uint32_t)(rows * W) && st.px_skipped == 0,
+        "wall overflow fallback bad=%d written=%u skipped=%u", ov_bad, st.px_written, st.px_skipped);
+}
+
+// One helper scene through the real host display shadow/fb backend: paint A, redraw
+// only the damaged bands/x span with B, demand exact equality with a fresh full B.
+template <typename FA, typename FB>
+static void u2_damage_scene(const char *name, FA draw_a, FB draw_b, int dx0, int dy0, int dx1,
+                            int dy1) {
+  u2_pat_fill(g_u2_da);
+  u2_render_full(g_u2_da, draw_a, -1);
+  u2_pat_fill(g_u2_db);
+  u2_render_full(g_u2_db, draw_b, -1);
+  memcpy(g_u2_dd, g_u2_da, sizeof g_u2_dd);
+  const int xa = dx0 < 0 ? 0 : dx0, xb = dx1 > W - 1 ? W - 1 : dx1;
+  const int ya = dy0 < 0 ? 0 : dy0, yb = dy1 > H - 1 ? H - 1 : dy1;
+  for (int y = 0; y < H; y += 16) {
+    const int rows = (y + 16 <= H) ? 16 : H - y;
+    if (y + rows - 1 < ya || y > yb) continue;
+    if (xa > xb) continue;
+    u2_set_band(g_u2_dd, y, rows, xa, xb);
+    draw_b();
+  }
+  int dd_diff = 0;
+  for (int i = 0; i < W * H; i++)
+    if (g_u2_dd[i] != g_u2_db[i]) dd_diff++;
+  // Feed A, then only the damaged bands/x span into the real host display backend.
+  hiby_display_band(0, H, 0, W - 1, g_u2_da, W);
+  for (int y = 0; y < H; y += 16) {
+    const int rows = (y + 16 <= H) ? 16 : H - y;
+    if (y + rows - 1 < ya || y > yb) continue;
+    if (xa > xb) continue;
+    hiby_display_band(y, rows, xa, xb, g_u2_dd + y * W, W);
+  }
+  const uint16_t *hfb = hiby_display_host_fb();
+  const uint32_t *hsh = hiby_display_shadow();
+  int fb_diff = 0, sh_diff = 0;
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      const uint16_t c = g_u2_db[y * W + x];
+      if (hfb[y * W + x] != c) fb_diff++;
+      const uint32_t xrgb =
+          ((uint32_t)r8of(c) << 16) | ((uint32_t)g8of(c) << 8) | (uint32_t)b8of(c);
+      if (hsh[(H - 1 - y) * W + (W - 1 - x)] != xrgb) sh_diff++;
+    }
+  }
+  logf("ui2 damage-scene %-10s damaged-vs-full=%d host_fb=%d host_shadow=%d rect=(%d,%d)-(%d,%d)\n",
+       name, dd_diff, fb_diff, sh_diff, xa, ya, xb, yb);
+  check(dd_diff == 0 && fb_diff == 0 && sh_diff == 0,
+        "ui2 damage-scene %s mismatch full=%d fb=%d shadow=%d", name, dd_diff, fb_diff, sh_diff);
+}
+
+static void u2_test_damage_scenes(const Ui2Pic &p, const Ui2Pic &op) {
+  u2_damage_scene("fill", [] {}, [] {
+    ui2_fill(37, 21, 300, 455, 0x3A7BC8);
+    ui2_fill_565(-10, 300, 370, 330, 0xE720);
+  }, 0, 21, W - 1, 455);
+  u2_damage_scene("pic_alpha", [] {}, [&] {
+    ui2_pic_draw(p, 37, 13);
+    ui2_pic_draw(g_u2_art.pic[UI2_SPR_GLASS_MUSIC], 200, 30);
+  }, 37, 13, 200 + 96 - 1, 30 + 96 - 1);
+  u2_damage_scene("tint_state", [] {}, [&] {
+    ui2_pic_draw_state(p, 30, 50, UI2_STATE_PRESSED);
+    ui2_pic_draw_state(p, 80, 50, UI2_STATE_DISABLED);
+    ui2_pic_draw_tint(p, 130, 50, 0xFFFFFF, 128, 255);
+    ui2_pic_draw_alpha(p, 180, 50, 160);
+    ui2_pic_draw(op, 230, 50);
+  }, 30, 50, 230 + 19 - 1, 50 + 17 - 1);
+  const Ui2Pic &face_light = g_u2_art.pic[UI2_SPR_PANEL_LIGHT];
+  const Ui2Pic &shadow_panel = g_u2_art.pic[UI2_SPR_SHADOW_PANEL];
+  Ui2Panel pan{};
+  pan.face = face_light;
+  pan.l = pan.r = pan.t = pan.b = 20;
+  pan.shadow = shadow_panel;
+  pan.sl = pan.sr = pan.st = pan.sb = 28;
+  pan.pad_l = pan.pad_r = pan.pad_t = pan.pad_b = 24;
+  pan.sh_dx = pan.sh_dy = 0;
+  u2_damage_scene("nine_panel", [] {}, [&] { ui2_panel_draw(pan, 30, 40, 64, 64); }, 30 - 24,
+                   40 - 24, 30 + 64 + 24 - 1, 40 + 64 + 24 - 1);
+  u2_damage_scene("gradient", [] {}, [] {
+    ui2_gradient_v(13, 21, 337, 455, 0x14213D, 0x16697A);
+  }, 13, 21, 337, 455);
+  u2_damage_scene("text", [] {}, [&] {
+    ui2_text(inter_18, "Damage text", 40, 21, 0xF2F6F8, UI2_TEXT_SHADOW);
+    ui2_text(inter_18, "Light edge", 40, 70, 0xF2F6F8, UI2_TEXT_EDGE);
+    ui2_text(inter_18, "Right", 330, 120, 0xF2F6F8, UI2_TEXT_SHADOW, 2);
+  }, 0, 21, W - 1, 150);
+
+  // Fixed wallpaper: A = wallpaper + icons at old x; B = wallpaper + same icons shifted;
+  // damaged = union of old and new icon rects only. Shadow/fb must equal a fresh full B.
+  const Ui2Wall wall{0x14213D, 0x16697A, 0, H - 1};
+  const Ui2Pic &i0 = g_u2_art.pic[UI2_SPR_GLASS_MUSIC];
+  const Ui2Pic &i1 = g_u2_art.pic[UI2_SPR_GLASS_LIST];
+  auto wall_scene = [&](int shift) {
+    Ui2Cover c;
+    ui2_cover_begin(c);
+    ui2_cover_add_pic(c, i0, 30 - shift, 70);
+    ui2_cover_add_pic(c, i1, 60 - shift, 80);
+    ui2_wall_draw(wall, c);
+    ui2_pic_draw(i0, 30 - shift, 70);
+    ui2_pic_draw(i1, 60 - shift, 80);
+  };
+  u2_damage_scene("wall_fixed", [&] { wall_scene(0); }, [&] { wall_scene(37); }, 0, 70,
+                   60 + 96 - 1, 80 + 96 - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Hidden demo screen verification (real Halo frame/damage path)
+// ---------------------------------------------------------------------------
+static void u2_demo_wall_samples() {
+  // Wallpaper is fixed to screen pixels; these sample points are never covered by
+  // icons/labels/dots at any whole-pixel page shift.
+  u2ref_gradient_to(g_u2_plain, 0, 0, W - 1, H - 1, 0x14213D, 0x16697A);
+}
+static int u2_demo_content_mismatch(const uint16_t *fb, const std::vector<uint16_t> &snap0,
+                                    const std::vector<uint16_t> &snap1, int shift, int *icons_checked,
+                                    int *wall_bad) {
+  // Icon grid in ui2_demo.cpp: page 0/1 x {98,262}, rows {120,244,368}, 96x96 icons.
+  static const int colx[2] = {98, 262};
+  static const int rowy[3] = {120, 244, 368};
+  int bad = 0, checked = 0, wbad = 0;
+  for (int page = 0; page < 2; page++) {
+    const std::vector<uint16_t> &rest = page == 0 ? snap0 : snap1;
+    for (int i = 0; i < 6; i++) {
+      const int cx = colx[i & 1] + page * 360 - shift;
+      const int cy = rowy[i >> 1];
+      if (cx - 20 < 0 || cx + 20 >= W || cy - 20 < 0 || cy + 20 >= H) continue;
+      // Interior box (+-20 px) of the glass disc is fully opaque; pixels must match
+      // the rest snapshot of that page/icon exactly (independent of fixed wallpaper).
+      const int bx = colx[i & 1], by = rowy[i >> 1];
+      checked++;
+      for (int dy = -20; dy <= 20; dy++)
+        for (int dx = -20; dx <= 20; dx++)
+          if (fb[(cy + dy) * W + cx + dx] != rest[(by + dy) * W + bx + dx]) bad++;
+    }
+  }
+  if (wall_bad) {
+    // Top/bottom margins are never covered by icons (y 72..168/196..292/320..416),
+    // labels (172..196/296..320/420..444) or dots (y~462, x 161..199).
+    static const int pts[6][2] = {{20, 10}, {180, 10}, {340, 10}, {20, 474}, {180, 474}, {340, 474}};
+    for (auto &pt : pts)
+      if (fb[pt[1] * W + pt[0]] != g_u2_plain[pt[1] * W + pt[0]]) wbad++;
+    *wall_bad = wbad;
+  }
+  if (icons_checked) *icons_checked = checked;
+  return bad;
+}
+
+static void u2_demo_png(const std::string &base) {
+  Snap s = take_snap();
+  save_png(g_out + "/" + base + ".png", s.fb);
+}
+
+static void check_ui2_round7_demo(void) {
+  logf("\n// ROUND 7 ui2_demo: 6 glass icons/page (12 total) over fixed wallpaper\n");
+  u2_demo_wall_samples();
+  check(halo_music_ui_test_state("ui2_demo") == 0, "ui2_demo test_state failed");
+  check(halo_music_ui_test_ui2_demo_active() == 1, "ui2_demo not active");
+  check(halo_music_ui_screen_current() == -1, "ui2_demo screen_current=%d want -1",
+        halo_music_ui_screen_current());
+  bool in_cat = false;
+  for (int i = 0; i < halo_music_ui_screen_count(); i++) {
+    const char *nm = halo_music_ui_screen_name(i);
+    if (nm && strcmp(nm, "ui2_demo") == 0) in_cat = true;
+  }
+  check(!in_cat && halo_music_ui_screen_count() == 38, "ui2_demo leaked into screen catalogue");
+  // Media keys are ignored while the demo is active.
+  const float off_before = halo_music_ui_test_ui2_demo_offset();
+  halo_music_ui_key(HALO_MUSIC_KEY_NEXT);
+  halo_music_ui_key(HALO_MUSIC_KEY_PLAYPAUSE);
+  check(halo_music_ui_test_ui2_demo_active() == 1 &&
+            halo_music_ui_test_ui2_demo_offset() == off_before &&
+            halo_music_ui_screen_current() == -1,
+        "ui2_demo key route changed state/offset");
+  settle();
+
+  // Idle clean at rest page 0.
+  {
+    halo_music_ui_test_ui2_demo_stats_reset();
+    uint32_t pxw = 0, pxs = 0, ro = 0, ra = 0, calls = 0;
+    int bands = frame_once();
+    halo_music_ui_test_ui2_demo_stats(&pxw, &pxs, &ro, &ra, &calls);
+    check(bands == 0 && pxw == 0 && pxs == 0, "ui2_demo idle rest: bands=%d pxw=%u pxs=%u", bands, pxw,
+          pxs);
+    IdleRes idle = idle_frames(60);
+    g_idle_frames += 60;
+    check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0 && idle.display_presents == 0,
+          "ui2_demo idle 60f not clean bands=%u dirty=%u presents=%u disp=%u", idle.bands,
+          idle.dirty_frames, idle.presents, idle.display_presents);
+  }
+  u2_demo_png("state_ui2_demo_off_000");
+  {
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "ui2_demo off 0.00 damage shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+  std::vector<uint16_t> snap0, snap1;
+  {
+    const uint16_t *fb = hiby_display_host_fb();
+    snap0.assign(fb, fb + W * H);
+  }
+
+  // Page 2 rest: capture reference icons and damage/idle checks.
+  halo_music_ui_test_ui2_demo_set_offset(1.0f);
+  settle();
+  {
+    int icons = 0, wbad = 0;
+    const uint16_t *fb = hiby_display_host_fb();
+    snap1.assign(fb, fb + W * H);
+    int mm = u2_demo_content_mismatch(fb, snap0, snap1, 360, &icons, &wbad);
+    check(mm == 0 && icons >= 1 && wbad == 0, "ui2_demo page1 rest: content bad=%d icons=%d wall_bad=%d",
+          mm, icons, wbad);
+  }
+  u2_demo_png("state_ui2_demo_off_1000");
+  {
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "ui2_demo off 1.00 damage shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+  {
+    halo_music_ui_test_ui2_demo_stats_reset();
+    uint32_t pxw = 0, pxs = 0, ro = 0, ra = 0, calls = 0;
+    int bands = frame_once();
+    halo_music_ui_test_ui2_demo_stats(&pxw, &pxs, &ro, &ra, &calls);
+    IdleRes idle = idle_frames(60);
+    g_idle_frames += 60;
+    check(bands == 0 && pxw == 0 && idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0,
+          "ui2_demo idle page1 not clean bands=%d pxw=%u idle(d=%u p=%u)", bands, pxw,
+          idle.dirty_frames, idle.presents);
+  }
+
+  // Mid-slide states: PNGs, exact damage==full redraw, fixed wallpaper, content shift.
+  const float offs[3] = {0.25f, 0.50f, 0.75f};
+  char names[3][32] = {"state_ui2_demo_off_250", "state_ui2_demo_off_500", "state_ui2_demo_off_750"};
+  for (int k = 0; k < 3; k++) {
+    halo_music_ui_test_ui2_demo_set_offset(offs[k]);
+    settle();
+    const int shift = (int)lroundf(offs[k] * 360.0f);
+    int icons = 0, wbad = 0;
+    const uint16_t *fb = hiby_display_host_fb();
+    int mm = u2_demo_content_mismatch(fb, snap0, snap1, shift, &icons, &wbad);
+    check(mm == 0 && icons >= 1 && wbad == 0, "ui2_demo off %.2f: content bad=%d icons=%d wall_bad=%d",
+          offs[k], mm, icons, wbad);
+    if (k == 1) {
+      // Both pages visible halfway: page 0 right column on the left, page 1 left column right.
+      int page0 = 0, page1 = 0;
+      static const int rowy[3] = {120, 244, 368};
+      for (int r = 0; r < 3; r++) {
+        for (int dy = -20; dy <= 20; dy++)
+          for (int dx = -20; dx <= 20; dx++) {
+            if (fb[(rowy[r] + dy) * W + (82 + dx)] == snap0[(rowy[r] + dy) * W + (262 + dx)]) page0++;
+            if (fb[(rowy[r] + dy) * W + (278 + dx)] == snap1[(rowy[r] + dy) * W + (98 + dx)]) page1++;
+          }
+      }
+      check(page0 == 3 * 41 * 41 && page1 == 3 * 41 * 41,
+            "ui2_demo halfway both pages: page0_px=%d page1_px=%d want=%d", page0, page1, 3 * 41 * 41);
+      logf("ui2_demo halfway: page0_left_icons_px=%d page1_right_icons_px=%d (both pages visible)\n",
+           page0, page1);
+    }
+    u2_demo_png(names[k]);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "ui2_demo off %.2f damage shadow=%llu fb=%llu", offs[k],
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+
+  // Slide sweep: 12 equal steps of 1/12 page (~30 px/frame), matching ui2-draw metrics.
+  halo_music_ui_test_ui2_demo_set_offset(0.0f);
+  settle();
+  struct U2Row {
+    float off;
+    int shift;
+    uint32_t pxw, pxs, ro, ra, calls, bandpx, spans, fbchg;
+  };
+  std::vector<U2Row> rows;
+  for (int i = 0; i <= 12; i++) {
+    const float off = (float)i / 12.0f;
+    halo_music_ui_test_ui2_demo_set_offset(off);
+    HaloHibyStats h0, h1;
+    halo_hiby_get_stats(&h0);
+    halo_music_ui_test_ui2_demo_stats_reset();
+    std::vector<uint16_t> before(hiby_display_host_fb(), hiby_display_host_fb() + W * H);
+    int bands = frame_once();
+    uint32_t pxw = 0, pxs = 0, ro = 0, ra = 0, calls = 0;
+    halo_music_ui_test_ui2_demo_stats(&pxw, &pxs, &ro, &ra, &calls);
+    halo_hiby_get_stats(&h1);
+    const uint16_t *fb = hiby_display_host_fb();
+    uint32_t fbchg = 0;
+    for (int k = 0; k < W * H; k++)
+      if (fb[k] != before[k]) fbchg++;
+    U2Row r{off, (int)lroundf(off * 360.0f), pxw, pxs, ro, ra, calls, h1.pixels - h0.pixels,
+            h1.spans - h0.spans, fbchg};
+    rows.push_back(r);
+    logf("ui2_demo slide off=%.2f shift=%d px_written=%u px_skipped=%u opaque=%u alpha=%u calls=%u "
+         "band_px=%u spans=%u fb_changed=%u bands=%d\n",
+         r.off, r.shift, r.pxw, r.pxs, r.ro, r.ra, r.calls, r.bandpx, r.spans, r.fbchg, bands);
+    if (i > 0) {
+      int icons = 0, wbad = 0;
+      int mm = u2_demo_content_mismatch(fb, snap0, snap1, r.shift, &icons, &wbad);
+      check(mm == 0 && icons >= 1 && wbad == 0, "ui2_demo slide %.2f: content bad=%d icons=%d wall_bad=%d",
+            off, mm, icons, wbad);
+      check(fbchg > 0 && r.bandpx > 0 && r.pxw > 0, "ui2_demo slide %.2f: frame without motion fb=%u band=%u px=%u",
+            off, fbchg, r.bandpx, r.pxw);
+    } else {
+      check(fbchg == 0 && r.bandpx == 0 && r.pxw == 0, "ui2_demo slide rest frame not idle fb=%u band=%u px=%u",
+            fbchg, r.bandpx, r.pxw);
+    }
+  }
+  uint32_t max_pxw = 0, min_pxw = 0xFFFFFFFFu, max_band = 0, max_fb = 0, max_skip = 0;
+  double sum_pxw = 0, sum_band = 0, sum_fb = 0;
+  int n_move = 0;
+  for (size_t k = 1; k < rows.size(); k++) {
+    const U2Row &r = rows[k];
+    n_move++;
+    if (r.pxw > max_pxw) max_pxw = r.pxw;
+    if (r.pxw < min_pxw) min_pxw = r.pxw;
+    if (r.bandpx > max_band) max_band = r.bandpx;
+    if (r.fbchg > max_fb) max_fb = r.fbchg;
+    if (r.pxs > max_skip) max_skip = r.pxs;
+    sum_pxw += r.pxw;
+    sum_band += r.bandpx;
+    sum_fb += r.fbchg;
+  }
+  logf("ui2_demo slide summary: moving_frames=%d px_written max=%u avg=%.1f min=%u (%.1f%% of %d) "
+       "px_skipped max=%u band_px max=%u avg=%.1f fb_changed max=%u avg=%.1f\n",
+       n_move, max_pxw, sum_pxw / n_move, min_pxw, 100.0 * sum_pxw / n_move / (W * H), W * H, max_skip,
+       max_band, sum_band / n_move, max_fb, sum_fb / n_move);
+  // ui2-draw.md reported for the same 12-step sweep: max 116,570 avg 114,050 written,
+  // skipped 50,640, damaged band max 107,072 (12 moving frames; offset 0 idle frame 0).
+  check(max_pxw == 116570 && (long)llround(sum_pxw / n_move) == 114050,
+        "ui2_demo slide px_written max=%u avg=%.1f (ui2-draw report 116570 / 114050)", max_pxw,
+        sum_pxw / n_move);
+  check(max_skip == 50640 && max_band == 107072,
+        "ui2_demo slide skipped=%u band_max=%u (ui2-draw report 50640 / 107072)", max_skip, max_band);
+  check(max_fb > 0 && max_fb <= max_band, "ui2_demo slide fb_changed=%u band=%u", max_fb, max_band);
+
+  // Finger drag: content follows finger 1:1, no animating frame without rendered motion.
+  halo_music_ui_test_ui2_demo_set_offset(0.0f);
+  settle();
+  {
+    motion_reset_baseline();
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 320, 240, 140, 240, 300.0, 90.0, true);
+    int frames = 0, active = 0, bad_follow = 0, bad_content = 0, zero_motion = 0, releases = 0;
+    double max_follow_err = 0;
+    bool release_seen = false;
+    int quiet = 0;
+    int prev_shift = 0;
+    double prev_fx = -1;
+    for (int fi = 0; fi < 180; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      const float off = halo_music_ui_test_ui2_demo_offset();
+      const int shift = (int)lroundf(off * 360.0f);
+      int icons = 0, wbad = 0;
+      int mm = u2_demo_content_mismatch(fb, snap0, snap1, shift, &icons, &wbad);
+      if (mm != 0 || wbad != 0) bad_content++;
+      if (m.released) {
+        release_seen = true;
+        releases++;
+      }
+      if (m.down && m.dragging) {
+        active++;
+        // Pager contract on page 0: off = 0 - (fx - 320)/360 => rendered whole-pixel
+        // shift must be round(320 - fx); content was just checked against that shift.
+        const int want_shift = (int)lroundf(320.0f - m.fx);
+        const double err = fabs((double)shift - (double)want_shift);
+        if (err > max_follow_err) max_follow_err = err;
+        if (err > 1.5) bad_follow++;
+        if (prev_fx >= 0 && fabs(m.fx - prev_fx) >= 1.0) {
+          if (shift == prev_shift) bad_follow++;
+          if (shift != prev_shift && m.changed == 0 && m.band_px == 0) zero_motion++;
+        }
+      }
+      if (prev_shift != shift && m.changed == 0 && m.band_px == 0) zero_motion++;
+      if (release_seen && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && quiet >= 6 && fi > 20) break;
+      prev_shift = shift;
+      prev_fx = m.fx;
+    }
+    const float fin = halo_music_ui_test_ui2_demo_offset();
+    motion_cost_end();
+    check(active > 10, "ui2_demo drag: too few drag frames (%d)", active);
+    check(releases == 1, "ui2_demo drag: releases=%d", releases);
+    check(bad_content == 0, "ui2_demo drag: %d frames content mismatch", bad_content);
+    check(bad_follow == 0, "ui2_demo drag: %d frames content not following finger (max_err=%.1f px)", bad_follow,
+          max_follow_err);
+    check(zero_motion == 0, "ui2_demo drag: %d moving frames without rendered motion/bands", zero_motion);
+    check(fabs(fin - 1.0f) < 0.002f && quiet >= 6, "ui2_demo drag: did not settle page1 (off=%.4f quiet=%d)",
+          fin, quiet);
+    logf("// ui2_demo drag frames=%d active=%d releases=%d max_follow_err=%.1fpx final_off=%.3f zero=%d\n",
+         frames, active, releases, max_follow_err, fin, zero_motion);
+  }
+
+  // Re-grab mid-settle: touch down while the release spring is still moving.
+  {
+    halo_music_ui_test_ui2_demo_set_offset(0.0f);
+    settle();
+    motion_reset_baseline();
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    const uint64_t up1 = motion_add_drag(sc, 0.0, 320, 60, 140, 60, 300.0, 90.0, true);
+    const double t_after = ((double)up1 - (double)sc.t0) / 1000.0;
+    const double s2 = t_after + 50.0;
+    // Re-grab with a slow drag RIGHT (back toward page 0) so the new finger drives the
+    // pager inside [0,1] without edge rubber: linear 1:1 follow is well defined.
+    // y=60 is clear of icons/labels so no pressed icon darkens the comparison.
+    motion_add(sc, s2, 0, 200, 60);
+    for (int i = 1; i <= 6; i++) motion_add(sc, s2 + i * 10.0, 0, 200 + i * 10, 60);
+    for (int i = 7; i <= 14; i++) motion_add(sc, s2 + i * 10.0, 0, 260, 60);
+    motion_add(sc, s2 + 150.0, 1, 260, 60);
+    int frames = 0, releases = 0, bad_content = 0, zero_motion = 0;
+    int dragstart_jump = 0, max_dragstart_jump = 0;
+    int quiet = 0;
+    int prev_shift = 0;
+    double prev_off = 0;
+    bool release_seen = false, have_ds2 = false;
+    int ds_shift = 0;
+    double ds_fx = 0;
+    double follow_err = 0, max_follow_err = 0;
+    int bad_follow = 0;
+    for (int fi = 0; fi < 260; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      const float off = halo_music_ui_test_ui2_demo_offset();
+      const int shift = (int)lroundf(off * 360.0f);
+      int icons = 0, wbad = 0;
+      int mm = u2_demo_content_mismatch(fb, snap0, snap1, shift, &icons, &wbad);
+      if (mm != 0 || wbad != 0) bad_content++;
+      if (m.released) {
+        releases++;
+        release_seen = true;
+      }
+      if (m.drag_start && releases >= 1) {
+        dragstart_jump = abs(shift - prev_shift);
+        if (dragstart_jump > max_dragstart_jump) max_dragstart_jump = dragstart_jump;
+        have_ds2 = true;
+        ds_shift = shift;
+        ds_fx = m.fx;
+      }
+      if (have_ds2 && m.down && m.dragging && releases == 1) {
+        // New finger owns the pager: content shift follows the new finger movement.
+        const double want = (double)ds_shift + (ds_fx - (double)m.fx);
+        follow_err = fabs((double)shift - want);
+        if (follow_err > max_follow_err) max_follow_err = follow_err;
+        if (follow_err > 2.0) bad_follow++;
+      }
+      if (shift != prev_shift && m.changed == 0 && m.band_px == 0) zero_motion++;
+      if (fabs((double)off - prev_off) > 1e-4 && m.changed == 0 && m.band_px == 0) zero_motion++;
+      if (releases >= 2 && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (releases >= 2 && quiet >= 6 && fi > 20) break;
+      prev_shift = shift;
+      prev_off = off;
+    }
+    const float fin = halo_music_ui_test_ui2_demo_offset();
+    check(releases == 2, "ui2_demo regrab: releases=%d", releases);
+    check(bad_content == 0, "ui2_demo regrab: %d frames content mismatch", bad_content);
+    check(zero_motion == 0, "ui2_demo regrab: %d moving frames without rendered motion/bands", zero_motion);
+    check(bad_follow == 0, "ui2_demo regrab: %d frames not following new finger (max=%.1fpx)", bad_follow,
+          max_follow_err);
+    logf("// ui2_demo regrab frames=%d releases=%d dragstart_jump=%dpx follow_err=%.1fpx final_off=%.3f\n",
+         frames, releases, max_dragstart_jump, max_follow_err, fin);
+    check(max_dragstart_jump <= 3,
+          "ui2_demo regrab: rendered content jumped %d px on drag-start while settling (expected <=3 px; demo pager does not re-anchor grab offset)",
+          max_dragstart_jump);
+  }
+
+  // Pressed icon state PNG + darker pixels in the demo.
+  {
+    check(halo_music_ui_test_state("ui2_demo") == 0, "ui2_demo re-enter failed");
+    settle();
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_touch_logical(1, 98, 120, g_now_us);
+    frame_once();
+    Snap ps = take_snap();
+    save_png(g_out + "/state_ui2_demo_pressed.png", ps.fb);
+    uint64_t sum_rest = 0, sum_press = 0;
+    for (int y = 100; y < 141; y++)
+      for (int x = 78; x < 119; x++) {
+        sum_rest += (uint64_t)luma(snap0[y * W + x]);
+        sum_press += (uint64_t)luma(ps.fb[y * W + x]);
+      }
+    check(sum_press < sum_rest, "ui2_demo pressed icon not darker: rest=%llu press=%llu",
+          (unsigned long long)sum_rest, (unsigned long long)sum_press);
+    logf("ui2_demo pressed icon box luma rest=%llu pressed=%llu\n", (unsigned long long)sum_rest,
+         (unsigned long long)sum_press);
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_touch_logical(0, 98, 120, g_now_us);
+    frame_once();
+    frame_once();
+    settle();
+  }
+
+  // Leaving the hidden demo restores normal UI.
+  check(halo_music_ui_test_state("home") == 0, "ui2_demo leave -> home failed");
+  check(halo_music_ui_test_ui2_demo_active() == 0, "ui2_demo still active after home");
+  check(halo_music_ui_screen_current() == 0, "ui2_demo leave screen_current=%d want 0",
+        halo_music_ui_screen_current());
+  settle();
+  {
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "ui2_demo leave home damage shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+}
+
+static void check_ui2_round7(void) {
+  logf("\n// ROUND 7 UI2 helpers, art budget and hidden demo verification (#663)\n");
+  HaloBand saved_hb = hb;
+  u2_arena_init();
+  u2_test_art();
+  const Ui2Pic p = u2_build_pic("alpha", 23, 17, 1, 0);
+  const Ui2Pic op = u2_build_pic("opaque", 19, 9, 4, 1);
+  u2_test_fill();
+  u2_test_pic(p, op);
+  u2_test_gradient();
+  u2_test_nine();
+  u2_test_text();
+  u2_test_wall();
+  u2_test_damage_scenes(p, op);
+  hb = saved_hb;
+  ui2_stats_enable(false);
+
+  // Restore the live app frame before entering the demo (helper damage scenes wrote
+  // directly to the host display backend).
+  fake_restore_defaults();
+  g_stat_live = false;
+  halo_hiby_command("resume");
+  halo_music_ui_test_state("home");
+  settle();
+  check_ui2_round7_demo();
+}
+
 static void check_hooks(void) {
   int n = halo_music_ui_screen_count();
   logf("screen_count=%d\n", n);
@@ -5472,6 +7053,7 @@ int main(int argc, char **argv) {
   check_round5_large();
   check_round5_aliases();
   check_motion_round6();
+  check_ui2_round7();
 
   {
     FILE *mf = fopen((g_out + "/pngs.txt").c_str(), "wb");

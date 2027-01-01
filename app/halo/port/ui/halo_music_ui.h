@@ -93,6 +93,20 @@ int         halo_music_ui_screen_current(void);   // catalogue index of top scre
 // which the UI restores when leaving the Diagnostics screen.
 int         halo_music_ui_test_state(const char *name);
 
+// Round 7 hidden depth demo (claude #663 item 5): test_state("ui2_demo") only. It is
+// not in the screen catalogue (screen_current returns -1 while active) and is not
+// reachable from Home, keys or touch. It draws 2 sliding pages of 6 generated glass
+// icons over a fixed dithered gradient wallpaper; no on-screen test controls.
+int   halo_music_ui_test_ui2_demo_active(void);
+float halo_music_ui_test_ui2_demo_offset(void);
+void  halo_music_ui_test_ui2_demo_set_offset(float off);  // 0..1 pages, whole-px layout, damages
+// Last-frame helper pixel counters (reset before a frame with frame_at; stats enabled
+// by reset). uint32_t* outputs may be NULL; order: written, skipped, opaque runs,
+// alpha runs, helper calls.
+void  halo_music_ui_test_ui2_demo_stats_reset(void);
+void  halo_music_ui_test_ui2_demo_stats(uint32_t *px_written, uint32_t *px_skipped,
+                                        uint32_t *runs_opaque, uint32_t *runs_alpha, uint32_t *calls);
+
 // Live motion inspection hooks for per-frame host motion tests (not drawn; harmless in
 // production). Values are read from the current UI state between ticks/frames.
 //   pager_offset: home pager continuous offset in pages (0..HOME_PAGES-1, rubber beyond ends)
