@@ -3274,6 +3274,10 @@ static void app_tick(float dt) {
       case HUI_EV_LIBRARY:
         refresh_current_track();
         break;
+      case HUI_EV_ART:
+        // Covers load in the background: draw again now that one is there.
+        if (ev.value > 0) halo_damage_all();
+        break;
       case HUI_EV_LYRICS:
         if (ev.id == g_lyrics_track) {
           if (ev.value > 0) {

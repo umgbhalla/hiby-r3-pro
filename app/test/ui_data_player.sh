@@ -9,11 +9,13 @@ mkdir -p "$STATE" 2>/dev/null
 
 # 1) adb up FIRST, always (our control channel). Re-assert the adb gadget.
 start_adb() {
-  pidof adbd >/dev/null 2>&1 && return
+  G=/sys/class/android_usb/android0
+  # adbd can be alive with its USB function switched off, when our app died while changing USB modes
+  pidof adbd >/dev/null 2>&1 && [ "$(cat $G/enable 2>/dev/null)" = 1 ] && grep -q adb $G/functions 2>/dev/null && return
   cd /sys/class/android_usb/android0 2>/dev/null && {
     echo 0 > enable; echo 18d1 > idVendor; echo d002 > idProduct; echo adb > functions; echo 1 > enable
   }
-  /sbin/adbserver.sh >/dev/null 2>&1 &
+  pidof adbd >/dev/null 2>&1 || /sbin/adbserver.sh >/dev/null 2>&1 &
 }
 start_adb
 
@@ -38,10 +40,12 @@ while :; do
   "$BIN" >> "$LOG" 2>&1
   rc=$?
   t1=$(up); echo "$t1 exit rc=$rc $BIN" >> "$LOG"
+  [ -e /tmp/poweroff ] && while :; do sleep 60; done   # the UI is switching the player off: start nothing
   if [ "$BIN" = "$UI" ]; then
     if [ "$rc" -eq 0 ]; then bad=3; elif [ $((t1-t0)) -lt 60 ]; then bad=$((bad+1)); else bad=0; fi
   else
     [ "$rc" -eq 0 ] && break           # debug UI, clean exit = intentional
+    bad=0                              # killed: try the music UI again
   fi
   start_adb                            # make sure adb survived
   i=$((i+1)); sleep ${BACKOFF:-2}

@@ -1,0 +1,65 @@
+/* swipebench.c - frame rate of the running app under a fake finger.
+ *   swipebench [reports per second, default 100] [swipes, default 16]
+ * Swipes left and right across the middle of the screen: 300 ms of finger, then 400 ms for the
+ * page to settle. Counts finished panel transfers (the lcdc line of /proc/interrupts). */
+#include <fcntl.h>
+#include <linux/input.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+static int irq, tp = -1;
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static long eof(void) {
+  char b[4096]; int n = pread(irq, b, sizeof b - 1, 0);
+  if (n <= 0) return 0;
+  b[n] = 0;
+  char *p = strstr(b, "lcdc");
+  if (!p) return 0;
+  while (p > b && p[-1] != '\n') p--;
+  p = strchr(p, ':');
+  return p ? strtol(p + 1, 0, 10) : 0;
+}
+static double idle(void) { double v[4] = {0}; FILE *f = fopen("/proc/uptime", "r"); if (f) { if (fscanf(f, "%lf %lf", v, v + 1) != 2) v[1] = 0; fclose(f); } return v[1]; }
+/* The kernel's record has two 32-bit times; libc's struct may be longer. */
+static void ev(int type, int code, int val) { struct { uint32_t s, us; uint16_t t, c; int32_t v; } e = {0, 0, type, code, val}; if (write(tp, &e, sizeof e) != sizeof e) perror("inject"); }
+static void move(int x, int y) { ev(EV_ABS, ABS_MT_POSITION_X, x); ev(EV_ABS, ABS_MT_POSITION_Y, y); }
+static void until(double t) { double d = t - now(); if (d > 0) usleep((useconds_t)(d * 1e6)); }
+
+int main(int c, char **v) {
+  int hz = c > 1 ? atoi(v[1]) : 100, n = c > 2 ? atoi(v[2]) : 16;
+  if (hz < 1 || n < 1) return 2;
+  for (int i = 0; i < 16 && tp < 0; i++) {
+    char p[32], name[64] = "";
+    snprintf(p, sizeof p, "/dev/input/event%d", i);
+    int f = open(p, O_RDWR);
+    if (f < 0) continue;
+    ioctl(f, EVIOCGNAME(sizeof name - 1), name);
+    if (strstr(name, "GT9XX")) tp = f; else close(f);
+  }
+  irq = open("/proc/interrupts", O_RDONLY);
+  if (tp < 0 || irq < 0) { fprintf(stderr, "no touch panel or no /proc/interrupts\n"); return 1; }
+  setpriority(PRIO_PROCESS, 0, -5);
+  long drag = 0, settle = 0;
+  double td = 0, ts = 0, t0 = now(), i0 = idle();
+  for (int k = 0; k < n; k++) {
+    int a = k & 1 ? 40 : 310, b = k & 1 ? 310 : 40, m = hz * 3 / 10;
+    double t = now(); long e = eof();
+    move(a, 250); ev(EV_KEY, BTN_TOUCH, 1); ev(EV_SYN, SYN_REPORT, 0);
+    for (int i = 1; i <= m; i++) { until(t + (double)i / hz); move(a + (b - a) * i / m, 250); ev(EV_SYN, SYN_REPORT, 0); }
+    ev(EV_KEY, BTN_TOUCH, 0); ev(EV_SYN, SYN_REPORT, 0);
+    double t1 = now(); long e1 = eof();
+    until(t1 + .25);
+    double t2 = now(); long e2 = eof();
+    drag += e1 - e; td += t1 - t; settle += e2 - e1; ts += t2 - t1;
+    until(t1 + .4);
+  }
+  printf("finger down %.1f frames/s, settling %.1f frames/s, cpu idle %.0f%% (%d reports/s, %d swipes)\n",
+         drag / td, settle / ts, 100 * (idle() - i0) / (now() - t0), hz, n);
+  return 0;
+}

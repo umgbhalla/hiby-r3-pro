@@ -19,7 +19,10 @@
 #include "halo_ui_data.h"
 #include "player_api.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 namespace {
 
@@ -31,6 +34,7 @@ struct OpenList {
 
 OpenList g_lists[8];
 int g_language;
+bool g_silent;
 int g_lyrics_count;
 uint32_t g_lyrics_track;
 
@@ -198,7 +202,16 @@ void hui_init(void) {
   g_language = 0;
   g_lyrics_count = 0;
   g_lyrics_track = 0;
-  pl_init(nullptr);
+  // Silent until the owner has approved sound on this unit: then /ui_data/sound_on exists. Silent
+  // mode plays at real speed but opens no sound device and starts no service.
+  pl_config c = {};
+  c.music_dir = getenv("HIBY_MUSIC_DIR");
+  c.wav_out = getenv("HIBY_WAV_OUT");
+  if (!c.wav_out && access("/ui_data/sound_on", F_OK) != 0) c.wav_out = "/dev/null";
+  if (c.wav_out && !c.music_dir && access("/data/testmusic", F_OK) == 0) c.music_dir = "/data/testmusic";
+  const int rc = pl_init(&c);
+  g_silent = c.wav_out != nullptr;
+  fprintf(stderr, "core: pl_init %d, %s, music %s\n", rc, g_silent ? "SILENT" : "SOUND ON", c.music_dir ? c.music_dir : "cards");
 }
 
 void hui_shutdown(void) {
@@ -209,7 +222,16 @@ void hui_shutdown(void) {
 }
 
 void hui_tick(uint32_t dt_ms) {
-  (void)dt_ms;  // engine advances on its own; drain events via hui_poll_event
+  // The engine advances on its own; events are drained by hui_poll_event. In silent mode log
+  // the dropout count every 10 s of playing.
+  static uint32_t t;
+  if (!g_silent || (t += dt_ms) < 10000) return;
+  t = 0;
+  pl_status s;
+  pl_get_status(&s);
+  if (s.play.state == ENG_PLAYING)
+    fprintf(stderr, "core: %u:%02u underruns %u\n", (unsigned)(s.play.position_ms / 60000), (unsigned)(s.play.position_ms / 1000 % 60),
+            (unsigned)s.play.underruns);
 }
 
 int hui_poll_event(hui_event *out) {

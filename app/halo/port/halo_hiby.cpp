@@ -44,6 +44,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -390,6 +391,22 @@ static int64_t tick_quantize(int64_t now_us) {
   return ticks;
 }
 
+// Screen dark at once as the sign that it worked, then the normal shutdown. SIGTERM from init ends
+// this program the usual way, so the engine saves its state.
+static void power_off_now(void) {
+  halo_system_screen_off();
+  LOG("halo: power key held, switching off\n");
+#if defined(__mips__)
+  close(open("/tmp/poweroff", O_WRONLY | O_CREAT | O_CLOEXEC, 0644));  // tells app/test/ui_data_player.sh to start nothing more
+  sync();
+  pid_t pid;
+  char arg0[] = "poweroff";
+  char *argv[] = {arg0, nullptr};
+  extern char **environ;
+  if (posix_spawn(&pid, "/sbin/poweroff", nullptr, nullptr, argv, environ) != 0) LOG("halo: poweroff failed\n");
+#endif
+}
+
 int halo_hiby_frame_at(int64_t now_us) {
   if (!m_started) return 0;
   if (now_us <= 0) now_us = halo_hiby_wall_us();
@@ -428,7 +445,10 @@ int halo_hiby_frame_at(int64_t now_us) {
   const bool woke_from_dim = activity && prev_power == HALO_SYSTEM_DIMMED;
   g_wake_frame = woke_bits != 0 || woke_from_dim;
   // Power click: screen off. The press that woke the screen is never reported as a click.
-  if (halo_pwr_event() & HALO_PWR_CLICK) halo_system_screen_off();
+  // Held: power off.
+  const uint8_t pwr = halo_pwr_event();
+  if (pwr & HALO_PWR_LONG) power_off_now();
+  else if (pwr & HALO_PWR_CLICK) halo_system_screen_off();
   // The touch that woke the screen, and any touch while it is dark, is not a press.
   if (g_wake_frame || halo_system_power_state() >= HALO_SYSTEM_OFF) hu_swallow_touch();
 
