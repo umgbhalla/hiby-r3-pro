@@ -245,7 +245,7 @@ static int g_cap;   // volume limit in percent while sound is being tested, 0: n
 // The limit holds at low gain only: high gain is 6 dB louder. So with a limit, gain stays low.
 static int32_t set_setting(cfg_id id, int32_t v) {
   if (g_cap && id == CFG_VOLUME_MAX && v > g_cap) v = g_cap;
-  if (g_cap && id == CFG_GAIN) v = 0;
+  if (g_cap && (id == CFG_GAIN || id == CFG_LINEOUT)) v = 0;   // line out plays at a fixed, high level
   return pl_set_setting(id, v);
 }
 
@@ -298,7 +298,7 @@ void hui_init(void) {
     g_cap = cap > 0 && cap <= 100 ? cap : 49;
   }
   const int rc = pl_init(&c);
-  if (g_cap && rc >= 0) { set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  if (g_cap && rc >= 0) { set_setting(CFG_LINEOUT, 0); set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
   fprintf(stderr, "core: pl_init %d, %s, volume limit %d, music %s\n", rc, g_silent ? "SILENT" : "SOUND ON", g_cap, c.music_dir ? c.music_dir : "cards");
 }
 
@@ -627,7 +627,7 @@ int32_t hui_setting_set(uint8_t id, int32_t value) {
 
 int hui_settings_reset(void) {
   const int rc = pl_settings_reset();
-  if (g_cap) { set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  if (g_cap) { set_setting(CFG_LINEOUT, 0); set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
   return rc;
 }
 
