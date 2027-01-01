@@ -9,10 +9,8 @@
 # Full stock flash backup mtd0-5 is tracked at the owner's request.
 # mtd5 contains personal Wi-Fi credentials/media data.
 # parts/ are redundant verification chunks and stay ignored.
-/dumps/*
 !/dumps/README.md
 !/dumps/2027-01-01-stock/
-/dumps/2027-01-01-stock/*
 !/dumps/2027-01-01-stock/SHA256SUMS
 !/dumps/2027-01-01-stock/INVENTORY.md
 !/dumps/2027-01-01-stock/mtd0-uboot.bin
