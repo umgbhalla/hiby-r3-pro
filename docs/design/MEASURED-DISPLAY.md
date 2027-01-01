@@ -25,6 +25,10 @@ This replaces the first version of this file, whose numbers (40 fps ceiling, 11 
 
 "Before" = musl memcpy and no overlap between copy and transfer. "Draw" is a plain row copy, so real UI drawing costs more. Not measured with audio decoding running.
 
+## Display module for the Halo port (`app/halo/port/hiby_display.c`, checked with `app/test/displaytest.c`)
+- 400 random updates, both buffers used 200 times each, 40 frames compared with an independent reference: 0 wrong pixels.
+- Worst case, all 172,800 pixels changing every frame: 47.4 fps including the test pattern (convert and rotate 7.7 ms, write 8.4 ms). Smaller areas reach 60.
+
 ## Rules for any code that presents
 1. Map smem_len bytes. Buffer 1 is at smem_len / 2. With 691200 every buffer-1 frame shows shifted by 256 pixels: that was the visible flicker.
 2. Write the framebuffer in whole 32-byte groups (8 loads, then 8 stores). Do not use memcpy on it.
@@ -32,9 +36,9 @@ This replaces the first version of this file, whose numbers (40 fps ceiling, 11 
 4. Keep owed damage per buffer: GET_EMPTY_BUF returns the lowest free buffer, not the other one.
 5. One composited present per frame.
 6. One program owns the screen. If another one may have drawn (after SIGCONT), treat both buffers as unknown and redraw everything.
-7. Never die between GET_EMPTY_BUF and START_DMA: that buffer is lost until reboot.
+7. Never die between GET_EMPTY_BUF and START_DMA: that buffer is lost. Call START_DMA once at start-up, before the first GET: it returns a buffer lost by the program before. It only works for the last buffer taken, so do it first.
 
 ## What was wrong in the first version
 - The full-screen cost was musl memcpy, not the memory itself.
-- The 40 fps figure is reproduced by a queue model in which one of the two buffers had been leaked by an earlier killed program. That explanation is a model result, not observed.
+- The 40 fps figure is what this device gives with one of its two buffers lost. Measured with `displaytest`: 62.6 fps healthy, 41.2 fps after losing one buffer on purpose, 64.4 fps after the start-up START. That an earlier killed test program had lost one is the likely reason for the old number.
 - The refresh counter matched the first "lcd" line in /proc/interrupts, which counts finished transfers, not refreshes.

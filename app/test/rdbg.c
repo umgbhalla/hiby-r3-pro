@@ -212,6 +212,7 @@ int main(int argc,char**argv){
 
   int tx=0,ty=0,down=0,lastkey=-1,slept=0,lightup=0; double t0=now_s(),last_input=t0,tick=0,draw_ms=0; long wakes=0; double page_t=0;
   irqfd=open("/proc/interrupts",O_RDONLY|O_CLOEXEC);
+  send(); usleep(40000); /* gives back a buffer lost by a program that died between GET and START */
   redraw_all();
   while(!quitsig){
     double t=now_s(); if(duration&&t-t0>=duration)break;

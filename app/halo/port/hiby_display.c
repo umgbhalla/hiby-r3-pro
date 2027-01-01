@@ -1,0 +1,152 @@
+#define _GNU_SOURCE
+#include "hiby_display.h"
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#define GET_EMPTY_BUF 0x80044660u
+#define START_DMA     0x80044661u   /* never use 0x80044620: that is SET_SLEEP */
+#define BACKLIGHT     "/sys/class/backlight/pwm-backlight.0/brightness"
+
+static uint32_t shadow[HIBY_W * HIBY_H] __attribute__((aligned(32))); /* framebuffer orientation */
+static int16_t lo[2][HIBY_H], hi[2][HIBY_H];                          /* run owed to each buffer, per row; lo > hi: none */
+static uint32_t HI[256], LO[256];                                     /* 565 -> XRGB8888 = HI[c >> 8] + LO[c & 255] */
+static uint32_t *fb[2];
+static int fd = -1, irqfd = -1, dirty, asleep, light_due, level = 120, inflight;
+static long eof_seen;
+static HibyDisplayStats st;
+
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+
+static void light(int v) {
+  char b[8]; int n = snprintf(b, sizeof b, "%d", v), f = open(BACKLIGHT, O_WRONLY | O_CLOEXEC);
+  if (f < 0) return;
+  if (write(f, b, n) != n) perror("backlight");
+  close(f);
+}
+
+/* Finished transfers so far: the count on the "lcdc" line of /proc/interrupts. */
+static long eof_count(void) {
+  char b[4096]; int n = irqfd < 0 ? -1 : (int)pread(irqfd, b, sizeof b - 1, 0);
+  if (n <= 0) return -1;
+  b[n] = 0;
+  char *p = strstr(b, "lcdc");
+  if (!p) return -1;
+  while (p > b && p[-1] != '\n') p--;
+  p = strchr(p, ':');
+  return p ? strtol(p + 1, 0, 10) : -1;
+}
+static void wait_eof(void) {
+  if (!inflight) return;
+  const double t = now_ms();
+  while (eof_count() == eof_seen) {
+    if (now_ms() - t > 100) { st.eof_timeouts++; break; }
+    usleep(200);
+  }
+  inflight = 0;
+}
+
+static void owe(int i, int y, int a, int b) { if (a < lo[i][y]) lo[i][y] = a; if (b > hi[i][y]) hi[i][y] = b; }
+
+void hiby_display_invalidate(void) {
+  for (int i = 0; i < 2; i++) for (int y = 0; y < HIBY_H; y++) lo[i][y] = 0, hi[i][y] = HIBY_W - 1;
+  dirty = 1;
+}
+
+int hiby_display_init(void) {
+  struct fb_var_screeninfo v; struct fb_fix_screeninfo f;
+  fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+  if (fd < 0) { perror("fb0"); return -1; }
+  if (ioctl(fd, FBIOGET_VSCREENINFO, &v) || ioctl(fd, FBIOGET_FSCREENINFO, &f)) { perror("fb info"); return -2; }
+  if (v.xres != HIBY_W || v.yres != HIBY_H || v.bits_per_pixel != 32 || f.line_length != HIBY_W * 4 || f.smem_len / 2 < sizeof shadow) {
+    fprintf(stderr, "unexpected framebuffer %ux%u %u bpp\n", v.xres, v.yres, v.bits_per_pixel); return -3;
+  }
+  char *m = mmap(0, f.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (m == MAP_FAILED) { perror("fb mmap"); return -4; }
+  fb[0] = (uint32_t *)m;
+  fb[1] = (uint32_t *)(m + f.smem_len / 2);   /* 692224, not 691200: the kernel page-aligns each buffer */
+  irqfd = open("/proc/interrupts", O_RDONLY | O_CLOEXEC);
+  for (int k = 0; k < 256; k++) {
+    HI[k] = (uint32_t)((k >> 3 << 3) | (k >> 5)) << 16 | ((k & 7) << 5 | (k & 7) >> 1) << 8;
+    LO[k] = (k >> 5) << 10 | (k & 31) << 3 | (k & 31) >> 2;
+  }
+  /* A program that died between GET and START leaves its buffer lost, which caps everything at about 41 fps.
+   * One START before our first GET gives it back (tested with displaytest --lose, then --start). */
+  int z = 0; eof_seen = eof_count(); inflight = eof_seen >= 0; ioctl(fd, START_DMA, &z);
+  hiby_display_invalidate();
+  return 0;
+}
+
+void hiby_display_band(int y, int rows, int x0, int x1, const uint16_t *px, int stride) {
+  if (x0 < 0) x0 = 0;
+  if (x1 >= HIBY_W) x1 = HIBY_W - 1;
+  for (int r = 0; r < rows; r++, px += stride) {
+    if (y + r < 0 || y + r >= HIBY_H) continue;
+    const int fy = HIBY_H - 1 - (y + r);
+    uint32_t *d = shadow + fy * HIBY_W + HIBY_W - 1;            /* column x is d[-x] */
+    int a = HIBY_W, b = -1;
+    for (int x = x0; x <= x1; x++) {
+      const uint32_t c = HI[px[x] >> 8] + LO[px[x] & 255];
+      if (d[-x] == c) continue;
+      d[-x] = c;
+      if (a > x) a = x;
+      b = x;
+    }
+    if (b < 0) continue;
+    owe(0, fy, HIBY_W - 1 - b, HIBY_W - 1 - a); owe(1, fy, HIBY_W - 1 - b, HIBY_W - 1 - a);
+    dirty = 1;
+  }
+}
+
+/* Whole 32-byte groups: musl memcpy is over 6 times slower on this mapping. n % 8 == 0, d aligned to 32 bytes. */
+static void copy8(volatile uint32_t *d, const uint32_t *s, int n) {
+  for (; n > 0; n -= 8, d += 8, s += 8) {
+    const uint32_t a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], i = s[7];
+    d[0] = a; d[1] = b; d[2] = c; d[3] = e; d[4] = f; d[5] = g; d[6] = h; d[7] = i;
+  }
+}
+
+void hiby_display_present(void) {
+  if (asleep) return;
+  if (dirty && fd >= 0) {
+    sigset_t all, old;
+    sigfillset(&all); sigprocmask(SIG_BLOCK, &all, &old);       /* dying between GET and START would lose the buffer */
+    int i = -1;
+    const double t0 = now_ms();
+    if (ioctl(fd, GET_EMPTY_BUF, &i) == 0 && (i == 0 || i == 1)) {
+      for (int y = 0; y < HIBY_H; y++) {
+        if (lo[i][y] > hi[i][y]) continue;
+        const int a = lo[i][y] & ~7, b = hi[i][y] | 7;          /* 360 = 45 * 8 */
+        copy8(fb[i] + y * HIBY_W + a, shadow + y * HIBY_W + a, b - a + 1);
+        st.pixels += b - a + 1;
+        lo[i][y] = HIBY_W; hi[i][y] = -1;
+      }
+      const double t1 = now_ms();
+      wait_eof();                                               /* the kernel queue is not a FIFO: one frame in flight */
+      __sync_synchronize();
+      eof_seen = eof_count(); inflight = eof_seen >= 0;
+      int z = 0; ioctl(fd, START_DMA, &z);
+      dirty = 0; st.presents++; st.index[i]++;
+      st.copy_ms = t1 - t0; st.wait_ms = now_ms() - t1;
+    }
+    sigprocmask(SIG_SETMASK, &old, 0);
+  }
+  if (light_due && !dirty) { wait_eof(); light_due = 0; light(level); }
+}
+
+void hiby_display_backlight(int v) { level = v < 0 ? 0 : v > 255 ? 255 : v; if (!asleep && !light_due) light(level); }
+int hiby_display_sleep(int on) {
+  const int was = asleep;
+  if (on && !was) { asleep = 1; light_due = 0; light(0); }
+  if (!on && was) { asleep = 0; light_due = 1; }
+  return was;
+}
+void hiby_display_stats(HibyDisplayStats *o) { *o = st; }
+const uint32_t *hiby_display_shadow(void) { return shadow; }
