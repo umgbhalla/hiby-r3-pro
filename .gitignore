@@ -23,3 +23,6 @@
 .env*
 .claude/settings.local.json
 .DS_Store
+
+# Ghidra project database (large binary; decompiled .c kept in re/decomp)
+/re/ghidra-proj/
