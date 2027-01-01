@@ -80,9 +80,9 @@ a device.
 
 - `docs/research/` — sanitized research notes (hardware, audio, display,
   firmware, recovery, prior art, verification and open items).
-- `dumps/` — stock flash backup: raw mtd0–4 images, checksums and inventory.
-  `mtd5-data.bin` (personal Wi-Fi credentials and media data) and redundant
-  `parts/` chunks stay git-ignored and private.
+- `dumps/` — full stock flash backup: raw mtd0–5 images, checksums and
+  inventory (mtd5 contains personal Wi-Fi/media data, published at owner's
+  request). Redundant `parts/` chunks stay ignored.
 - `third_party/`, `firmware/` — local-only downloads and vendor images, ignored.
 - `.bus/` — local agent coordination database, ignored.
 
@@ -103,5 +103,4 @@ a device.
 
 No project license has been chosen yet. Stock firmware, HiBy binaries and
 third-party code have their own terms; see the research notes before copying
-code or binaries. Do not commit OTA firmware packages or personal device data
-(`mtd5`).
+code or binaries.

@@ -10,17 +10,17 @@ Tracked here:
 - `2027-01-01-stock/mtd2-kernel.bin` — stock 2.2 kernel uImage padded to 6 MiB
 - `2027-01-01-stock/mtd3-recovery.bin` — recovery/Updater uImage (7 MiB)
 - `2027-01-01-stock/mtd4-rootfs.bin` — stock rootfs UBI (64 MiB)
+- `2027-01-01-stock/mtd5-data.bin` — `/data` UBI (48 MiB; contains personal
+  Wi-Fi credentials/MAC data/media metadata, committed at owner's request)
 - `2027-01-01-stock/SHA256SUMS` — SHA-256 of all six stock MTD partitions
 - `2027-01-01-stock/INVENTORY.md` — partition sizes, validation and notes
 
 **Not tracked:**
 
-- `mtd5-data.bin` — `/data` partition. Contains personal Wi-Fi SSIDs/PSKs,
-  MAC/BSSID data and media library metadata. Never commit or publish it.
 - `parts/` — redundant 1 MiB verification chunks of mtd2–5. Not needed; the
   full partitions and checksums are sufficient.
 
-mtd0–4 contain vendor binaries (bootloader, logo, recovery, rootfs) and the
-stock kernel without matching HiBy kernel source. They are included here as a
-unit-specific backup/reference; see the repository licence note before
-redistributing them further.
+mtd0–5 contain vendor binaries (bootloader, logo, recovery, rootfs, user data)
+and the stock kernel without matching HiBy kernel source. They are included
+here as a unit-specific backup/reference; see the repository licence note
+before redistributing them further.

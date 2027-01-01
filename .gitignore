@@ -6,8 +6,8 @@
 /firmware/
 
 # device dumps (may hold serials, Wi-Fi/Bluetooth keys, personal library data)
-# mtd0-4 are tracked (vendor/GPL binaries, no personal data found).
-# mtd5-data.bin contains personal Wi-Fi credentials/media data and is NEVER tracked.
+# Full stock flash backup mtd0-5 is tracked at the owner's request.
+# mtd5 contains personal Wi-Fi credentials/media data.
 # parts/ are redundant verification chunks and stay ignored.
 /dumps/*
 !/dumps/README.md
@@ -20,6 +20,7 @@
 !/dumps/2027-01-01-stock/mtd2-kernel.bin
 !/dumps/2027-01-01-stock/mtd3-recovery.bin
 !/dumps/2027-01-01-stock/mtd4-rootfs.bin
+!/dumps/2027-01-01-stock/mtd5-data.bin
 
 .env*
 .claude/settings.local.json

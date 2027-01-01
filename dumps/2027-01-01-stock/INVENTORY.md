@@ -1,8 +1,8 @@
 # Stock flash dump inventory (2027-01-01)
 
 Read-only full MTD backup taken over adb from the user's HiBy R3 Pro before any
-boot-ROM work. mtd0–4 and checksums are tracked in git; mtd5 and the redundant
-`parts/` chunks stay local and ignored.
+boot-ROM work. mtd0–5 and checksums are tracked in git at the owner's request;
+the redundant `parts/` chunks stay local and ignored.
 
 ## Files
 
@@ -13,7 +13,7 @@ boot-ROM work. mtd0–4 and checksums are tracked in git; mtd5 and the redundant
 | 2 | kernel | 0x0300000 | 6 MiB (6,291,456 B) | `c197da174fd31bc8a3398d4b85453e6ba8f8b6c936178304baaf46b19b763e21` | Linux 3.10.14 uImage; first 3,377,228 B identical to stock 2.2 mirror `UIMAGE.BIN`, rest 0xFF padding | Yes |
 | 3 | recovery | 0x0900000 | 7 MiB (7,340,032 B) | `7d3b95399b232d7fd766525cc271dcad849359ccab87e61f6199fd3070de42b7` | Linux 3.10.14 uImage, stock Updater (not present in public OTA packages) | Yes |
 | 4 | rootfs | 0x1000000 | 64 MiB (67,108,864 B) | `7a74abb23b0b54a21058c1ec6a38a7e251c1798ae103eff753719a024640a17c` | UBI/UBIFS stock 2.2 rootfs; contains vendor binaries, shared SSH host keys and a foreign `authorized_keys` | Yes |
-| 5 | data | 0x5000000 | 48 MiB (50,331,648 B) | `e8519499688f08698c726d4e3dc0cf8d0f48b5f039a48941552203550370157b` | UBI/UBIFS `/data`; contains personal Wi-Fi SSIDs, PSKs, BSSID/MAC data and media database | **No — never** |
+| 5 | data | 0x5000000 | 48 MiB (50,331,648 B) | `e8519499688f08698c726d4e3dc0cf8d0f48b5f039a48941552203550370157b` | UBI/UBIFS `/data`; contains personal Wi-Fi SSIDs, PSKs, BSSID/MAC data and media database | Yes (owner request) |
 
 `parts/` contains 125 MiB of 1 MiB chunks plus `.ok` markers. Concatenating the
 chunks for mtd2, mtd3, mtd4 and mtd5 reproduces the full-file SHA-256 values
@@ -29,9 +29,9 @@ above, so the chunks are redundant local verification data and are not tracked.
 - Partition sizes total exactly 128 MiB, matching the NAND layout in
   `docs/research/hw.md` and `docs/research/firmware.md`.
 
-## Keep private
+## Privacy note
 
-Never commit `mtd5-data.bin` or unredacted `/data` extracts. Keep a local copy
-of mtd5 and `parts/` on an owner-controlled backup disk. mtd0–4 are vendor/GPL
-binaries and are tracked for unit backup/reference only; see repository licence
-notes.
+`mtd5-data.bin` contains personal Wi-Fi SSIDs/PSKs and media data and is
+published here at the owner's explicit request. Anyone who can read the repo
+can read those credentials; rotate them if the repo is made private again.
+The ignored `parts/` chunks are redundant local verification data.
