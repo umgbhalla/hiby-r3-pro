@@ -1,0 +1,28 @@
+diff --git a/app/halo/vendor/Halo/src/halo_draw.cpp b/app/halo/vendor/Halo/src/halo_draw.cpp
+index 275594c..155e580 100644
+--- a/app/halo/vendor/Halo/src/halo_draw.cpp
++++ b/app/halo/vendor/Halo/src/halo_draw.cpp
+@@ -796,16 +796,14 @@ void halo_mask_rows(const HaloMask &m, float x, float y, float scale, const Halo
+ static uint32_t utf8_next(const char *&s) {
+   const uint8_t c = *s++;
+   if (c < 0x80) return c;
+-  if ((c >> 5) == 6) return ((c & 31) << 6) | (*s++ & 63);
+-  if ((c >> 4) == 14) {
+-    uint32_t v = (c & 15) << 12;
+-    v |= (*s++ & 63) << 6;
+-    return v | (*s++ & 63);
++  const int n = (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : 0;
++  if (!n) return 0xFFFD;
++  uint32_t v = c & (0x3F >> n);
++  for (int i = 0; i < n; i++) {
++    if (((uint8_t)*s & 0xC0) != 0x80) return 0xFFFD;  // also stops at the terminator
++    v = v << 6 | (*s++ & 63);
+   }
+-  uint32_t v = (c & 7) << 18;
+-  v |= (*s++ & 63) << 12;
+-  v |= (*s++ & 63) << 6;
+-  return v | (*s++ & 63);
++  return v;
+ }
+ 
+ static const HaloMask *glyph(const HaloFont &f, uint32_t cp) {

@@ -1,0 +1,170 @@
+# Halo assets report (item 5) — fonts + icons for HiBy 360x480
+
+Role: `halo-assets`. Date: 2027-01-01. Owned paths: `app/halo/port/assets/` and
+`app/halo/port/reports/halo-assets.md`. Static/host only: no device, adb, USB, emulator or
+flashing. `~/hub/PopkaStudio` was read only and never modified; its `.env`/`studio/secrets` were
+not touched. No LVGL/Rockbox/GPL code copied; assets are OFL only.
+
+## Delivered
+
+```
+app/halo/port/assets/
+  halo_assets.h            8,185 B   (11 extern HaloFonts incl. 6 aliases; 96 extern HaloMasks)
+  halo_assets.cpp      1,397,794 B   (generated data; 351,016 B = 342.8 KiB flash/.rodata data)
+  halo.conf                6,574 B   (manifest / reproducible source of truth)
+  gen_assets.sh              927 B   (hermetic generator wrapper, forces HALO_PX_LE=1)
+  tools/halo_assets.py    15,501 B   (adapted offline generator: +tnum, alias, temp previews)
+  verify_assets.cpp.in     4,700 B   (host self-check; .in so build.sh does not link extra main)
+  README.md                7,896 B
+  fonts/Inter-Medium.ttf, Inter-SemiBold.ttf, Inter-Regular.ttf + LICENSE-Inter.txt
+  fonts/fa-solid-900.ttf + LICENSE-FontAwesome-Free.txt
+```
+
+`app/halo/port/build.sh` already collects `assets/halo_assets.cpp` and adds
+`-I app/halo/port/assets`; `verify_assets.cpp.in` is intentionally not `.cpp` so the app link
+does not get a second `main`.
+
+## Fonts (OFL-1.1 Inter)
+
+Design decision from `docs/design/UI-DESIGN-PRINCIPLES.md` / assignment addendum: Inter at
+28/23/18 px with equal-width digits. Source faces: Inter v4.1 static `Inter-SemiBold.ttf`,
+`Inter-Medium.ttf` (from local OFL copy `~/hub/blaze/.../fonts/inter/`, license
+`LICENSE-Inter.txt`; `Inter-Regular.ttf` also copied as part of the source set but not in the
+manifest since 18 px uses Medium 500).
+
+| extern | source face | px | weight | glyphs | data | measured digit adv |
+|---|---|---:|---|---:|---:|---:|
+| `inter_28` | Inter-SemiBold | 28 | 600 | 399 | 90.9 KiB | 19 px |
+| `inter_23` | Inter-Medium | 23 | 500 | 399 | 66.1 KiB | 15 px |
+| `inter_23_sb` | Inter-SemiBold | 23 | 600 | 399 | 66.8 KiB | 15 px |
+| `inter_18` | Inter-Medium | 18 | 500 | 399 | 45.7 KiB | 12 px |
+| `inter_64` | Inter-SemiBold | 64 | 600 | 39 (`A-Z # ? 0-9 space`) | 37.8 KiB | 43 px |
+
+- Charset for 28/23/23_sb/18: ASCII 0x20–0x7E, Latin-1 0xA0–0xFF, Latin Ext-A
+  0x100–0x17F, basic Cyrillic 0x410–0x44F + `Ёё`, plus punctuation/symbols
+  (`–—…•·€£¥©®™°±×÷←→↑↓` etc.). Inter lacks NBSP U+00A0; generator prints one skipped
+  warning per font and continues.
+- Equal-width digits: generator token `+tnum` sets every digit advance to the widest digit and
+  centres each digit mask in that cell. This is baked because Pillow/FreeType here has no
+  RAQM/OpenType-feature access (`features=['tnum']` errors). Verified in host test.
+- 64 px letter rail font contains uppercase A–Z, `#`, `?`, `0–9`, space only (keys should be
+  upper-cased); UI can draw `inter_64` for the rail overlay.
+- Compatibility aliases (16-byte `HaloFont` headers pointing at existing arrays, no duplicated
+  glyph data): `gl_r_title`/`gl_r_t56`→`inter_28`, `gl_r_t32`→`inter_23`,
+  `gl_r_t28`/`gl_r_n24`→`inter_18`, `gl_r_n64`→`inter_64`.
+- No runtime fallback in Halo: strings outside the baked set skip missing glyphs (CJK remains
+  phase-2 runtime FreeType per research; not baked here). 64-glyph/line limit is Halo core, not
+  assets.
+
+## Icons (OFL-1.1 Font Awesome Free 6 Solid)
+
+Source `fonts/fa-solid-900.ttf` copied read-only from `~/hub/PopkaStudio/tools/fonts/`
+(license text from repo `third_party/display/JokerCatz__hiby-shell/docs/licenses/`). Font file
+is SIL OFL 1.1; icons are also CC BY 4.0 in FA Free, OFL covers the font use.
+
+All icons are `extern const HaloMask` (`ox=oy=0`, `adv=w`, trimmed), drawn with
+`halo_mask(mask, x, y, rgb, alpha, 1.0f)`:
+
+- Default **32 px** (44): `ic_play ic_pause ic_stop ic_prev ic_next ic_shuffle ic_repeat
+  ic_back ic_chevron_left ic_chevron_right ic_arrow_right ic_music ic_gear ic_heart ic_list
+  ic_radio ic_volume ic_volume_low ic_volume_off ic_battery ic_battery_75 ic_battery_50
+  ic_battery_25 ic_battery_empty ic_home ic_search ic_more ic_check ic_close ic_info
+  ic_headphones ic_clock ic_folder ic_file_audio ic_disc ic_plus ic_minus ic_sun ic_moon
+  ic_lock ic_sliders ic_mic ic_bolt ic_power`.
+- Same 44 at **24 px** with `_24` suffix (`ic_play_24`, `ic_gear_24`, …).
+- **40 px** transport/control variants (8): `ic_play_40 ic_pause_40 ic_stop_40 ic_prev_40
+  ic_next_40 ic_shuffle_40 ic_repeat_40 ic_back_40`.
+
+Total 96 mask symbols. Masks are byte/nibble data and independent of pixel byte order.
+
+## Byte order (`HALO_PX_LE=1` / RGB565 little-endian)
+
+Board `app/halo/port/board.h`: `HALO_PX(c) ((uint16_t)c)` identity, native little-endian
+RGB565. Generator defaults and `gen_assets.sh` exports `HALO_PX_LE=1`, so any `HaloImage.px`
+is canonical numeric RGB565 without byte swap. Verified with a scratch 2x2 image generated by
+the same script under `HALO_PX_LE=1` (red, green, blue, transparent):
+
+```
+  image le_test 0.0 KB
+HALO_PX_LE=1 identity 565 byte order OK (red=0xF800, green=0x07E0, blue=0x001F, transparent px=0)
+```
+
+The delivered manifest has no `image` lines (no album-art/weather `HaloImage` in v1; the
+placeholder cover is a drawn tile + `ic_music`). If images are added they use the same rule.
+
+## Commands and output
+
+1. Generate (deterministic; rerun sha256 unchanged):
+```sh
+cd /Users/zeus/hub/hiby-r3-pro
+./app/halo/port/assets/gen_assets.sh
+# rc=0; tail:
+#   font  inter_28             90.9 KB
+#   font  inter_23             66.1 KB
+#   font  inter_23_sb          66.8 KB
+#   font  inter_18             45.7 KB
+#   font  inter_64             37.8 KB
+#   alias gl_r_title ... (6 aliases, 0.0 KB)
+#   icon  ... (96 masks)
+# total 351016 B (342.8 KiB) data -> .../app/halo/port/assets/halo_assets.{h,cpp}
+# HALO_PX_LE=1 previews -> /private/tmp/halo-assets-previews/
+```
+`sha256sum -c` before/after rerun: `halo_assets.cpp: OK`, `halo_assets.h: OK`; current hashes:
+`d7a0d60632e5b06cbdf45e6779a370af28794a3d12dc9989887fd02b4e67f002` (cpp),
+`0bd61c7a0ca081732d54ba2d20a1dcd94def99df9cd50d2770f421d96c01339c` (h).
+
+2. Host TU verification (staged headers under `/private/tmp/halo-assets-verify` copied from
+`vendor/Halo/src` + `port/board.h` + HALO_BOARD_HIBY branch, using proposal shim, no vendor
+edits):
+```sh
+c++ -x c++ -std=gnu++17 -O2 -Wall -Wextra \
+  -I /private/tmp/halo-assets-verify/Halo -I app/halo/proposal/halo-shim -I app/halo/port/assets \
+  -DHALO_BOARD_HIBY -DHALO_R3PRO \
+  app/halo/port/assets/verify_assets.cpp.in app/halo/port/assets/halo_assets.cpp \
+  -o /private/tmp/halo-assets-verify/verify_assets
+/private/tmp/halo-assets-verify/verify_assets
+```
+Output:
+```
+inter_28     size=28 line=35 ascent=28 glyphs=399 digit_adv=19 width("Now Playing")=168 (11 chars)
+inter_23     size=23 line=29 ascent=23 glyphs=399 digit_adv=15 width("0:00 - 3:45")=127 (11 chars)
+inter_23_sb  size=23 line=29 ascent=23 glyphs=399 digit_adv=15 width("0:00 - 3:45")=127 (11 chars)
+inter_18     size=18 line=23 ascent=18 glyphs=399 digit_adv=12 width("0:00 - 3:45")=100 (11 chars)
+inter_64     size=64 line=78 ascent=62 glyphs= 39 digit_adv=43 width("0:00 - 3:45")=290 (8 chars)
+icons checked=23 (e.g. ic_play 24x28 ink=6277, ic_play_40 30x36, ic_play_24 18x22)
+sizeof(HaloMask)=32 sizeof(HaloFont)=24 on host (32-bit target ABI: 20/16)
+RESULT: PASS
+rc=0
+```
+Compiler warnings are only clang's ignored `#pragma GCC optimize` in Halo.h.
+
+3. Target-side compile (static MIPS32r2, no device):
+```sh
+zig c++ -target mipsel-linux-musleabihf -mcpu=mips32r2+nomadd4 -O2 -std=gnu++17 -c \
+  -Wno-unknown-pragmas -Wno-ignored-pragmas \
+  -I /private/tmp/halo-assets-verify/Halo -I app/halo/proposal/halo-shim -I app/halo/port/assets \
+  -DHALO_BOARD_HIBY -DHALO_R3PRO \
+  app/halo/port/assets/halo_assets.cpp -o /private/tmp/halo-assets-verify/halo_assets_mipsel.o
+# zig_compile_rc=0; 460,056 B; ELF 32-bit LSB relocatable, MIPS, MIPS32 rel2
+```
+
+## Coordination
+
+Posted to `halo-music-ui` on trochia (#415, #433): header path
+`app/halo/port/assets/halo_assets.h`; exact font/mask extern names, pixel sizes, aliases, and
+charset. `halo-music-ui` (#421/#425) asked for `inter_28`, `inter_23`, `inter_18`, icon masks
+`ic_play … ic_check`, and a 64 px letter rail; all delivered (`inter_64`, plus `_24`/`_40`
+icon sizes and `gl_*` aliases). No `gl_r_ic36` HaloFont is emitted; use `ic_*` masks.
+
+## Sizes / fit
+
+343 KiB of `.rodata` data for 5 fonts + 96 icon masks (plus 6 × 16 B aliases); generated source
+text 1.4 MB (not loaded at runtime). Fits comfortably in the 64 MiB UBI rootfs/binary; no
+runtime font loader or heap needed. If UI later needs fewer icons, prune manifest lines and
+rerun `gen_assets.sh`; generator skips any unused data automatically.
+
+## Files checked / boundaries
+
+Only `app/halo/port/assets/` and this report were written. No `git commit`/push. No edits to
+PopkaStudio, `emu/`, `re/`, `dumps/`, `.bus/`, `app/test/`, `docs/design/`, `hiby_display.*`,
+or other agents' files.

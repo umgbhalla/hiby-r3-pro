@@ -1,0 +1,23 @@
+diff --git a/app/halo/vendor/Halo/src/halo_draw.cpp b/app/halo/vendor/Halo/src/halo_draw.cpp
+index 4794746..275594c 100644
+--- a/app/halo/vendor/Halo/src/halo_draw.cpp
++++ b/app/halo/vendor/Halo/src/halo_draw.cpp
+@@ -418,7 +418,8 @@ void HALO_HOT halo_arc(float cx, float cy, float r, float hw, float a0, float a1
+   const bool big = a1 - a0 > HALO_PI;
+   const float e0x = cx + r * d0x, e0y = cy + r * d0y, e1x = cx + r * d1x, e1y = cy + r * d1y;
+   const float lo = fmaxf(0, r - hw - 0.5f), lo2 = lo * lo, hi2 = (r + hw + 0.5f) * (r + hw + 0.5f);
+-  const float r2 = r * r, inv2r = 0.5f / r, cap2 = (hw + 0.5f) * (hw + 0.5f);
++  const float Ro = r + hw, Ri = fmaxf(r - hw, 0.01f), ko = 0.5f / Ro, ki = 0.5f / Ri;
++  const float cap2 = (hw + 0.5f) * (hw + 0.5f);
+   for (int y = ya; y <= yb; y++) {
+     const float dy = y + 0.5f - cy, dy2 = dy * dy;
+     if (dy2 > hi2) continue;
+@@ -434,7 +435,7 @@ void HALO_HOT halo_arc(float cx, float cy, float r, float hw, float a0, float a1
+       const float cs = d0x * dy - d0y * dx, ce = dx * d1y - dy * d1x;  // ≥ 0 — по часовой от начала / до конца
+       float cov;
+       if (big ? (cs >= 0 || ce >= 0) : (cs >= 0 && ce >= 0)) {
+-        cov = hw + 0.5f - fabsf(d2 - r2) * inv2r;
++        cov = fminf((Ro * Ro - d2) * ko, (d2 - Ri * Ri) * ki) + 0.5f;
+       } else {
+         const float ux0 = x + 0.5f - e0x, uy0 = y + 0.5f - e0y, ux1 = x + 0.5f - e1x, uy1 = y + 0.5f - e1y;
+         const float q = fminf(ux0 * ux0 + uy0 * uy0, ux1 * ux1 + uy1 * uy1);

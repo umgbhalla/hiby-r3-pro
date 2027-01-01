@@ -1,0 +1,166 @@
+diff --git a/app/halo/vendor/Halo/src/Halo.h b/app/halo/vendor/Halo/src/Halo.h
+index b22def3..3ae26c4 100644
+--- a/app/halo/vendor/Halo/src/Halo.h
++++ b/app/halo/vendor/Halo/src/Halo.h
+@@ -484,8 +484,8 @@ struct HaloPager {
+ };
+ void halo_pager_begin(HaloPager &p, int count);
+ void halo_pager_update(HaloPager &p, float dt, bool enabled = true);  // палец (горизонтальный жест) + пружина
+-static inline float halo_pager_x(const HaloPager &p, int i) {  // сдвиг страницы i по x
+-  return (i - p.off.x) * HALO_W;
++static inline float halo_pager_x(const HaloPager &p, int i) {  // сдвиг страницы i по x (whole pixels while dragging)
++  return floorf((i - p.off.x) * HALO_W + 0.5f);
+ }
+ static inline bool halo_pager_visible(const HaloPager &p, int i) {
+   return fabsf(i - p.off.x) < 0.999f;
+diff --git a/app/halo/vendor/Halo/src/halo_list.cpp b/app/halo/vendor/Halo/src/halo_list.cpp
+index a66db2d..162a55f 100644
+--- a/app/halo/vendor/Halo/src/halo_list.cpp
++++ b/app/halo/vendor/Halo/src/halo_list.cpp
+@@ -55,7 +55,11 @@ void halo_list_init(HaloList &l, const float *heights, int n, float top, float b
+   }
+   l = {};
+   l.n = min(n, HALO_LIST_MAX);
++#ifdef HALO_ROUND
+   l.gap = 8, l.edge = 0.6f, l.header = header;  // промежуток 4 dp
++#else
++  l.gap = 8, l.edge = 1.0f, l.header = header;  // прямоугольный экран: без уменьшения у краёв
++#endif
+   l.top = top, l.bottom = bottom;
+   for (int i = 0; i < l.n; i++) {
+     l.h[i] = heights[i];
+@@ -70,6 +74,12 @@ void halo_list_init(HaloList &l, const float *heights, int n, float top, float b
+ 
+ // Элемент у верхнего или нижнего края круга уменьшается и бледнеет. top, bottom — где он был бы без уменьшения
+ static HaloListFx fx_at(const HaloList &l, int i, float top, float bottom) {
++#ifndef HALO_ROUND
++  (void)l, (void)i, (void)bottom;
++  HaloListFx f;
++  f.top = top, f.s = 1, f.a_bg = 1, f.a_c = 1;  // прямоугольный экран: без уменьшения и затухания у краёв
++  return f;
++#else
+   const float tf = top / HALO_H, bf = bottom / HALO_H, rel = bf - tf;
+   // Где начинается зона перехода: для крупных элементов — дальше от края (ResponsiveTransformationSpec, large)
+   float line = 0.40f + 0.20f * halo_clamp01((rel - 0.15f) * (1 / 0.30f));
+@@ -91,9 +101,13 @@ static HaloListFx fx_at(const HaloList &l, int i, float top, float bottom) {
+     if (top + bottom < HALO_H) f.a_bg = f.a_c = 1;
+   }
+   return f;
++#endif
+ }
+ 
+ static void layout(HaloList &l, float base) {
++#ifndef HALO_ROUND
++  base = (float)halo_floor(base + 0.5f);  // whole-pixel offset once; every row is placed from it
++#endif
+   int a = 0;
+   float best = 1e9f;
+   for (int i = 0; i < l.n; i++) {
+diff --git a/app/halo/vendor/Halo/src/halo_nav.cpp b/app/halo/vendor/Halo/src/halo_nav.cpp
+index f92fec3..d3f7845 100644
+--- a/app/halo/vendor/Halo/src/halo_nav.cpp
++++ b/app/halo/vendor/Halo/src/halo_nav.cpp
+@@ -813,10 +813,11 @@ void halo_nav_update(float dt) {
+     const bool op = view == V_OPEN;
+     const float e = op ? halo_ease(E_AXIS, ax_t) : halo_clamp01(back_p.x);
+     const float a = halo_clamp01(e / 0.35f), b = halo_clamp01((e - 0.35f) / 0.65f);
+-    if (op) v_home = {-AX_SHIFT * a, 0, 1, 1 - a}, v_top = {AX_SHIFT * (1 - b), 0, 1, b};
+-    else v_top = {AX_SHIFT * a, 0, 1, 1 - a}, v_home = {-AX_SHIFT * (1 - b), 0, 1, b};
++    const float da = (float)halo_floor(AX_SHIFT * a + 0.5f), db = (float)halo_floor(AX_SHIFT * (1 - b) + 0.5f);
++    if (op) v_home = {-da, 0, 1, 1 - a}, v_top = {db, 0, 1, b};
++    else v_top = {da, 0, 1, 1 - a}, v_home = {-db, 0, 1, b};
+     cover.alpha = 0, hide_under = false;
+-    halo_subpixel = true;  // (30 px за 0,3 с — медленно: буквы на доли пикселя, иначе дрожат)
++    // Whole-pixel horizontal offsets (and no vertical subpixel flag): the slide stays sharp and marks fewer pixels.
+     settle_frame = true;
+   } else
+ #endif
+diff --git a/app/halo/vendor/Halo/src/halo_ui.cpp b/app/halo/vendor/Halo/src/halo_ui.cpp
+index e5a9f93..fb91d5e 100644
+--- a/app/halo/vendor/Halo/src/halo_ui.cpp
++++ b/app/halo/vendor/Halo/src/halo_ui.cpp
+@@ -307,14 +307,64 @@ static inline uint32_t qf(float v, float k) {
+   return (uint32_t)(int32_t)(v * k + (v >= 0 ? 0.5f : -0.5f));
+ }
+ 
++// Ink extents of a glyph mask (columns/rows with a nonzero nibble), from its ext table.
++static void glyph_ink(const HaloMask &g, int &c0, int &c1, int &r0, int &r1) {
++  c0 = g.w, c1 = -1, r0 = g.h, r1 = -1;
++  for (int r = 0; r < g.h; r++) {
++    int a = 0, e = g.w - 1;
++    if (g.ext) {
++      a = g.ext[2 * r], e = g.ext[2 * r + 1] == 255 ? g.w - 1 : g.ext[2 * r + 1];
++      if (a > e) continue;
++    }
++    if (a < c0) c0 = a;
++    if (e > c1) c1 = e;
++    if (r < r0) r0 = r;
++    if (r > r1) r1 = r;
++  }
++}
++
+ static void bounds(const HaloItem &it, float b[4]) {
+   const float s = it.scale;
+   float hw = 0, hh = 0, cx = it.x, cy = it.y;
+   switch (it.kind) {
+     case HI_TEXT: {
+-      const float tw = (it.font && it.text ? halo_text_fit_width(*it.font, it.text, it.spacing, it.fit) : 0) * s;
+-      hw = tw / 2 + 2, hh = (it.font ? it.font->line : 0) * s / 2 + 2;
++      const HaloFont *fp = it.font;
++      const char *ts = it.text;
++      const float tw = (fp && ts ? halo_text_fit_width(*fp, ts, it.spacing, it.fit) : 0) * s;
++      hw = tw / 2 + 2, hh = (fp ? fp->line : 0) * s / 2 + 2;
+       cx = it.align == 0 ? it.x + tw / 2 : it.align == 2 ? it.x - tw / 2 : it.x;
++      if (!fp || !ts || !fp->line) break;
++      // Union the real glyph ink: italic letters overhang the advance box; bounds must include every drawn pixel.
++      const float ax = it.align == 0 ? it.x : it.align == 2 ? it.x - tw : it.x - tw / 2;
++      const float ytop = it.y - fp->line * s / 2;
++      const bool one = fabsf(s - 1) < 0.002f;
++      const float X = one ? (float)halo_floor(ax + 0.5f) : ax;
++      const float Y = one ? (float)halo_floor(ytop + 0.5f) : ytop;
++      int pen = 0, ng = 0;
++      float ix0 = 1e9f, iy0 = 1e9f, ix1 = -1e9f, iy1 = -1e9f;
++      for (const char *p = ts; *p && ng < 64;) {
++        const uint32_t cp = halo_utf8_next(p);
++        const HaloMask *g = halo_glyph(*fp, cp);
++        if (!g) continue;
++        ng++;
++        int c0, c1, r0, r1;
++        glyph_ink(*g, c0, c1, r0, r1);
++        if (c1 >= c0) {
++          float gx, gy, gs;
++          if (one) gx = X + pen + g->ox, gy = Y + g->oy, gs = 1;
++          else gx = ax + (pen + g->ox) * s, gy = ytop + g->oy * s, gs = s;
++          ix0 = fminf(ix0, gx + c0 * gs - 1), ix1 = fmaxf(ix1, gx + (c1 + 1) * gs + 1);
++          iy0 = fminf(iy0, gy + r0 * gs - 1), iy1 = fmaxf(iy1, gy + (r1 + 1) * gs + 1);
++        }
++        pen += g->adv + it.spacing;
++        if (it.fit > 0 && pen > it.fit + fp->size + 2) break;  // (tail is cut behind the ellipsis; box covers it)
++      }
++      if (ix0 <= ix1) {
++        const float bx0 = cx - hw, by0 = it.y - hh, bx1 = cx + hw, by1 = it.y + hh;
++        b[0] = fminf(bx0, ix0), b[1] = fminf(by0, iy0);
++        b[2] = fmaxf(bx1, ix1), b[3] = fmaxf(by1, iy1);
++        return;
++      }
+       break;
+     }
+     case HI_MASK:
+@@ -445,6 +495,9 @@ static void pixels_damage(const HaloItem &it) {
+ }
+ 
+ void halo_item_commit(HaloItem &it) {
++  // Draw and hash on the same 1/16 px grid: a smaller move must change the hash too, or pixels change without damage.
++  it.x = (int32_t)qf(it.x, 16) * (1.0f / 16);
++  it.y = (int32_t)qf(it.y, 16) * (1.0f / 16);
+   const bool vis = it.alpha > 0.004f;
+   uint32_t h = 2166136261u;
+   if (vis) {
+@@ -460,6 +513,7 @@ void halo_item_commit(HaloItem &it) {
+     if (it.pixels) h = mix(h, (uint16_t)it.trail), h = mix(h, it.tile);
+     if (it.text)
+       for (const char *p = it.text; *p; p++) h = mix(h, (uint8_t)*p);
++    if (it.kind == HI_TEXT) h = mix(h, halo_subpixel ? 1u : 0u);  // vertical sampling mode changes text pixels
+   }
+   if (vis == it.shown && (!vis || h == it.hash)) {  // ничего не изменилось — ничего не рисуем
+     if (vis && it.pixels && it.frame != it.drawn) pixels_damage(it), it.drawn = it.frame;  // (кроме кадра пиксель-арта)

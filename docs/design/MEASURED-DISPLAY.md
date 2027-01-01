@@ -52,3 +52,6 @@ The port's four Halo patches (arc edge, UTF-8, light text gamma, damage gaps) ch
 - The full-screen cost was musl memcpy, not the memory itself.
 - The 40 fps figure is what this device gives with one of its two buffers lost. Measured with `displaytest`: 62.6 fps healthy, 41.2 fps after losing one buffer on purpose, 64.4 fps after the start-up START. That an earlier killed test program had lost one is the likely reason for the old number.
 - The refresh counter matched the first "lcd" line in /proc/interrupts, which counts finished transfers, not refreshes.
+
+## Touch direction
+Raw GT9XX coordinates are upright: use them as they are and rotate only the pixels. With the 180 degree flip from `docs/re/p33-touch-input.md` switched on, the owner saw touch inverted on the device. Injected events cannot show this, because they go through the same mapping as the test expects.

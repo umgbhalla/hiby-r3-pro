@@ -1,0 +1,136 @@
+diff --git a/app/halo/vendor/Halo/src/Halo.h b/app/halo/vendor/Halo/src/Halo.h
+index 3ce4bef..b22def3 100644
+--- a/app/halo/vendor/Halo/src/Halo.h
++++ b/app/halo/vendor/Halo/src/Halo.h
+@@ -312,6 +312,9 @@ void halo_text(const HaloFont &f, const char *s, float x, float y, uint32_t rgb,
+                float scale = 1, int spacing = 0, int32_t bg = -1, float fit = 0);
+ // The width the text takes with fit (as halo_text draws it), px at scale 1
+ int halo_text_fit_width(const HaloFont &f, const char *s, int spacing, float fit);
++// Light-on-dark mask coverage lift (linear-light blending): gamma 1.8 by default, 1.0 disables the lift. Rebuilds the
++// small LUTs; call at startup or when the setting changes (0 is ignored, clamped to 0.5..4).
++void halo_text_gamma(float g);
+ void halo_mask(const HaloMask &m, float x, float y, uint32_t rgb, float alpha = 1, float scale = 1, int32_t bg = -1);
+ // Цвет, готовый к рисованию (halo_paint), — для halo_mask_rows: свой у каждой строки (градиент). blk — 16 уровней
+ // маски поверх чёрного: на чёрном пикселе — запись готового цвета, а не смешивание (то же значение)
+diff --git a/app/halo/vendor/Halo/src/halo_draw.cpp b/app/halo/vendor/Halo/src/halo_draw.cpp
+index 155e580..0471c57 100644
+--- a/app/halo/vendor/Halo/src/halo_draw.cpp
++++ b/app/halo/vendor/Halo/src/halo_draw.cpp
+@@ -28,6 +28,36 @@ static inline int lv6(int v) {
+   return min(v << 2, 63 * 16);
+ }
+ 
++// ---------- Gamma for light text (linear-light mask blending) ----------
++// Halo mixes stored 565 codes; white text on black then gives ~77-81% of the light a gamma-2.2 panel shows for the
++// same coverage. Lift light-on-dark masks through small tables (docs/design/RENDERING-PRINCIPLES.md section 2; keep
++// analytic coverage, no MSAA). Default 1.8 per that document; the owner can compare 1.0/1.4/1.8/2.2 with
++// halo_text_gamma() or build with -DHALO_TEXT_GAMMA=2.2f. Dark-on-light keeps the existing code-space blend.
++#ifndef HALO_TEXT_GAMMA
++#define HALO_TEXT_GAMMA 1.8f
++#endif
++static uint16_t g_lin5[32], g_lin6[64], g_lift[16];  // level -> light 0..4095; mask 4-bit -> coverage 0..256
++static uint8_t g_enc5[4096], g_enc6[4096];           // light -> nearest 565 channel level
++static float g_text_gamma;
++void halo_text_gamma(float g) {
++  if (!(g >= 0.5f)) g = 0.5f;
++  if (g > 4.0f) g = 4.0f;
++  g_text_gamma = g;
++  for (int i = 0; i < 32; i++) g_lin5[i] = (uint16_t)lroundf(4095 * powf(i / 31.0f, g));
++  for (int i = 0; i < 64; i++) g_lin6[i] = (uint16_t)lroundf(4095 * powf(i / 63.0f, g));
++  for (int i = 0; i < 4096; i++) {
++    g_enc5[i] = (uint8_t)lroundf(31 * powf(i / 4095.0f, 1 / g));
++    g_enc6[i] = (uint8_t)lroundf(63 * powf(i / 4095.0f, 1 / g));
++  }
++  for (int v = 0; v < 16; v++) g_lift[v] = (uint16_t)lroundf(256 * powf(v / 15.0f, 1 / g));
++  g_lift[15] = 256;
++}
++static inline void text_gamma_ensure() {
++  if (g_text_gamma == 0) halo_text_gamma(HALO_TEXT_GAMMA);
++}
++static inline int div15_round(int x) { return x >= 0 ? (x + 7) / 15 : -((-x + 7) / 15); }
++static inline bool light_ink(int r5, int g6, int b5) { return (r5 | g6 | b5) != 0; }
++
+ struct Paint {  // цвет для одного вызова: в формате дисплея и по каналам 565, прозрачность 0..256
+   uint16_t c;
+   int r5, g6, b5, A;    // ближайший уровень по каналам; прозрачность
+@@ -39,6 +69,7 @@ struct Paint {  // цвет для одного вызова: в формате
+   uint32_t fa;          // и цвет × прозрачность в полях 0x07E0F81F, точно (в 1/32 уровня)
+ };
+ static inline Paint paint(uint32_t rgb, float alpha) {
++  text_gamma_ensure();
+   Paint P;
+   P.r16 = lv5(rgb >> 16 & 255), P.g16 = lv6(rgb >> 8 & 255), P.b16 = lv5(rgb & 255);
+   // A near-neutral gray (its channels within 12 of each other: the list's cards, the panels): one level for all three.
+@@ -530,8 +561,13 @@ static inline int nib(const uint8_t *row, int i) {
+ 
+ // Пиксель маски с покрытием v (1..15): на сплошном фоне — готовый цвет, иначе смешивание
+ static inline void pix(uint16_t *p, const Paint &P, int v) {
+-  if (P.lut) *p = P.lut[v];
+-  else put(p, P, v == 15 ? P.A : (v * 17 * P.A) >> 8);
++  if (P.lut) {
++    *p = P.lut[v];
++    return;
++  }
++  const int a = v == 15 ? P.A
++                        : ((light_ink(P.r5, P.g6, P.b5) ? (int)g_lift[v] : v * 17) * P.A) >> 8;
++  put(p, P, a);
+ }
+ // Цвет строки (halo_mask_rows): на чёрном пикселе — готовый цвет (то же, что дало бы смешивание с чёрным), на другом —
+ // смешивание, как у pix
+@@ -540,7 +576,8 @@ static inline void pix(uint16_t *p, const HaloPaint &P, int v) {
+     *p = P.blk[v];
+     return;
+   }
+-  const int a = v == 15 ? P.A : (v * 17 * P.A) >> 8;
++  const int a = v == 15 ? P.A
++                        : ((light_ink(P.r5, P.g6, P.b5) ? (int)g_lift[v] : v * 17) * P.A) >> 8;
+   if (a >= 256) *p = P.c;
+   else if (a > 0) halo_blend(p, P.r5, P.g6, P.b5, a);
+ }
+@@ -549,8 +586,9 @@ void halo_paint(HaloPaint &P, uint32_t rgb, float alpha) {
+   const Paint Q = paint(rgb, alpha);
+   P.c = Q.c, P.r5 = Q.r5, P.g6 = Q.g6, P.b5 = Q.b5, P.A = Q.A;
+   P.blk[0] = 0;
++  const bool light = light_ink(Q.r5, Q.g6, Q.b5);
+   for (int v = 1; v < 16; v++) {  // ровно как put поверх чёрного: halo_blend от 0
+-    const int a = v == 15 ? P.A : (v * 17 * P.A) >> 8;
++    const int a = v == 15 ? P.A : ((light ? (int)g_lift[v] : v * 17) * P.A) >> 8;
+     P.blk[v] = a >= 256 ? P.c : a > 0 ? HALO_PX(((P.r5 * a + 128) >> 8) << 11 | ((P.g6 * a + 128) >> 8) << 5 | ((P.b5 * a + 128) >> 8)) : 0;
+   }
+ }
+@@ -611,8 +649,27 @@ void halo_mask_full(const HaloMask &m, uint8_t *out) {
+ // Готовые цвета краёв поверх сплошного фона bg: у маски всего 16 уровней — 16 цветов на вызов вместо смешивания
+ // каждого пикселя (~40 тактов: распаковать, три умножения, упаковать)
+ static void make_lut(uint16_t lut[16], const Paint &P, uint32_t bg) {
++  text_gamma_ensure();
+   // фон — ближайшим уровнем: под буквами он узором, и края букв не должны отличаться от него оттенком
+   const int br = (lv5(bg >> 16 & 255) + 8) >> 4, bgr = (lv6(bg >> 8 & 255) + 8) >> 4, bb = (lv5(bg & 255) + 8) >> 4;
++  // Light-on-dark: blend in linear light. to already includes the call's alpha in code space, so text fades with
++  // its card. Dark-on-light stays on the old code-space lerp.
++  const int tr = br + (((P.r5 - br) * P.A + 128) >> 8);
++  const int tg = bgr + (((P.g6 - bgr) * P.A + 128) >> 8);
++  const int tb = bb + (((P.b5 - bb) * P.A + 128) >> 8);
++  const int bl = 2 * (br * 255 / 31) + 4 * (bgr * 255 / 63) + (bb * 255 / 31);
++  const int tl = 2 * (tr * 255 / 31) + 4 * (tg * 255 / 63) + (tb * 255 / 31);
++  if (tl > bl) {
++    const int lbr = g_lin5[br], lbg = g_lin6[bgr], lbb = g_lin5[bb];
++    const int ltr = g_lin5[tr], ltg = g_lin6[tg], ltb = g_lin5[tb];
++    for (int v = 0; v < 16; v++) {
++      const int r = g_enc5[lbr + div15_round((ltr - lbr) * v)];
++      const int g = g_enc6[lbg + div15_round((ltg - lbg) * v)];
++      const int b = g_enc5[lbb + div15_round((ltb - lbb) * v)];
++      lut[v] = HALO_PX((r << 11) | (g << 5) | b);
++    }
++    return;
++  }
+   for (int v = 0; v < 16; v++) {
+     const int a = (v * 17 * P.A) >> 8;  // 0..256
+     const int r = br + (((P.r5 - br) * a + 128) >> 8), g = bgr + (((P.g6 - bgr) * a + 128) >> 8);
+@@ -785,6 +842,7 @@ void HALO_HOT halo_mask(const HaloMask &m, float x, float y, uint32_t rgb, float
+ // внутренняя память тесна, а цикл маленький — живёт в кэше
+ void halo_mask_rows(const HaloMask &m, float x, float y, float scale, const HaloPaint *rows, int y0, int n,
+                     const uint8_t *full) {
++  text_gamma_ensure();
+   if (!halo_hits(x - 1, y - 1, x + m.w * scale + 1, y + m.h * scale + 1)) return;
+   const RowPaints pf{rows, y0, n, full};
+   if (fabsf(scale - 1) >= 0.002f) mask_scaled_t(m, x, y, scale, pf);
