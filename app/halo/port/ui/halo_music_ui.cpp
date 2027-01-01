@@ -1422,7 +1422,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
           else
             copy_str(val, 32, "unavailable");
           if (dg.stats_ok)
-            snprintf(sub, HUI_TEXT, "dirty %u, clean %u", (unsigned)dg.dirty_frames,
+            snprintf(sub, HUI_TEXT, "%u drawn, %u nothing to draw", (unsigned)dg.dirty_frames,
                      (unsigned)dg.clean_frames);
           else
             copy_str(sub, HUI_TEXT, "unavailable");
@@ -2141,15 +2141,12 @@ static void home_layout(Slot &s, int idx, const HaloView &v) {
   int prev = s.used;
   layout_begin(s);
   add_status_bar(s);
-  int page = s.pager.page;
-  if (page < 0) page = 0;
-  if (page >= HOME_PAGES) page = HOME_PAGES - 1;
-  add_header(s, kHomePageTitles[page], false);
 
   bool finger_active = halo_finger.down && !halo_finger.dragging && !halo_finger.owner;
   for (int p = 0; p < HOME_PAGES; p++) {
-    float dx = floorf((float)p - s.pager.off.x) * (float)HALO_W;
-    if (fabsf((float)p - s.pager.off.x) > 1.05f) continue;
+    if (!halo_pager_visible(s.pager, p)) continue;
+    const float dx = floorf(halo_pager_x(s.pager, p) + 0.5f);  // whole pixels: text stays sharp while it slides
+    add_text_mid(s, inter_23_sb, kHomePageTitles[p], MARGIN + dx, 60.0f, 0, COL_TEXT, 1.0f, 360.0f - 2.0f * MARGIN, nullptr);
     for (int k = 0; k < HOME_ICONS_PER_PAGE; k++) {
       int icon = p * HOME_ICONS_PER_PAGE + k;
       if (icon < 0 || icon >= HOME_ICON_COUNT) continue;
