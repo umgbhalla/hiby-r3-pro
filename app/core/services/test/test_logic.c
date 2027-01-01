@@ -147,7 +147,7 @@ static void t_off(void)
     run_for(0);
     CHECK_INT(evs(SVC_EV_POWER_OFF), 1);
     svc_bt_enable(1);                                    /* nothing new now */
-    svc_audio_released();
+    svc_audio_released(0);
     run_for(900);
     CHECK_INT(said("reboot"), 0);
     int64_t t = F.now;
@@ -175,16 +175,71 @@ static void t_off(void)
     CHECK_INT(evs(SVC_EV_RESUMED), 1);
     F.auto_release = 0;                                  /* a player that does not let go */
     log_clear();
+    ev_clear();
     svc_suspend();
     run_for(6000);
     CHECK_INT(said("state=mem"), 0);
     CHECK_INT(ev_last(SVC_EV_ERROR)->value, CORE_ERR_BUSY);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);
+    /* an answer to that old request must not count for the next one */
+    svc_suspend();
+    run_for(0);
+    svc_audio_released(ev_last(SVC_EV_RELEASE_AUDIO)->value - 1);
+    run_for(100);
+    CHECK_INT(said("state=mem"), 0);
+    svc_audio_released(ev_last(SVC_EV_RELEASE_AUDIO)->value);
+    run_for(100);
+    CHECK_INT(said("state=mem"), 1);
+    CHECK_INT(evs(SVC_EV_RESUMED), 2);
 
     CHECK_INT(svc_set_clock(0), CORE_ERR_ARG);
     CHECK_INT(svc_set_clock(4102444800), CORE_ERR_ARG);
     CHECK_INT(svc_set_clock(1800000000), CORE_OK);
     run_for(0);
     CHECK(strstr(F.log, "clock 1800000000\nrun /sbin/hwclock -w --utc") != NULL);
+}
+
+/* The worker hangs in a sync on a broken card: power off must still come. */
+static void t_off_hangs(void)
+{
+    static const int mode[3] = { OFF_POWER, OFF_REBOOT, OFF_RECOVERY };
+    for (int i = 0; i < 3; i++) {
+        begin();
+        fake_start();
+        svc_cmd c = { .kind = CMD_OFF, .a = mode[i] };
+        svc_post(&c);
+        if (mode[i] == OFF_RECOVERY) { run_for(0); svc_G.off_mode = OFF_RECOVERY; svc_G.off_at = F.now + 5000; }
+        run_for(4900);
+        F.now += 200;
+        svc_step(&svc_G);
+        CHECK(svc_job_next(&svc_G) != NULL);             /* taken, and never finished */
+        log_clear();
+        run_for(39000);
+        CHECK_INT(F.halted, 0);
+        run_for(2000);
+        CHECK_INT(F.halted, 1);
+        CHECK_INT(F.halt_mode, mode[i] != OFF_POWER);
+        CHECK_INT(F.halt_sync, 0);
+        CHECK_INT(said("node /proc/jz/reset/reset=recovery"), mode[i] == OFF_RECOVERY);
+        run_for(60000);
+        CHECK_INT(F.halted, 1);
+    }
+
+    /* jobs that never started take their marks back, without a message */
+    begin();
+    fake_start();
+    run_for(0);
+    svc_G.mounting[0] = svc_G.usb_busy = svc_G.checking = 1;
+    svc_G.waiting = WAIT_USB;
+    svc_usb_released(&svc_G, 1);
+    CHECK_INT(svc_G.job_count, 1);
+    ev_clear();
+    svc_jobs_drop(&svc_G);
+    CHECK_INT(svc_G.job_count, 0);
+    CHECK_INT(svc_G.usb_busy, 0);
+    CHECK_INT(svc_G.st.usb_mode, USB_CHARGE);
+    CHECK_INT(evs(SVC_EV_ERROR), 0);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);
 }
 
 /* ---- jacks, keys, card -------------------------------------------------- */
@@ -252,7 +307,7 @@ static void t_card(void)
     CHECK_INT(status().cards, 0);
     CHECK_INT(ev_last(SVC_EV_CARD)->value, 0);
     CHECK_INT(status().card_size, 0);
-    CHECK_INT(said("MOUNT:MOUNT"), 0);
+    CHECK_INT(said("mount /dev"), 0);
     CHECK_INT(svc_card_eject(2), CORE_ERR_ARG);
 
     /* taken out and put back */
@@ -263,18 +318,29 @@ static void t_card(void)
     fake_put("/dev/mmcblk0", "");
     fake_put("/dev/mmcblk0p1", "");
     uevent("add@/x|ACTION=add|SUBSYSTEM=block|DEVNAME=mmcblk0p1");
-    run_for(1000);
-    CHECK_INT(said("MOUNT:MOUNT"), 0);                   /* somebody else may do it */
-    run_for(600);
-    CHECK_INT(said("ask /var/run/sys_server MOUNT:MOUNT:/dev/mmcblk0p1 /mnt/sd_0"), 1);
-    fake_mount("/dev/mmcblk0p1", CARD_DIR, 1);
-    sys("MOUNT:MOUNT:OK:/dev/mmcblk0p1");
+    run_for(1100);
+    CHECK_INT(said("\nmount /dev/mmcblk0p1 /mnt/sd_0"), 1);
+    CHECK_INT(said("MOUNT:"), 0);                        /* sys_server would only queue it */
+    CHECK_INT(status().cards, 1);
+
+    /* out and in again before anybody looked: the old mount is dead, although both nodes are there */
+    log_clear();
+    ev_clear();
+    uevent("remove@/x|ACTION=remove|SUBSYSTEM=block|DEVNAME=mmcblk0p1");
+    uevent("remove@/x|ACTION=remove|SUBSYSTEM=block|DEVNAME=mmcblk0");
+    uevent("add@/x|ACTION=add|SUBSYSTEM=block|DEVNAME=mmcblk0");
+    uevent("add@/x|ACTION=add|SUBSYSTEM=block|DEVNAME=mmcblk0p1");
+    run_for(5000);
+    CHECK_INT(said("umount /mnt/sd_0 lazy"), 1);
+    CHECK_INT(said("\nmount /dev/mmcblk0p1 /mnt/sd_0"), 1);
+    CHECK_INT(evs(SVC_EV_CARD), 2);                      /* gone, back */
     CHECK_INT(status().cards, 1);
 
     /* pulled out without asking: the event comes at once, the folder is cleaned up */
     fake_put("/dev/mmcblk0", NULL);
     fake_put("/dev/mmcblk0p1", NULL);
     ev_clear();
+    log_clear();
     uevent("remove@/x|ACTION=remove|SUBSYSTEM=block|DEVNAME=mmcblk0");
     run_for(0);
     CHECK_INT(evs(SVC_EV_CARD), 1);
@@ -283,11 +349,13 @@ static void t_card(void)
     /* a card that cannot be mounted: three tries, one message */
     ev_clear();
     log_clear();
+    F.mount_rc = CORE_ERR_IO;
     fake_put("/dev/mmcblk0", "");
     uevent("add@/x|ACTION=add|SUBSYSTEM=block|DEVNAME=mmcblk0");
     run_for(300000);
-    CHECK_INT(said("MOUNT:MOUNT:/dev/mmcblk0 /mnt/sd_0"), 3);
+    CHECK_INT(said("mount /dev/mmcblk0 /mnt/sd_0"), 3);
     CHECK_INT(evs(SVC_EV_ERROR), 1);
+    F.mount_rc = 0;
 
     CHECK_INT(svc_mounted("a /mnt/sd_01 x\nb /mnt/sd_0\n", "/mnt/sd_0"), 0);
     CHECK_INT(svc_mounted("a /mnt/sd_0 vfat", "/mnt/sd_0"), 1);
@@ -320,7 +388,8 @@ static void t_usb(void)
     CHECK_INT(status().usb_connected, 1);
     run_for(600000);                                     /* stays, and is not idle */
     CHECK_INT(status().usb_mode, USB_STORAGE);
-    CHECK_INT(said("MOUNT:MOUNT"), 0);
+    CHECK_INT(said("\nmount /dev"), 0);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);                   /* the audio device is ours again */
     CHECK_INT(evs(SVC_EV_POWER_OFF), 0);
     svc_card_eject(0);
     run_for(0);
@@ -337,11 +406,9 @@ static void t_usb(void)
     uevent("c@/x|ACTION=change|SUBSYSTEM=android_usb|USB_STATE=DISCONNECTED");
     run_for(3500);
     CHECK_INT(status().usb_mode, USB_CHARGE);
-    CHECK_INT(said("MOUNT:MOUNT:/dev/mmcblk0p1 /mnt/sd_0"), 1);
+    CHECK_INT(said("\nmount /dev/mmcblk0p1 /mnt/sd_0"), 1);
     CHECK_STR(fake_get(SYS_LUN), "\n");
     if (SVC_DEV) { CHECK_STR(fake_get(SYS_GADGET "functions"), "adb"); CHECK_STR(fake_get(SYS_GADGET "enable"), "1"); }
-    fake_mount("/dev/mmcblk0p1", CARD_DIR, 1);
-    sys("MOUNT:MOUNT:OK:");
     CHECK_INT(status().cards, 1);
     CHECK_INT(F.mounted_bad, 0);
 
@@ -363,6 +430,7 @@ static void t_usb(void)
     run_for(6000);
     CHECK_INT(status().usb_mode, USB_CHARGE);
     CHECK_INT(ev_last(SVC_EV_ERROR)->value, CORE_ERR_BUSY);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);
     F.auto_release = 1;
 
     /* no computer answers: back, so adb is never lost for long */
@@ -407,10 +475,10 @@ static void t_usb(void)
     fake_start();
     run_for(5000);
     CHECK_INT(status().usb_mode, USB_STORAGE);
-    CHECK_INT(said("MOUNT:MOUNT"), 0);
+    CHECK_INT(said("mount /dev"), 0);
     svc_usb_set_mode(USB_CHARGE);
     run_for(100);
-    CHECK_INT(said("MOUNT:MOUNT"), 1);
+    CHECK_INT(said("mount /dev"), 1);
     CHECK_INT(F.mounted_bad, 0);
 }
 
@@ -731,7 +799,7 @@ static void t_storm(unsigned seed, int rounds)
         "WIFI:OFF:OK", "MOUNT:MOUNT:OK:", "MOUNT:MOUNT:FAIL:", "", ":", "BT:"
     };
     static const char *const ue[] = {
-        "x|SUBSYSTEM=block|ACTION=add", "x|SUBSYSTEM=block|ACTION=remove", "x|SUBSYSTEM=android_usb|USB_STATE=CONFIGURED",
+        "x|SUBSYSTEM=block|ACTION=add|DEVNAME=mmcblk0p1", "x|SUBSYSTEM=block|ACTION=remove|DEVNAME=mmcblk0p1", "x|SUBSYSTEM=android_usb|USB_STATE=CONFIGURED",
         "x|SUBSYSTEM=android_usb|USB_STATE=DISCONNECTED", "x|SUBSYSTEM=power_supply", "x|SUBSYSTEM=switch|SWITCH_NAME=headset|SWITCH_STATE=0",
         "x|SUBSYSTEM=switch|SWITCH_NAME=lineout|SWITCH_STATE=1", "x|SUBSYSTEM=sound"
     };
@@ -769,13 +837,7 @@ static void t_storm(unsigned seed, int rounds)
             if (!in) fake_mount("", CARD_DIR, 0);
             break;
         }
-        case 17: {
-            /* sys_server mounts when the last request said so, unless the card is lent */
-            const char *lun = fake_get(SYS_LUN), *p = F.log, *last = NULL;
-            while ((p = strstr(p, "MOUNT:MOUNT:/dev/mmcblk0"))) last = p++;
-            if (last && fake_get("/dev/mmcblk0p1") && !lun[strspn(lun, "\n")] && !svc_G.usb_busy) fake_mount("/dev/mmcblk0p1", CARD_DIR, 1);
-            break;
-        }
+        case 17: F.mount_rc = rand() % 3 ? 0 : CORE_ERR_IO; break;
         case 18: F.auto_release = rand() & 1; break;
         case 19: svc_on_dmr(&svc_G, rand() & 1 ? "set_uri:http://x/y" : "stop", r, sizeof r); break;
         case 20: svc_airplay(rand() & 1); break;
@@ -798,6 +860,7 @@ int main(int argc, char **argv)
     t_low();
     t_idle_sleep();
     t_off();
+    t_off_hangs();
     t_jack();
     t_card();
     t_usb();

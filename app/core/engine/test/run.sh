@@ -39,9 +39,15 @@ player)
     bash "$CORE/build.sh" host
     [ -f "$CORE_OUT/audio/manifest.tsv" ] || bash "$CORE/build.sh" audio
     clang $W $SAN -c "$HERE/test_player.c" -o "$OUT/test_player.o"
-    clang++ $SAN "$OUT/test_player.o" "$CORE_OUT/host/libcore.a" "$CORE_OUT/host/empty_tables.o" -lm -lpthread -o "$OUT/test_player"
+    clang++ $SAN "$OUT/test_player.o" "$CORE_OUT/host/libplayercore.a" "$CORE_OUT/host/empty_tables.o" -lm -lpthread -o "$OUT/test_player"
     rm -rf "$OUT/work"; mkdir -p "$OUT/work"
     "$OUT/test_player" "$CORE_OUT/audio/lib" "$OUT/work"
+    # the player with a services part played by the test
+    clang $W $SAN -Dout_new=t_out_new -Dout_install_guard=t_guard -c "$ENG/player.c" -o "$OUT/player.t.o"
+    clang $W $SAN -c "$HERE/test_services.c" -o "$OUT/test_services.o"
+    clang++ $SAN "$OUT/test_services.o" "$OUT/player.t.o" "$CORE_OUT/host/libplayercore.a" "$CORE_OUT/host/empty_tables.o" -lm -lpthread -o "$OUT/test_services"
+    rm -rf "$OUT/work"; mkdir -p "$OUT/work"
+    "$OUT/test_services" "$CORE_OUT/audio/lib" "$OUT/work"
     ;;
 bench)
     clang $W -O2 $DSP "$HERE/bench_dsp.c" -lm -lpthread -o "$OUT/bench_dsp"

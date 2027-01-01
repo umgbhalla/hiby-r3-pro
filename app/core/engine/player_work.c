@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include "player_int.h"
+#include "../library/lib_extra.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,7 +95,7 @@ static void start(const bag *b, int at, int shuffle, lib_kind set_kind, core_id 
     if (ctx) G.set_ctx = *ctx;
     else memset(&G.set_ctx, 0, sizeof G.set_ctx);
     pthread_mutex_unlock(&G.lk);
-    if (eng_set_queue(G.eng, b->id, b->n, at) < 0 || eng_play(G.eng) < 0) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_BUSY, "Player is busy");
+    if (eng_set_queue(G.eng, b->id, b->n, at) < 0 || pl_start(eng_play) < 0) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_BUSY, "Player is busy");
 }
 
 static void play_list(const pl_job *j)
@@ -412,7 +413,8 @@ static void *scan_main(void *arg)
         if (r < 0 && r != CORE_ERR_CANCEL) pl_event_out(PL_EV_NOTICE, 0, r, r == CORE_ERR_NOSPC ? "The library is full" : core_strerror(r));
         pthread_mutex_lock(&G.lk);
         again = G.scan_again && !atomic_load(&G.quit);
-        if (!again) G.scanning = 0;
+        if (again) lib_scan_arm(G.lib);   /* asked for after the last cancel */
+        else G.scanning = 0;
         pthread_mutex_unlock(&G.lk);
     } while (again);
     return NULL;
@@ -423,8 +425,10 @@ void pl_scan_start(int force)
     int join;
     pthread_mutex_lock(&G.lk);
     G.scan_force |= force;
+    if (G.lent) { G.scan_held = 1; pthread_mutex_unlock(&G.lk); return; }      /* after SVC_EV_RESUMED */
     if (G.scanning) { G.scan_again = 1; pthread_mutex_unlock(&G.lk); return; }
     G.scanning = 1;
+    lib_scan_arm(G.lib);      /* a cancel from now on counts for this scan, even before it has begun */
     join = G.scan_joinable;
     pthread_mutex_unlock(&G.lk);
     if (join) pthread_join(G.t_scan, NULL);   /* it has ended, this does not wait */

@@ -50,7 +50,10 @@ control thread: commands, out_route, out_halt, events
 | End of an album or folder | goes on into the next one if `folder_skip` is on and something was heard |
 | EQ band moved while a preset is active | the preset is copied into the user's own bands. **The old own bands are lost** |
 | Saved | on pause, stop and track change: 200 bytes. The queue only when it changed |
+| Killed or battery pulled while playing | the queue and the track come back, from the start of that track. The place inside it is known only if it was paused |
 | Start | the queue and place come back, silent |
+| Services need the sound device (power off, suspend, USB, eject) | halt, wait up to 2 s for a scan to end, then let go. Play is refused with `CORE_ERR_BUSY` until they are done |
+| The UI does not poll | 64 events are kept. The answer to an open list and the power-off event are never dropped, others go first |
 
 `pl_art`: when a picture cannot be decoded, one `PL_EV_ART` with an error comes. After that it returns NULL without another event until the next scan.
 
@@ -87,7 +90,7 @@ The plain biquad was not good enough for low bands. With all ten bands at +6 dB,
 - **DSD to PCM** comes out at 88.2 kHz and 6 dB quieter, see [dsd.md](dsd.md).
 - **Radio** cannot seek. `https` does not play.
 - **Most played** is not offered: `lib_kind` has no value for it.
-- **AAC memory:** core-testkit measured 13.3 MB for one open AAC decoder, against a limit of 2 MiB. With one decoder at a time it is taken once, not twice.
+- **AAC memory:** one AAC decoder asks for 9.8 MB and writes to 1.3 MB of it, see [testkit.md](testkit.md). One decoder is open at a time.
 
 ## Tests
 
@@ -101,9 +104,10 @@ app/core/engine/test/run.sh bench    # cost of each step; leaves bench_dsp.mips
 | Test | Result on the Mac |
 |---|---|
 | `test_dsp` | 630 checks, 0 failed |
-| `test_engine` | 1864 checks, 0 failed. It compares every heard frame with the source |
+| `test_engine` | 2149 checks, 0 failed. It compares every heard frame with the source. Its part `model` repeats the faults that `docs/design/tla/Engine.md` found |
 | `test_engine stress` | random commands for 12 s: 16 runs under ASan and 16 under ThreadSanitizer, no failure |
-| `test_player` | 97 checks, 0 failed, under ASan and ThreadSanitizer |
+| `test_player` | 98 checks, 0 failed, under ASan |
+| `test_services` | 151 checks, 0 failed, under ASan and ThreadSanitizer. `player.c` with a services part that the test plays: the sound device and the card are asked back 60 times in the middle of scans and key presses |
 | core-testkit's `test_engine` (real decoders and output) | 636 checks, 0 failed |
 
 Numbers from `test_dsp`:
@@ -112,7 +116,7 @@ Numbers from `test_dsp`:
 - Resampler: flat within 0.001 dB up to 0.40 of the rate. Errors are at -105 dBFS or lower. Aliases are at -95 dB where the source has room for them. Between 0.46 and 0.54 of the rate the filter is still falling.
 - Speed: length within 3%, a 440 Hz tone keeps its pitch.
 
-**Not covered by a kept test:** what `player.c` does with plugs, Bluetooth, the card, live sources, the sleep fade and power off. I ran it once with a fake services part. Each case did what the table above says, and pulling the plug paused after 29 ms under ThreadSanitizer. No such test is in the repo, because the owner wants models for state machines (bus #509). `docs/design/tla/` has them in progress.
+**Not covered by a kept test:** what `player.c` does with Bluetooth, live sources, the sleep fade and a card that is pulled. I ran it once with a fake services part. Each case did what the table above says, and pulling the plug paused after 29 ms under ThreadSanitizer. The models in `docs/design/tla/` cover the state machines.
 
 Bugs the tests found, now fixed: frames lost on pause, a wrong track index for a moment at a track change, a deadlock with many very short tracks, and the EQ noise above.
 

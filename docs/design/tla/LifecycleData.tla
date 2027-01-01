@@ -4,7 +4,8 @@
      LibSpec   a rescan while lists are read, lib_add_file, scan cancel
      SetSpec   settings.txt: temp file, fsync, rename, power loss anywhere
      BootSpec  app/test/ui_data_player.sh: adb, crashes, debug UI
-   Fix: repairs or design rules we propose, {} is the code or text as read on 2027-01-02.
+   Fix: repairs. {} is the code of commit 6bb0f64. In the working tree of 2027-01-02 02:25:
+        "keep", "ticket", "gadget". Proposed only: "coalesce", "oneloop".
    Mut: mistakes put in on purpose. *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Fix, Mut, QCap, MaxOpen, MaxArt, MaxState, MaxV, MaxLoss, MaxDie
@@ -38,12 +39,23 @@ First(s, P(_)) == CHOOSE i \in 1..Len(s) : P(s[i]) /\ \A j \in 1..(i - 1) : ~P(s
 Has(s, P(_)) == \E i \in 1..Len(s) : P(s[i])
 (* player.c:pl_event_out, ev_room. Full: the oldest of the same type goes, else the oldest of
    all. So the one answer to pl_list_open can go.
+   Fix "keep" (can_drop, in the tree now): the answer for a closed list goes first, then the same
+   type, then the oldest, but never the answer of an open list. Needs QCap > Cardinality(Slots).
    Fix "coalesce": one place for each (type, id), so a queue as long as the number of
    different events can never be full. *)
 Posted(e) ==
   LET same(x) == x.t = e.t
       equal(x) == x = e
-  IN IF "coalesce" \in Fix
+      mayGo(x) == ~(x.t = "LIST" /\ \E h \in uiOpen : h.g = x.id)
+      closed(x) == mayGo(x) /\ x.t = "LIST"
+      sameGo(x) == mayGo(x) /\ x.t = e.t
+  IN IF "keep" \in Fix
+     THEN IF Len(q) < QCap THEN Append(q, e)
+          ELSE IF Has(q, closed) THEN Append(DropAt(q, First(q, closed)), e)
+          ELSE IF Has(q, sameGo) THEN Append(DropAt(q, First(q, sameGo)), e)
+          ELSE IF Has(q, mayGo) THEN Append(DropAt(q, First(q, mayGo)), e)
+          ELSE Append(Tail(q), e)
+     ELSE IF "coalesce" \in Fix
      THEN IF Has(q, equal) THEN Append(DropAt(q, First(q, equal)), e) ELSE Append(q, e)
      ELSE IF Len(q) < QCap THEN Append(q, e)
      ELSE IF Has(q, same) THEN Append(DropAt(q, First(q, same)), e) ELSE Append(Tail(q), e)
@@ -296,7 +308,9 @@ BootInit ==
 StartAdb(from, to) ==                         \* start_adb
   /\ bpc = from /\ bpc' = to /\ UNCHANGED <<adbd, app, bad, esc, dies>>
   /\ IF "gadget" \in Fix
-     THEN /\ gad' = "adb" /\ loops' = (IF loops = 0 THEN 1 ELSE loops) /\ began' = TRUE
+     THEN IF adbd /\ gad = "adb" THEN UNCHANGED <<loops, gad, began>>  \* alive, enabled, has adb
+          ELSE /\ gad' = "adb" /\ began' = TRUE
+               /\ loops' = (IF adbd \/ ("oneloop" \in Fix /\ loops > 0) THEN loops ELSE loops + 1)
      ELSE IF adbd THEN UNCHANGED <<loops, gad, began>>               \* pidof adbd && return
      ELSE /\ gad' = "adb" /\ loops' = loops + 1 /\ began' = TRUE
 AdbdUp == /\ loops > 0 /\ ~adbd /\ adbd' = TRUE /\ UNCHANGED <<bpc, loops, gad, app, bad, began, esc, dies>>

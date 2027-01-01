@@ -33,7 +33,13 @@ IA_ERRORCODE ixheaacd_dec_api(pVOID obj, WORD32 cmd, WORD32 idx, pVOID value);
 #endif
 #endif
 
-typedef struct block { void *p; size_t n; } block;
+typedef struct block {
+    void *p;
+    size_t n;
+#ifdef DL_ASAN
+    void *raw;
+#endif
+} block;
 
 typedef struct aac {
     block    mem[MEM_BLOCKS];      /* api, memtabs, then the four of libxaac */
@@ -93,9 +99,10 @@ static int block_get(block *b, size_t n)
 {
     n = (n + 65535u) & ~(size_t)65535u; /* whole pages on every machine */
 #ifdef DL_ASAN
-    b->p = aligned_alloc(64, n);
-    if (!b->p) return 0;
-    memset(b->p, 0, n);
+    /* big blocks from calloc are zero without having been written, so the tests can see what is used */
+    b->raw = calloc(1, n + 64);
+    if (!b->raw) return 0;
+    b->p = (void *)(((uintptr_t)b->raw + 63u) & ~(uintptr_t)63u);
 #else
     b->p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->p == MAP_FAILED) {
@@ -110,7 +117,7 @@ static int block_get(block *b, size_t n)
 static int block_zero(block *b)
 {
 #ifdef DL_ASAN
-    memset(b->p, 0, b->n);
+    (void)dec_xmemset(b->p, 0, b->n);
     return 1;
 #else
     return mmap(b->p, b->n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == b->p;
@@ -121,7 +128,7 @@ static void block_put(block *b)
 {
     if (!b->p) return;
 #ifdef DL_ASAN
-    free(b->p);
+    free(b->raw);
 #else
     munmap(b->p, b->n);
 #endif

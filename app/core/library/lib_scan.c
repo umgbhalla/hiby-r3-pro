@@ -520,8 +520,8 @@ static void carry_over(scan *s, const char *const *roots, const bool *complete, 
 int lib_scan(library *l, const char *const *roots, int n_roots, int force)
 {
     if (!l || n_roots < 0 || n_roots > 16 || (n_roots && !roots)) return CORE_ERR_ARG;
+    /* The cancel flag is not cleared here: a cancel that came a moment before must still count. */
     if (atomic_exchange(&l->scanning, 1)) return CORE_ERR_BUSY;
-    atomic_store(&l->cancel, 0);
     int err = CORE_ERR_NOMEM;
     bool complete[16] = {false};
     scan *s = calloc(1, sizeof *s);
@@ -565,8 +565,14 @@ out:
         free(s->bad.p);
         free(s);
     }
+    atomic_store(&l->cancel, 0);      /* used up */
     atomic_store(&l->scanning, 0);
     return err;
+}
+
+void lib_scan_arm(library *l)
+{
+    if (l) atomic_store(&l->cancel, 0);
 }
 
 void lib_scan_cancel(library *l)

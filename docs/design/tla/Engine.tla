@@ -9,8 +9,9 @@
 (* folded into the next action; the comment says so. The C function is named   *)
 (* beside each action. Engine.md has the results and the limits.               *)
 (*                                                                             *)
-(* Fixes: the model follows engine.c of 2 Jan 2027 00:07 when Fixes = {}.      *)
-(* Each element repairs one bug that TLC or reading found.                     *)
+(* Fixes: with {} the model follows engine.c of 2 Jan 2027 00:07. Each element *)
+(* repairs one bug that TLC or reading found. {"all"} is close to engine.c of  *)
+(* 02:07, which has these repairs, see Engine.md.                              *)
 (* Mutant: one plausible coding mistake, to show that the checks can fail.     *)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
@@ -70,6 +71,7 @@ CH    == SC.CH             \* frames in one write, by decode and by audio
 LOW   == 1                 \* STARVE_MS
 MAXF  == 3                 \* MAX_FAILS
 Min(x, y) == IF x < y THEN x ELSE y
+Max(x, y) == IF x > y THEN x ELSE y
 
 Nil == [t |-> 0, o |-> 0, p |-> -1]
 NoSeg == [start |-> 0, rate |-> 0, fresh |-> FALSE, t |-> 0, base |-> 0, dur |-> -1]
@@ -100,7 +102,7 @@ Init ==
           segq |-> [i \in 0..SEGS-1 |-> -1], segx |-> [i \in 0..SEGS-1 |-> -1],
           dirty |-> FALSE, st |-> "STOPPED", hold |-> 0, now |-> NoSeg,
           job |-> [type |-> "NONE", ms |-> 0], jobSeq |-> 0, jobDone |-> 0,
-          cmds |-> <<[t |-> "PLAY", v |-> 0]>>, notes |-> <<>>, newq |-> FALSE, quit |-> FALSE,
+          cmds |-> <<[t |-> "PLAY", v |-> 0]>>, notes |-> <<>>, newq |-> 0, quit |-> FALSE,
           sigA |-> 0, sigD |-> 0, sigC |-> 1]
   /\ o = [st |-> "CLOSED", buf |-> <<>>, faults |-> SC.faults, xruns |-> SC.xruns]
   /\ a = [pc |-> "top", gen |-> 0, req |-> 0, sw |-> 0, hs |-> 0, heard |-> 0, started |-> FALSE,
@@ -155,7 +157,7 @@ SwBack(mm, t, hs, sw) == IF sw > hs /\ t < Seg(mm, sw).start THEN SwBack(mm, t, 
 Rewind(mm, aa, n0) ==
   LET n1    == Min(n0, mm.tail - aa.heard)
       room  == R - (mm.head - mm.tail)
-      safe  == IF Fix("rewind") /\ n1 > mm.keep THEN Min(n1, IF room > CH THEN room - CH ELSE 0) ELSE Min(n1, room)
+      safe  == IF Fix("rewind") THEN Min(n1, Max(room - CH, Min(mm.keep, room))) ELSE Min(n1, room)
       n2    == IF Mut("no_rewind") THEN 0 ELSE IF Mut("no_room") THEN n1 ELSE safe
       t     == mm.tail - n2
   IN [m |-> [mm EXCEPT !.tail = t, !.aShort = @ \/ safe < n1],
@@ -176,12 +178,13 @@ StepTo(aa) ==
   LET n == m.head - m.tail
       nx == Seg(m, aa.sw + 1)
       bound == IF aa.sw + 1 < m.npush THEN Min(n, nx.start - m.tail) ELSE n
-      full == m.npush + 1 - (IF m.nctl > 0 THEN m.nctl - 1 ELSE 0) > SEGS
+      Full(k) == m.npush + 1 - (IF k > 0 THEN k - 1 ELSE 0) > SEGS
+      full == Full(m.nctl)
       wait == /\ ~m.eof /\ n < SC.PRE[Seg(m, aa.sw).rate] /\ ~full
               /\ (Fix("prewake") => aa.sw + 1 = m.npush)
   IN IF m.npush = 0 \/ n = 0
      THEN IF m.eof THEN [aa EXCEPT !.pc = "finish", !.res = "end"]
-          ELSE IF Fix("tiny") /\ aa.started /\ full THEN [aa EXCEPT !.pc = "finish", !.res = "full"]
+          ELSE IF Fix("tiny") /\ aa.started /\ Full(m.nheard) THEN [aa EXCEPT !.pc = "finish", !.res = "full"]
           ELSE IF aa.started THEN [aa EXCEPT !.pc = "starve2", !.n = Min(Delay, m.tail - aa.heard)] ELSE ATo(aa, "sleep")
      ELSE IF aa.sw + 1 < m.npush /\ nx.start = m.tail
      THEN IF nx.fresh /\ aa.started THEN [aa EXCEPT !.pc = "finish", !.res = "fresh"]
@@ -345,7 +348,7 @@ Left(dd) == IF dd.open = 0 THEN 0 ELSE T(dd.open).len - dd.pos
 FillTest(dd) ==
   LET max == R - m.keep
       low == IF max \div 2 + dd.n > max THEN max - dd.n ELSE max \div 2
-  IN IF m.head - m.tail + dd.n <= max THEN d' = [dd EXCEPT !.pc = "fill", !.ret = ""] /\ UNCHANGED m
+  IN IF m.head - m.tail + dd.n <= max \/ Mut("no_space") THEN d' = [dd EXCEPT !.pc = "fill", !.ret = ""] /\ UNCHANGED m
      ELSE /\ m' = IF Mut("no_recheck") THEN m ELSE [m EXCEPT !.sleepy = low + 1]
           /\ d' = [dd EXCEPT !.pc = "space2", !.low = low, !.ret = ""]
 
@@ -531,14 +534,17 @@ CTo(cc, l) == [cc EXCEPT !.pc = l, !.cont = "", !.contJ = "", !.contS = "", !.co
 (* Return from c_go or c_start: to the command that waited, or to the loop *)
 Ret(cc, l) == IF l = "do" THEN [CTo(cc, "do") EXCEPT !.cmd = cc.cmd] ELSE CTo(cc, l)
 (* The first thing control_main finds to do. Looks that find nothing are folded: what comes later is posted on sc *)
-Look(mm, cc) == IF mm.notes # <<>> THEN "notes" ELSE IF ~mm.newq /\ mm.nctl < mm.nheard THEN "heard"
-                ELSE IF ~mm.newq /\ mm.flags # {} THEN "flags" ELSE IF mm.cmds # <<>> \/ cc.go THEN "cmds"
+Look(mm, cc) == IF mm.notes # <<>> THEN "notes" ELSE IF mm.newq = 0 /\ mm.nctl < mm.nheard THEN "heard"
+                ELSE IF mm.newq = 0 /\ mm.flags # {} THEN "flags" ELSE IF mm.cmds # <<>> \/ cc.go THEN "cmds"
                 ELSE IF cc.retry = "due" THEN "tail" ELSE "top"
 Eat == IF Fix("scpost") THEN {1} ELSE {0, m.sigC}    \* a wait on sc for one answer may eat other posts
 
-CTop ==    \* control_main: eng_sig_wait(&sc). Commands are looked at first
-  /\ c.pc = "top"
-  /\ \/ (m.cmds # <<>> \/ c.retry = "due") /\ UNCHANGED m
+CTop ==    \* control_main: the look at c_n before the sleep
+  /\ c.pc = "top" /\ c' = Goto(IF m.cmds # <<>> \/ c.retry = "due" THEN Look(m, c) ELSE "wait")
+  /\ UNCHANGED <<m, o, a, d, ui, g>>
+CWait ==   \* control_main: eng_sig_wait(&sc)
+  /\ c.pc = "wait"
+  /\ \/ c.retry = "due" /\ UNCHANGED m
      \/ m.sigC = 1 /\ m' = [m EXCEPT !.sigC = 0]
   /\ c' = Goto(Look(m, c))
   /\ UNCHANGED <<o, a, d, ui, g>>
@@ -556,7 +562,7 @@ CLost ==   \* c_notes after c_stop_audio
   /\ m' = [m EXCEPT !.hold = Where, !.st = "PAUSED"] /\ c' = CTo([c EXCEPT !.need = TRUE], "notes")
   /\ UNCHANGED <<o, a, d, ui, g>>
 
-(* eng_remove took the current track out and C_CURGONE is not handled yet. In C the fix needs a flag under lk *)
+(* eng_remove took the current track out and C_CURGONE is not handled yet. In C: the counter curgone *)
 CurGone == ui.pend = "CURGONE" \/ \E i \in 1..Len(m.cmds) : m.cmds[i].t = "CURGONE"
 CHeard ==  \* c_heard, one segment
   /\ c.pc = "heard"
@@ -604,12 +610,13 @@ CDo ==     \* c_do, up to the first call that waits
   /\ LET x == c.cmd
          s == m.st
          cu == IF c.go THEN c.goIdx ELSE m.cur
-         playcur == IF c.ended /\ ~(Fix("newq") /\ m.newq) THEN (IF m.q # <<>> THEN 0 ELSE -1) ELSE m.cur
+         playcur == IF c.ended /\ ~(Fix("newq") /\ m.newq > 0) THEN (IF m.q # <<>> THEN 0 ELSE -1) ELSE m.cur
          playms == IF m.hold < 0 THEN 0 ELSE m.hold
          nx == QNext(m.q, cu)
      IN CASE x.t = "PLAY" ->
                IF s = "STOPPED" \/ (s = "PAUSED" /\ c.need)
-               THEN /\ m' = [m EXCEPT !.cur = playcur]
+               THEN /\ m' = [m EXCEPT !.cur = playcur,
+                                      !.decIdx = IF Fix("deccur") /\ c.ended /\ m.newq = 0 THEN -1 ELSE @]
                     /\ c' = [c EXCEPT !.pc = "start", !.ms = playms, !.play = TRUE, !.contS = "cmds"]
                     /\ g' = Err(g, s = "PAUSED" /\ ~g.lossy /\ ~g.edited /\ g.place[1] # 0
                                    /\ <<m.q[playcur + 1], playms>> # g.place, "place_lost")
@@ -650,7 +657,7 @@ CClosed ==
      ELSE IF c.pc = "released"
      THEN /\ m' = [m EXCEPT !.hold = c.ms, !.st = IF @ = "STOPPED" THEN @ ELSE "PAUSED"]
           /\ c' = CTo([c EXCEPT !.need = TRUE], "cmds") /\ UNCHANGED g
-     ELSE /\ m' = [m EXCEPT !.st = "STOPPED", !.hold = 0, !.now = NoSeg, !.newq = FALSE,
+     ELSE /\ m' = [m EXCEPT !.st = "STOPPED", !.hold = 0, !.now = NoSeg, !.newq = IF Fix("newq") THEN @ - 1 ELSE 0,
                             !.nctl = IF Fix("newqheard") THEN m.nheard ELSE @]
           /\ c' = CTo([c EXCEPT !.go = FALSE, !.ended = FALSE, !.need = TRUE], "cmds")
           /\ g' = [g EXCEPT !.dueOn = TRUE, !.place = <<0, 0>>]
@@ -672,22 +679,24 @@ CRoute ==  \* c_route after c_stop_audio: out_route, lock sections, then start, 
   /\ UNCHANGED <<a, d, ui>>
 
 CQuit == /\ c.pc = "quit" /\ c' = Goto("exit")
-         /\ m' = [m EXCEPT !.quit = TRUE, !.sigA = 1, !.sigD = 1]
+         /\ m' = [m EXCEPT !.quit = TRUE, !.sigA = IF Mut("quit_no_post") THEN @ ELSE 1, !.sigD = 1]
          /\ UNCHANGED <<o, a, d, ui, g>>
 
 CGo1 ==    \* c_go
   /\ c.pc = "go1"
   /\ LET i == IF c.goIdx < Len(m.q) THEN c.goIdx ELSE Len(m.q) - 1 IN
-     IF m.st = "STOPPED"
+     IF Fix("newq") /\ m.newq > 0 THEN c' = Ret([c EXCEPT !.go = FALSE], c.contG) /\ UNCHANGED m
+     ELSE IF m.st = "STOPPED"
      THEN /\ c' = Ret([c EXCEPT !.go = FALSE, !.ended = IF c.goIdx < 0 THEN @ ELSE FALSE], c.contG)
-          /\ m' = IF c.goIdx < 0 \/ (Fix("newq") /\ m.newq) THEN m ELSE [m EXCEPT !.cur = i, !.hold = c.goMs]
+          /\ m' = IF c.goIdx < 0 THEN m
+                  ELSE [m EXCEPT !.cur = i, !.hold = c.goMs, !.decIdx = IF Fix("deccur") THEN -1 ELSE @]
      ELSE /\ c' = [c EXCEPT !.go = FALSE, !.pc = "stop1", !.cont = "go2", !.s = m.st] /\ UNCHANGED m
   /\ UNCHANGED <<o, a, d, ui, g>>
 CGo2 ==    \* c_go after c_stop_audio
   /\ c.pc = "go2"
   /\ LET i == IF c.goIdx < Len(m.q) THEN c.goIdx ELSE Len(m.q) - 1 IN
-     IF c.goIdx < 0 THEN c' = ToJob("CLOSE", 0, "go3") /\ UNCHANGED <<m, g>>
-     ELSE IF Fix("newq") /\ m.newq THEN c' = Ret(c, c.contG) /\ UNCHANGED <<m, g>>
+     IF Fix("newq") /\ m.newq > 0 THEN c' = Ret(c, c.contG) /\ UNCHANGED <<m, g>>
+     ELSE IF c.goIdx < 0 THEN c' = ToJob("CLOSE", 0, "go3") /\ UNCHANGED <<m, g>>
      ELSE /\ m' = [m EXCEPT !.cur = i, !.decIdx = IF Fix("deccur") THEN -1 ELSE @]
           /\ c' = [c EXCEPT !.pc = "start", !.ms = c.goMs, !.play = c.s # "PAUSED", !.contS = c.contG]
           /\ g' = [g EXCEPT !.place = IF i >= 0 THEN <<m.q[i + 1], c.goMs>> ELSE <<0, 0>>]
@@ -700,7 +709,7 @@ CStart ==  \* c_start, its lock section
   /\ c.pc = "start"
   /\ LET i == IF m.cur < 0 /\ m.q # <<>> THEN 0 ELSE m.cur
          id == IF i >= 0 THEN m.q[i + 1] ELSE 0
-         m1 == [m EXCEPT !.cur = i, !.hold = c.ms, !.newq = FALSE, !.now = IF id # @.t THEN [NoSeg EXCEPT !.t = id] ELSE @]
+         m1 == [m EXCEPT !.cur = i, !.hold = c.ms, !.newq = IF Fix("newq") THEN @ ELSE 0, !.now = IF id # @.t THEN [NoSeg EXCEPT !.t = id] ELSE @]
      IN /\ g' = [Err(g, g.dueOn /\ g.due \notin {0, id}, "wrong_track") EXCEPT !.dueOn = FALSE, !.due = IF id = @ /\ ~NewqWaits THEN 0 ELSE @, !.place = IF id # 0 THEN <<id, c.ms>> ELSE @]
         /\ IF i < 0 THEN m' = [m1 EXCEPT !.st = "STOPPED"] /\ c' = Ret([c EXCEPT !.need = FALSE, !.ended = FALSE], c.contS)
            ELSE m' = m1 /\ c' = [ToJob("OPEN", c.ms, "start2") EXCEPT !.need = FALSE, !.ended = FALSE]
@@ -730,7 +739,7 @@ CStop3 == /\ c.pc = "stop3" /\ (m.aAck = m.aReq.n \/ Mut("no_ack"))
           /\ UNCHANGED <<a, d, ui, g>>
 (* The fix "catchup": look at n_heard again before anybody asks where() *)
 RECURSIVE Catch(_)
-Catch(mm) == IF mm.newq \/ mm.nctl >= mm.nheard \/ mm.segq[mm.nctl % SEGS] < 0 THEN mm
+Catch(mm) == IF mm.newq > 0 \/ mm.nctl >= mm.nheard \/ mm.segq[mm.nctl % SEGS] < 0 THEN mm
              ELSE Catch([mm EXCEPT !.now = Seg(mm, mm.nctl), !.hold = -1, !.cur = mm.segq[mm.nctl % SEGS], !.nctl = @ + 1, !.sigD = 1])
 CStop4 == /\ c.pc = "stop4" /\ m.aAck = m.aReq.n
           /\ \E v \in Eat : LET m1 == [m EXCEPT !.sigC = v, !.flags = {}] IN m' = IF Fix("catchup") THEN Catch(m1) ELSE m1
@@ -755,7 +764,7 @@ CTail ==   \* control_main: c_retry (out_route, then run)
              \/ o.faults > 0 /\ o' = [o EXCEPT !.faults = @ - 1] /\ m' = [m EXCEPT !.st = "PAUSED"] /\ UNCHANGED g
   /\ UNCHANGED <<a, d, ui>>
 
-Control == CTop \/ CTimer \/ CNotes \/ CLost \/ CHeard \/ CFlags \/ CFailed \/ CCmds \/ CDo \/ CPaused \/ CClose \/ CClosed
+Control == CTop \/ CWait \/ CTimer \/ CNotes \/ CLost \/ CHeard \/ CFlags \/ CFailed \/ CCmds \/ CDo \/ CPaused \/ CClose \/ CClosed
            \/ CRoute \/ CQuit \/ CGo1 \/ CGo2 \/ CGo3 \/ CStart \/ CStart2 \/ CStop1 \/ CStop2 \/ CStop3 \/ CStop4 \/ CStop5
            \/ CJob1 \/ CJob2 \/ CTail
 
@@ -768,7 +777,7 @@ Post(mm, t, v) ==  \* post(): only the last of several seeks counts
 Use == ui' = [ui EXCEPT !.left = @ - 1]
 
 (* Only control reads cmds, and only at these two places, so a post at any other time is the same as one here *)
-Heeds == c.pc \in {"top", "cmds"}
+Heeds == c.pc \in {"top", "wait", "cmds"}
 UiCmd ==
   /\ ui.left > 0 /\ ui.pend = "" /\ Heeds /\ Use
   /\ \/ \E t \in SC.cmds \cap {"PLAY","PAUSE","STOP","NEXT","RELEASE"} : m' = Post(m, t, 0)
@@ -793,24 +802,26 @@ UiInsert ==  \* eng_insert(at -2), then changed()
 (* An edit acts at once, a command waits its turn, so the edit overtakes a "next" that was not handled yet.
    Which track is right is then open; RightTrack does not judge it. Nor when the next track is heard already *)
 NextWaits == (c.pc = "do" /\ c.cmd.t = "NEXT") \/ \E i \in 1..Len(m.cmds) : m.cmds[i].t = "NEXT"
-UiRemove ==  \* eng_remove: lock section; C_CURGONE is posted after it
+UiRemove ==  \* eng_remove. 00:07: C_CURGONE is posted after the lock section, the fix "heardgone" puts it inside
   /\ "REMOVE" \in SC.cmds /\ ui.left > 0 /\ ui.pend = ""
   /\ \E i \in {m.cur, m.cur + 1} \cap (0..Len(m.q)-1) :
        LET q1 == SubSeq(m.q, 1, i) \o SubSeq(m.q, i + 2, Len(m.q))
            f(x) == RefDel(x, i)
            cu == IF i = m.cur THEN (IF i < Len(q1) THEN i ELSE Len(q1) - 1) ELSE f(m.cur)
-       IN /\ m' = [m EXCEPT !.q = q1, !.cur = cu, !.decIdx = f(@), !.endX = f(@),
+           Put(mm) == IF i = m.cur /\ Fix("heardgone") THEN Post(mm, "CURGONE", 0) ELSE mm
+       IN /\ m' = Put([m EXCEPT !.q = q1, !.cur = cu, !.decIdx = f(@), !.endX = f(@),
                             !.segq = [j \in 0..SEGS-1 |-> f(@[j])], !.segx = [j \in 0..SEGS-1 |-> f(@[j])],
-                            !.dirty = TRUE, !.sigD = 1, !.sigC = 1]
+                            !.dirty = TRUE, !.sigD = 1, !.sigC = 1])
           /\ c' = IF Fix("gorefs") THEN [c EXCEPT !.goIdx = IF @ = i THEN cu ELSE f(@)] ELSE c
-          /\ ui' = [left |-> ui.left - 1, pend |-> IF i = m.cur THEN "CURGONE" ELSE ""]
+          /\ ui' = [left |-> ui.left - 1, pend |-> IF i = m.cur /\ ~Fix("heardgone") THEN "CURGONE" ELSE ""]
           /\ g' = [g EXCEPT !.edited = TRUE, !.dueOn = FALSE, !.due = IF i = m.cur /\ cu >= 0 /\ ~NextWaits /\ g.last[1] \in {0, m.q[i+1]} THEN q1[cu + 1] ELSE 0]
   /\ UNCHANGED <<o, a, d>>
-UiSetQ ==    \* eng_set_queue: lock section; C_NEWQ is posted after it
+UiSetQ ==    \* eng_set_queue. 00:07: C_NEWQ is posted after the lock section, the fix "newq" puts it inside
   /\ "SETQ" \in SC.cmds /\ ui.left > 0 /\ ui.pend = ""
-  /\ m' = [m EXCEPT !.q = SC.q2, !.cur = SC.s2, !.decIdx = -1, !.endX = -1, !.newq = TRUE, !.hold = 0,
-                    !.segq = [j \in 0..SEGS-1 |-> -1], !.segx = [j \in 0..SEGS-1 |-> -1]]
-  /\ ui' = [left |-> ui.left - 1, pend |-> "NEWQ"]
+  /\ LET m1 == [m EXCEPT !.q = SC.q2, !.cur = SC.s2, !.decIdx = -1, !.endX = -1, !.newq = IF Fix("newq") THEN @ + 1 ELSE 1,
+                         !.hold = 0, !.segq = [j \in 0..SEGS-1 |-> -1], !.segx = [j \in 0..SEGS-1 |-> -1]]
+     IN m' = IF Fix("newq") THEN [Post(m1, "NEWQ", 0) EXCEPT !.sigD = 1] ELSE m1
+  /\ ui' = [left |-> ui.left - 1, pend |-> IF Fix("newq") THEN "" ELSE "NEWQ"]
   /\ g' = [g EXCEPT !.edited = TRUE, !.dueOn = FALSE, !.due = SC.q2[SC.s2 + 1]]
   /\ UNCHANGED <<o, a, d, c>>
 UiPend ==
@@ -822,7 +833,7 @@ Ui == UiCmd \/ UiQuit \/ UiInsert \/ UiRemove \/ UiSetQ
 
 Gone == a.pc = "exit" /\ d.pc = "exit" /\ c.pc = "exit"
 (* Every thread sleeps, no wake-up is on its way, and the device is silent.    *)
-Asleep == /\ c.pc = "top" /\ m.cmds = <<>> /\ m.sigC = 0 /\ c.retry = "off"
+Asleep == /\ c.pc = "wait" /\ m.cmds = <<>> /\ m.sigC = 0 /\ c.retry = "off"
           /\ a.pc = "sleep" /\ m.sigA = 0
           /\ d.pc \in {"sleep", "atsleep", "spwait"} /\ m.sigD = 0
           /\ ui.pend = "" /\ ~(o.st = "RUNNING" /\ o.buf # <<>>)

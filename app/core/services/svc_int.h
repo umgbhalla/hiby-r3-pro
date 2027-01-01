@@ -100,11 +100,15 @@ struct svc_core {
     /* power */
     int64_t  batt_next, sleep_due, sleep_at, idle_from, off_at, off_from;
     int      bad_reads, low_reads, off_mode, led_now, full, checking;
-    int      waiting, released;       /* WAIT_ */
-    int64_t  wait_until;
+    int      waiting, released;       /* WAIT_; stays until the work that needed it is over */
+    int      release_no;              /* number of that request; the answer repeats it */
+    int64_t  wait_until;              /* 0: answered, the work goes on */
+    int64_t  off_last;                /* then the services thread ends it, whatever the worker does */
+    int      dropping;                /* jobs are being thrown away: their done() must stay quiet */
     /* jacks and cards */
     int64_t  snd_check, jack_next, card_check, card_next;
     uint8_t  ejected[2], mount_tries[2], mounting[2], present[2];
+    uint8_t  pulled[2];               /* a remove event came: what is mounted is dead, even if a card is in again */
     /* usb */
     svc_usb_mode usb_want;
     int      usb_busy, usb_seen;      /* seen: the computer has configured us since the switch */
@@ -163,6 +167,7 @@ extern svc_core svc_G;
 void svc_core_init(svc_core *S, const svc_os *os, const svc_hooks *hooks, int have_sys);
 void svc_step(svc_core *S);                      /* commands, finished job, timers; sets S->wake */
 int  svc_job_add(svc_core *S, const svc_job *j); /* services thread */
+void svc_jobs_drop(svc_core *S);                 /* all that have not started: done() with CORE_ERR_CANCEL */
 svc_job *svc_job_next(svc_core *S);              /* the job to run now, or NULL */
 void svc_job_finish(svc_core *S);                /* calls done() and drops it */
 void svc_wake_at(svc_core *S, int64_t t);
@@ -189,17 +194,20 @@ void svc_power_tick(svc_core *S);
 void svc_power_cmd(svc_core *S, const svc_cmd *c);
 void svc_power_uevent(svc_core *S);
 int  svc_want_release(svc_core *S, int who);     /* raises SVC_EV_RELEASE_AUDIO; < 0 when already waiting */
+void svc_release_over(svc_core *S, int who);     /* raises SVC_EV_RESUMED when who had asked */
 
 void svc_card_init(svc_core *S);
 void svc_card_tick(svc_core *S);
 void svc_card_cmd(svc_core *S, const svc_cmd *c);
 void svc_card_sys(svc_core *S, const char *text);
 void svc_card_check(svc_core *S, int delay_ms);
+void svc_card_pulled(svc_core *S, const char *devname);
 void svc_jack_set(svc_core *S, int bit, int on);
 void svc_jack_read(svc_core *S);
 void svc_jack_tick(svc_core *S);
 int  svc_mounted(const char *mounts, const char *dir);
 
+int  svc_lun_empty(svc_core *S);                 /* no card is lent to a computer */
 void svc_usb_init(svc_core *S);
 void svc_usb_tick(svc_core *S);
 void svc_usb_cmd(svc_core *S, const svc_cmd *c);

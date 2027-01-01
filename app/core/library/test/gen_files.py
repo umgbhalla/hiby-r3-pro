@@ -50,7 +50,10 @@ big = put_root("big.ppm", b"P6\n2048 1536\n255\n" + bytes(c for row in pixels(20
 cj = shutil.which("cjpeg")
 if cj:
     for name, args, src in (("base.jpg", ["-baseline"], ppm), ("prog.jpg", ["-progressive"], ppm),
-                            ("progbig.jpg", ["-progressive"], big), ("gray.jpg", ["-grayscale"], ppm)):
+                            ("progbig.jpg", ["-progressive"], big), ("gray.jpg", ["-grayscale"], ppm),
+                            # as ffmpeg writes 4:4:4 and 4:2:2: legal, but tjpgd refuses chroma that is not 1x1
+                            ("j444.jpg", ["-baseline", "-sample", "1x2,1x2,1x2"], ppm),
+                            ("j422.jpg", ["-baseline", "-sample", "2x2,1x2,1x2"], ppm)):
         subprocess.run([cj, "-quality", "90", *args, "-outfile", os.path.join(OUT, name), src], check=True)
 
 # ---- MP3: MPEG1 layer III 128 kbit/s 44.1 kHz frames of zeros, 417 bytes each ----

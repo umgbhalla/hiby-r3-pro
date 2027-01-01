@@ -5,7 +5,8 @@
  *   control thread  everything that may block and concerns sound: ports, volume, live sources, power
  *   worker thread   everything that may block and concerns files (player_work.c)
  * Engine and services report through hooks on their own threads. A hook only takes pl_G.lk, and
- * nobody holds pl_G.lk while calling into another part. */
+ * nobody holds pl_G.lk while calling into another part. The exceptions only post or set a
+ * flag and never call back: engine transport (pl_start), lib_scan_cancel and lib_scan_arm. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -36,7 +37,7 @@ static void unlock(void) { pthread_mutex_unlock(&G.lk); }
 /* Says "look again": one of these in the queue is as good as ten. */
 static int is_hint(pl_event_type t)
 {
-    return t == PL_EV_QUEUE || t == PL_EV_SCAN || t == PL_EV_SERVICES || t == PL_EV_BT_LIST || t == PL_EV_WIFI_LIST;
+    return t == PL_EV_QUEUE || t == PL_EV_SCAN || t == PL_EV_SERVICES || t == PL_EV_BT_LIST || t == PL_EV_WIFI_LIST || t == PL_EV_POWER_OFF;
 }
 
 static void ev_drop(int i)
@@ -45,13 +46,28 @@ static void ev_drop(int i)
     G.ev_n--;
 }
 
-/* Full: the oldest event of the same type goes, else the oldest one. */
+static pl_list *find_list(uint32_t h)
+{
+    pl_list *s = &G.list[h % PL_LISTS];
+    return h && s->handle == h && !s->closed ? s : NULL;
+}
+
+/* 0: nobody says this again. An open list answers once, and power goes once. There are at most
+ * PL_LISTS + 1 of them, so a full queue always has others. */
+static int can_drop(const pl_event *e)
+{
+    return e->type != PL_EV_POWER_OFF && (e->type != PL_EV_LIST || !find_list(e->id));
+}
+
+/* Full: an answer for a closed list goes, else the oldest event of the same type, else the oldest. */
 static void ev_room(pl_event_type t)
 {
-    int i;
+    int i, pass;
     if (G.ev_n < PL_EVENTS) return;
-    for (i = 0; i < G.ev_n && G.ev[i].type != t; i++) { }
-    ev_drop(i < G.ev_n ? i : 0);
+    for (pass = 0; pass < 3; pass++)
+        for (i = 0; i < G.ev_n; i++)
+            if (can_drop(&G.ev[i]) && (pass == 2 || G.ev[i].type == (pass ? t : PL_EV_LIST))) { ev_drop(i); return; }
+    ev_drop(0);
 }
 
 void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text)
@@ -286,6 +302,9 @@ static void on_service(void *ctx, const svc_event *ev)
         return;
     }
     if ((quiet && cfg_get(CFG_UNPLUG_PAUSE)) || ev->type == SVC_EV_POWER_OFF) eng_pause(G.eng);
+    if (ev->type == SVC_EV_RELEASE_AUDIO || ev->type == SVC_EV_RESUMED) {
+        lock(); G.lent = ev->type == SVC_EV_RELEASE_AUDIO; unlock();
+    }
     if (ev->type == SVC_EV_BT_LIST) { pl_event_out(PL_EV_BT_LIST, 0, 0, NULL); return; }
     if (ev->type == SVC_EV_WIFI_LIST) { pl_event_out(PL_EV_WIFI_LIST, 0, 0, NULL); return; }
     if (ev->type == SVC_EV_ERROR) { pl_event_out(PL_EV_NOTICE, 0, ev->value, ev->text); return; }
@@ -297,6 +316,7 @@ static void on_service(void *ctx, const svc_event *ev)
 typedef struct ctl {
     int      fade;        /* steps left of the sleep timer's fade, 0: none */
     int      live;        /* what the UI was told */
+    svc_live held;        /* a source that came while the audio device was not ours */
     int      playing;
     uint64_t alive_at;
 } ctl;
@@ -355,7 +375,8 @@ static void ctl_route(int again)
     else G.bt[0] = 0;
     unlock();
     if (want == old && same_bt && !lost && !again) return;
-    resume = is_playing() && !(lost && cfg_get(CFG_UNPLUG_PAUSE)) && !(want == PORT_LINEOUT && old != PORT_LINEOUT);
+    /* only whether it may go on: the engine knows if it was playing, also when a play is still in its queue */
+    resume = !(lost && cfg_get(CFG_UNPLUG_PAUSE)) && !(want == PORT_LINEOUT && old != PORT_LINEOUT);
     eng_reroute(G.eng, want, G.bt[0] ? G.bt : NULL, resume);
     if (want != old) pl_event_out(PL_EV_PORT, 0, (int32_t)want, NULL);
 }
@@ -385,13 +406,19 @@ static void ctl_state(ctl *c)
     ctl_now_playing();
 }
 
-/* Everything off the card and quiet, place saved. */
-static void ctl_let_go(void)
+/* Everything off the card and quiet, place saved. < 0: something still holds on. */
+static int ctl_let_go(void)
 {
-    lib_scan_cancel(G.lib);
-    eng_release(G.eng);
-    eng_sync(G.eng, 2500);
+    int i, busy = 1, r = eng_release(G.eng);
+    for (i = 0; i < 40; i++) {       /* 2 s. A scan ends after the file it is at */
+        lock(); G.scan_again = 0; busy = G.scanning; unlock();
+        if (!busy) break;
+        lib_scan_cancel(G.lib);
+        usleep(50000);
+    }
+    if (r >= 0) r = eng_sync(G.eng, 2500);
     job(JOB_SAVE, 0, 0, 0, 0, NULL);
+    return r < 0 ? r : busy ? CORE_ERR_BUSY : CORE_OK;
 }
 
 static void ctl_fade_end(ctl *c, int off)
@@ -432,11 +459,13 @@ static void ctl_key(svc_key k)
     }
 }
 
-static void ctl_live(svc_live kind)
+static void ctl_live(ctl *c, svc_live kind)
 {
     decoder d;
-    int r;
-    if (kind == LIVE_NONE) return;    /* the engine sees the end of the stream itself */
+    int r, lent;
+    lock(); lent = G.lent; unlock();
+    c->held = lent ? kind : LIVE_NONE;
+    if (lent || kind == LIVE_NONE) return;    /* the engine sees the end of the stream itself */
     memset(&d, 0, sizeof d);
     r = svc_live_open(kind, &d);
     if (r >= 0) r = eng_play_live(G.eng, kind, &d);
@@ -465,11 +494,23 @@ static void ctl_service(ctl *c, const svc_event *ev)
     case SVC_EV_JACK: ctl_route(0); pl_event_out(PL_EV_SERVICES, 0, 0, NULL); break;
     case SVC_EV_CARD: ctl_cards((uint8_t)ev->value); pl_event_out(PL_EV_SERVICES, 0, 0, NULL); break;
     case SVC_EV_KEY: ctl_key((svc_key)ev->value); break;
-    case SVC_EV_LIVE: ctl_live((svc_live)ev->value); break;
-    case SVC_EV_RELEASE_AUDIO: ctl_let_go(); svc_audio_released(); break;
-    case SVC_EV_RESUMED: ctl_route(1); break;
+    case SVC_EV_LIVE: ctl_live(c, (svc_live)ev->value); break;
+    case SVC_EV_RELEASE_AUDIO:
+        if (ctl_let_go() >= 0) svc_audio_released(ev->value);   /* else no answer: the services call it off */
+        break;
+    case SVC_EV_RESUMED: {
+        int scan;
+        ctl_route(1);
+        if (c->held != LIVE_NONE) ctl_live(c, c->held);
+        lock(); scan = G.scan_held; G.scan_held = 0; unlock();
+        if (scan) pl_scan_start(0);
+        break;
+    }
     case SVC_EV_SLEEP_DUE: pl_event_out(PL_EV_SLEEP_DUE, 0, 0, NULL); c->fade = FADE_STEPS; break;
-    case SVC_EV_POWER_OFF: pl_event_out(PL_EV_POWER_OFF, 0, ev->value, NULL); ctl_let_go(); break;
+    case SVC_EV_POWER_OFF:
+        pl_event_out(PL_EV_POWER_OFF, 0, ev->value, NULL);
+        if (ctl_let_go() >= 0) svc_audio_released(0);        /* quiet: no need to wait the whole 5 s */
+        break;
     default: break;
     }
 }
@@ -686,11 +727,21 @@ void pl_get_status(pl_status *o)
 
 int pl_get_track(core_id id, lib_track *out) { return G.up && out ? lib_get_track(G.lib, id, out) : CORE_ERR_STATE; }
 
+/* For everything that may open the output or a file: not while the services have them. */
+int pl_start(int (*fn)(engine *))
+{
+    int r;
+    lock();
+    r = G.lent ? CORE_ERR_BUSY : fn(G.eng);
+    unlock();
+    return r;
+}
+
 static int go(int (*fn)(engine *))
 {
     if (!G.up) return CORE_ERR_STATE;
     pl_activity();
-    return fn(G.eng);
+    return fn == eng_pause || fn == eng_stop ? fn(G.eng) : pl_start(fn);
 }
 
 int pl_play(void)
@@ -705,7 +756,16 @@ int pl_toggle(void) { return G.up && is_playing() ? pl_pause() : pl_play(); }
 int pl_stop(void) { return go(eng_stop); }
 int pl_next(void) { return go(eng_next); }
 int pl_prev(void) { return go(eng_prev); }
-int pl_seek(int64_t ms) { return !G.up ? CORE_ERR_STATE : ms < 0 ? CORE_ERR_ARG : eng_seek(G.eng, ms); }
+int pl_seek(int64_t ms)
+{
+    int r;
+    if (!G.up) return CORE_ERR_STATE;
+    if (ms < 0) return CORE_ERR_ARG;
+    lock();
+    r = G.lent ? CORE_ERR_BUSY : eng_seek(G.eng, ms);
+    unlock();
+    return r;
+}
 
 int pl_set_volume(int percent)
 {
@@ -726,12 +786,6 @@ int pl_set_repeat(eng_repeat r)
 }
 
 /* ======== queue ======== */
-
-static pl_list *find_list(uint32_t h)
-{
-    pl_list *s = &G.list[h % PL_LISTS];
-    return h && s->handle == h && !s->closed ? s : NULL;
-}
 
 /* A job on an open list. The reference keeps the list alive until the job is done. */
 static int list_job(pl_job_type t, uint32_t h, int a, int b)
@@ -798,7 +852,9 @@ int pl_queue_jump(int index)
 {
     int r;
     if (!G.up) return CORE_ERR_STATE;
-    r = eng_jump(G.eng, index);
+    lock();
+    r = G.lent ? CORE_ERR_BUSY : eng_jump(G.eng, index);
+    unlock();
     return r < 0 ? r : pl_play();
 }
 int pl_queue_move(int from, int to) { return G.up ? eng_move(G.eng, from, to) : CORE_ERR_STATE; }
@@ -861,7 +917,11 @@ void pl_list_close(uint32_t h)
     if (!G.up) return;
     lock();
     s = find_list(h);
-    if (s) s->closed = 1;
+    if (s) {
+        int i;
+        s->closed = 1;
+        for (i = G.ev_n; i-- > 0;) if (G.ev[i].type == PL_EV_LIST && G.ev[i].id == h) ev_drop(i);
+    }
     unlock();
     if (s) pl_list_unref(s);
 }
@@ -935,7 +995,15 @@ int pl_scan(int force)
     pl_scan_start(force != 0);
     return CORE_OK;
 }
-int pl_scan_cancel(void) { if (!G.up) return CORE_ERR_STATE; lib_scan_cancel(G.lib); return CORE_OK; }
+int pl_scan_cancel(void)
+{
+    if (!G.up) return CORE_ERR_STATE;
+    lock();
+    G.scan_again = G.scan_held = 0;       /* also the one that would follow */
+    if (G.scanning) lib_scan_cancel(G.lib);
+    unlock();
+    return CORE_OK;
+}
 void pl_scan_status(lib_scan_status *out)
 {
     if (!out) return;

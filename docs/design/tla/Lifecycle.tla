@@ -2,12 +2,13 @@
 (* The card, USB storage, suspend, power off and routes: app/core/services/ with
    player.c above it and the stock sys_server beside it.
 
-   Fix : repairs we propose. {} is the code as it was read on 2027-01-02.
+   Fix : repairs. {} is the code of commit 6bb0f64. The working tree of 2027-01-02 02:25 has all
+         of them except "trust"; Now lists them. Read again line by line for that version.
    Mut : mistakes put in on purpose, to see that TLC finds them.
    Feat: which parts take part, so that each run stays small.
 
-   engine/player.c appeared while this was written; its actions (Pl...) follow the file of
-   00:11. Fix "hold" and "join" are what include/services.h needs and player.c lacks.
+   The actions Pl... follow engine/player.c. Fix "hold" is its flag "lent", "join" is the new
+   ctl_let_go that waits for the scan and for the engine.
 
    Time is not counted: a timer may end at any moment after it was set. That allows
    more orders than the real clock does, never fewer. *)
@@ -21,7 +22,7 @@ VARIABLES
   mnt,      \* /mnt/sd_0: "no", "live", "stale" (mounted, but that card is gone)
   lun,      \* f_mass_storage/lun/file: "empty", "live", "stale"
   mreq,     \* MOUNT requests that sys_server answered with OK but has not done yet
-  lost,     \* a "remove" uevent that no look has used yet (PROPOSED, see LookB)
+  lost,     \* a "remove" uevent that no look has used yet: svc_core.pulled
   hp,       \* the output in use (headphones or Bluetooth) is there
   susp,     \* the device sleeps
   power,    \* "on", "off"
@@ -37,7 +38,7 @@ VARIABLES
   wpc, wrc, wtry,            \* wrc: "ok", "fail", "lent" (failed, card still lent)
   (* player.c *)
   pq,                        \* svc_event calls that player.c has not handled
-  hold, want, stopReq,       \* hold (PROPOSED): services own the audio device; want: ack owed
+  hold, want, stopReq,       \* hold: services own the audio device, see Held; want: ack owed
   eng, scan,                 \* card file held open: "none", "live", "stale"
   idleBad                    \* history: idle power off began during playback
 
@@ -56,8 +57,12 @@ Run     == power = "on" /\ ~susp            \* threads run
 SvcIdle == Run /\ spc = "idle"              \* services thread between two steps
 NOTE    == [k |-> "note", n |-> 0]          \* SVC_EV_ERROR or SVC_EV_STATUS, no id
 RESUMED == [k |-> "res", n |-> 0]
+Now == {"mount", "seq", "resume", "drop", "watchdog", "remove", "cycle", "hold", "join"}
 Say(q, e)  == IF e = NOTE /\ "resume" \in Fix THEN q ELSE Append(q, e)
-SayEnd(q)  == IF "resume" \in Fix THEN Append(q, RESUMED) ELSE Append(q, NOTE)
+(* svc_release_over: RESUMED only when somebody waited for the release. Without "cycle" the code
+   had forgotten that by now, so the repair "resume" alone must always say it. *)
+SayEnd(q)  == IF "resume" \notin Fix THEN Append(q, NOTE)
+              ELSE IF "cycle" \in Fix /\ waiting = "no" THEN q ELSE Append(q, RESUMED)
 Job(k, a, b) == [k |-> k, a |-> a, b |-> b]
 Full    == Len(jobs) >= MaxJobs             \* svc_core.c:svc_job_add, SVC_JOBS
 
@@ -122,7 +127,7 @@ Crash ==
   /\ wpc' = "none" /\ wrc' = "ok" /\ wtry' = 0
   /\ pq' = <<>> /\ hold' = FALSE /\ want' = 0 /\ stopReq' = FALSE /\ eng' = "none" /\ scan' = "none"
   /\ UNCHANGED <<cardIn, mnt, lun, mreq, hp, susp, power, pulls, reqs, relSeq, idleBad>>
-  /\ lost' = ("remove" \in Fix /\ mnt # "no")   \* PROPOSED: a mount found at start is not trusted
+  /\ lost' = ("trust" \in Fix /\ mnt # "no")    \* PROPOSED: a mount found at start is not trusted
 
 (* pl_usb_mode, pl_card_eject, pl_power_off ...: svc_core.c:svc_post, one lock section *)
 UserCmds == (IF "usb" \in Feat THEN {"storage", "charge"} ELSE {}) \cup
@@ -187,9 +192,10 @@ SvcCmd ==
 
 (* svc_card.c:card_look is two reads: /proc/mounts, then access() on the device. Looks that
    could change nothing are left out. uevents, the 30 s poll and results all lead here.
+   While a mount or a clean-up runs (mounting) a look does nothing.
    "remove" \in Fix: a remove event counts as "not there" even when the node is back. *)
 LookA ==
-  /\ SvcIdle /\ offMode = "no" /\ ~(lost /\ mnt # "no" /\ Full)
+  /\ SvcIdle /\ offMode = "no" /\ ~mounting /\ ~(lost /\ mnt # "no" /\ Full)
   /\ \/ cards # (mnt # "no" /\ cardIn) \/ lost
      \/ ~cardIn /\ (ejected \/ tries # 0 \/ (mnt # "no" /\ ~Full))
      \/ /\ cardIn /\ mnt = "no" /\ ~ejected /\ ~mounting /\ usbMode # "storage" /\ ~usbBusy
@@ -200,7 +206,8 @@ LookA ==
 LookB ==
   /\ Run /\ spc = "look" /\ spc' = "idle" /\ rdm' = FALSE /\ seen' = FALSE
   /\ IF ~cardIn \/ seen
-     THEN /\ ejected' = FALSE /\ tries' = 0 /\ cards' = FALSE /\ UNCHANGED <<mounting, pq>>
+     THEN /\ ejected' = FALSE /\ tries' = 0 /\ cards' = FALSE /\ UNCHANGED pq
+          /\ mounting' = (rdm /\ ~Full)
           /\ jobs' = IF rdm /\ ~Full THEN Append(jobs, Job("gone", "", "")) ELSE jobs
      ELSE IF rdm
      THEN /\ tries' = 0 /\ cards' = TRUE /\ UNCHANGED <<ejected, mounting, jobs, pq>>
@@ -224,7 +231,7 @@ UsbWatch ==
 (* svc_power.c:svc_power_tick, S->waiting *)
 Released ==
   /\ SvcIdle /\ offMode = "no" /\ waiting \in {"usb", "suspend"} /\ released
-  /\ waiting' = IF "cycle" \in Fix /\ ~Full THEN "job" ELSE "no"   \* PROPOSED: "job" until done()
+  /\ waiting' = IF "cycle" \in Fix /\ ~Full THEN "job" ELSE "no"   \* "job": wait_until = 0, until done()
   /\ IF waiting = "usb" THEN UsbGo("storage")
      ELSE /\ UNCHANGED usbBusy
           /\ IF Full THEN /\ pq' = Append(pq, RESUMED) /\ UNCHANGED jobs
@@ -246,17 +253,24 @@ OffDue ==
   /\ jobs' = Append(IF jrun THEN <<Head(jobs)>> ELSE <<>>, Job("off", offMode, ""))
   /\ IF "drop" \in Fix
      THEN LET gone == {jobs[i].k : i \in (IF jrun THEN 2 ELSE 1)..Len(jobs)} IN
-          /\ usbBusy' = IF "usb" \in gone \/ waiting = "usb" THEN FALSE ELSE usbBusy
-          /\ mounting' = IF "mount" \in gone THEN FALSE ELSE mounting
-          /\ ejected' = IF "eject" \in gone THEN FALSE ELSE ejected
-          /\ waiting' = IF waiting = "job" /\ gone \cap {"usb", "suspend"} = {} THEN waiting ELSE "no"
-     ELSE UNCHANGED <<usbBusy, mounting, ejected, waiting>>
-  /\ UNCHANGED <<env, cards, tries, usbMode, released, relSeq, offMode, sjack, idle, act,
-                 idleBad, cmds, jrun, look, wrk, pq, ply>>
+          (* each dropped job gets its done() with CORE_ERR_CANCEL; a request still waiting for its
+             answer goes on by itself should the updater fail to start *)
+          /\ usbBusy' = IF "usb" \in gone THEN FALSE ELSE usbBusy
+          /\ mounting' = IF gone \cap {"mount", "gone"} # {} THEN FALSE ELSE mounting
+          /\ ejected' = IF "eject" \in gone \/ ("usb" \in gone /\ usbMode # "storage") THEN FALSE ELSE ejected
+          /\ tries' = IF "usb" \in gone /\ usbMode # "storage" THEN 0 ELSE tries
+          /\ IF waiting = "job" /\ gone \cap {"usb", "suspend"} # {}
+             THEN waiting' = "no" /\ pq' = Append(pq, RESUMED) ELSE UNCHANGED <<waiting, pq>>
+     ELSE UNCHANGED <<usbBusy, mounting, ejected, tries, waiting, pq>>
+  /\ UNCHANGED <<env, cards, usbMode, released, relSeq, offMode, sjack, idle, act,
+                 idleBad, cmds, jrun, look, wrk, ply>>
 
-(* PROPOSED: the services thread ends a power off that the worker cannot finish *)
+(* svc_power.c:svc_power_tick, off_last: 40 s later the services thread ends a power off that the
+   worker has not finished. It goes by the clock and does not know whether the worker hangs or
+   is only slow. Spec demands this step only when it hangs, or it would hide a worker that
+   forgets to power off. *)
 OffWatchdog ==
-  /\ "watchdog" \in Fix /\ SvcIdle /\ offMode # "no" /\ ~offArmed /\ wpc = "hung"
+  /\ "watchdog" \in Fix /\ SvcIdle /\ offMode # "no" /\ ~offArmed
   /\ power' = "off"
   /\ UNCHANGED <<cardIn, mnt, lun, mreq, lost, hp, susp, pulls, reqs, crashes, svcCard, svcUsb, svcOff,
                  svcQ, look, wrk, pq, ply>>
@@ -293,7 +307,7 @@ Done ==
   /\ SvcIdle /\ jrun /\ wpc = "done"
   /\ jrun' = FALSE /\ jobs' = Tail(jobs) /\ wpc' = "none" /\ wrc' = "ok"
   /\ LET j == Head(jobs) IN
-     CASE j.k = "mount" -> /\ mounting' = FALSE                       \* mount_done
+     CASE j.k \in {"mount", "gone"} -> /\ mounting' = FALSE          \* mount_done, gone_done
                            /\ UNCHANGED <<cards, ejected, tries, svcUsb, svcOff, pq>>
        [] j.k = "eject" -> /\ ejected' = IF wrc = "ok" THEN ejected ELSE FALSE   \* eject_done
                            /\ pq' = IF wrc = "ok" THEN pq ELSE Say(pq, NOTE)
@@ -308,9 +322,8 @@ Done ==
        [] j.k = "suspend" -> /\ pq' = Append(pq, RESUMED)             \* suspend_done
                              /\ waiting' = IF waiting = "job" THEN "no" ELSE waiting
                              /\ UNCHANGED <<svcCard, usbMode, usbBusy, released, relSeq, svcOff>>
-       [] j.k = "off" -> /\ offMode' = "no" /\ pq' = SayEnd(pq)       \* off_done, only after a failure
+       [] j.k = "off" -> /\ offMode' = "no" /\ pq' = Say(pq, NOTE)    \* off_done, only after a failure
                          /\ UNCHANGED <<offArmed, sjack, idle, act, idleBad, svcCard, svcUsb>>
-       [] OTHER -> UNCHANGED <<svcCard, svcUsb, svcOff, pq>>          \* gone_work has no done
   /\ UNCHANGED <<env, cmds, look, wtry, ply>>
 
 -----------------------------------------------------------------------------
@@ -322,9 +335,9 @@ WSame == <<svcCard, svcUsb, svcOff, svcQ, look, pq, ply, cardIn, lost, hp, pulls
 
 WMount ==                                     \* svc_card.c:mount_work
   /\ wpc = "mount" /\ UNCHANGED <<lun, susp, power, wtry>>
-  /\ IF "mount" \in Fix                       \* PROPOSED: mount(2) by ourselves, no queue
+  /\ IF "mount" \in Fix                       \* mount(2) by ourselves, no queue
      THEN /\ UNCHANGED mreq
-          /\ \/ cardIn /\ mnt = "no" /\ mnt' = "live" /\ WGo("done", "ok")
+          /\ \/ (lun = "empty" \/ "nolunguard" \in Mut) /\ cardIn /\ mnt = "no" /\ mnt' = "live" /\ WGo("done", "ok")
              \/ mnt' = mnt /\ WGo("done", "fail")
      ELSE /\ UNCHANGED mnt
           /\ \/ mreq < 2 /\ mreq' = mreq + 1 /\ wpc' = "done" /\ wrc' \in {"ok", "fail"}  \* fail: answer came late
@@ -345,12 +358,13 @@ WDev ==
 WMnt ==                                       \* card_free: read /proc/mounts
   /\ wpc = "u_mnt" /\ UNCHANGED <<mnt, lun, mreq, susp, power, wtry>>
   /\ IF mnt = "no" THEN WGo("u_lun", "ok") ELSE WGo("u_umount", "ok")
+UmTries == MaxTry                             \* 6 in the code; trace/ sets that
 WUmount ==                                    \* card_free: sync + umount2(0), a few tries
   /\ wpc = "u_umount" /\ UNCHANGED <<lun, mreq, susp, power>>
   /\ wtry' = wtry + 1
   /\ mnt' = IF Files /\ "lazyumount" \notin Mut THEN mnt ELSE "no"
   /\ IF "ignorebusy" \in Mut THEN WGo("u_lun", "ok")
-     ELSE IF wtry + 1 >= MaxTry THEN WGo("u_back", "fail") ELSE WGo("u_mnt", "ok")
+     ELSE IF wtry + 1 >= UmTries THEN WGo("u_back", "fail") ELSE WGo("u_mnt", "ok")
 WLun ==                                       \* enable 0, write lun/file, read it back
   /\ wpc = "u_lun" /\ UNCHANGED <<mnt, mreq, susp, power, wtry>>
   /\ \/ cardIn /\ lun' = "live" /\ WGo("u_set", "ok")
@@ -381,17 +395,21 @@ Worker == Run /\ WorkerDo /\ UNCHANGED WSame
 
 (* sync() and umount2() on a broken card can wait in the kernel for ever *)
 Hang ==
-  /\ "hang" \in Feat /\ Run /\ wpc \in {"eject", "u_umount", "off"} /\ wpc' = "hung"
+  /\ "hang" \in Feat /\ Run /\ wpc \in {"eject", "u_umount", "suspend", "off"} /\ wpc' = "hung"
   /\ UNCHANGED <<env, svcCard, svcUsb, svcOff, svcQ, look, wrc, wtry, pq, ply>>
 
 -----------------------------------------------------------------------------
 (* engine/player.c *)
 Hold == "hold" \in Fix
+(* player.c:on_service changes "lent" on the services thread, when the event is made and not
+   when the control thread handles it: the newest of these events decides. *)
+Held == LET S == {i \in 1..Len(pq) : pq[i].k \in {"rel", "res"}} IN
+        IF ~Hold \/ S = {} THEN hold ELSE pq[CHOOSE i \in S : \A j \in S : j <= i].k = "rel"
 PlHandle ==                                   \* control thread: ctl_service
   /\ Run /\ pq # <<>> /\ pq' = Tail(pq)
   /\ LET e == Head(pq) IN
      CASE e.k = "rel" -> hold' = Hold /\ want' = e.n /\ stopReq' = TRUE /\ UNCHANGED eng
-       [] e.k = "off" -> hold' = Hold /\ stopReq' = TRUE /\ UNCHANGED <<want, eng>>
+       [] e.k = "off" -> stopReq' = TRUE /\ UNCHANGED <<hold, want, eng>>
        [] e.k = "jack" ->                     \* on_service pauses, ctl_route moves the port
             /\ UNCHANGED <<hold, want, stopReq>>
             /\ eng' = IF e.n = 0 THEN (IF "ignorejack" \in Mut THEN eng ELSE "none")
@@ -406,15 +424,19 @@ PlStop ==                                     \* ctl_let_go: eng_release, lib_sc
      \/ eng = "none" /\ scan = "none" /\ want = 0 /\ stopReq' = FALSE /\ UNCHANGED <<eng, scan>>
   /\ UNCHANGED <<env, svcCard, svcUsb, svcOff, svcQ, look, wrk, pq, hold, want>>
 
-(* ctl_service -> svc_audio_released. player.c waits at most 2.5 s for the engine, looks at no
-   result, and does not wait for the scan at all. Fix "join": only when both have let go. *)
+(* ctl_service -> svc_audio_released. Before "join" player.c looked at no result and did not wait
+   for the scan. "join": it answers only when both have let go, and after 2 s for the scan and
+   2.5 s for the engine it gives no answer. The services then call the work off after 5 s. *)
+PlGiveUp ==
+  /\ "join" \in Fix /\ Run /\ want # 0 /\ (eng # "none" \/ scan # "none") /\ want' = 0
+  /\ UNCHANGED <<env, svcCard, svcUsb, svcOff, svcQ, look, wrk, pq, hold, stopReq, eng, scan>>
 PlAck ==
   /\ Run /\ want # 0 /\ ("join" \in Fix => eng = "none" /\ scan = "none")
   /\ cmds' = Append(cmds, [k |-> "rel", n |-> want]) /\ want' = 0 /\ stopReq' = FALSE
   /\ UNCHANGED <<env, svcCard, svcUsb, svcOff, jobs, jrun, look, wrk, pq, hold, eng, scan>>
 
 Play ==                                       \* pl_play -> eng_play: asks nobody
-  /\ "play" \in Feat /\ Run /\ eng = "none" /\ mnt = "live" /\ cards /\ hp /\ ~hold /\ ~stopReq
+  /\ "play" \in Feat /\ Run /\ eng = "none" /\ mnt = "live" /\ cards /\ hp /\ ~Held /\ ~stopReq
   /\ sjack                                    \* only an output that svc_status lists
   /\ eng' = "live" /\ act' = ("idle" \in Feat)
   /\ UNCHANGED <<env, svcCard, svcUsb, offMode, offArmed, sjack, idle, idleBad, svcQ, look, wrk, pq,
@@ -423,7 +445,7 @@ PlActivity ==                                 \* control: every 30 s while playi
   /\ "idle" \in Feat /\ Run /\ Playing /\ ~act /\ "noactivity" \notin Mut /\ act' = TRUE
   /\ UNCHANGED <<env, svcCard, svcUsb, offMode, offArmed, sjack, idle, idleBad, svcQ, look, wrk, pq, ply>>
 StartScan ==
-  /\ "scan" \in Feat /\ Run /\ scan = "none" /\ mnt = "live" /\ cards /\ ~hold /\ ~stopReq /\ scan' = "live"
+  /\ "scan" \in Feat /\ Run /\ scan = "none" /\ mnt = "live" /\ cards /\ ~Held /\ ~stopReq /\ scan' = "live"
   /\ UNCHANGED <<env, svcCard, svcUsb, svcOff, svcQ, look, wrk, pq, hold, want, stopReq, eng>>
 EndUse(all) ==                                \* song or scan ends; a dead card gives read errors
   /\ Run
@@ -440,7 +462,7 @@ Rest == /\ Run /\ cmds = <<>> /\ jobs = <<>> /\ pq = <<>> /\ waiting = "no" /\ o
 Stuck == Run /\ wpc = "hung" /\ offMode = "no" /\ UNCHANGED vars
 Svc  == SvcCmd \/ LookA \/ LookB \/ Released \/ ReleaseTimeout \/ OffDue \/ OffWatchdog
         \/ SvcJack \/ Dispatch \/ Done
-Player == PlHandle \/ PlStop \/ PlAck
+Player == PlHandle \/ PlStop \/ PlAck \/ PlGiveUp
 Next == Pull \/ Insert \/ SysMount \/ Jack \/ Wake \/ Crash \/ UserCmd
         \/ Svc \/ UsbWatch \/ IdleTick \/ Worker \/ Hang
         \/ Player \/ Play \/ PlActivity \/ StartScan \/ EndUse({"live", "stale"}) \/ Over \/ Rest \/ Stuck
@@ -448,7 +470,7 @@ Next == Pull \/ Insert \/ SysMount \/ Jack \/ Wake \/ Crash \/ UserCmd
 Safety == Init /\ [][Next]_vars
 Spec == /\ Safety
         /\ WF_vars(SvcCmd) /\ WF_vars(LookA) /\ WF_vars(LookB) /\ WF_vars(Released)
-        /\ WF_vars(ReleaseTimeout) /\ WF_vars(OffDue) /\ WF_vars(OffWatchdog) /\ WF_vars(SvcJack)
+        /\ WF_vars(ReleaseTimeout) /\ WF_vars(OffDue) /\ WF_vars(wpc = "hung" /\ OffWatchdog) /\ WF_vars(SvcJack)
         /\ WF_vars(Dispatch) /\ WF_vars(Done) /\ WF_vars(Worker) /\ WF_vars(SysMount)
         /\ WF_vars(PlHandle) /\ WF_vars(PlStop) /\ WF_vars(PlAck) /\ WF_vars(EndUse({"stale"}))
         /\ WF_vars(Wake)

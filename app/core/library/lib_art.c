@@ -47,6 +47,7 @@ void *lib_img_realloc(void *p, size_t n)
 typedef struct sink {
     int px, n, side, cx, cy, sw, sh;
     uint32_t *sum;               /* n*n * {r, g, b, count} */
+    uint16_t *map;               /* source column or row inside the square -> box. Same block as sum */
 } sink;
 
 static bool sink_init(sink *s, int sw, int sh, int px)
@@ -57,15 +58,21 @@ static bool sink_init(sink *s, int sw, int sh, int px)
     s->cx = (sw - s->side) / 2;
     s->cy = (sh - s->side) / 2;
     s->n = s->side < px ? s->side : px;
-    s->sum = calloc((size_t)s->n * (size_t)s->n, 4 * sizeof *s->sum);
-    return s->sum != NULL;
+    size_t boxes = (size_t)s->n * (size_t)s->n * 4 * sizeof *s->sum;
+    s->sum = calloc(1, boxes + (size_t)s->side * sizeof *s->map);
+    if (!s->sum) return false;
+    /* worked out once: two 64-bit divisions for each source pixel are slow on this CPU */
+    s->map = (uint16_t *)((char *)s->sum + boxes);
+    for (int i = 0; i < s->side; i++) s->map[i] = (uint16_t)((int64_t)i * s->n / s->side);
+    return true;
 }
+_Static_assert(LIB_ART_MAX_SIDE <= 65535, "map is 16 bits");
 
 static void sink_px(sink *s, int x, int y, unsigned r, unsigned g, unsigned b)
 {
     x -= s->cx; y -= s->cy;
     if (x < 0 || y < 0 || x >= s->side || y >= s->side) return;
-    uint32_t *c = s->sum + 4 * ((size_t)((int64_t)y * s->n / s->side) * (size_t)s->n + (size_t)((int64_t)x * s->n / s->side));
+    uint32_t *c = s->sum + 4 * ((size_t)s->map[y] * (size_t)s->n + s->map[x]);
     c[0] += r; c[1] += g; c[2] += b; c[3]++;
 }
 
@@ -77,11 +84,18 @@ static void sink_finish(sink *s, uint16_t *out)
         uint32_t *c = s->sum + 4 * i;
         if (c[3]) { c[0] /= c[3]; c[1] /= c[3]; c[2] /= c[3]; }
     }
+    if (n == px) {                   /* the usual case: one box is one pixel */
+        for (size_t i = 0; i < (size_t)n * (size_t)n; i++) {
+            const uint32_t *c = s->sum + 4 * i;
+            out[i] = (uint16_t)((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3);
+        }
+        return;
+    }
     for (int y = 0; y < px; y++) {
-        int fy = n == px ? y * 256 : y * (n - 1) * 256 / (px > 1 ? px - 1 : 1);
+        int fy = y * (n - 1) * 256 / (px > 1 ? px - 1 : 1);
         int y0 = fy >> 8, y1 = y0 + 1 < n ? y0 + 1 : y0, wy = fy & 255;
         for (int x = 0; x < px; x++) {
-            int fx = n == px ? x * 256 : x * (n - 1) * 256 / (px > 1 ? px - 1 : 1);
+            int fx = x * (n - 1) * 256 / (px > 1 ? px - 1 : 1);
             int x0 = fx >> 8, x1 = x0 + 1 < n ? x0 + 1 : x0, wx = fx & 255;
             unsigned v[3];
             for (int k = 0; k < 3; k++) {

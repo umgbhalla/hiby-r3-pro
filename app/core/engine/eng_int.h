@@ -47,7 +47,7 @@ typedef struct eng_queue {
 
 /* ix points at indexes that other code holds (the current track, tracks already decoded).
  * Each edit moves them along with their item. An index whose item was removed becomes -1. */
-typedef struct eng_refs { int32_t *ix[48]; int n; } eng_refs;
+typedef struct eng_refs { int32_t *ix[72]; int n; } eng_refs;
 
 void eng_q_free(eng_queue *q);
 int  eng_q_set(eng_queue *q, const core_id *ids, int n);

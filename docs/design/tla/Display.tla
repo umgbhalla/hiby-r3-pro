@@ -8,7 +8,8 @@
 (* Kernel jzfb queue: docs/re/k03-te-vsync.md section 4, docs/re/k01-lcdc.md *)
 (* One action = one ioctl, one lock section, one shared read/write, or local *)
 (* code that no other thread, interrupt or signal can see into.              *)
-(* Follows the code of commit 6166cef.                                       *)
+(* Follows the code of commit 6791cdd. Display code is that of 6166cef plus  *)
+(* "hold power = power off".                                                 *)
 (* This proves the MODEL within its bounds, not the C code. See Display.md.  *)
 EXTENDS Naturals, FiniteSets
 
@@ -18,10 +19,12 @@ CONSTANTS
   Power,        \* the power key exists too
   HeldFinger,   \* a resting finger keeps sending samples
   Bright,       \* the UI may call halo_brightness from update
+  HoldKey,      \* the power key may be held for 1.5 s (HALO_PWR_LONG)
   Kills,        \* the app may be killed at any step and is then restarted
   Stops,        \* "no", "idle": SIGSTOP only outside present(), "any"
   Stalls,       \* a transfer may outlast wait_eof's 700 ms
   GetFails,     \* GET_EMPTY_BUF may return an error
+  Underrun,     \* a FIFO underrun raises the lcdc interrupt in mid transfer
   Checks,       \* keep the safety observers; FALSE makes liveness-only runs small
   Track,        \* follow one change, to show animation never starves it
   (* Proposed fixes. FALSE = the code as it is. *)
@@ -40,6 +43,7 @@ CONSTANTS
   MutOneOwed,   \* damage owed only to the buffer used next
   MutFifo,      \* assumes GET alternates: writes the other buffer
   MutLightEarly,\* light on wake, before the frame is on the panel
+  MutDarkWrite, \* halo_brightness and hiby_display_backlight write in the dark too
   MutNoStart,   \* no START at init
   MutNoInval    \* no invalidate on init: trusts the old framebuffer
 
@@ -57,7 +61,7 @@ VARIABLES
   (* halo_hiby.cpp, halo_system.cpp *)
   run, pc, gst, age, keyOff, need, seen, act, cont,
   (* halo_input.cpp, guarded by g_mu *)
-  finger, pkey, inAsleep, wakePend, statNew, click, suppress,
+  finger, pkey, inAsleep, wakePend, statNew, click, suppress, held, long,
   (* the other program that draws while we are stopped *)
   opc, oEof,
   (* observers *)
@@ -68,7 +72,8 @@ image == <<bufStale, panelStale>>
 disp  == <<owed, dirty, inflight, eofNew, cur, lightDue>>
 frame == <<need, seen, act, cont>>
 power == <<gst, age, keyOff>>
-input == <<finger, pkey, inAsleep, wakePend, statNew, click, suppress>>
+hold  == <<held, long>>     \* k.long_sent of the power key; HALO_PWR_LONG pending
+input == <<finger, pkey, inAsleep, wakePend, statNew, click, suppress, hold>>
 other == <<opc, oEof>>
 order == <<last, picked, mine>>
 watch == <<wantLight, slept, pressWoke>>
@@ -94,6 +99,7 @@ Init ==
   /\ need = FALSE /\ seen = TRUE /\ act = FALSE /\ cont = FALSE
   /\ finger = FALSE /\ pkey = FALSE /\ inAsleep = FALSE /\ wakePend = "none"
   /\ statNew = FALSE /\ click = FALSE /\ suppress = FALSE
+  /\ held = FALSE /\ long = FALSE
   /\ opc = "none" /\ oEof = TRUE
   /\ last = 0 /\ picked = TRUE /\ mine = FALSE /\ bad = {} /\ wantLight = FALSE
   /\ slept = FALSE /\ pressWoke = FALSE /\ mk = FALSE /\ mkBuf = {}
@@ -126,6 +132,28 @@ TE ==
        /\ bad' = bad \cup Flag(mine /\ picked /\ i # last, "older after newer")
   /\ UNCHANGED <<lastGet, image, lit, disp, frame, power, input, other, last, mine,
                  watch, mark, run, pc, quiet>>
+
+(* vsync_handler at a refresh edge while the controller still sends (steps 4 to
+   10 in docs/re/k03-te-vsync.md 2.2): the next buffer is made the front one and
+   the old front is freed, but nothing is started and pend stays. EOF then frees
+   the new front unsent. *)
+TEbusy ==
+  /\ xfer # None /\ pend > 0
+  /\ LET q == {i \in Bufs : st[i] = QUEUED} IN
+     IF q = {} THEN pend' = 0 /\ UNCHANGED <<st, front>>
+     ELSE LET i == Lowest(q) IN
+       /\ st' = [j \in Bufs |-> IF j = i THEN ACTIVE
+                                ELSE IF j = front THEN FREE ELSE st[j]]
+       /\ front' = i /\ UNCHANGED pend
+  /\ UNCHANGED <<lastGet, xfer, image, lit, disp, frame, power, input, other, order,
+                 watch, mark, run, pc, bad, quiet>>
+
+(* The same interrupt line also reports a FIFO underrun (OFU), which raises the
+   count that hiby_display.c:eof_count reads although the frame is not out yet. *)
+OFU ==
+  /\ Underrun /\ xfer # None /\ ~eofNew /\ ~quiet /\ eofNew' = TRUE /\ oEof' = TRUE
+  /\ UNCHANGED <<kern, image, lit, owed, dirty, inflight, cur, lightDue, frame, power,
+                 input, opc, order, watch, mark, run, pc, bad, quiet>>
 
 (* jzfb_irq_handler 0x8022e0a0: transfer finished, lcdc count goes up. *)
 EOF ==
@@ -199,7 +227,7 @@ I2 == /\ pc = "i2" /\ Go("f0")
               /\ bad' = bad \cup Flag(~lit /\ panelStale # {}, "boot light")
       /\ need' = MutNeed /\ seen' = TRUE
       /\ inAsleep' = FALSE /\ wakePend' = "none" /\ statNew' = FALSE
-      /\ click' = FALSE /\ suppress' = FALSE
+      /\ click' = FALSE /\ suppress' = FALSE /\ held' = FALSE /\ long' = FALSE
       /\ UNCHANGED <<kern, image, owed, dirty, inflight, eofNew, cur, act, cont,
            power, finger, pkey, other, order, watch, mark, run, quiet>>
 
@@ -213,7 +241,7 @@ Dark == gst = "off"
 F0 == /\ pc = "f0" /\ Go("f1") /\ statNew' = FALSE
       /\ act' = (statNew /\ (~Dark \/ MutRelease))
       /\ UNCHANGED <<kern, image, lit, disp, need, seen, cont, power, finger, pkey,
-           inAsleep, wakePend, click, suppress, other, order, watch, mark, run, bad,
+           inAsleep, wakePend, click, suppress, hold, other, order, watch, mark, run, bad,
            quiet>>
 
 (* if (activity && !was_dark) halo_system_activity, then halo_system_tick's
@@ -221,7 +249,7 @@ F0 == /\ pc = "f0" /\ Go("f1") /\ statNew' = FALSE
 F1a == /\ pc = "f1" /\ act /\ act' = FALSE /\ WakeFromIdle /\ UNCHANGED pc
        /\ inAsleep' = FALSE
        /\ UNCHANGED <<kern, image, inflight, eofNew, cur, need, seen, cont, finger,
-            pkey, wakePend, statNew, click, suppress, other, order, slept, pressWoke,
+            pkey, wakePend, statNew, click, suppress, hold, other, order, slept, pressWoke,
             mark, run, quiet>>
 F1 == /\ pc = "f1" /\ ~act /\ Go("f2")
       /\ CASE On /\ age = 2 ->
@@ -232,7 +260,7 @@ F1 == /\ pc = "f1" /\ ~act /\ Go("f2")
            [] OTHER -> UNCHANGED <<power, lit, lightDue, bad, wantLight, inAsleep,
                                    wakePend>>
       /\ UNCHANGED <<kern, image, owed, dirty, inflight, eofNew, cur, frame, finger,
-           pkey, statNew, click, suppress, other, order, slept, pressWoke, mark, run,
+           pkey, statNew, click, suppress, hold, other, order, slept, pressWoke, mark, run,
            quiet>>
 
 (* halo_input.cpp:halo_input_take_wake (locked). After a power-key off only
@@ -240,7 +268,7 @@ F1 == /\ pc = "f1" /\ ~act /\ Go("f2")
 F2 == /\ pc = "f2" /\ Go("f3") /\ wakePend' = "none"
       /\ act' = (wakePend = "pwr" \/ (wakePend = "touch" /\ ~keyOff))
       /\ UNCHANGED <<kern, image, lit, disp, need, seen, cont, power, finger, pkey,
-           inAsleep, statNew, click, suppress, other, order, watch, mark, run, bad,
+           inAsleep, statNew, click, suppress, hold, other, order, watch, mark, run, bad,
            quiet>>
 
 (* halo_system_tick, rest: wake or activity, then set_input_asleep (locked;
@@ -251,16 +279,17 @@ F3 == /\ pc = "f3" /\ Go("f5") /\ act' = FALSE
       /\ IF Dark /\ ~act THEN Arm
                          ELSE inAsleep' = FALSE /\ UNCHANGED wakePend
       /\ UNCHANGED <<kern, image, inflight, eofNew, cur, need, seen, cont, finger,
-           pkey, statNew, click, suppress, other, order, slept, pressWoke, mark, run,
+           pkey, statNew, click, suppress, hold, other, order, slept, pressWoke, mark, run,
            quiet>>
 
 (* halo_pwr_event (locked), then halo_system.cpp:halo_system_screen_off:
-   enter_off; then, in its own lock section, set_input_asleep(true). *)
-F5 == /\ pc = "f5" /\ click' = FALSE
-      /\ IF click
+   enter_off; then, in its own lock section, set_input_asleep(true).
+   Held: power_off_now does the same, then starts /sbin/poweroff (not modelled). *)
+F5 == /\ pc = "f5" /\ click' = FALSE /\ long' = FALSE
+      /\ IF click \/ long
          THEN /\ Go("f5b") /\ keyOff' = TRUE /\ wantLight' = FALSE
               /\ IF On THEN /\ EnterOff /\ slept' = Checks
-                            /\ bad' = bad \cup Flag(pressWoke,
+                            /\ bad' = bad \cup Flag(pressWoke /\ ~long,
                                                  "waking press slept again")
                        ELSE UNCHANGED <<gst, age, lit, lightDue, inAsleep, wakePend,
                                         slept, bad>>
@@ -268,10 +297,10 @@ F5 == /\ pc = "f5" /\ click' = FALSE
               /\ UNCHANGED <<power, lit, lightDue, inAsleep, wakePend, slept,
                              wantLight, bad>>
       /\ UNCHANGED <<kern, image, owed, dirty, inflight, eofNew, cur, frame, finger,
-           pkey, statNew, suppress, other, order, pressWoke, mark, run, quiet>>
+           pkey, statNew, suppress, held, other, order, pressWoke, mark, run, quiet>>
 F5b == /\ pc = "f5b" /\ Go("f6") /\ Arm
        /\ UNCHANGED <<kern, image, lit, disp, frame, power, finger, pkey, statNew,
-            click, suppress, other, order, watch, mark, run, bad, quiet>>
+            click, suppress, hold, other, order, watch, mark, run, bad, quiet>>
 
 (* update changes some regions; sync_display_state; render_bands ->
    hiby_display.c:hiby_display_band (owe to both buffers); then present() in
@@ -298,6 +327,7 @@ F6 == /\ pc = "f6"
          /\ need' = (n /\ ~On)
       /\ \/ UNCHANGED <<lit, wantLight, bad>>
          \/ Bright /\ On /\ ~quiet /\ BacklightNow
+         \/ Bright /\ MutDarkWrite /\ ~On /\ ~quiet /\ LightOn /\ UNCHANGED bad
       /\ UNCHANGED <<kern, inflight, eofNew, cur, lightDue, act, cont, power, input,
            other, order, slept, pressWoke, run, quiet>>
 (* Proposed (FixDarkCont): after SIGCONT in the dark, switch the light off
@@ -391,15 +421,15 @@ TouchDown ==
   /\ Live /\ ~finger /\ finger' = TRUE /\ statNew' = TRUE
   /\ wakePend' = (IF inAsleep /\ wakePend = "none" THEN "touch" ELSE wakePend)
   /\ wantLight' = (wantLight \/ (Dark /\ ~keyOff))
-  /\ UNCHANGED <<pkey, inAsleep, click, suppress, slept, pressWoke>>
+  /\ UNCHANGED <<pkey, inAsleep, click, suppress, hold, slept, pressWoke>>
 (* touch_push_locked for a new sample, touch_timers_locked for a repeat *)
 TouchHeld ==
   /\ Live /\ HeldFinger /\ finger /\ ~statNew /\ statNew' = TRUE
-  /\ UNCHANGED <<finger, pkey, inAsleep, wakePend, click, suppress, watch>>
+  /\ UNCHANGED <<finger, pkey, inAsleep, wakePend, click, suppress, hold, watch>>
 (* touch_lift_locked: counted in touch_lifts, which frame_at does not read *)
 TouchUp ==
   /\ Live /\ finger /\ finger' = FALSE
-  /\ UNCHANGED <<pkey, inAsleep, wakePend, statNew, click, suppress, watch>>
+  /\ UNCHANGED <<pkey, inAsleep, wakePend, statNew, click, suppress, hold, watch>>
 (* key_commit_locked, KEY_POWER pressed *)
 PowerDown ==
   /\ Live /\ Power /\ ~pkey /\ pkey' = TRUE /\ statNew' = TRUE
@@ -407,15 +437,20 @@ PowerDown ==
   /\ suppress' = (inAsleep /\ ~MutClick)
   /\ slept' = FALSE /\ wantLight' = (wantLight \/ Dark)
   /\ pressWoke' = (Dark /\ Checks)
-  /\ click' = (click /\ ~(FixArm /\ inAsleep))
-  /\ UNCHANGED <<finger, inAsleep>>
+  /\ click' = (click /\ ~(FixArm /\ inAsleep)) /\ held' = FALSE
+  /\ UNCHANGED <<finger, inAsleep, long>>
+(* key_timers_locked, or the release that comes after 1.5 s. It also counts for
+   the press that woke the screen. *)
+PowerHeld ==
+  /\ Live /\ HoldKey /\ pkey /\ ~held /\ held' = TRUE /\ long' = TRUE
+  /\ UNCHANGED <<finger, pkey, inAsleep, wakePend, statNew, click, suppress, watch>>
 (* key_commit_locked, KEY_POWER released: key_edges++ and HALO_PWR_CLICK *)
 PowerUp ==
   /\ Live /\ pkey /\ pkey' = FALSE /\ statNew' = TRUE
-  /\ click' = (click \/ ~suppress) /\ suppress' = FALSE
-  /\ UNCHANGED <<finger, inAsleep, wakePend, watch>>
+  /\ click' = (click \/ (~suppress /\ ~held)) /\ suppress' = FALSE
+  /\ UNCHANGED <<finger, inAsleep, wakePend, hold, watch>>
 
-User == /\ (TouchDown \/ TouchHeld \/ TouchUp \/ PowerDown \/ PowerUp)
+User == /\ (TouchDown \/ TouchHeld \/ TouchUp \/ PowerDown \/ PowerHeld \/ PowerUp)
         /\ UNCHANGED <<kern, image, lit, disp, frame, power, other, order, mark, run,
                        pc, bad, quiet>>
 
@@ -430,7 +465,8 @@ Quiet == /\ ~quiet /\ Running /\ quiet' = TRUE
                         watch, mark, run, pc, bad>>
 
 ---------------------------------------------------------------------------
-(* SIGKILL or crash, restart by app/test/ui_data_player.sh, SIGSTOP, SIGCONT *)
+(* SIGKILL or crash, restart by app/test/ui_data_player.sh, SIGSTOP, SIGCONT.
+   SIGSTOP in the first two steps of init is left out (see Display.md). *)
 
 InKernel == pc = "p0" /\ dirty /\ Free = {} /\ ~Resumed    \* msleep loop, no signal check
 
@@ -442,6 +478,7 @@ Kill ==
   /\ act' = FALSE /\ cont' = FALSE
   /\ finger' = FALSE /\ pkey' = FALSE /\ inAsleep' = FALSE /\ wakePend' = "none"
   /\ statNew' = FALSE /\ click' = FALSE /\ suppress' = FALSE
+  /\ held' = FALSE /\ long' = FALSE
   /\ bufStale' = [i \in Bufs |-> Regions] /\ panelStale' = Regions
   /\ wantLight' = FALSE /\ slept' = FALSE /\ pressWoke' = FALSE
   /\ mk' = FALSE /\ mkBuf' = {}
@@ -484,7 +521,7 @@ OtherDies ==
   /\ opc # "none" /\ ~(opc = "o1" /\ Free = {}) /\ opc' = "none" /\ oEof' = TRUE
   /\ OtherRest /\ UNCHANGED <<kern, order, image, lit>>
 
-Next == App \/ TE \/ EOF \/ User \/ Time \/ Quiet \/ Kill \/ Restart
+Next == App \/ TE \/ TEbusy \/ OFU \/ EOF \/ User \/ Time \/ Quiet \/ Kill \/ Restart
         \/ Stop \/ Cont \/ Other \/ OtherDies
 
 Fairness == WF_vars(App) /\ WF_vars(TE) /\ WF_vars(EOF) /\ WF_vars(Restart)

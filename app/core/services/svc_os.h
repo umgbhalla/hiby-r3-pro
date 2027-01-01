@@ -22,10 +22,13 @@ typedef struct svc_os {
     int (*ask)(void *ctx, const char *sock, const char *msg, char *reply, size_t cap, int timeout_ms);
     /* [slow] One command to wpa_supplicant on wlan0. */
     int (*wpa)(void *ctx, const char *cmd, char *reply, size_t cap);
+    /* [slow] FAT or exFAT. Back when it is mounted or failed, never "later": svc_usb.c depends on it. */
+    int (*mount)(void *ctx, const char *dev, const char *dir);
     int (*umount)(void *ctx, const char *dir, int lazy);         /* [slow] CORE_ERR_BUSY when in use */
     int (*space)(void *ctx, const char *dir, uint64_t *free_bytes, uint64_t *size);  /* [slow] */
     void (*sync)(void *ctx);                      /* [slow] */
-    void (*halt)(void *ctx, int reboot);          /* last resort: does not return on the device */
+    /* Last resort: does not return on the device. sync 0: at once, for when a sync would hang. */
+    void (*halt)(void *ctx, int reboot, int sync);
     int (*set_clock)(void *ctx, int64_t unix_seconds);
     int (*flush_settings)(void *ctx);             /* [slow] cfg_flush(1) */
     /* USB DAC gadget, /dev/uac_sa. format: 1 PCM, 2 DSD, and it clears the "changed" flag. */

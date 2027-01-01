@@ -21,10 +21,12 @@ typedef enum svc_event_type {
     SVC_EV_WIFI_LIST,
     SVC_EV_KEY,          /* value: svc_key. Headset button and Bluetooth remote */
     SVC_EV_LIVE,         /* value: svc_live that now has sound for us, LIVE_NONE when it ended */
-    SVC_EV_RELEASE_AUDIO,/* hand over the audio device now, then call svc_audio_released */
+    SVC_EV_RELEASE_AUDIO,/* value: a number. Close the audio device and every file on the card, then
+                          * svc_audio_released(number). Open nothing until SVC_EV_RESUMED */
     SVC_EV_SLEEP_DUE,    /* the sleep timer ended: fade, pause, then power off */
     SVC_EV_POWER_OFF,    /* value: 1 low battery. Save and go quiet; power goes in 5 s */
-    SVC_EV_RESUMED,      /* back from suspend: the output must be routed again */
+    SVC_EV_RESUMED,      /* follows every SVC_EV_RELEASE_AUDIO, also when the work failed: back from
+                          * suspend, or the USB mode has changed. The output must be routed again */
     SVC_EV_ERROR         /* value: CORE_ERR_*, text says what failed */
 } svc_event_type;
 
@@ -76,7 +78,9 @@ void svc_http_close(dec_io *io);
 
 /* ---- USB and storage ---- */
 int svc_usb_set_mode(svc_usb_mode mode);   /* raises SVC_EV_RELEASE_AUDIO first when it must */
-int svc_audio_released(void);
+/* n: the value of SVC_EV_RELEASE_AUDIO. Say it only when the device really is closed: no answer
+ * within 5 s calls the work off. After SVC_EV_POWER_OFF with 0: quiet, no need to wait the 5 s. */
+int svc_audio_released(int n);
 int svc_card_eject(int card);              /* sync and unmount; CORE_ERR_BUSY event when in use */
 
 /* ---- power ---- */

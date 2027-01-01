@@ -530,6 +530,7 @@ static int volume_service(output *o)
             r = vol_step(o);
             if (r == 1) { o->live = 1; o->late_ramp = 0; }
         }
+        if (r < 0) (void)quiet(o);           /* here, so that nobody turns it up before the stream is stopped */
     }
     pthread_mutex_unlock(&o->mix);
     return r < 0 ? r : CORE_OK;
@@ -678,6 +679,7 @@ int out_set_volume(output *o, int percent, int high_gain, int balance)
         out_kern_cur->sleep_us(TICK_US);
         pthread_mutex_lock(&o->mix);
     }
+    if (r < 0) (void)quiet(o);               /* before anybody else gets the lock and turns it up */
     pthread_mutex_unlock(&o->mix);
     if (r < 0) { (void)halt(o, OUT_FAULT, NULL); return r; }
 

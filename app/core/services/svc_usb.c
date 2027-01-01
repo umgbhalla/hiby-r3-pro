@@ -59,7 +59,7 @@ static int gadget_set(svc_core *S, int mode)
     return rc;
 }
 
-static int lun_empty(svc_core *S)
+int svc_lun_empty(svc_core *S)
 {
     char b[160];
     int n = S->os->read(S->os->ctx, SYS_LUN, b, sizeof b);
@@ -68,11 +68,11 @@ static int lun_empty(svc_core *S)
 
 static int lun_close(svc_core *S)
 {
-    if (lun_empty(S)) return CORE_OK;
+    if (svc_lun_empty(S)) return CORE_OK;
     /* The driver refuses while the computer has locked the medium; with the gadget off it lets go. */
     for (int i = 0; i < 10; i++) {
         S->os->node(S->os->ctx, SYS_LUN, "\n");
-        if (lun_empty(S)) return CORE_OK;
+        if (svc_lun_empty(S)) return CORE_OK;
         S->os->pause(S->os->ctx, 200);
     }
     return CORE_ERR_BUSY;
@@ -120,7 +120,8 @@ static void usb_done(svc_core *S, svc_job *j)
 {
     S->now = S->os->now(S->os->ctx);
     S->usb_busy = 0;
-    S->st.usb_mode = !j->rc ? (svc_usb_mode)j->a : j->l ? USB_STORAGE : USB_CHARGE;
+    S->st.usb_mode = !j->rc ? (svc_usb_mode)j->a : j->rc == CORE_ERR_CANCEL ? (svc_usb_mode)j->b   /* never started */
+                   : j->l ? USB_STORAGE : USB_CHARGE;
     S->st.usb_connected = 0;
     S->usb_seen = 0;
     S->usb_leave = 0;
@@ -130,13 +131,18 @@ static void usb_done(svc_core *S, svc_job *j)
     if (S->st.usb_mode != USB_STORAGE) { S->mount_tries[0] = 0; S->ejected[0] = 0; }
     svc_card_check(S, 0);
     svc_usb_state(S, NULL);
+    svc_release_over(S, WAIT_USB);
 }
 
 static void usb_go(svc_core *S)
 {
     svc_job j = { .work = usb_work, .done = usb_done, .a = (int)S->usb_want, .b = (int)S->st.usb_mode };
     if (S->st.usb_mode == USB_DAC) svc_live_stop_usb(S);
-    if (svc_job_add(S, &j)) { S->usb_busy = 0; svc_error(S, CORE_ERR_BUSY, "busy, try again"); }
+    if (svc_job_add(S, &j)) {
+        S->usb_busy = 0;
+        svc_error(S, CORE_ERR_BUSY, "busy, try again");
+        svc_release_over(S, WAIT_USB);
+    }
 }
 
 static void usb_switch(svc_core *S, svc_usb_mode mode)
@@ -155,6 +161,7 @@ void svc_usb_released(svc_core *S, int ok)
     if (ok) { usb_go(S); return; }
     S->usb_busy = 0;
     svc_error(S, CORE_ERR_BUSY, "the audio device is in use");
+    svc_release_over(S, WAIT_USB);
 }
 
 void svc_usb_cmd(svc_core *S, const svc_cmd *c) { usb_switch(S, (svc_usb_mode)c->a); }
@@ -178,7 +185,7 @@ void svc_usb_init(svc_core *S)
 {
     char f[160];
     /* Somebody before us (our own crashed process) may have left the card lent. */
-    if (!lun_empty(S)) S->st.usb_mode = USB_STORAGE;
+    if (!svc_lun_empty(S)) S->st.usb_mode = USB_STORAGE;
     else if (S->os->read(S->os->ctx, SYS_GADGET "functions", f, sizeof f) > 0 && strstr(f, "uac_sa")) S->st.usb_mode = USB_DAC;
     svc_usb_state(S, NULL);
     if (S->st.usb_mode != USB_CHARGE && !S->usb_seen) S->usb_watch = S->now + WATCH_MS;

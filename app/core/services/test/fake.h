@@ -24,7 +24,7 @@ typedef struct fake {
     char    log[65536];
     size_t  log_n;
     int     mounted_bad;         /* set when the card was mounted and lent at once */
-    int     umount_rc, umount_busy_times, run_rc, halted, halt_mode;
+    int     umount_rc, umount_busy_times, mount_rc, run_rc, halted, halt_mode, halt_sync;
     const char *ask_reply;       /* "OK" */
     int     ask_rc;
     const char *node_fail;       /* writes to a path that contains this fail */

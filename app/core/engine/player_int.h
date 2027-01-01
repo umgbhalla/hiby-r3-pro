@@ -90,7 +90,8 @@ typedef struct pl_state {
 
     pl_lyrics *lyr;
     lib_scan_status scan;
-    int        scanning, scan_joinable, scan_again, scan_force;
+    int        scanning, scan_joinable, scan_again, scan_force, scan_held;
+    int        lent;         /* between SVC_EV_RELEASE_AUDIO and SVC_EV_RESUMED: open nothing */
 
     core_port  port, forced;
     uint8_t    jacks, cards;
@@ -108,6 +109,7 @@ void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text)
 int  pl_job_add(const pl_job *j);
 void pl_todo(uint32_t what);
 void pl_modes(void);
+int  pl_start(int (*fn)(engine *));   /* eng_play and the like; CORE_ERR_BUSY while lent */
 
 void *pl_worker(void *arg);      /* player_work.c */
 void  pl_scan_start(int force);

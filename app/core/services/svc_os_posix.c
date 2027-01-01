@@ -256,6 +256,33 @@ static int os_wpa(void *c, const char *cmd, char *reply, size_t cap)
     return rc;
 }
 
+/* Like the stock "mount -t vfat,exfat dev dir", without its options too: the kernel's own default
+ * decides how names are spelled. noatime: playing must not write to the card. */
+static int os_mount(void *c, const char *dev, const char *dir)
+{
+    (void)c;
+#ifdef __linux__
+    static const char *const type[] = { "vfat", "exfat" };
+    char d[256], p[256];
+    int first = 0;
+    if (full(d, sizeof d, dev) || full(p, sizeof p, dir)) return CORE_ERR_ARG;
+    if (mkdir(p, 0755) && errno != EEXIST) return err();
+    for (size_t i = 0; i < sizeof type / sizeof *type; i++) {
+        unsigned long fl = MS_NOATIME | MS_NOSUID | MS_NODEV;
+        if (mount(d, p, type[i], fl, NULL) == 0) return CORE_OK;
+        if (errno == EROFS || errno == EACCES) {       /* the card's lock switch is on */
+            if (mount(d, p, type[i], fl | MS_RDONLY, NULL) == 0) return CORE_OK;
+        }
+        if (errno == EBUSY) return CORE_OK;            /* somebody mounted it: /proc/mounts tells who */
+        if (!first) first = err();
+    }
+    return first;
+#else
+    (void)dev; (void)dir;
+    return CORE_ERR_UNSUPP;
+#endif
+}
+
 static int os_umount(void *c, const char *dir, int lazy)
 {
     (void)c;
@@ -284,14 +311,14 @@ static int os_space(void *c, const char *dir, uint64_t *fr, uint64_t *size)
 
 static void os_sync(void *c) { (void)c; sync(); }
 
-static void os_halt(void *c, int again)
+static void os_halt(void *c, int again, int with_sync)
 {
     (void)c;
 #ifdef __linux__
-    sync();
+    if (with_sync) sync();
     reboot(again ? RB_AUTOBOOT : RB_POWER_OFF);
 #else
-    (void)again;
+    (void)again; (void)with_sync;
 #endif
 }
 
@@ -349,7 +376,7 @@ const svc_os *svc_os_posix(const char *root)
 {
     static const svc_os os = {
         .now = os_now, .pause = os_pause, .read = os_read, .node = os_node, .exists = os_exists,
-        .remove = os_remove, .run = os_run, .ask = os_ask, .wpa = os_wpa, .umount = os_umount,
+        .remove = os_remove, .run = os_run, .ask = os_ask, .wpa = os_wpa, .mount = os_mount, .umount = os_umount,
         .space = os_space, .sync = os_sync, .halt = os_halt, .set_clock = os_clock, .flush_settings = os_flush,
         .uac_open = uac_open, .uac_close = uac_close, .uac_format = uac_format, .uac_read = uac_read
     };

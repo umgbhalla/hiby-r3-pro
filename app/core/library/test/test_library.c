@@ -170,9 +170,9 @@ static bool red_blue(const uint16_t *p, int px)
 
 static void test_images(void)
 {
-    static const char *names[] = {"pic.png", "pic.bmp", "base.jpg", "prog.jpg", "progbig.jpg", "gray.jpg"};
+    static const char *names[] = {"pic.png", "pic.bmp", "base.jpg", "prog.jpg", "progbig.jpg", "gray.jpg", "j444.jpg", "j422.jpg"};
     uint16_t *out = malloc(360 * 360 * 2);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 8; i++) {
         size_t n = 0;
         uint8_t *d = lib_slurp(at(data, names[i]), LIB_ART_MAX_BYTES, &n);
         if (!d) { printf("  skipped: no %s\n", names[i]); continue; }
@@ -426,6 +426,15 @@ static void test_library(void)
     CHECK(lib_list_count(s) == 2 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.missing);
     lib_list_free(s);
     CHECK(rmdir(music) == 0 && rename(away, music) == 0);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(song(l, "Für Élise") == fav);
+
+    /* a cancel just before the scan begins counts once; an armed scan does not know it */
+    lib_scan_cancel(l);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_ERR_CANCEL);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    lib_scan_cancel(l);
+    lib_scan_arm(l);
     CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
     CHECK(song(l, "Für Élise") == fav);
 

@@ -163,6 +163,16 @@ static int f_wpa(void *c, const char *cmd, char *r, size_t cap)
     return (int)strlen(r);
 }
 
+static int f_mount(void *c, const char *dev, const char *d)
+{
+    (void)c;
+    note("mount %s %s", dev, d);
+    if (!fake_get(dev)) return CORE_ERR_NOENT;
+    if (F.mount_rc) return F.mount_rc;
+    fake_mount(dev, d, 1);
+    return CORE_OK;
+}
+
 static int f_umount(void *c, const char *d, int lazy)
 {
     (void)c;
@@ -175,7 +185,7 @@ static int f_umount(void *c, const char *d, int lazy)
 
 static int f_space(void *c, const char *d, uint64_t *a, uint64_t *b) { (void)c; (void)d; *a = 1000; *b = 5000; return CORE_OK; }
 static void f_sync(void *c) { (void)c; note("sync"); }
-static void f_halt(void *c, int again) { (void)c; F.halted = 1; F.halt_mode = again; note("halt %d", again); }
+static void f_halt(void *c, int again, int s) { (void)c; F.halted++; F.halt_mode = again; F.halt_sync = s; note("halt %d%s", again, s ? "" : " no sync"); }
 static int f_clock(void *c, int64_t t) { (void)c; note("clock %lld", (long long)t); return CORE_OK; }
 static int f_flush(void *c) { (void)c; note("flush"); return CORE_OK; }
 static int u_open(void *c) { (void)c; F.uac_handles++; note("uac open"); return 7; }
@@ -191,7 +201,7 @@ static int u_read(void *c, int h, void *d, size_t n)
 }
 
 const svc_os fake_os = {
-    NULL, f_now, f_pause, f_read, f_node, f_exists, f_remove, f_run, f_ask, f_wpa, f_umount, f_space, f_sync,
+    NULL, f_now, f_pause, f_read, f_node, f_exists, f_remove, f_run, f_ask, f_wpa, f_mount, f_umount, f_space, f_sync,
     f_halt, f_clock, f_flush, u_open, u_close, u_format, u_read
 };
 
@@ -200,7 +210,7 @@ static void on_event(void *ctx, const svc_event *e)
     (void)ctx;
     if (F.ev_n < 256) F.ev[F.ev_n++] = *e;
     note("event %d %d %s", (int)e->type, (int)e->value, e->text);
-    if (e->type == SVC_EV_RELEASE_AUDIO && F.auto_release) svc_audio_released();
+    if (e->type == SVC_EV_RELEASE_AUDIO && F.auto_release) svc_audio_released(e->value);
 }
 
 void fake_reset(void)
@@ -264,7 +274,7 @@ void run_for(int ms)
     for (;;) {
         svc_step(&svc_G);
         F.steps++;
-        if (svc_G.job_count) { jobs(); continue; }
+        if (svc_G.job_count && !svc_G.job_running) { jobs(); continue; }    /* running here: a worker that hangs */
         if (svc_G.cmd_count) continue;
         if (F.now >= end) return;
         F.now = svc_G.wake > F.now ? (svc_G.wake < end ? svc_G.wake : end) : F.now + 1;

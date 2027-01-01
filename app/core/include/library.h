@@ -26,7 +26,7 @@ void     lib_close(library *l);
  * Unchanged files (same size and time) are not opened again. Depth limit 10, dot files and
  * "System Volume Information" are skipped. One bad file never stops a scan. */
 int  lib_scan(library *l, const char *const *roots, int n_roots, int force);
-void lib_scan_cancel(library *l);           /* any thread */
+void lib_scan_cancel(library *l);           /* any thread. With no scan running it stops the next one */
 /* Id for a file that was not scanned, or the existing id. 0 on failure. */
 core_id lib_add_file(library *l, const char *path);
 

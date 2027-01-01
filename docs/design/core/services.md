@@ -37,8 +37,13 @@ Both run at nice 5. When nothing happens the thread wakes every 10 s.
 - **Hearing.** An unplug event goes out in the same call that reads it from the kernel. Line-out is
   switched off before that event. Volume is 0 until the settings are loaded. A reset never raises the volume. A
   volume command from a DLNA phone is ignored.
-- **The card.** It is never mounted here and lent to a computer at the same time. `lun/file` is set only
+- **The card.** The worker mounts it itself with `mount(2)` (vfat, then exfat), because the stock `sys_server`
+  answers OK when a mount is only queued. So when the job is done the mount is done.
+  It is never mounted here and lent to a computer at the same time. `lun/file` is set only
   after a real unmount. We mount only after it reads back empty. This also holds when our program died in storage mode.
+  A card that was pulled is unmounted even if it is back before we look. An eject tries the unmount five times, 0.3 s apart.
+- **Power off always comes.** If a job hangs on a bad card, the services thread halts the player itself 40 s
+  after the shutdown began, without writing to the card again.
 - **adb.** A development build keeps the `adb` function in every USB mode, refuses to switch without the
   file `/data/hibyui/allow_usb`, and goes back to adb alone when no computer answers in 20 s. Build
   with `-DSVC_RELEASE` for the other behaviour.
@@ -86,6 +91,8 @@ The guard looks for `r3pro.upt`, then `update.upt`, on `/mnt/sd_0`, in the same 
 
 - `svc_usb_set_mode` does not change `CFG_USB_MODE`. That setting is what the UI offers when a cable is plugged in.
 - `svc_bt_enable`, `svc_wifi_enable`, `svc_airplay`, `svc_dlna`, `svc_led`, `svc_bt_set_codec` and `svc_sleep_timer` store their setting.
+- `SVC_EV_RELEASE_AUDIO` carries a number, and `svc_audio_released(n)` takes it back. A late answer to an old request
+  is ignored. `SVC_EV_RESUMED` follows every request, also one that failed.
 - There is no "cancel" for a power off that has begun. If recovery does not start, an error follows and calls work again.
 - `svc_http_open` keeps its 5 s limit, but the name lookup comes on top of it.
 - `svc_suspend` refuses while Bluetooth, Wi-Fi or a USB mode is on.
@@ -109,7 +116,7 @@ The guard looks for `r3pro.upt`, then `update.upt`, on `/mnt/sd_0`, in the same 
 |---|---|---|
 | `test_settings` | every single-byte damage and every cut length, 20000 random files, a failed save, two writers | 23061 checks, 0 failed |
 | `test_text` | hashes against published values, list and name readers with damaged and random input | 202793 checks, 0 failed |
-| `test_logic` | every service against a fake device, and 30000 random steps | 30262 checks, 0 failed (release build: 30256) |
+| `test_logic` | every service against a fake device, and 30000 random steps | 30299 checks, 0 failed (release build: 30293) |
 | `test_update` | packages made by the test, each parsed byte changed, 4000 random damages | 7645 checks, 0 failed |
 | `test_net` | real sockets and threads: HTTP, AirPlay, DLNA, the services loop | 289 checks, 0 failed. Also clean under ThreadSanitizer |
 
@@ -118,7 +125,7 @@ Three stock packages were tried. Version 2.2 is accepted. Version 1.2 is refused
 Eight faults were put into the code on purpose, and the tests caught seven. The one that got through: a Wi-Fi join judged by network name instead
 of id. The fake never leaves an old link up with the same name, so that rule is untested.
 
-Not tested anywhere: the Linux-only parts (kernel event socket, key devices, unmount, clock, reboot, USB DAC
+Not tested anywhere: the Linux-only parts (kernel event socket, key devices, mount, unmount, clock, reboot, USB DAC
 device). They compile for MIPS without warnings, and that is all we know.
 
 ## Cost
@@ -137,7 +144,9 @@ device). They compile for MIPS without warnings, and that is all we know.
 
 | Check | Question for this code |
 |---|---|
-| C1 | Does `MOUNT:MOUNT` work without the stock player? Is `/mnt/sd_0` there? |
+| C1 | Does our own `mount(2)` work for a FAT32 and an exFAT card, and is `/mnt/sd_0` used? Are names in Chinese, Cyrillic and with accents right? We pass no character set, like the stock command (read in `sys_server`), so the kernel's default decides **(inferred)** |
+| C3 | Pull the card and put it back within a second: is it mounted again? Eject while a scan runs |
+| P5 | With a job that hangs, is the player off about 40 s after the switch-off? |
 | C2, U2 | Does `mass_storage,adb` and `uac_sa,hid,adb` work on this kernel? Only the text exists in the stock player; we never saw it used |
 | U2 | Does `/dev/uac_sa` behave as read from the kernel: format call, short reads, stop? |
 | U3 | Does an external DAC appear as `USB-Audio` in `/proc/asound/cards`? |

@@ -2,6 +2,7 @@
 # Test files for decode_lossy. Needs ffmpeg (with libmp3lame, libopus), lame and, for
 # HE-AAC and Apple's gapless data, afconvert (macOS). usage: gen_audio.sh OUTDIR
 set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 cd "$1"
 F="ffmpeg -nostdin -hide_banner -loglevel error -y"
@@ -20,13 +21,18 @@ lame --quiet -b 64 ref22.wav mpeg2.mp3
 $F -i ref.wav -c:a mp2 -b:a 192k layer2.mp2
 $F -i ref.wav -c:a libmp3lame -b:a 160k -metadata title=x -id3v2_version 3 -write_id3v1 1 id3.mp3
 
-$F -i ref.wav -c:a libvorbis -q:a 5 v.ogg 2>/dev/null || $F -i ref.wav -c:a vorbis -strict -2 -q:a 5 v.ogg
+# ffmpeg without libvorbis: our own small encoder program first. ffmpeg's experimental one rounds the length up
+P=${VORBIS_PREFIX:-/opt/homebrew}
+$F -i ref.wav -c:a libvorbis -q:a 5 v.ogg 2>/dev/null ||
+{ cc -std=c11 -O2 -w -I"$P/include" "$HERE/../../test/tkvorbis.c" -L"$P/lib" -lvorbisenc -lvorbis -logg -o tkvorbis 2>/dev/null && ./tkvorbis ref.wav v.ogg; } ||
+$F -i ref.wav -c:a vorbis -strict -2 -q:a 5 v.ogg
 $F -i ref_mono.wav -c:a libvorbis -q:a 2 v_mono.ogg 2>/dev/null || rm -f v_mono.ogg
 $F -i ref48.wav -c:a libopus -b:a 128k o.opus
 $F -i ref48.wav -ac 1 -c:a libopus -b:a 24k o_voice.opus
-$F -i ref.wav -c:a aac -b:a 160k ff.m4a
-$F -i ref.wav -c:a aac -b:a 160k -f adts ff.aac
-$F -i ref_mono.wav -c:a aac -b:a 96k mono.m4a
+# aac_pns 0: with it parts of the sound are "noise here", each decoder makes its own, and samples cannot be compared
+$F -i ref.wav -c:a aac -aac_pns 0 -b:a 160k ff.m4a
+$F -i ref.wav -c:a aac -aac_pns 0 -b:a 160k -f adts ff.aac
+$F -i ref_mono.wav -c:a aac -aac_pns 0 -b:a 96k mono.m4a
 if command -v afconvert >/dev/null; then
   afconvert -f m4af -d aac -b 160000 ref.wav lc.m4a
   afconvert -f m4af -d aach -b 64000 ref.wav he.m4a

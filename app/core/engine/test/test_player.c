@@ -231,8 +231,24 @@ int main(int argc, char **argv)
     CHECK(pl_play() == CORE_OK && wait_ev(PL_EV_TRACK, k, 10));
     pl_shutdown();
 
-    /* hurry: everything in flight at once, then the end */
     start(argv[1], argv[2], "c.wav");
+    {   /* a UI that does not poll for a while: the answers to its open lists must not be lost */
+        lib_query q;
+        uint32_t two[2];
+        int answers = 0;
+        pl_event ev;
+        memset(&q, 0, sizeof q);
+        pump();
+        for (i = 0; i < 2; i++) two[i] = pl_list_open(&q);
+        for (i = 0; i < 300; i++) { pl_play_item(LIB_ALBUMS, 0xfffffff0u, 0); usleep(500); }
+        usleep(100000);
+        for (n = 0; pl_poll(&ev); n++) if (ev.type == PL_EV_LIST && (ev.id == two[0] || ev.id == two[1])) answers++;
+        printf("  %d events waited, %d list answers among them\n", n, answers);
+        CHECK(n == 64 && answers == 2);
+        for (i = 0; i < 2; i++) pl_list_close(two[i]);
+    }
+
+    /* hurry: everything in flight at once, then the end */
     for (i = 0; i < 40; i++) {
         lib_query q;
         memset(&q, 0, sizeof q);

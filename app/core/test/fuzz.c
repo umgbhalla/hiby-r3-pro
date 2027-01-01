@@ -538,7 +538,7 @@ int main(int argc, char **argv)
     }
     if (!n_seeds) { fprintf(stderr, "fuzz %s: no seeds\n", t->name); return 2; }
 
-    tk_mem_install();
+    tk_mem_install(0);
 #ifdef TK_ASAN
     __sanitizer_set_death_callback(dump);
 #endif

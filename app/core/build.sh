@@ -8,6 +8,7 @@
 #   app/core/build.sh fuzz [iterations] [seed] [target]
 #   app/core/build.sh size     plain + mips, size and peak memory report
 #   app/core/build.sh all      host, mips, audio, test, fuzz, size
+# Each variant makes $CORE_OUT/VARIANT/libplayercore.a and $CORE_OUT/VARIANT/bin/corecli.
 # Output goes to $CORE_OUT (default $TMPDIR/hiby-core), audio to $CORE_AUDIO.
 # Nothing here touches a device.
 set -u
@@ -23,7 +24,7 @@ OUT=${CORE_OUT:-${TMPDIR:-/tmp}/hiby-core}
 AUDIO=${CORE_AUDIO:-$OUT/audio}
 JOBS=${JOBS:-8}
 DIRS="decode_lossless decode_lossy dsd output engine library services"
-PROGS="corecli test_decoders test_safety test_engine test_library test_player fuzz"
+PROGS="corecli test_decoders test_safety test_engine test_library test_player test_e2e fuzz"
 WARN="-Wall -Wextra -Wpedantic -Werror"
 MIPS="-target mipsel-linux-musleabihf -mcpu=mips32r2+nomadd4"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
@@ -134,10 +135,12 @@ build() { # variant
 
     local have=()
     for o in ${objs[@]+"${objs[@]}"}; do [ -f "$o" ] && have+=("$o"); done
-    rm -f "$B/libcore.a"
+    # The library is libplayercore.a. libcore.a is its old name, still used by app/halo/port/build.sh.
+    rm -f "$B/libplayercore.a" "$B/libcore.a"
     : >"$B/symbols"
     if [ ${#have[@]} -gt 0 ]; then
-        $AR rcs "$B/libcore.a" "${have[@]}"
+        $AR rcs "$B/libplayercore.a" "${have[@]}"
+        ln -s libplayercore.a "$B/libcore.a"
         nm "${have[@]}" >"$B/symbols" 2>/dev/null
     fi
 
@@ -160,7 +163,7 @@ build() { # variant
     } >"$B/empty_tables.c"
     $CC -std=c11 $WARN $CF -I"$CORE/include" -c "$B/empty_tables.c" -o "$B/empty_tables.o" || echo empty_tables >>"$FAILED"
 
-    local libs=""; [ -f "$B/libcore.a" ] && libs="$B/libcore.a"
+    local libs=""; [ -f "$B/libplayercore.a" ] && libs="$B/libplayercore.a"
     local link="$CC"; ls "$B"/obj/*.cpp.o >/dev/null 2>&1 && link="$CXX"
     local tk="$B/tk.o"
     compile "$tk" "$CORE/test/tk.c" $CC -std=c11 $WARN $CF -I"$CORE/include" -I"$CORE/test" $defs
@@ -174,8 +177,8 @@ build() { # variant
         fi
     done
     # every object must link together: catches a missing symbol that no test happens to use
-    if [ $v = mips ] && [ -f "$B/libcore.a" ] && [ -f "$B/corecli.o" ]; then
-        if ! $link $LF "$B/corecli.o" "$tk" -Wl,--whole-archive "$B/libcore.a" -Wl,--no-whole-archive \
+    if [ $v = mips ] && [ -f "$B/libplayercore.a" ] && [ -f "$B/corecli.o" ]; then
+        if ! $link $LF "$B/corecli.o" "$tk" -Wl,--whole-archive "$B/libplayercore.a" -Wl,--no-whole-archive \
              "$B/empty_tables.o" -lm -lpthread -o "$B/whole" >"$B/whole.link.log" 2>&1; then
             echo "link:whole" >>"$FAILED"
         fi
@@ -206,10 +209,10 @@ audio() {
 run_tests() {
     local rc=0 t
     build host || rc=1
-    [ -f "$AUDIO/manifest.tsv" ] || audio || return 1
+    { [ -f "$AUDIO/manifest.tsv" ] && [ -d "$AUDIO/e2e" ]; } || audio || return 1
     export ASAN_OPTIONS=${ASAN_OPTIONS:-abort_on_error=0:allocator_may_return_null=1:max_allocation_size_mb=64}
     export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
-    for t in test_decoders test_safety test_engine test_library test_player; do
+    for t in test_decoders test_safety test_engine test_library test_player test_e2e; do
         if [ ! -x "$OUT/host/bin/$t" ]; then echo "== $t: NOT BUILT"; rc=1; continue; fi
         rm -rf "$OUT/work/$t"; mkdir -p "$OUT/work/$t"
         echo "== $t"
@@ -251,5 +254,5 @@ test)  run_tests ;;
 fuzz)  fuzz "${2:-}" "${3:-}" "${4:-}" ;;
 size)  report ;;
 all)   rc=0; build host || rc=1; build mips || rc=1; audio || rc=1; run_tests || rc=1; fuzz || rc=1; report || rc=1; exit $rc ;;
-*)     sed -n 2,15p "$0"; exit 2 ;;
+*)     sed -n 2,16p "$0"; exit 2 ;;
 esac

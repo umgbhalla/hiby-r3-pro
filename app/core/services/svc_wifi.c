@@ -232,6 +232,7 @@ static void poll_done(svc_core *S, svc_job *j)
 {
     S->wifi_polling = 0;
     if (S->st.wifi == LINK_OFF || S->st.wifi == LINK_STARTING) return;
+    if (j->rc == CORE_ERR_CANCEL) { poll_soon(S, 1000); return; }     /* never asked: nothing learned */
     int was = S->st.wifi == LINK_CONNECTED;
     int up = j->rc >= 0 && S->res.wifi.completed;
     /* While joining, the old link may still be up, even under the same name: compare the id. */

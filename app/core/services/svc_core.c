@@ -18,7 +18,10 @@ void svc_event_out(svc_core *S, svc_event_type t, int32_t value, const char *tex
     if (S->hooks.event) S->hooks.event(S->hooks.ctx, &ev);
 }
 
-void svc_error(svc_core *S, int code, const char *text) { svc_event_out(S, SVC_EV_ERROR, code, text); }
+void svc_error(svc_core *S, int code, const char *text)
+{
+    if (!S->dropping) svc_event_out(S, SVC_EV_ERROR, code, text);
+}
 
 void svc_publish(svc_core *S)
 {
@@ -55,10 +58,25 @@ void svc_get_status(svc_status *out)
 /* ---- jobs --------------------------------------------------------------- */
 int svc_job_add(svc_core *S, const svc_job *j)
 {
-    if (S->job_count == SVC_JOBS) return CORE_ERR_BUSY;
+    if (S->job_count == SVC_JOBS || S->dropping) return CORE_ERR_BUSY;
     S->jobs[(S->job_head + S->job_count) % SVC_JOBS] = *j;
     S->job_count++;
     return CORE_OK;
+}
+
+/* Each of them may have set a "busy" mark that only its done() takes back. */
+void svc_jobs_drop(svc_core *S)
+{
+    S->dropping = 1;
+    for (int i = S->job_running; i < S->job_count; i++) {
+        svc_job *q = &S->jobs[(S->job_head + i) % SVC_JOBS], j = *q;
+        svc_wipe(q, sizeof *q);
+        j.rc = CORE_ERR_CANCEL;
+        if (j.done) j.done(S, &j);
+        svc_wipe(j.s2, sizeof j.s2);
+    }
+    S->job_count = S->job_running;
+    S->dropping = 0;
 }
 
 svc_job *svc_job_next(svc_core *S)
@@ -224,7 +242,7 @@ void svc_core_init(svc_core *S, const svc_os *os, const svc_hooks *hooks, int ha
 }
 
 /* ---- outside text ------------------------------------------------------- */
-typedef struct uevent { const char *action, *subsystem, *name, *state, *usb_state; } uevent;
+typedef struct uevent { const char *action, *subsystem, *name, *state, *usb_state, *dev; } uevent;
 
 static const char *value_of(const char *line, const char *key)
 {
@@ -234,7 +252,7 @@ static const char *value_of(const char *line, const char *key)
 
 void svc_on_uevent(svc_core *S, const char *buf, size_t n)
 {
-    uevent u = { "", "", "", "", "" };
+    uevent u = { "", "", "", "", "", "" };
     const char *v, *end = buf + n;
     if (!n || buf[n - 1] != 0) return;             /* the kernel always ends each line with NUL */
     for (const char *p = buf; p < end; p += strlen(p) + 1) {
@@ -243,6 +261,7 @@ void svc_on_uevent(svc_core *S, const char *buf, size_t n)
         else if ((v = value_of(p, "SWITCH_NAME"))) u.name = v;
         else if ((v = value_of(p, "SWITCH_STATE"))) u.state = v;
         else if ((v = value_of(p, "USB_STATE"))) u.usb_state = v;
+        else if ((v = value_of(p, "DEVNAME"))) u.dev = v;
     }
     S->now = S->os->now(S->os->ctx);
     if (!strcmp(u.subsystem, "switch")) {
@@ -257,7 +276,8 @@ void svc_on_uevent(svc_core *S, const char *buf, size_t n)
     } else if (!strcmp(u.subsystem, "power_supply")) {
         svc_power_uevent(S);
     } else if (!strcmp(u.subsystem, "block")) {
-        svc_card_check(S, strcmp(u.action, "add") ? 0 : 1500);
+        if (!strcmp(u.action, "remove")) svc_card_pulled(S, u.dev);
+        svc_card_check(S, strcmp(u.action, "add") ? 0 : 1000);     /* until mdev has made the nodes */
     } else if (!strcmp(u.subsystem, "sound")) {
         S->snd_check = S->now + 300;
     } else if (!strcmp(u.subsystem, "android_usb") && *u.usb_state) {
@@ -416,7 +436,7 @@ int svc_usb_set_mode(svc_usb_mode mode)
     return rc ? rc : post(CMD_USB_MODE, (int)mode, 0, NULL);
 }
 
-int svc_audio_released(void) { return post(CMD_RELEASED, 0, 0, NULL); }
+int svc_audio_released(int n) { return post(CMD_RELEASED, n, 0, NULL); }
 int svc_card_eject(int card) { return card < 0 || card > 1 ? CORE_ERR_ARG : post(CMD_EJECT, card, 0, NULL); }
 
 int svc_sleep_timer(int minutes)

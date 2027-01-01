@@ -813,6 +813,91 @@ static void t_stress(int seconds)
     rig_free(r);
 }
 
+/* Each of these went wrong once: found by docs/design/tla/Engine.tla, then seen in the real engine. */
+static void t_model(void)
+{
+    rig *r;
+    core_id q[20], b[6] = { 1, 2, 3, 4, 5, 6 };
+    int i, bad;
+    int64_t at;
+
+    /* a start at the very end: nothing of track 1 is heard, so track 2 must be the one that is shown */
+    r = rig_new(20);
+    track(r, 1, 44100, 2, 441000, -1, 0, 0); track(r, 2, 44100, 2, 441000, -1, 0, 0);
+    queue(r, 2, b, 0);
+    eng_seek(r->e, 10000);
+    eng_play(r->e);
+    CHECK(wait_id(r, 2, 3000) && wait_pos(r, 1000, 3000) && st(r).index == 1);
+    rig_free(r);
+
+    /* the last 0.18 s at 192 kHz, then 44.1 kHz: less than is waited for before a start */
+    r = rig_new(20);
+    track(r, 1, 192000, 2, 3840000, -1, 0, 0); track(r, 2, 44100, 2, 441000, -1, 0, 0);
+    queue(r, 2, b, 0);
+    eng_seek(r->e, 19820);
+    eng_play(r->e);
+    CHECK(wait_id(r, 2, 3000) && wait_pos(r, 500, 3000));
+    rig_free(r);
+
+    /* released, then another output, then play: from the same place */
+    r = rig_new(20);
+    track(r, 1, 44100, 2, 4410000, -1, 0, 0);
+    queue(r, 1, b, 0);
+    eng_play(r->e);
+    CHECK(wait_pos(r, 2000, 3000));
+    eng_release(r->e);
+    eng_reroute(r->e, PORT_BLUETOOTH, NULL, 1);
+    CHECK(eng_sync(r->e, 2000) == CORE_OK && st(r).state == ENG_PAUSED && st(r).position_ms >= 2000);
+    at = heard(r);
+    eng_play(r->e);
+    CHECK(wait_state(r, ENG_PLAYING, 2000) && wait_pos(r, 2000, 1000));
+    usleep(20000);
+    eng_pause(r->e);                      /* the fake output's list is read without a lock */
+    CHECK(wait_state(r, ENG_PAUSED, 2000));
+    { const int32_t *f; int64_t n = fake_heard(r->o, &f); CHECK(n > at && llabs((int64_t)(f[2 * at] & 0xffffff) - at) < 100); }
+    rig_free(r);
+
+    /* next, and at once a new queue: it starts where it was told to */
+    r = rig_new(50);
+    for (i = 1; i <= 6; i++) track(r, i, 44100, 2, 4410000, -1, 0, 0);
+    for (i = bad = 0; i < 60; i++) {
+        core_id want = b[1 + i % 5];
+        eng_next(r->e);
+        if (i % 3 == 0) usleep((useconds_t)(i * 7 % 50));
+        queue(r, 6, b, 1 + i % 5);
+        eng_play(r->e);
+        if (i % 4 == 0) usleep(2000);
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+        bad += !wait_id(r, want, 2000);
+    }
+    CHECK(bad == 0);
+    if (bad) printf("  new queue: %d of 60 started at the wrong track\n", bad);
+
+    /* next, and at once an earlier row goes away: the track stays the chosen one */
+    for (i = bad = 0; i < 40; i++) {
+        queue(r, 6, b, 2);
+        eng_play(r->e);
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+        if (i & 1) eng_next(r->e); else eng_jump(r->e, 3);
+        eng_remove(r->e, 0);
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+        bad += st(r).id != 4 || st(r).index != 2;
+    }
+    CHECK(bad == 0);
+    if (bad) printf("  jump and remove: %d of 40 wrong\n", bad);
+    rig_free(r);
+
+    /* tracks so short that all slots are full before anything is heard, on an output that plays in real time */
+    r = rig_new(1);
+    for (i = 0; i < 20; i++) { q[i] = (core_id)i + 1; track(r, i + 1, 44100, 2, 10 + i, -1, 0, 0); }
+    queue(r, 20, q, 0);
+    eng_play(r->e);
+    CHECK(wait_ev(r, ENG_EV_END, 1, 5000));
+    for (at = 0, i = 0; i < 20; i++) at = expect(r, at, i + 1, 0, 10 + i);
+    CHECK(at == heard(r) && count(r, ENG_EV_TRACK) == 20);
+    rig_free(r);
+}
+
 static void t_args(void)
 {
     rig *r = rig_new(0);
@@ -844,7 +929,7 @@ int main(int argc, char **argv)
         { "skip", t_skip }, { "edit", t_edit_late }, { "repeat", t_repeat }, { "shuffle", t_shuffle }, { "bad", t_bad_files },
         { "card", t_card_gone }, { "output", t_output_fails }, { "slow", t_slow_decoder }, { "cue", t_cue }, { "resample", t_resampled },
         { "dsd", t_dsd }, { "live", t_live }, { "route", t_route }, { "sound", t_sound }, { "limit", t_dsp_limit },
-        { "underrun", t_underrun }, { "args", t_args }
+        { "underrun", t_underrun }, { "model", t_model }, { "args", t_args }
     };
     const char *only = argc > 1 ? argv[1] : NULL, *tmp = getenv("TMPDIR");
     unsigned i;

@@ -25,6 +25,7 @@
 #define SEG(e, i)   (&(e)->seg[(i) & (SEGS - 1)])
 #define CMDS        32
 #define NOTES       16
+#define PIECE       4096u              /* most frames decode writes into the ring in one go */
 #define MAX_FAILS   10                 /* bad tracks in a row before it stops */
 #define STARVE_MS   60                 /* less than this left in the output: stop cleanly */
 
@@ -119,6 +120,8 @@ struct engine {
     eng_queue q;
     int32_t   cur;
     int32_t   dec_idx, end_x;        /* queue index being decoded; the track that was tried last at the end */
+    int32_t   go_idx;                /* where a jump goes that control has not made yet */
+    int       curgone;               /* C_CURGONE commands on their way */
     int32_t   segq[SEGS], segx[SEGS];/* queue index of each segment; the index that was tried first for it */
     int       plan_dirty;
     eng_repeat rep;
@@ -129,7 +132,7 @@ struct engine {
     eng_state st;
     seg       now;
     int64_t   hold_ms;               /* the place to show and to start from while nothing runs */
-    int       live, newq;
+    int       live, newq;            /* newq: C_NEWQ commands on their way. Until then indexes are the new queue's */
     uint32_t  last_seg; int64_t last_ms;
     job       job;
     _Atomic uint32_t job_seq, job_done;
@@ -182,7 +185,12 @@ static void refs(engine *e, eng_refs *r)
     r->ix[r->n++] = &e->cur;
     r->ix[r->n++] = &e->dec_idx;
     r->ix[r->n++] = &e->end_x;
+    r->ix[r->n++] = &e->go_idx;
     for (i = 0; i < SEGS; i++) { r->ix[r->n++] = &e->segq[i]; r->ix[r->n++] = &e->segx[i]; }
+    for (i = 0; i < e->c_n; i++) {
+        cmd *m = &e->cmds[(e->c_at + i) % CMDS];
+        if (m->type == C_JUMP) r->ix[r->n++] = &m->a;
+    }
 }
 
 static void period_for(uint32_t rate, uint32_t *frames, uint32_t *count)
@@ -265,16 +273,22 @@ static int a_ahead(engine *e, astate *a)
     return (uint32_t)d > most ? (int)most : d;
 }
 
-/* Frames the output took but nobody heard go back into the ring. */
-static void a_rewind(engine *e, astate *a, uint32_t n)
+/* Frames the output took but nobody heard go back into the ring. Returns how many of them are
+ * written over already. Decode may be writing one piece right now, so behind "keep" a piece less
+ * than the free room is good. */
+static uint32_t a_rewind(engine *e, astate *a, uint32_t n)
 {
     uint32_t tail = atomic_load_explicit(&e->tail, memory_order_relaxed), head = ld(&e->head);
-    uint32_t most = tail - a->heard, room = RING_FRAMES - (head - tail);
+    uint32_t most = tail - a->heard, room = RING_FRAMES - (head - tail), keep = ld(&e->keep);
+    uint32_t good = room > PIECE ? room - PIECE : 0, lost = 0;
+    if (keep > room) keep = room;
+    if (good < keep) good = keep;
     if (n > most) n = most;
-    if (n > room) { st32(&e->a_short, 1); n = room; }  /* written over already: needs a seek */
+    if (n > good) { lost = n - good; n = good; }
     tail -= n;
     st32(&e->tail, tail);
     while (a->sw > a->hs && (int32_t)(tail - SEG(e, a->sw)->start) < 0) a->sw--;
+    return lost;
 }
 
 static void a_cut(engine *e, astate *a)
@@ -347,8 +361,9 @@ static void a_request(engine *e, astate *a)
         a->started = a->fading = 0;
         /* first request: only stop. Second: the number of frames nobody heard, plus one */
         if ((n = atomic_exchange(&e->a_rewind, 0u))) {
-            a_rewind(e, a, n - 1);
-            a_publish(e, a, 0, 0);
+            n = a_rewind(e, a, n - 1);
+            if (n) st32(&e->a_short, 1);        /* needs a seek */
+            a_publish(e, a, n, 0);
         }
         st32(&e->a_ack, r);
         eng_sig_post(&e->sc);
@@ -407,7 +422,12 @@ static void a_start(engine *e, astate *a)
         a->in_ms = 0;
         eng_dsp_reset(&e->fx, &pl, a->rate, a->in_left ? 0.0f : a->rg);
     }
-    if (ld(&e->n_heard) < a->sw + 1u && a->sw == a->hs) st32(&e->n_heard, a->sw + 1u);
+    if (ld(&e->n_heard) == 0) {      /* the first sound of this run. Empty tracks before it were stepped over */
+        a->hs = a->sw;
+        a->heard = atomic_load_explicit(&e->tail, memory_order_relaxed);
+        a->played = 0;
+        st32(&e->n_heard, a->sw + 1u);
+    }
     a_publish(e, a, 0, 1);
     a_flag(e, F_STARTED);
 }
@@ -428,9 +448,10 @@ static void a_starve(engine *e, astate *a)
     }
     out_halt(e->out, &unheard);
     a->started = 0;
-    if (unheard > 0) a_rewind(e, a, (uint32_t)unheard);
+    left = unheard > 0 ? a_rewind(e, a, (uint32_t)unheard) : 0;
     atomic_fetch_add(&e->starved, 1u);
-    a_publish(e, a, 0, 0);
+    if (ld(&e->a_req) != a->req) return;  /* control halted it too and may have the count: it reports */
+    a_publish(e, a, left, 0);
     a_flag(e, F_STARVED);
 }
 
@@ -444,8 +465,16 @@ static void a_step(engine *e, astate *a)
     n = head - tail;
     if (n_push == 0 || n == 0) {
         if (!eof) {
-            if (a->started) a_starve(e, a);
-            else eng_sig_wait(&e->sa, -1);
+            uint32_t hd = ld(&e->n_heard);
+            if (!a->started) {
+                eng_sig_wait(&e->sa, -1);
+            } else if (n_push + 1 - (hd ? hd - 1 : 0) > SEGS) {
+                out_finish(e->out);      /* tiny tracks hold every slot: more comes only after they are heard */
+                a->started = 0;
+                if (ld(&e->a_req) == a->req) a_publish(e, a, 0, 0);
+            } else {
+                a_starve(e, a);
+            }
             return;
         }
         if (a->started) { out_finish(e->out); a->started = 0; }
@@ -473,8 +502,8 @@ static void a_step(engine *e, astate *a)
     }
     if (!a->started) {
         uint32_t c = ld(&e->n_ctl);
-        /* A quarter of a second first, unless many tiny tracks fill all slots before that. */
-        if (!eof && head - tail < SEG(e, a->sw)->rate / 4u && n_push + 1 - (c ? c - 1 : 0) <= SEGS) { eng_sig_wait(&e->sa, -1); return; }
+        /* A quarter of a second first, unless the whole track is there or tiny tracks fill all slots. */
+        if (!eof && a->sw + 1 == n_push && head - tail < SEG(e, a->sw)->rate / 4u && n_push + 1 - (c ? c - 1 : 0) <= SEGS) { eng_sig_wait(&e->sa, -1); return; }
         a_start(e, a);
         return;
     }
@@ -586,6 +615,7 @@ static int d_cut(engine *e, uint32_t k, uint32_t at)
     /* The audio thread always answers: it is parked, asleep, or in a write of at most 2 s. */
     while (!(r = ld(&e->cut_res)) && !ld(&e->quit)) eng_sig_wait(&e->sd, 100);
     atomic_fetch_add(r == 1 ? &e->cuts : &e->late_cuts, 1u);
+    eng_sig_post(&e->sd);       /* the wait may have taken the post of a new job */
     return r == 1;
 }
 
@@ -658,7 +688,7 @@ static int d_put(engine *e, dstate *D, const uint8_t *p, int n)
 {
     while (n > 0) {
         uint32_t c = (uint32_t)n, h = ld(&e->head) & RING_MASK;
-        if (c > 4096) c = 4096;
+        if (c > PIECE) c = PIECE;
         if (c > RING_FRAMES - h) c = RING_FRAMES - h;
         if (d_space(e, D, c) < 0) return -1;
         memcpy(e->ring + (size_t)h * 8, p, (size_t)c * 8);
@@ -840,7 +870,7 @@ static int d_attach(engine *e, dstate *D, int first)
     e->segx[n % SEGS] = e->end_x;
     if (first) {
         e->now = *s;
-        if (!D->live) e->cur = e->dec_idx;
+        if (!D->live && e->dec_idx >= 0) e->cur = e->dec_idx;   /* -1: the queue or the place changed meanwhile */
     }
     st32(&e->n_push, n + 1);
     unlock(e);
@@ -1030,7 +1060,7 @@ static void *decode_main(void *arg)
 /* ======================= control thread ======================= */
 
 typedef struct cstate {
-    int      go; int32_t go_idx; int64_t go_ms; int go_fade;   /* a jump that waits for more commands */
+    int      go; int64_t go_ms; int go_fade;   /* a jump to e->go_idx that waits for more commands */
     int      need_job;                /* the decoder is closed or the ring is stale */
     int      ended;
     uint64_t retry_at, failed_at;
@@ -1058,9 +1088,10 @@ static int c_audio(engine *e, uint32_t mode, int wait_ms)
     if (!wait_ms) return 0;
     while (ld(&e->a_ack) != r) {
         uint64_t now = eng_now_us();
-        if (now >= end) return CORE_ERR_TIMEOUT;
+        if (now >= end) { eng_sig_post(&e->sc); return CORE_ERR_TIMEOUT; }
         eng_sig_wait(&e->sc, (int)((end - now) / 1000u) + 1);
     }
+    eng_sig_post(&e->sc);       /* the wait may have taken the post of a command or a flag */
     return 0;
 }
 
@@ -1095,6 +1126,39 @@ static int64_t where(engine *e, int extrapolate)  /* ms in the track; lk is held
     return w[PW_SEG] + 1 > ld(&e->n_ctl) && n->dur_ms >= 0 ? n->dur_ms : n->base_ms;
 }
 
+static void c_told(engine *e, cstate *c, core_id id, int32_t idx, int always)
+{
+    if (!always && id == c->told_id && idx == c->told_idx) return;
+    c->told_id = id;
+    c->told_idx = idx;
+    c_event(e, ENG_EV_TRACK, id, idx);
+}
+
+/* Takes in the tracks whose first sample was heard since the last look. 1: the next of them is no
+ * longer in the queue. It stays, c_heard decides. */
+static int c_take(engine *e, cstate *c)
+{
+    for (;;) {
+        uint32_t k;
+        int32_t idx;
+        int live;
+        lock(e);
+        k = ld(&e->n_ctl);
+        if (e->newq || k >= ld(&e->n_heard)) { unlock(e); return 0; }
+        idx = e->segq[k % SEGS];
+        live = e->live;
+        if (!live && idx < 0) { unlock(e); return 1; }
+        e->now = *SEG(e, k);
+        e->hold_ms = -1;
+        if (!live) e->cur = idx;
+        st32(&e->n_ctl, k + 1);
+        unlock(e);
+        eng_sig_post(&e->sd);
+        if (live) continue;
+        c_told(e, c, SEG(e, k)->id, idx, k > 0);  /* repeat one: each round counts */
+    }
+}
+
 /* Silence now. Afterwards both other threads leave the ring alone. */
 static void c_stop_audio(engine *e, cstate *c)
 {
@@ -1115,6 +1179,7 @@ static void c_stop_audio(engine *e, cstate *c)
     if (ld(&e->a_short)) c->need_job = 1;
     atomic_store(&e->flags, 0u);
     c->retry_at = 0;
+    c_take(e, c);   /* a track that began in this moment counts, or the place would be the old track's end */
 }
 
 /* Hands the decode thread a new start. The audio thread is parked. */
@@ -1133,14 +1198,7 @@ static void c_job(engine *e, int type, int64_t ms, const decoder *live)
     eng_sig_post(&e->sd);
     /* It answers before it opens anything; only a read that hangs can hold it up. */
     while (ld(&e->job_done) != s) eng_sig_wait(&e->sc, 50);
-}
-
-static void c_told(engine *e, cstate *c, core_id id, int32_t idx, int always)
-{
-    if (!always && id == c->told_id && idx == c->told_idx) return;
-    c->told_id = id;
-    c->told_idx = idx;
-    c_event(e, ENG_EV_TRACK, id, idx);
+    eng_sig_post(&e->sc);
 }
 
 static void c_end_live(engine *e, cstate *c)
@@ -1166,7 +1224,6 @@ static void c_start(engine *e, cstate *c, int64_t ms, int play, int fadein)
     e->now.id = id;
     e->hold_ms = ms;
     e->live = 0;
-    e->newq = 0;
     unlock(e);
     c->need_job = 0;
     c->ended = 0;
@@ -1214,29 +1271,23 @@ static void c_notes(engine *e, cstate *c)
     }
 }
 
-/* Tracks whose first sample was heard since the last look. */
 static void c_heard(engine *e, cstate *c)
 {
-    uint32_t k;
-    while ((k = ld(&e->n_ctl)) < ld(&e->n_heard)) {
-        int32_t idx;
-        int live;
+    while (c_take(e, c)) {  /* removed from the queue when it was too late to take it back */
+        uint32_t k;
+        int due;
         lock(e);
-        idx = e->segq[k % SEGS];
-        live = e->live;
+        k = ld(&e->n_ctl);
         e->now = *SEG(e, k);
         e->hold_ms = -1;
-        if (idx >= 0) e->cur = idx;
         st32(&e->n_ctl, k + 1);
+        due = e->curgone;   /* the current track itself: C_CURGONE is on its way and knows where to go */
+        if (!due) e->go_idx = eng_q_next(&e->q, e->cur, e->rep, 1);
         unlock(e);
         eng_sig_post(&e->sd);
-        if (live) continue;
-        if (idx < 0) {  /* removed from the queue when it was too late to take it back */
-            lock(e); idx = eng_q_next(&e->q, e->cur, e->rep, 1); unlock(e);
-            c->go = 1; c->go_idx = idx; c->go_ms = 0; c->go_fade = 0;
-            return;
-        }
-        c_told(e, c, SEG(e, k)->id, idx, k > 0);  /* repeat one: each round counts */
+        if (due) continue;
+        c->go = 1; c->go_ms = 0; c->go_fade = 0;
+        return;
     }
 }
 
@@ -1299,23 +1350,28 @@ static void c_retry(engine *e, cstate *c)
 static void c_go(engine *e, cstate *c)
 {
     eng_state s;
-    int fade;
-    lock(e); s = e->st; fade = e->fade_ms; unlock(e);
+    int fade, newq;
+    int32_t idx;
+    core_id id = 0;
     c->go = 0;
+    lock(e);
+    s = e->st;
+    fade = e->fade_ms;
+    idx = e->go_idx;
+    /* With a new queue the index means another track. Its C_NEWQ is next and stops everything. */
+    if (e->newq || (s == ENG_STOPPED && idx < 0)) { unlock(e); return; }
     if (s == ENG_STOPPED) {
-        core_id id = 0;
-        if (c->go_idx < 0) return;
-        lock(e);
-        e->cur = c->go_idx < e->q.n ? c->go_idx : e->q.n - 1;
+        idx = e->cur = idx < e->q.n ? idx : e->q.n - 1;
+        e->dec_idx = -1;
         e->hold_ms = c->go_ms;
-        if (e->cur >= 0) id = e->q.it[e->cur].id;
+        if (idx >= 0) id = e->q.it[idx].id;
         if (id != e->now.id) { memset(&e->now, 0, sizeof e->now); e->now.dur_ms = -1; e->now.id = id; }
-        c->go_idx = e->cur;
         unlock(e);
         c->ended = 0;
-        c_told(e, c, id, c->go_idx, 0);
+        c_told(e, c, id, idx, 0);
         return;
     }
+    unlock(e);
     if (s == ENG_PLAYING && c->go_fade && fade > 0) {
         st32(&e->a_fade_ms, (uint32_t)fade);
         c_audio(e, A_FADE, fade + 2500);
@@ -1323,7 +1379,16 @@ static void c_go(engine *e, cstate *c)
         fade = 0;
     }
     c_stop_audio(e, c);
-    if (c->go_idx < 0) {          /* next after the last track */
+    lock(e);
+    newq = e->newq;
+    idx = e->go_idx;              /* read again: an edit may have moved it during the fade */
+    if (!newq && idx >= 0) {
+        e->cur = idx < e->q.n ? idx : e->q.n - 1;
+        e->dec_idx = -1;          /* decode may still be busy with the old place and must not write cur */
+    }
+    unlock(e);
+    if (newq) return;
+    if (idx < 0) {                /* next after the last track */
         c_job(e, J_CLOSE, 0, NULL);
         c_queue_end(e, c);
         c->told = ENG_STOPPED;
@@ -1331,9 +1396,6 @@ static void c_go(engine *e, cstate *c)
         c_event(e, ENG_EV_END, 0, 0);
         return;
     }
-    lock(e);
-    e->cur = c->go_idx < e->q.n ? c->go_idx : e->q.n - 1;
-    unlock(e);
     c_start(e, c, c->go_ms, s != ENG_PAUSED, fade);
 }
 
@@ -1385,7 +1447,7 @@ static void c_route(engine *e, cstate *c, const cmd *m)
     unlock(e);
     stale = !now.rate || d_choose(e, &now.file, e->live, &k) < 0 || k.out_rate != now.rate || k.mode != now.mode;
     if (stale || ld(&e->n_push) > ld(&e->n_ctl)) c->need_job = 1;
-    else { lock(e); e->hold_ms = -1; unlock(e); }
+    else if (!c->need_job) { lock(e); e->hold_ms = -1; unlock(e); }   /* need_job from before: hold_ms is the only record of the place */
     if (r < 0) {
         c_state(e, ENG_PAUSED);
         c_event(e, ENG_EV_ERROR, 0, r);
@@ -1412,7 +1474,7 @@ static void c_do(engine *e, cstate *c, cmd *m)
     int live;
     lock(e);
     s = e->st;
-    cur = c->go ? c->go_idx : e->cur;
+    cur = c->go ? e->go_idx : e->cur;
     live = e->live;
     unlock(e);
     switch (m->type) {
@@ -1430,7 +1492,7 @@ static void c_do(engine *e, cstate *c, cmd *m)
             c_start(e, c, ms < 0 ? 0 : ms, 1, 0);
         } else if (s == ENG_STOPPED || (s == ENG_PAUSED && c->need_job)) {
             lock(e);
-            if (c->ended) e->cur = e->q.n ? 0 : -1;
+            if (c->ended && !e->newq) { e->cur = e->q.n ? 0 : -1; e->dec_idx = -1; }
             ms = e->hold_ms < 0 ? 0 : e->hold_ms;
             unlock(e);
             c_start(e, c, ms, 1, 0);
@@ -1455,27 +1517,32 @@ static void c_do(engine *e, cstate *c, cmd *m)
         break;
     case C_NEXT:
         if (live) break;
-        lock(e); c->go_idx = eng_q_next(&e->q, cur, e->rep, 1); unlock(e);
-        if (c->go_idx < 0 && s == ENG_STOPPED) break;
+        lock(e);
+        cur = eng_q_next(&e->q, c->go ? e->go_idx : e->cur, e->rep, 1);
+        if (cur >= 0 || s != ENG_STOPPED) e->go_idx = cur;
+        unlock(e);
+        if (cur < 0 && s == ENG_STOPPED) break;
         c->go = c->go_fade = 1; c->go_ms = 0;
         break;
     case C_PREV:
         if (live) break;
         lock(e);
         ms = c->go ? c->go_ms : where(e, 1);
-        c->go_idx = ms > 3000 ? cur : eng_q_prev(&e->q, cur, e->rep);
+        cur = c->go ? e->go_idx : e->cur;
+        if (ms <= 3000) cur = eng_q_prev(&e->q, cur, e->rep);
+        if (cur >= 0) e->go_idx = cur;
         unlock(e);
-        if (c->go_idx < 0) break;
+        if (cur < 0) break;
         c->go = c->go_fade = 1; c->go_ms = 0;
         break;
     case C_JUMP:
         if (live) { c_stop_audio(e, c); c_job(e, J_CLOSE, 0, NULL); c_end_live(e, c); }
-        c->go = c->go_fade = 1; c->go_idx = m->a; c->go_ms = 0;
+        c->go = c->go_fade = 1; c->go_ms = 0;   /* go_idx: set when the command was taken out */
         break;
     case C_SEEK:
         if (live || cur < 0) break;
-        if (!c->go) c->go_fade = 0;
-        c->go = 1; c->go_idx = cur; c->go_ms = m->v < 0 ? 0 : m->v;
+        if (!c->go) { c->go_fade = 0; lock(e); e->go_idx = e->cur; unlock(e); }
+        c->go = 1; c->go_ms = m->v < 0 ? 0 : m->v;
         break;
     case C_NEWQ:
         if (!live && s != ENG_STOPPED) {
@@ -1494,11 +1561,13 @@ static void c_do(engine *e, cstate *c, cmd *m)
             memset(&e->now, 0, sizeof e->now);
             e->now.dur_ms = -1;
             if (e->cur >= 0) e->now.id = e->q.it[e->cur].id;
+            st32(&e->n_ctl, ld(&e->n_heard));   /* what the old queue played last is not news any more */
         }
-        e->newq = 0;
+        e->newq--;
         unlock(e);
         break;
     case C_CURGONE:
+        lock(e); e->curgone--; unlock(e);
         if (live || s == ENG_STOPPED) {
             lock(e);
             if (!live) { e->hold_ms = 0; if (e->cur >= 0) e->now.id = e->q.it[e->cur].id; }
@@ -1506,8 +1575,8 @@ static void c_do(engine *e, cstate *c, cmd *m)
             unlock(e);
             break;
         }
-        lock(e); cur = e->cur; unlock(e);
-        c->go = 1; c->go_fade = 0; c->go_idx = cur; c->go_ms = 0;
+        lock(e); e->go_idx = e->cur; unlock(e);
+        c->go = 1; c->go_fade = 0; c->go_ms = 0;
         break;
     case C_DSP: c_dsp(e, c); break;
     case C_DSDMODE:
@@ -1587,6 +1656,7 @@ static void *control_main(void *arg)
                 memset(&e->cmds[e->c_at], 0, sizeof m);
                 e->c_at = (e->c_at + 1) % CMDS;
                 e->c_n--;
+                if (m.type == C_JUMP) e->go_idx = m.a;   /* from here on refs() moves this one along */
             }
             unlock(e);
             if (!have) break;
@@ -1611,21 +1681,28 @@ static void *control_main(void *arg)
 
 /* ======================= public calls ======================= */
 
-static int post(engine *e, const cmd *m)
+static int put(engine *e, const cmd *m)   /* lk is held */
 {
-    int r = CORE_OK;
-    lock(e);
     if (e->c_n) {  /* only the last of several seeks or slider moves counts */
         cmd *l = &e->cmds[(e->c_at + e->c_n - 1) % CMDS];
         if (l->type == m->type && (m->type == C_SEEK || m->type == C_JUMP || m->type == C_DSP || m->type == C_DSDMODE)) {
             *l = *m;
-            unlock(e);
             return CORE_OK;
         }
     }
     /* One place stays free for the command that must not be lost. */
-    if (e->c_n >= CMDS - (m->type != C_QUIT)) r = CORE_ERR_BUSY;
-    else { e->cmds[(e->c_at + e->c_n) % CMDS] = *m; e->c_n++; atomic_fetch_add(&e->c_posted, 1u); }
+    if (e->c_n >= CMDS - (m->type != C_QUIT)) return CORE_ERR_BUSY;
+    e->cmds[(e->c_at + e->c_n) % CMDS] = *m;
+    e->c_n++;
+    atomic_fetch_add(&e->c_posted, 1u);
+    return CORE_OK;
+}
+
+static int post(engine *e, const cmd *m)
+{
+    int r;
+    lock(e);
+    r = put(e, m);
     unlock(e);
     if (r == CORE_OK) eng_sig_post(&e->sc);
     return r;
@@ -1659,7 +1736,7 @@ engine *eng_new(output *out, const eng_hooks *hooks)
     eng_lock_memory(e->ring, (size_t)RING_FRAMES * 8);
     if (pthread_mutex_init(&e->lk, NULL)) goto fail;
     eng_sig_init(&e->sa); eng_sig_init(&e->sd); eng_sig_init(&e->sc);
-    e->cur = e->dec_idx = e->end_x = -1;
+    e->cur = e->dec_idx = e->end_x = e->go_idx = -1;
     for (i = 0; i < SEGS; i++) e->segq[i] = e->segx[i] = -1;
     e->gapless = 1;
     e->dsp.speed = e->dsp.width = 100;
@@ -1740,6 +1817,7 @@ static void shuffle_now(engine *e)
 int eng_set_queue(engine *e, const core_id *ids, int n, int start)
 {
     int r, i;
+    cmd m;
     if (!e || n < 0 || (n && (start < 0 || start >= n))) return CORE_ERR_ARG;
     lock(e);
     if (e->c_n >= CMDS - 2) { unlock(e); return CORE_ERR_BUSY; }
@@ -1754,14 +1832,17 @@ int eng_set_queue(engine *e, const core_id *ids, int n, int start)
             refs(e, &rf);
             eng_q_shuffle(&e->q, &pin, 1, &rf);
         }
-        e->newq = 1;
         e->hold_ms = 0;
+        /* In the same breath as the change: no other command can come between, and there is room. */
+        memset(&m, 0, sizeof m);
+        m.type = C_NEWQ;
+        e->newq++;
+        put(e, &m);
     }
     unlock(e);
     if (r < 0) return r;
-    r = simple(e, C_NEWQ, 0, 0, 0);
     changed(e);
-    return r;
+    return CORE_OK;
 }
 
 int eng_insert(engine *e, const core_id *ids, int n, int at)
@@ -1784,18 +1865,31 @@ int eng_insert(engine *e, const core_id *ids, int n, int at)
 int eng_remove(engine *e, int index)
 {
     eng_refs rf;
-    int r, gone_now;
+    int r, i, gone_now, go_gone, after;
+    cmd m;
     if (!e) return CORE_ERR_ARG;
     lock(e);
     if (e->c_n >= CMDS - 2) { unlock(e); return CORE_ERR_BUSY; }
     refs(e, &rf);
     gone_now = index == e->cur;
+    go_gone = index == e->go_idx;
     r = eng_q_remove(&e->q, index, &rf);
-    if (r >= 0 && gone_now) e->cur = index < e->q.n ? index : e->q.n - 1;
+    if (r < 0) { unlock(e); return r; }
+    after = index < e->q.n ? index : e->q.n - 1;     /* whoever wanted the removed track gets this one */
+    if (go_gone) e->go_idx = after;
+    for (i = 0; i < e->c_n; i++) {
+        cmd *j = &e->cmds[(e->c_at + i) % CMDS];
+        if (j->type == C_JUMP && j->a < 0) j->a = after;
+    }
+    if (gone_now) {
+        e->cur = after;
+        memset(&m, 0, sizeof m);
+        m.type = C_CURGONE;
+        e->curgone++;
+        put(e, &m);
+    }
     e->plan_dirty = 1;
     unlock(e);
-    if (r < 0) return r;
-    if (gone_now) simple(e, C_CURGONE, 0, 0, 0);
     changed(e);
     return r;
 }

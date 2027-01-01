@@ -86,6 +86,12 @@ try ff -i "$W/src.wav" -c:a wmav2 -b:a 160k "$D/a/tone.wma"
 for f in cbr.mp3 vbr.mp3 mono22.mp3 layer2.mp2 tone.ogg; do [ -s "$D/a/$f" ] && add $f lossy; done
 # Opus always decodes at 48 kHz
 [ -s "$D/a/tone.opus" ] && add tone.opus lossy
+# HE-AAC, when this is a Mac: only for crashes and memory, the rest is in core/decode_lossy/test
+if command -v afconvert >/dev/null; then
+    try afconvert -f m4af -d aach -b 64000 "$W/src.wav" "$D/bad/he1.m4a"
+    try afconvert -f m4af -d aacp -b 32000 "$W/src.wav" "$D/bad/he2.m4a"
+    for f in he1.m4a he2.m4a; do if [ -s "$D/bad/$f" ]; then row "bad/$f" bad -; fi; done
+fi
 for f in aac.m4a adts.aac tone.wma; do [ -s "$D/a/$f" ] && add $f opt; done
 
 # ---- DSD ----
@@ -172,6 +178,36 @@ FILE "concert.flac" WAVE
     INDEX 01 00:04:00
 EOF
 printf '#EXTM3U\n#EXTINF:1,First Song\nArtist A/Album One/01 one.flac\nArtist A/Album One/03 three.flac\n../../../../etc/passwd\nmissing.flac\n' >"$L/mine.m3u8"
+
+# ---- one album for test_e2e: one tune cut into tracks, so that every join can be checked ----
+# track   1 flac 2 flac   44.1 kHz 16 bit   one recording cut at an odd sample
+#         3 wav  4 alac   48 kHz 24 bit     the same
+#         5 flac          96 kHz 24 bit
+#         6 mp3  7 flac   44.1 kHz          lossy into lossless
+# ref/e2e-*.s32 holds what has to come out, as 32-bit stereo.
+E="$D/e2e/Mixed Band/Mixed Album"; mkdir -p "$E" "$D/e2e/Other"
+tag() { echo "-metadata|artist=Mixed Band|-metadata|album_artist=Mixed Band|-metadata|album=Mixed Album|-metadata|title=Part $1|-metadata|track=$1|-metadata|date=2020"; }
+cut() { # track-number source filter out codec...
+    local n=$1 src=$2 f=$3 out=$4 t; shift 4
+    IFS='|' read -r -a t <<<"$(tag "$n")"
+    ff -i "$src" -af "$f" "${t[@]}" "$@" "$E/$out"
+}
+sweep() { echo "aevalsrc=exprs=0.3*sin(2*PI*(200+90*t)*t)+0.1*sin(2*PI*3001*t)|0.3*sin(2*PI*(310+70*t)*t)+0.1*sin(2*PI*2003*t):s=$1:d=$2"; }
+ff -f lavfi -i "$(sweep 44100 6)" -c:a pcm_s16le "$W/e44.wav"
+ff -f lavfi -i "$(sweep 48000 5)" -c:a pcm_s24le "$W/e48.wav"
+ff -f lavfi -i "$(sweep 96000 3)" -c:a pcm_s24le "$W/e96.wav"
+ff -f lavfi -i "$(sweep 44100 3)" -c:a pcm_s16le "$W/e44b.wav"
+cut 1 "$W/e44.wav" "atrim=end_sample=100003" "01 part.flac" -c:a flac
+cut 2 "$W/e44.wav" "atrim=start_sample=100003" "02 part.flac" -c:a flac
+cut 3 "$W/e48.wav" "atrim=end_sample=77777" "03 part.wav" -c:a pcm_s24le
+cut 4 "$W/e48.wav" "atrim=start_sample=77777" "04 part.m4a" -c:a alac -sample_fmt s32p
+cut 5 "$W/e96.wav" anull "05 part.flac" -c:a flac -sample_fmt s32
+cut 6 "$W/src.wav" anull "06 part.mp3" -c:a libmp3lame -b:a 192k
+cut 7 "$W/e44b.wav" anull "07 part.flac" -c:a flac
+for r in e44 e48 e96 e44b; do ff -i "$W/$r.wav" -f s32le -c:a pcm_s32le "$D/ref/e2e-$r.s32"; done
+ff -i "$W/src.wav" -f s32le -c:a pcm_s32le "$D/ref/e2e-mp3.s32"
+cp "$L/mixed/picture.mp3" "$D/e2e/Other/Über uns.mp3"
+cp "$D/bad/random.flac" "$D/e2e/Other/broken.flac"
 
 mkdir -p "$D/fuzzseed"
 ff -f lavfi -i "testsrc2=s=64x48" -frames:v 1 "$D/fuzzseed/p.png"

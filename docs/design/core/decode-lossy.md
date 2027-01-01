@@ -31,10 +31,11 @@ file -> dec_io -> dec_lossy[] (table.c)
 
 ## Limits
 
-- **AAC does not meet the 2 MiB decoder limit in `decoder.h`.** 9.8 MB is allocated
-  (host, 64-bit). About 1.1 MiB of it was written to (macOS page-fault count, 16 KiB
-  pages). On Linux untouched pages should stay non-resident; this is not measured.
-  Gapless playback holds two decoders. Every other format is within the limit.
+- **AAC asks for more than the 2 MiB of `decoder.h`:** 9.8 MB (host, 64-bit). It writes
+  to 1.2 MB of it, HE-AAC to 1.35 MB (measured page by page in `test_decoders`, 16 KiB
+  pages). Linux gives no RAM to pages that are only read. On the player the whole app used
+  4.9 MB while playing AAC (measured by the coordinating agent). The engine holds one
+  decoder at a time. Every other format is within the limit as it is.
 - **Mono HE-AAC differs from Apple's decoder**: about 11 dB agreement (stereo HE-AAC:
   30 dB, mono LC: 84 dB against ffmpeg). The error is a short stretch once per frame.
   Upstream libxaac built whole gives the same figure. Audibility not checked.

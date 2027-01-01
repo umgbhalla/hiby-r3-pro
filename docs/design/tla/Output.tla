@@ -27,7 +27,8 @@ CONSTANTS
   Prompt,     \* TRUE: code takes no time, only sleeping and waiting do
   ChunkT,     \* with Prompt: ticks one chunk plays
   HotMax,     \* with Prompt: ticks a wrong volume may be heard at most
-  Mut         \* {}: the code. "old_...": a bug TLC found, since fixed. Else a mutant
+  Mut         \* {}: the code. "old_...": a bug TLC found, since fixed.
+              \* Anything else: a mutant
 
 Q    == 3
 Aud  == "A"
@@ -66,29 +67,36 @@ Write1(d, c, v) == [d EXCEPT !.reg[c] = v, !.own[c] = TRUE, !.q[c] = (v = Q),
 \* es9028 table reload at a port switch: loudest, k07 section 4
 Reset(d) == [d EXCEPT !.reg = [c \in Ch |-> 0], !.own = [c \in Ch |-> FALSE],
                       !.q = [c \in Ch |-> FALSE], !.rst = Ch]
-Start(d)  == [d EXCEPT !.pcm = "run", !.job = JobMax]    \* r3pro_trigger START
-StopP(d)  == [d EXCEPT !.pcm = "setup", !.buf = <<>>]    \* K_PCM_DROP
-CloseP(d) == [d EXCEPT !.pcm = "none",  !.buf = <<>>]
+\* r3pro_queue_mute_work: one job. START asks it to unmute, STOP to mute; the last
+\* one wins while it has not begun. An underrun stops the stream too.
+Queue(d, mute) == [d EXCEPT !.job = JobMax, !.mute = mute]
+Start(d)  == Queue([d EXCEPT !.pcm = "run"], FALSE)      \* r3pro_trigger START
+Halt(d)   == IF d.pcm = "run" THEN Queue(d, TRUE) ELSE d
+StopP(d)  == [Halt(d) EXCEPT !.pcm = "setup", !.buf = <<>>]    \* K_PCM_DROP
+CloseP(d) == [Halt(d) EXCEPT !.pcm = "none",  !.buf = <<>>]
 
 Audible == D.pcm = "run" /\ D.on /\ D.buf # <<>> /\ Head(D.buf) = "M"
 \* Music is heard and some channel holds a loud value that is not ours.
 Loud == Audible /\ \E c \in Ch : ~D.own[c] /\ D.reg[c] < Q
 
-\* r3pro_schedule_mute_work, unmute branch: starts late, writes two registers.
+\* r3pro_schedule_mute_work: starts late, writes two registers. Unmute writes the
+\* loudest value (k07 section 5.2, inferred), mute writes 254, here Q.
 JobBegin == /\ D.job # Off /\ D.run = Off
-            /\ D' = [D EXCEPT !.run = D.job, !.job = Off, !.rs = "L"]
+            /\ D' = [D EXCEPT !.run = D.job, !.job = Off, !.rs = "L",
+                              !.rv = IF D.mute THEN Q ELSE 0, !.mute = FALSE]
             /\ UNCHANGED <<T, O, C, sig>>
 JobWrite == /\ D.run # Off
-            /\ D' = [D EXCEPT !.reg[D.rs] = 0, !.own[D.rs] = FALSE,
+            /\ D' = [D EXCEPT !.reg[D.rs] = D.rv, !.own[D.rs] = FALSE,
                               !.rs = IF D.rs = "L" THEN "R" ELSE "L",
-                              !.run = IF D.rs = "L" THEN D.run ELSE Off]
+                              !.run = IF D.rs = "L" THEN D.run ELSE Off,
+                              !.rv = IF D.rs = "L" THEN @ ELSE 0]
             /\ UNCHANGED <<T, O, C, sig>>
 Job == JobBegin \/ JobWrite
 
 \* The DAC takes one chunk. An empty buffer stops the stream (stop_threshold).
 Play == /\ D.pcm = "run" /\ D.buf # <<>> /\ (Prompt => C.pl = ChunkT)
-        /\ D' = [D EXCEPT !.buf = Tail(@),
-                          !.pcm = IF Len(D.buf) = 1 THEN "xrun" ELSE "run"]
+        /\ D' = IF Len(D.buf) = 1 THEN [Halt(D) EXCEPT !.buf = <<>>, !.pcm = "xrun"]
+                 ELSE [D EXCEPT !.buf = Tail(@)]
         /\ C' = [C EXCEPT !.pl = 0]
         /\ UNCHANGED <<T, O, sig>>
 
@@ -127,7 +135,7 @@ Tick ==
 
 \* After these set_att calls the thread does nothing but unlock mix. The unlock
 \* is put together with the second write: it only lets others go on.
-ThenUnlock == {"b3", "xDrop"}
+ThenUnlock == IF "mix_held" \in Mut THEN {"xDrop"} ELSE {"b3", "xDrop"}
 SetAtt(t, v, r) == [T EXCEPT ![t].pc = IF O.mxok THEN "wL" ELSE r,
                              ![t].val = v, ![t].ret = r, ![t].er = FALSE]
 
@@ -172,7 +180,7 @@ Rises == Next1 < O.cur
 \* output.c:stop_stream, io held, T[t].er is qerr
 Drop(t) ==
   /\ T[t].pc = "xDrop"
-  /\ \/ /\ D' = IF O.active /\ D.pcm # "none" THEN StopP(D) ELSE D
+  /\ \/ /\ D' = IF O.active /\ D.pcm # "none" /\ "no_drop" \notin Mut THEN StopP(D) ELSE D
         /\ T' = [T EXCEPT ![t].pc = IF T[t].er THEN "xQ" ELSE "xE"]
      \/ /\ Fail /\ O.active                       \* out_alsa.c:al_drop -> shut
         /\ D' = CloseP(D)
@@ -225,7 +233,7 @@ AErr(e, why) ==
 \* output.c:out_start, out_write, out_finish: lock io, look at halt_pending
 ACall(op) ==
   /\ A.pc = "idle" /\ O.io = No
-  /\ op # "start" => O.st = "RUNNING"                \* else they return at once
+  /\ op # "start" => O.st = "RUNNING" \/ O.hp > 0    \* else they return at once
   /\ O' = [O EXCEPT !.io = Aud]
   /\ LET F(r) == T' = [T EXCEPT ![Aud] = r @@ [A EXCEPT !.op = op]]
      IN IF O.hp > 0 /\ "no_halt_flag" \notin Mut THEN F([pc |-> "yield"])
@@ -258,9 +266,14 @@ AWoken == /\ A.pc = "aWait" /\ O.wake /\ O.io = No
 AFail == /\ A.pc = "xLock" /\ O.mix = No /\ Quiet(Aud, "xDrop")
          /\ UNCHANGED <<D, C, sig>>
 
-\* output.c:feed, one chunk. out_alsa.c:al_write. 0 back means no room.
-AFeed ==
-  /\ A.pc = "feed"
+\* output.c:feed, one chunk. The look at halt_pending and the sink's write are two
+\* steps: a stop may come between them, and one more chunk goes in after its 255.
+AFeed == /\ A.pc = "feed"
+         /\ IF O.hp > 0 /\ "no_halt_flag" \notin Mut THEN AErr("cancel", "") ELSE Go("put")
+         /\ UNCHANGED <<O, D, C, sig>>
+\* out_alsa.c:al_write. 0 back means no room.
+APut ==
+  /\ A.pc = "put"
   /\ LET last  == A.n = 1
          ok(d) == /\ D' = d
                   /\ T' = [T EXCEPT ![Aud].n = @ - 1,
@@ -268,19 +281,16 @@ AFeed ==
                                     ![Aud].to = IF last THEN "" ELSE @,
                                     ![Aud].k = IF last THEN "" ELSE @]
          more  == [D EXCEPT !.buf = Append(@, A.k)]
-     IN \/ /\ O.hp > 0 /\ "no_halt_flag" \notin Mut
-           /\ AErr("cancel", "") /\ D' = D
-        \/ /\ (O.hp = 0 \/ "no_halt_flag" \in Mut)
-           /\ CASE D.pcm = "run" /\ Len(D.buf) < BufMax -> ok(more)
-                [] D.pcm = "run" /\ Len(D.buf) >= BufMax ->
-                     T' = [T EXCEPT ![Aud].pc = "full"] /\ D' = D
-                [] D.pcm = "prep" ->              \* start_threshold: 2 periods
-                     ok(IF Len(D.buf) = 1 THEN Start(more) ELSE more)
-                [] D.pcm = "xrun" ->
-                     IF "recover_in_place" \in Mut /\ A.op = "write"
-                     THEN Go("feed") /\ D' = [D EXCEPT !.pcm = "prep"]
-                     ELSE AErr("io", "") /\ D' = D
-                [] OTHER -> AErr("err", "") /\ D' = D
+     IN \/ CASE D.pcm = "run" /\ Len(D.buf) < BufMax -> ok(more)
+             [] D.pcm = "run" /\ Len(D.buf) >= BufMax ->
+                  T' = [T EXCEPT ![Aud].pc = "full"] /\ D' = D
+             [] D.pcm = "prep" ->                 \* start_threshold: 2 periods
+                  ok(IF Len(D.buf) = 1 THEN Start(more) ELSE more)
+             [] D.pcm = "xrun" ->
+                  IF "recover_in_place" \in Mut /\ A.op = "write"
+                  THEN Go("feed") /\ D' = [D EXCEPT !.pcm = "prep"]
+                  ELSE AErr("io", "") /\ D' = D
+             [] OTHER -> AErr("err", "") /\ D' = D
         \/ Fail /\ AErr("err", "") /\ D' = D
   /\ UNCHANGED <<O, C, sig>>
 
@@ -313,6 +323,7 @@ Conf == /\ A.pc = "conf"
               /\ \E f \in {"CLOSED", "FAULT"} :          \* UNSUPP or the rest
                    T' = [T EXCEPT ![Aud].pc = "xLock", ![Aud].fin = f,
                                   ![Aud].cont = "aRet"]
+           \/ D.pcm # "none" /\ D' = CloseP(D) /\ T' = T   \* other parameters: shut first
         /\ O' = [O EXCEPT !.active = TRUE, !.lr = FALSE]
         /\ UNCHANGED <<C, sig>>
 TStart == /\ A.pc = "tstart"
@@ -328,7 +339,8 @@ Set0 == /\ A.pc = "set0" /\ O.mix = No
                 /\ T' = [SetAtt(Aud, Q, "set1") EXCEPT
                            ![Aud].n = IF C.age < Settle /\ ~Old("old_clock_last")
                                       THEN 1 ELSE 0]
-        /\ UNCHANGED <<D, C, sig>>
+        /\ C' = IF "clock_restart" \in Mut THEN [C EXCEPT !.age = 0] ELSE C
+        /\ UNCHANGED <<D, sig>>
 Set1 == /\ A.pc = "set1"
         /\ IF A.er THEN AErr("io", "mix") /\ O' = [O EXCEPT !.mix = No]
            ELSE IF C.age >= Settle /\ A.n = 0
@@ -338,17 +350,22 @@ Set1 == /\ A.pc = "set1"
            ELSE /\ T' = [T EXCEPT ![Aud].pc = "tick", ![Aud].cont = "set0", ![Aud].n = 0]
                 /\ O' = [O EXCEPT !.mix = No]
         /\ UNCHANGED <<D, C, sig>>
-\* output.c:tick. Keeps silence queued, then sleeps 10 ms
-ATick ==
-  /\ A.pc = "tick"
+\* output.c:tick. Keeps silence queued, then sleeps 10 ms. Here too a stop may come
+\* after the look at halt_pending; feed looks once more when there is silence to add.
+ATick == /\ A.pc = "tick"
+         /\ IF O.hp > 0 THEN AErr("cancel", "") ELSE Go("tput")
+         /\ UNCHANGED <<O, D, C, sig>>
+ATput ==
+  /\ A.pc = "tput"
   /\ LET sleep == T' = [T EXCEPT ![Aud].pc = "slp", ![Aud].to = A.cont,
                                  ![Aud].cont = ""]
      IN \/ O.hp > 0 /\ AErr("cancel", "") /\ D' = D
-        \/ O.hp = 0 /\ D.pcm = "run" /\ Len(D.buf) < BufMax
-           /\ D' = [D EXCEPT !.buf = Append(@, "S")] /\ sleep
-        \/ O.hp = 0 /\ D.pcm = "run" /\ Len(D.buf) >= 2 /\ D' = D /\ sleep
-        \/ O.hp = 0 /\ D.pcm = "xrun" /\ AErr("io", "") /\ D' = D
-        \/ O.hp = 0 /\ (Fail \/ D.pcm \notin {"run", "xrun"})
+        \/ D.pcm = "run" /\ Len(D.buf) < BufMax
+           /\ D' = [D EXCEPT !.buf = Append(@, IF "settle_music" \in Mut THEN "M" ELSE "S")]
+           /\ sleep
+        \/ D.pcm = "run" /\ Len(D.buf) >= 2 /\ D' = D /\ sleep
+        \/ D.pcm = "xrun" /\ AErr("io", "") /\ D' = D
+        \/ (Fail \/ D.pcm \notin {"run", "xrun"})
            /\ AErr("err", "") /\ D' = D
   /\ UNCHANGED <<O, C, sig>>
 \* vol_step under mix, after a look at halt_pending
@@ -402,9 +419,13 @@ Svc ==
                                          ELSE AgainSlow]
                 ELSE Go("svc2") /\ C' = C
   /\ UNCHANGED <<D, sig>>
+\* A write failed: quiet under the same lock, then the error goes up.
+SvcQuiet == T' = SetAtt(Aud, Q, "svc4") /\ O' = [O EXCEPT !.live = FALSE, !.cur = Q]
+Svc4 == /\ A.pc = "svc4" /\ AErr("io", "mix") /\ O' = [O EXCEPT !.mix = No]
+        /\ UNCHANGED <<D, C, sig>>
 Svc2 ==
   /\ A.pc = "svc2"
-  /\ IF A.er THEN AErr("io", "mix") /\ O' = [O EXCEPT !.mix = No] /\ C' = C
+  /\ IF A.er THEN SvcQuiet /\ C' = C
      ELSE IF O.lr /\ ~Lead /\ Next1 # O.cur
      THEN /\ T' = SetAtt(Aud, Next1, "svc3") /\ O' = O
           /\ C' = UpBefore(Rises)
@@ -415,7 +436,7 @@ Svc2 ==
   /\ UNCHANGED <<D, sig>>
 Svc3 ==
   /\ A.pc = "svc3"
-  /\ IF A.er THEN AErr("io", "mix") /\ O' = [O EXCEPT !.mix = No]
+  /\ IF A.er THEN SvcQuiet
      ELSE /\ SvcDone
           /\ O' = [O EXCEPT !.mix = No, !.cur = A.val, !.live = (A.val = O.tgt),
                             !.lr = (A.val # O.tgt)]
@@ -432,9 +453,9 @@ F3 ==
                          ![Aud].cont = "aRet"]
   /\ UNCHANGED <<O, D, C, sig>>
 
-AudioStep == \/ AStart2 \/ ARet \/ AYield \/ AWoken \/ AFail \/ AFeed \/ AFull
-             \/ Arm0 \/ Arm1 \/ Conf \/ TStart \/ Set0 \/ Set1 \/ ATick
-             \/ Ramp1 \/ Ramp2 \/ Svc \/ Svc2 \/ Svc3 \/ F3
+AudioStep == \/ AStart2 \/ ARet \/ AYield \/ AWoken \/ AFail \/ AFeed \/ APut \/ AFull
+             \/ Arm0 \/ Arm1 \/ Conf \/ TStart \/ Set0 \/ Set1 \/ ATick \/ ATput
+             \/ Ramp1 \/ Ramp2 \/ Svc \/ Svc2 \/ Svc3 \/ Svc4 \/ F3
 
 -----------------------------------------------------------------------------
 (* Control threads *)
@@ -449,7 +470,7 @@ CCall(t) ==
      \/ /\ t \in Routers
         /\ \E on \in BOOLEAN :
              T' = [T EXCEPT ![t] = [T0 EXCEPT !.pc = "b1", !.op = "route", !.on = on,
-                                      !.fin = "CLOSED", !.cont = "r1"]]
+                                      !.fin = "CLOSED", !.cont = "r0"]]
         /\ O' = [O EXCEPT !.hp = @ + 1]
      \/ /\ t \in Setters /\ O' = O
         /\ T' = [T EXCEPT ![t].pc = "v1", ![t].op = "vol"]
@@ -461,7 +482,7 @@ B0(t) == /\ T[t].pc = "b0" /\ T' = [T EXCEPT ![t].pc = "b1"]
 B1(t) == /\ T[t].pc = "b1" /\ O.mix = No /\ Quiet(t, "b3")
          /\ UNCHANGED <<D, C, sig>>
 B3(t) == /\ T[t].pc = "b3" /\ O.io = No /\ T' = [T EXCEPT ![t].pc = "xDrop"]
-         /\ O' = [O EXCEPT !.io = t] /\ UNCHANGED <<D, C, sig>>
+         /\ O' = [O EXCEPT !.io = t, !.mix = IF "mix_held" \in Mut THEN No ELSE @] /\ UNCHANGED <<D, C, sig>>
 
 \* output.c:end_stop: last one wakes the audio thread, then io is free
 EndStop(t, o) ==
@@ -471,12 +492,15 @@ EndStop(t, o) ==
                                    /\ "no_broadcast" \notin Mut)]
 HEnd(t) == T[t].pc = "hEnd" /\ EndStop(t, O) /\ UNCHANGED <<D, C, sig>>
 
-\* output.c:out_route: close, quiet, switch, quiet, filter
-R1(t) == /\ T[t].pc = "r1" /\ O.mix = No
-         /\ T' = SetAtt(t, Q, "r2")
-         /\ O' = [O EXCEPT !.mix = t, !.live = FALSE, !.cur = Q, !.sk = FALSE]
+\* output.c:out_route: close (io held, without mix), then quiet, switch, quiet, filter
+R0(t) == /\ T[t].pc = "r0" /\ T' = [T EXCEPT ![t].pc = "r1"]
+         /\ O' = [O EXCEPT !.sk = FALSE]
          /\ D' = IF O.sk THEN CloseP(D) ELSE D
          /\ UNCHANGED <<C, sig>>
+R1(t) == /\ T[t].pc = "r1" /\ O.mix = No
+         /\ T' = SetAtt(t, Q, "r2")
+         /\ O' = [O EXCEPT !.mix = t, !.live = FALSE, !.cur = Q]
+         /\ UNCHANGED <<D, C, sig>>
 R2(t) ==
   /\ T[t].pc = "r2"
   /\ LET after == IF "no_quiet_after_switch" \in Mut THEN [T EXCEPT ![t].pc = "r4"]
@@ -484,6 +508,7 @@ R2(t) ==
      IN IF T[t].er \/ ~O.mxok
         THEN D' = D /\ T' = [T EXCEPT ![t].pc = "r6", ![t].k = "bad"]
         ELSE \/ D' = [Reset(D) EXCEPT !.on = T[t].on] /\ T' = after
+             \/ D' = [D EXCEPT !.on = T[t].on] /\ T' = after    \* the same port again, or off: no reload
              \/ /\ Fail /\ D' \in {D, Reset(D)}
                 /\ T' = [after EXCEPT ![t].k = "bad"]
   /\ O' = IF T'[t].pc = "r6" THEN [O EXCEPT !.mix = No] ELSE O
@@ -517,7 +542,7 @@ R8(t) ==
 
 \* output.c:out_set_volume. VStep is the body of its loop, mix held.
 VStep(t, tgt) ==
-  LET n1 == IF tgt >= O.cur THEN tgt
+  LET n1 == IF tgt >= O.cur THEN (IF "down_waits" \in Mut THEN O.cur ELSE tgt)
             ELSE IF MayUp THEN Max(tgt, O.cur - 1) ELSE O.cur
   IN IF ~O.live /\ "setter_ignores_live" \notin Mut
      THEN /\ T' = [T EXCEPT ![t] = T0]
@@ -539,9 +564,9 @@ V2(t) ==
   /\ IF T[t].er                                  \* halt(o, OUT_FAULT)
      THEN LET h == [T0 EXCEPT !.pc = "b0", !.op = "halt", !.fin = "FAULT",
                               !.cont = "hEnd"]
-          IN IF "old_setter_gap" \in Mut
+          IN IF Old("old_setter_gap")
              THEN O' = [O EXCEPT !.mix = No] /\ T' = [T EXCEPT ![t] = h]
-             ELSE /\ O' = [O EXCEPT !.live = FALSE, !.cur = Q]  \* quiet first
+             ELSE /\ O' = [O EXCEPT !.live = FALSE, !.cur = Q]  \* quiet, same lock
                   /\ T' = [T EXCEPT ![t] = [h EXCEPT !.pc = "wL", !.val = Q,
                                                      !.ret = "v4"]]
      ELSE /\ O' = [O EXCEPT !.mix = No, !.cur = T[t].val]
@@ -557,7 +582,7 @@ V3(t) ==
   /\ VStep(t, O.tgt)
   /\ UNCHANGED <<D, sig>>
 
-CtlStep(t) == \/ B0(t) \/ B1(t) \/ B3(t) \/ HEnd(t) \/ R1(t) \/ R2(t)
+CtlStep(t) == \/ B0(t) \/ B1(t) \/ B3(t) \/ HEnd(t) \/ R0(t) \/ R1(t) \/ R2(t)
               \/ R4(t) \/ R6(t) \/ R7(t) \/ R8(t) \/ V1(t) \/ V2(t) \/ V3(t)
               \/ V4(t)
 Shared(t) == WriteL(t) \/ WriteR(t) \/ Drop(t) \/ DropQ(t) \/ DropQ2(t)
@@ -595,7 +620,8 @@ Init ==
   /\ \E j \in {Off, JobMax} :
        D = [reg |-> [c \in Ch |-> 0], own |-> [c \in Ch |-> FALSE],
             q |-> [c \in Ch |-> FALSE], pcm |-> "none", buf |-> <<>>,
-            job |-> j, run |-> Off, rs |-> "L", on |-> TRUE, rst |-> {}]
+            job |-> j, mute |-> FALSE, run |-> Off, rs |-> "L", rv |-> 0,
+            on |-> TRUE, rst |-> {}]
   /\ C = [age |-> 0, again |-> Off, up |-> 1, credit |-> 1, hot |-> 0, pl |-> 0]
 
 Next == \/ Alive /\ (\/ Job \/ Play

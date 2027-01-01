@@ -9,6 +9,8 @@
 #define POLL_MS       30000
 #define POLL_LOW_MS   10000
 #define OFF_WAIT_MS   5000
+/* off_work needs at most about 25 s by itself. Later than this, a sync on a broken card hangs. */
+#define OFF_LAST_MS   40000
 /* Low-battery power off. Proposed numbers, the stock player has none (device check P2). */
 #define LOW_MV        3300
 #define LOW_EMPTY_MV  3500    /* at 0 percent */
@@ -89,9 +91,18 @@ int svc_want_release(svc_core *S, int who)
     if (S->waiting) return CORE_ERR_BUSY;
     S->waiting = who;
     S->released = 0;
+    S->release_no = S->release_no % 1000000 + 1;
     S->wait_until = S->now + OFF_WAIT_MS;
-    svc_event_out(S, SVC_EV_RELEASE_AUDIO, 0, NULL);
+    svc_event_out(S, SVC_EV_RELEASE_AUDIO, S->release_no, NULL);
     return CORE_OK;
+}
+
+void svc_release_over(svc_core *S, int who)
+{
+    if (S->waiting != who) return;
+    S->waiting = 0;
+    S->wait_until = 0;
+    svc_event_out(S, SVC_EV_RESUMED, 0, NULL);
 }
 
 /* ---- power off ---------------------------------------------------------- */
@@ -111,11 +122,12 @@ static void off_work(svc_core *S, svc_job *j)
     const char *const argv[] = { j->a == OFF_REBOOT ? "/sbin/reboot" : "/sbin/poweroff", NULL };
     os->run(os->ctx, argv, 5000);
     os->pause(os->ctx, 10000);
-    os->halt(os->ctx, j->a == OFF_REBOOT);
+    os->halt(os->ctx, j->a == OFF_REBOOT, 1);
 }
 
 static void off_done(svc_core *S, svc_job *j)
 {
+    S->off_last = 0;
     if (j->rc) {
         S->off_mode = 0;                           /* the device still runs: take calls again */
         svc_error(S, j->rc, "the updater did not start");
@@ -138,6 +150,7 @@ static void update_done(svc_core *S, svc_job *j)
 {
     S->checking = 0;
     if (j->rc) { svc_error(S, j->rc, j->s1); return; }
+    if (S->off_mode) return;
     battery_read(S);
     if (!S->st.usb_power && S->st.battery < UPDATE_BATTERY) {
         svc_error(S, CORE_ERR_STATE, "charge the battery before an update");
@@ -161,7 +174,7 @@ static void suspend_done(svc_core *S, svc_job *j)
     S->idle_from = S->now;
     S->batt_next = S->jack_next = S->now;
     svc_card_check(S, 0);
-    svc_event_out(S, SVC_EV_RESUMED, 0, NULL);     /* also after a failure: the audio device is free again */
+    svc_release_over(S, WAIT_SUSPEND);             /* also after a failure: the audio device is free again */
 }
 
 static void clock_work(svc_core *S, svc_job *j)
@@ -180,7 +193,7 @@ void svc_power_cmd(svc_core *S, const svc_cmd *c)
 {
     switch (c->kind) {
     case CMD_RELEASED:
-        S->released = 1;
+        if (c->a == S->release_no) S->released = 1;    /* an answer to an older request does not count */
         if (S->off_mode && S->off_at) {            /* quiet already: no need for the whole 5 s */
             int64_t t = S->off_from + 1000;
             if (t < S->now) t = S->now;
@@ -222,23 +235,32 @@ void svc_power_cmd(svc_core *S, const svc_cmd *c)
 void svc_power_tick(svc_core *S)
 {
     if (S->off_mode) {
-        if (!S->off_at) return;
+        if (!S->off_at) {
+            if (!S->off_last) return;
+            if (S->now < S->off_last) { svc_wake_at(S, S->off_last); return; }
+            S->off_last = 0;                       /* the worker hangs: from here, and without a sync */
+            if (S->off_mode == OFF_RECOVERY) S->os->node(S->os->ctx, "/proc/jz/reset/reset", "recovery");
+            S->os->halt(S->os->ctx, S->off_mode != OFF_POWER, 0);
+            return;
+        }
         if (S->now >= S->off_at) {
             svc_job j = { .work = off_work, .done = off_done, .a = S->off_mode };
             S->off_at = 0;
-            S->job_count = S->job_running;         /* what has not started will not start */
+            S->off_last = S->now + OFF_LAST_MS;
+            svc_jobs_drop(S);                      /* what has not started will not start */
             svc_job_add(S, &j);
+            svc_wake_at(S, S->off_last);
         } else {
             svc_wake_at(S, S->off_at);
         }
         return;
     }
-    if (S->waiting) {
+    if (S->waiting && S->wait_until) {
         if (S->released || S->now >= S->wait_until) {
-            int who = S->waiting, ok = S->released;
-            S->waiting = 0;
-            if (who == WAIT_USB) svc_usb_released(S, ok);
-            else if (!ok) { svc_error(S, CORE_ERR_BUSY, "the audio device is in use"); svc_event_out(S, SVC_EV_RESUMED, 0, NULL); }
+            int ok = S->released;
+            S->wait_until = 0;
+            if (S->waiting == WAIT_USB) svc_usb_released(S, ok);
+            else if (!ok) { svc_error(S, CORE_ERR_BUSY, "the audio device is in use"); svc_release_over(S, WAIT_SUSPEND); }
             else {
                 svc_job j = { .work = suspend_work, .done = suspend_done };
                 if (svc_job_add(S, &j)) { j.rc = CORE_ERR_BUSY; suspend_done(S, &j); }

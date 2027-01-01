@@ -61,6 +61,7 @@ A start cannot tell a missing file from a damaged one, and the next change overw
   The sheet may name `.flac` or `.wav` while the file has another extension.
 - A card that is not there (no root, or an empty mount point) keeps its tracks, marked `missing`.
   So does a cancelled scan and an unreadable folder.
+- A cancel that comes just before a scan begins stops that scan. `lib_scan_arm` (`lib_extra.h`) forgets an old one.
 - "Recently added" orders by the scan that first saw a file, then by file time. "Recently played" is a
   counter. Neither depends on the clock.
 - Card playlists are listed and played, never rewritten.
@@ -111,18 +112,18 @@ Measured on the host with 20,000 generated tracks in 2,085 folders (short ASCII 
 sh app/core/library/test/build.sh <outdir>      # FUZZ_ITERS, BENCH_TRACKS set the sizes
 ~~~
 
-Last run, `FUZZ_ITERS=200000 BENCH_TRACKS=20000`:
+`FUZZ_ITERS=200000` was run before the last changes. The last run was with 3000, after the cover code and the cancel were changed:
 
 ~~~text
 compile host+mips: ok
 link host+mips: ok
-  1003 of 1500 altered indexes with a good checksum passed the checks and were browsed
-test_library: 26401 checks, 0 failures
-fuzz_library: 200000 runs over 48 seed files, 81447 parsed as audio, 18223 as pictures, no sanitizer report
+  998 of 1500 altered indexes with a good checksum passed the checks and were browsed
+test_library: 26422 checks, 0 failures
+fuzz_library: 3000 runs over 50 seed files, 1203 parsed as audio, 342 as pictures, no sanitizer report
 ~~~
 
 - `test_library` covers the four legacy encodings, each tag format, real files written by ffmpeg
-  (FLAC, Vorbis, Opus, AAC, ALAC, MP3, AIFF, WavPack), baseline and progressive JPEG from cjpeg, PNG,
+  (FLAC, Vorbis, Opus, AAC, ALAC, MP3, AIFF, WavPack), baseline and progressive JPEG from cjpeg (also 4:4:4 and 4:2:2 as ffmpeg lays them out), PNG,
   BMP, truncated pictures, CUE, playlists, lyrics, missing card, reopen, damaged and altered files of
   our own, and reads during a scan. An earlier build of the same test also passed under ThreadSanitizer.
 - The fuzzer mutates whole files with a fixed seed. It is **not coverage guided**, and it does not run

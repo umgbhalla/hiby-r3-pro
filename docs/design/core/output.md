@@ -61,6 +61,8 @@ A start takes about 0.4 s at a normal volume, not the 0.2 s that CORE-SPEC guess
 - **Crash handlers** need the program's own handlers to be installed first. `kill -9` cannot be caught: the kernel then closes the stream and mutes **(inferred, S7)**.
 - **What no code can fix:** if every kernel call fails right after a port change, an ES9219 stays on at full level with nothing playing. The tests count these cases.
 
+- **A volume write that fails** makes the output quiet before anybody else can touch the volume (bus #589), in `out_set_volume` and between writes.
+
 ## Header changes asked for
 
 Asked of core-contract on the bus (#491), no answer yet. The engine already uses `out_extra.h`. Until then they are in `out_extra.h`: `out_underruns`, `out_emergency_quiet` with `out_install_guard`, and `settle_ms = -1` for exact comparisons with the WAV and null sinks.
