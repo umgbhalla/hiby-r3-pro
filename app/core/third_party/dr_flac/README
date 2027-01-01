@@ -1,0 +1,3 @@
+dr_flac (FLAC and Ogg FLAC decoder). Public domain or MIT-0, see LICENSE.
+URL: https://github.com/mackron/dr_libs   commit: 48837c8902700d847f791c08c3c865006380dba9
+Copied: dr_flac.h, LICENSE. Unchanged. dr_flac_impl.c is ours.

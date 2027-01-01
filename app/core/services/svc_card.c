@@ -1,0 +1,181 @@
+/* svc_card.c - jacks, the SD card and a USB stick.
+ *
+ * A card counts as present when its block device exists and /proc/mounts lists its folder.
+ * sys_server mounts (it knows the file systems). We unmount ourselves, to learn why it fails. */
+#include "svc_int.h"
+
+#include <string.h>
+
+#define JACK_POLL  30000     /* only a net under the kernel events */
+#define TRIES      3
+
+static const struct { const char *part, *disk, *dir; } slot[2] = {
+    { "/dev/mmcblk0p1", "/dev/mmcblk0", "/mnt/sd_0" },
+    { "/dev/sda1",      "/dev/sda",     "/mnt/udisk_0" }
+};
+
+/* ---- jacks -------------------------------------------------------------- */
+void svc_jack_set(svc_core *S, int bit, int on)
+{
+    int old = S->st.jacks, now = on ? old | bit : old & ~bit;
+    if (now == old) return;
+    /* before the event: whoever reacts to it must not see line-out still on */
+    if (!on && (bit & (JACK_HEADSET | JACK_LINEOUT))) cfg_set(CFG_LINEOUT, 0);
+    S->st.jacks = (uint8_t)now;
+    svc_event_out(S, SVC_EV_JACK, now, NULL);
+}
+
+static void usb_dac_read(svc_core *S)
+{
+    char b[1024];
+    int n = S->os->read(S->os->ctx, "/proc/asound/cards", b, sizeof b);
+    svc_jack_set(S, JACK_USB_DAC, n > 0 && strstr(b, "USB-Audio") != NULL);
+}
+
+void svc_jack_read(svc_core *S)
+{
+    static const struct { const char *path; int bit; } sw[] = {
+        { "/sys/class/switch/headset/state", JACK_HEADSET }, { "/sys/class/switch/lineout/state", JACK_LINEOUT },
+        { "/sys/class/switch/balance/state", JACK_BALANCED }, { "/sys/class/switch/spdif/state", JACK_SPDIF }
+    };
+    for (size_t i = 0; i < sizeof sw / sizeof *sw; i++) {
+        char b[16];
+        /* unreadable: keep what we have rather than invent an unplug */
+        if (S->os->read(S->os->ctx, sw[i].path, b, sizeof b) > 0) svc_jack_set(S, sw[i].bit, svc_num(b, 0) != 0);
+    }
+    usb_dac_read(S);
+    S->jack_next = S->now + JACK_POLL;
+}
+
+void svc_jack_tick(svc_core *S)
+{
+    if (S->snd_check && S->now >= S->snd_check) { S->snd_check = 0; usb_dac_read(S); }
+    if (S->now >= S->jack_next) svc_jack_read(S);
+    svc_wake_at(S, S->snd_check);
+    svc_wake_at(S, S->jack_next);
+}
+
+/* ---- cards -------------------------------------------------------------- */
+int svc_mounted(const char *m, const char *dir)
+{
+    size_t n = strlen(dir);
+    while (*m) {
+        size_t line = strcspn(m, "\n");
+        const char *f = memchr(m, ' ', line);
+        if (f && line - (size_t)(f + 1 - m) > n && !memcmp(f + 1, dir, n) && f[1 + n] == ' ') return 1;
+        m += line + (m[line] != 0);
+    }
+    return 0;
+}
+
+void svc_card_check(svc_core *S, int delay)
+{
+    int64_t t = S->now + delay;
+    if (!S->card_check || delay == 0 || t > S->card_check) S->card_check = t;
+}
+
+static void space_work(svc_core *S, svc_job *j)
+{
+    j->rc = S->os->space(S->os->ctx, slot[j->a].dir, &S->res.space.free_bytes, &S->res.space.size);
+}
+
+static void space_done(svc_core *S, svc_job *j)
+{
+    if (j->rc || !(S->st.cards >> j->a & 1)) return;
+    S->st.card_free = S->res.space.free_bytes;
+    S->st.card_size = S->res.space.size;
+}
+
+static void mount_work(svc_core *S, svc_job *j)
+{
+    /* The stock image has an empty /mnt: the stock player makes the folder, so we must too. */
+    const char *const argv[] = { "/bin/mkdir", "-p", slot[j->a].dir, NULL };
+    if (S->os->exists(S->os->ctx, slot[j->a].dir) != 1) S->os->run(S->os->ctx, argv, 2000);
+    j->rc = svc_ask_sys(S, j, j->a ? "MOUNT:MOUNT:/dev/sda1 /mnt/udisk_0" : j->b ? "MOUNT:MOUNT:/dev/mmcblk0 /mnt/sd_0"
+                                                                         : "MOUNT:MOUNT:/dev/mmcblk0p1 /mnt/sd_0");
+}
+
+static void mount_done(svc_core *S, svc_job *j)
+{
+    S->mounting[j->a] = 0;
+    /* The result comes by the other socket; this look is for when it does not. */
+    svc_card_check(S, j->rc ? 0 : 3000);
+}
+
+static void gone_work(svc_core *S, svc_job *j) { j->rc = S->os->umount(S->os->ctx, slot[j->a].dir, 1); }
+
+static void eject_work(svc_core *S, svc_job *j)
+{
+    S->os->sync(S->os->ctx);
+    j->rc = S->os->umount(S->os->ctx, slot[j->a].dir, 0);
+}
+
+static void eject_done(svc_core *S, svc_job *j)
+{
+    if (j->rc) { S->ejected[j->a] = 0; svc_error(S, j->rc, "the card is in use"); }
+    svc_card_check(S, 0);
+}
+
+static void card_look(svc_core *S)
+{
+    char m[SVC_TEXT];
+    int had = S->st.cards, now = 0;
+    if (S->os->read(S->os->ctx, "/proc/mounts", m, sizeof m) <= 0) return;
+    for (int i = 0; i < 2; i++) {
+        int part = S->os->exists(S->os->ctx, slot[i].part) == 1;
+        int there = part || S->os->exists(S->os->ctx, slot[i].disk) == 1;
+        int mounted = svc_mounted(m, slot[i].dir);
+        svc_job j = { .a = i };
+        if (!there) {
+            S->ejected[i] = S->mount_tries[i] = 0;
+            if (mounted) { j.work = gone_work; svc_job_add(S, &j); }   /* pulled out while in use */
+        } else if (mounted) {
+            S->mount_tries[i] = 0;
+            now |= 1 << i;
+            if (!(had >> i & 1)) { j.work = space_work; j.done = space_done; svc_job_add(S, &j); }
+        } else if (!S->ejected[i] && !S->mounting[i] && S->st.usb_mode != USB_STORAGE && !S->usb_busy && S->have_sys) {
+            if (S->mount_tries[i] < TRIES) {
+                S->mount_tries[i]++;
+                S->mounting[i] = 1;
+                j.work = mount_work;
+                j.done = mount_done;
+                j.b = !part;                       /* a card without a partition table */
+                if (svc_job_add(S, &j)) S->mounting[i] = 0;
+            } else if (S->mount_tries[i] == TRIES) {
+                S->mount_tries[i]++;               /* say it once for each insertion */
+                svc_error(S, CORE_ERR_IO, "the card could not be read");
+            }
+        }
+    }
+    if (now == had) return;
+    S->st.cards = (uint8_t)now;
+    if (!(now & 1) && !(now & 2)) S->st.card_free = S->st.card_size = 0;
+    svc_event_out(S, SVC_EV_CARD, now, NULL);
+}
+
+void svc_card_init(svc_core *S) { card_look(S); }
+
+void svc_card_tick(svc_core *S)
+{
+    if ((S->card_check && S->now >= S->card_check) || S->now >= S->card_next) {
+        S->card_check = 0;
+        S->card_next = S->now + JACK_POLL;
+        card_look(S);
+    }
+    svc_wake_at(S, S->card_check);
+    svc_wake_at(S, S->card_next);
+}
+
+void svc_card_cmd(svc_core *S, const svc_cmd *c)
+{
+    svc_job j = { .work = eject_work, .done = eject_done, .a = c->a };
+    if (!(S->st.cards >> c->a & 1)) { svc_error(S, CORE_ERR_NOENT, "no card"); return; }
+    if (S->usb_busy) { svc_error(S, CORE_ERR_BUSY, "busy, try again"); return; }
+    S->ejected[c->a] = 1;
+    if (svc_job_add(S, &j)) { S->ejected[c->a] = 0; svc_error(S, CORE_ERR_BUSY, "busy, try again"); }
+}
+
+void svc_card_sys(svc_core *S, const char *text)
+{
+    if (svc_starts(text, "MOUNT:MOUNT:")) svc_card_check(S, 0);
+}

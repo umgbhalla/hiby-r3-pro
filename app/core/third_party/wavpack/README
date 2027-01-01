@@ -1,0 +1,6 @@
+WavPack library, decode side only. BSD 3-clause, see COPYING.
+URL: https://github.com/dbry/WavPack   commit: 5de856633c87c2c89fd8e3a3002329efdfee548d
+Copied unchanged from src/ and include/: common_utils.c decorr_utils.c entropy_utils.c
+open_utils.c read_words.c unpack.c unpack_utils.c unpack_seek.c unpack_floats.c unpack_dsd.c tags.c tag_utils.c
+wavpack_local.h wavpack_version.h decorr_tables.h workers.h wavpack.h, and COPYING.
+Build with -w -DNDEBUG. Threads, legacy (pre 4.0) files and packing are not built.

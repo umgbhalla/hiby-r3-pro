@@ -1,0 +1,533 @@
+/* svc_live.c - sound from outside: a computer (we are its USB DAC), AirPlay, DLNA.
+ *
+ * The services thread only notices that sound begins and raises SVC_EV_LIVE. From
+ * svc_live_open() on the engine's thread reads it, through a decoder like any file.
+ * A remote volume command is ignored: only our own keys and screen change how loud it is. */
+#include "svc_int.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define QUIET_END   1000     /* USB: the computer stopped for this long */
+#define AIR_END     10000    /* AirPlay: paused for this long */
+#define TOLD_MS     10000    /* nobody opened it: tell again */
+#define DL_CHUNK    1024
+#define SOCK_DMR_OUT "/dmr_control"
+
+typedef struct ring {        /* DLNA: decoded ahead by a thread of its own */
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t  more, room;
+    dec_io   io;
+    decoder  d;
+    uint8_t *buf, *chunk;
+    size_t   cap, head, fill, frame;
+    int      quit, eof, seeking;
+    int64_t  seek_to, next;  /* frames */
+} ring;
+
+typedef struct live {
+    svc_live kind;
+    const svc_os *os;
+    uint32_t rate;
+    int      h;              /* gadget handle or socket */
+    int64_t  quiet;          /* since when nothing came, 0 when sound flows */
+    int      ended;
+    unsigned gen;            /* DLNA: which track */
+    uint8_t  rest[4];        /* AirPlay: part of a frame */
+    size_t   rest_n;
+    ring     r;
+} live;
+
+/* ---- common ------------------------------------------------------------- */
+/* How long a read may wait: about as long as the sound it asks for, 40 to 200 ms. */
+static int patience(const live *l, int frames)
+{
+    int64_t t = (int64_t)frames * 2000 / (int64_t)l->rate;
+    return t < 40 ? 40 : t > 200 ? 200 : (int)t;
+}
+
+static int silence(const live *l, void *dst, int max, size_t frame)
+{
+    int n = (int)(l->rate / 5);
+    if (n > max) n = max;
+    memset(dst, 0, (size_t)n * frame);
+    return n;
+}
+
+static void tell_live(svc_core *S, svc_live kind)
+{
+    pthread_mutex_lock(&S->mu);
+    S->live_pending = 1;
+    pthread_mutex_unlock(&S->mu);
+    svc_event_out(S, SVC_EV_LIVE, (int32_t)kind, NULL);
+}
+
+/* ---- USB ---------------------------------------------------------------- */
+static int usb_read(live *l, void *dst, int max)
+{
+    svc_core *S = &svc_G;
+    const svc_os *os = l->os;
+    int n = max > 1024 ? 1024 : max;
+    int64_t t0 = os->now(os->ctx), until = t0 + patience(l, n);
+    for (;;) {
+        uint32_t fmt = 0, rate = 0;
+        pthread_mutex_lock(&S->mu);
+        int stop = S->uac_lent != 1;
+        pthread_mutex_unlock(&S->mu);
+        if (stop) return 0;
+        int r = os->uac_read(os->ctx, l->h, dst, (size_t)n * 8);
+        int64_t now = os->now(os->ctx);
+        if (r == n * 8) { l->quiet = 0; return n; }
+        if (r < 0) {
+            /* stopped, or a new rate: then this stream is over and a new one begins */
+            if (os->uac_format(os->ctx, l->h, &fmt, &rate) == CORE_OK && (fmt != 1 || rate != l->rate)) return 0;
+        }
+        if (!l->quiet) l->quiet = now;
+        if (now - l->quiet >= QUIET_END) return 0;
+        if (now >= until) return silence(l, dst, max, 8);
+        os->pause(os->ctx, 4);
+    }
+}
+
+/* ---- AirPlay ------------------------------------------------------------ */
+static int64_t mono(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 + 1;
+}
+
+static int air_read(live *l, void *dst, int max)
+{
+    int32_t *out = dst;
+    uint8_t in[4096];
+    int64_t until = mono() + patience(l, max);
+    size_t want = (size_t)max * 4 < sizeof in ? (size_t)max * 4 : sizeof in;
+    for (;;) {
+        memcpy(in, l->rest, l->rest_n);
+        ssize_t r = recv(l->h, in + l->rest_n, want - l->rest_n, MSG_DONTWAIT);
+        int64_t now = mono();
+        if (r == 0) return 0;
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 0;
+        if (r > 0) {
+            size_t have = l->rest_n + (size_t)r, n = have / 4;
+            l->quiet = 0;
+            l->rest_n = have - n * 4;
+            memcpy(l->rest, in + n * 4, l->rest_n);
+            for (size_t i = 0; i < n * 2; i++)
+                out[i] = (int32_t)((uint32_t)in[2 * i] << 16 | (uint32_t)in[2 * i + 1] << 24);
+            if (n) return (int)n;
+            continue;
+        }
+        if (!l->quiet) l->quiet = now;
+        if (now - l->quiet >= AIR_END) { l->ended = 1; return 0; }   /* paused: the socket goes back */
+        if (now >= until) return silence(l, dst, max, 8);
+        struct pollfd p = { .fd = l->h, .events = POLLIN };
+        poll(&p, 1, (int)(until - now));
+    }
+}
+
+/* ---- DLNA --------------------------------------------------------------- */
+static void *ring_main(void *arg)
+{
+    live *l = arg;
+    ring *r = &l->r;
+    pthread_mutex_lock(&r->mu);
+    while (!r->quit) {
+        if (r->seeking) {
+            int64_t to = r->seek_to;
+            r->seeking = 0;
+            r->head = r->fill = 0;
+            pthread_mutex_unlock(&r->mu);
+            int rc = dec_seek(&r->d, to);
+            pthread_mutex_lock(&r->mu);
+            r->eof = rc < 0;
+            if (rc >= 0) r->next = to;
+            continue;
+        }
+        if (r->eof || r->cap - r->fill < DL_CHUNK * r->frame) { pthread_cond_wait(&r->room, &r->mu); continue; }
+        pthread_mutex_unlock(&r->mu);
+        int n = dec_read(&r->d, r->chunk, DL_CHUNK);
+        pthread_mutex_lock(&r->mu);
+        if (r->seeking) continue;                  /* this sound is from before the seek */
+        if (n <= 0 || n > DL_CHUNK) { r->eof = 1; pthread_cond_signal(&r->more); continue; }
+        size_t bytes = (size_t)n * r->frame, tail = (r->head + r->fill) % r->cap, a = r->cap - tail;
+        if (a > bytes) a = bytes;
+        memcpy(r->buf + tail, r->chunk, a);
+        memcpy(r->buf, r->chunk + a, bytes - a);
+        r->fill += bytes;
+        pthread_cond_signal(&r->more);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return NULL;
+}
+
+static void until_ms(struct timespec *t, int ms)
+{
+#ifdef __linux__
+    clock_gettime(CLOCK_MONOTONIC, t);             /* setting the clock must not stretch a wait */
+#else
+    clock_gettime(CLOCK_REALTIME, t);
+#endif
+    t->tv_nsec += (long)(ms % 1000) * 1000000;
+    t->tv_sec += ms / 1000 + t->tv_nsec / 1000000000;
+    t->tv_nsec %= 1000000000;
+}
+
+static int dlna_read(live *l, void *dst, int max)
+{
+    svc_core *S = &svc_G;
+    ring *r = &l->r;
+    int wait = patience(l, max);
+    pthread_mutex_lock(&S->mu);
+    int stop = S->dl.active != l->gen, paused = S->dl.paused;
+    int64_t seek = -1;
+    if (!stop) { seek = S->dl.seek; S->dl.seek = -1; }
+    pthread_mutex_unlock(&S->mu);
+    if (stop) return 0;
+    if (paused) { l->os->pause(l->os->ctx, wait / 2); return silence(l, dst, max, r->frame); }
+    pthread_mutex_lock(&r->mu);
+    if (seek >= 0) {
+        r->seek_to = seek * l->rate;
+        r->seeking = 1;
+        r->eof = 0;
+        r->head = r->fill = 0;
+        pthread_cond_signal(&r->room);
+    }
+    if (!r->fill && !r->eof) {
+        struct timespec t;
+        until_ms(&t, wait);
+        while (!r->fill && !r->eof && pthread_cond_timedwait(&r->more, &r->mu, &t) == 0) { }
+    }
+    int n = 0;
+    if (r->fill) {
+        size_t bytes = (size_t)max * r->frame, a;
+        if (bytes > r->fill) bytes = r->fill;
+        if (bytes > r->cap - r->head) bytes = r->cap - r->head;
+        a = bytes;
+        memcpy(dst, r->buf + r->head, a);
+        r->head = (r->head + a) % r->cap;
+        r->fill -= a;
+        n = (int)(a / r->frame);
+        r->next += n;
+        pthread_cond_signal(&r->room);
+    } else if (!r->eof) {
+        n = silence(l, dst, max, r->frame);
+    }
+    int eof = !n;
+    int64_t pos = r->next / (int64_t)l->rate;
+    pthread_mutex_unlock(&r->mu);
+    pthread_mutex_lock(&S->mu);
+    if (S->dl.active == l->gen) {
+        S->dl.pos = pos < INT32_MAX ? (int32_t)pos : INT32_MAX;
+        if (eof && !l->ended) S->dl.finished = l->ended = 1;
+    }
+    pthread_mutex_unlock(&S->mu);
+    return n;
+}
+
+static void dlna_free(live *l)
+{
+    ring *r = &l->r;
+    dec_close(&r->d);
+    svc_http_close(&r->io);
+    free(r->buf);
+    free(r->chunk);
+}
+
+static int dlna_open(live *l, dec_info *info)
+{
+    svc_core *S = &svc_G;
+    ring *r = &l->r;
+    char url[sizeof S->dl.url], ext[8] = "";
+    pthread_mutex_lock(&S->mu);
+    memcpy(url, S->dl.url, sizeof url);
+    pthread_mutex_unlock(&S->mu);
+    if (!url[0]) return CORE_ERR_STATE;
+    int rc = svc_http_open(url, &r->io);
+    if (rc) return rc;
+    url[strcspn(url, "?#")] = 0;
+    const char *dot = strrchr(url, '.');
+    if (dot && strlen(dot + 1) < sizeof ext && !strchr(dot, '/'))
+        for (int i = 0; dot[1 + i]; i++) ext[i] = (char)(dot[1 + i] >= 'A' && dot[1 + i] <= 'Z' ? dot[1 + i] + 32 : dot[1 + i]);
+    rc = dec_open(&r->d, &r->io, ext);
+    if (rc < 0) { svc_http_close(&r->io); return rc; }
+    *info = r->d.info;
+    uint32_t fps = core_frames_per_sec(&info->fmt);
+    r->frame = (size_t)info->fmt.channels * (info->fmt.sample == SAMPLE_DSD8 ? 1 : 4);
+    if (!r->frame || fps < 4000 || fps > 1000000) { dlna_free(l); return CORE_ERR_UNSUPP; }
+    l->rate = fps;
+    r->cap = fps * r->frame;                       /* one second, at most 512 KB */
+    if (r->cap > 524288) r->cap = 524288;
+    if (r->cap < 2 * DL_CHUNK * r->frame) r->cap = 2 * DL_CHUNK * r->frame;
+    r->cap -= r->cap % r->frame;
+    r->buf = malloc(r->cap);
+    r->chunk = malloc(DL_CHUNK * r->frame);
+    if (!r->buf || !r->chunk) { dlna_free(l); return CORE_ERR_NOMEM; }
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+#ifdef __linux__
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&r->more, &ca);
+    pthread_cond_init(&r->room, NULL);
+    pthread_condattr_destroy(&ca);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 131072);        /* decoders and the name lookup run on it */
+    int e = pthread_create(&r->th, &at, ring_main, l);
+    pthread_attr_destroy(&at);
+    if (e) { dlna_free(l); return CORE_ERR_NOMEM; }
+    return CORE_OK;
+}
+
+/* ---- the decoder the engine sees ---------------------------------------- */
+static int live_read(void *state, void *dst, int max)
+{
+    live *l = state;
+    if (max <= 0) return CORE_ERR_ARG;
+    switch (l->kind) {
+    case LIVE_USB:     return usb_read(l, dst, max);
+    case LIVE_AIRPLAY: return air_read(l, dst, max);
+    default:           return dlna_read(l, dst, max);
+    }
+}
+
+static int live_seek(void *state, int64_t frame) { (void)state; (void)frame; return CORE_ERR_UNSUPP; }
+
+static void live_close(void *state)
+{
+    svc_core *S = &svc_G;
+    live *l = state;
+    if (!l) return;
+    if (l->kind == LIVE_USB) {
+        l->os->uac_close(l->os->ctx, l->h);
+        pthread_mutex_lock(&S->mu);
+        S->uac_lent = 0;
+        pthread_mutex_unlock(&S->mu);
+    } else if (l->kind == LIVE_AIRPLAY) {
+        pthread_mutex_lock(&S->mu);
+        if (l->ended && S->running && S->air_fd < 0) { S->air_fd = l->h; S->air_told = 0; l->h = -1; }
+        pthread_mutex_unlock(&S->mu);
+        if (l->h >= 0) close(l->h);
+    } else {
+        ring *r = &l->r;
+        svc_http_cancel(&r->io);
+        pthread_mutex_lock(&r->mu);
+        r->quit = 1;
+        pthread_cond_signal(&r->room);
+        pthread_mutex_unlock(&r->mu);
+        pthread_join(r->th, NULL);
+        pthread_mutex_destroy(&r->mu);
+        pthread_cond_destroy(&r->more);
+        pthread_cond_destroy(&r->room);
+        dlna_free(l);
+        pthread_mutex_lock(&S->mu);
+        if (S->dl.active == l->gen) S->dl.active = 0;
+        pthread_mutex_unlock(&S->mu);
+    }
+    free(l);
+    pthread_mutex_lock(&S->mu);
+    if (S->live_open) S->live_open--;
+    S->live_closed = 1;
+    pthread_mutex_unlock(&S->mu);
+    svc_kick();
+}
+
+static const dec_ops live_ops = { "live", NULL, NULL, live_read, live_seek, live_close };
+
+int svc_live_open(svc_live kind, decoder *out)
+{
+    svc_core *S = &svc_G;
+    int rc = CORE_OK;
+    if (!out) return CORE_ERR_ARG;
+    memset(out, 0, sizeof *out);
+    if (kind != LIVE_USB && kind != LIVE_AIRPLAY && kind != LIVE_DLNA) return CORE_ERR_ARG;
+    live *l = calloc(1, sizeof *l);
+    if (!l) return CORE_ERR_NOMEM;
+    l->kind = kind;
+    l->h = -1;
+    dec_info in = { .codec = CODEC_PCM, .fmt = { .rate = 44100, .channels = 2, .bits = 16, .sample = SAMPLE_S32 }, .frames = -1 };
+    pthread_mutex_lock(&S->mu);
+    if (!S->running) rc = CORE_ERR_STATE;
+    l->os = S->os;
+    if (!rc && kind == LIVE_USB) {
+        if (S->uac_lent) rc = CORE_ERR_BUSY;
+        else if (S->uac < 0) rc = CORE_ERR_STATE;
+        else { l->h = S->uac; S->uac = -1; S->uac_lent = 1; S->uac_told = 0; }
+    } else if (!rc && kind == LIVE_AIRPLAY) {
+        if (S->air_fd < 0) rc = CORE_ERR_STATE;
+        else { l->h = S->air_fd; S->air_fd = -1; S->air_told = 0; }
+    } else if (!rc) {
+        /* a track that still plays sees that it is not the active one any more, and ends */
+        if (!++S->dl.gen) S->dl.gen = 1;
+        l->gen = S->dl.active = S->dl.gen;
+        S->dl.finished = 0;
+        S->dl.seek = -1;
+        S->dl.pos = S->dl.dur = 0;
+    }
+    if (S->running) S->live_pending = 0;
+    if (!rc) S->live_open++;
+    pthread_mutex_unlock(&S->mu);
+    if (rc) { free(l); return rc; }
+
+    if (kind == LIVE_USB) {
+        uint32_t fmt = 0, rate = 0;
+        rc = l->os->uac_format(l->os->ctx, l->h, &fmt, &rate);
+        if (!rc && (fmt != 1 || rate < 8000 || rate > 384000)) rc = CORE_ERR_UNSUPP;
+        in.fmt.rate = l->rate = rate;
+        in.fmt.bits = 32;
+        if (rc) { live_close(l); return rc; }
+    } else if (kind == LIVE_AIRPLAY) {
+        l->rate = 44100;
+    } else {
+        rc = dlna_open(l, &in);
+        pthread_mutex_lock(&S->mu);
+        if (rc) { if (S->dl.active == l->gen) S->dl.active = 0; S->live_open--; }
+        else if (in.frames > 0) S->dl.dur = (int32_t)(in.frames / l->rate < INT32_MAX ? in.frames / l->rate : INT32_MAX);
+        pthread_mutex_unlock(&S->mu);
+        if (rc) { free(l); return rc; }
+    }
+    out->ops = &live_ops;
+    out->state = l;
+    out->info = in;
+    out->info.exact_seek = 0;
+    return CORE_OK;
+}
+
+/* ---- services thread ---------------------------------------------------- */
+void svc_live_stop_usb(svc_core *S)
+{
+    pthread_mutex_lock(&S->mu);
+    int h = S->uac;
+    S->uac = -1;
+    S->uac_told = 0;
+    if (S->uac_lent) S->uac_lent = 2;
+    pthread_mutex_unlock(&S->mu);
+    if (h >= 0) S->os->uac_close(S->os->ctx, h);
+}
+
+/* True when sound waits in the gadget. Takes a few ms of it: it is the fade-in of a fresh stream. */
+static int usb_sound(svc_core *S)
+{
+    uint8_t b[2048];
+    uint32_t fmt, rate;
+    int r = S->os->uac_read(S->os->ctx, S->uac, b, sizeof b);
+    if (r < 0 && S->os->uac_format(S->os->ctx, S->uac, &fmt, &rate) == CORE_OK)
+        r = S->os->uac_read(S->os->ctx, S->uac, b, sizeof b);      /* the first read after a change always fails */
+    return r > 0;
+}
+
+static void usb_tick(svc_core *S)
+{
+    int tell = 0;
+    if (S->st.usb_mode != USB_DAC || S->usb_busy || !S->st.usb_connected) {
+        svc_live_stop_usb(S);
+        return;
+    }
+    if (S->now < S->uac_poll) { svc_wake_at(S, S->uac_poll); return; }
+    S->uac_poll = S->now + 250;                    /* only while we are a DAC, so on the computer's power */
+    pthread_mutex_lock(&S->mu);
+    if (!S->uac_lent) {
+        if (S->uac < 0) S->uac = S->os->uac_open(S->os->ctx);
+        if (S->uac >= 0 && (!S->uac_told || S->now - S->uac_told > TOLD_MS) && usb_sound(S)) {
+            S->uac_told = S->now;
+            tell = 1;
+        }
+    }
+    pthread_mutex_unlock(&S->mu);
+    if (tell) tell_live(S, LIVE_USB);
+    svc_wake_at(S, S->uac_poll);
+}
+
+void svc_on_airplay(svc_core *S, int fd)
+{
+    pthread_mutex_lock(&S->mu);
+    int old = S->air_fd;
+    S->air_fd = fd;
+    S->air_told = 0;
+    pthread_mutex_unlock(&S->mu);
+    if (old >= 0) close(old);
+}
+
+static void air_tick(svc_core *S)
+{
+    int tell = 0, dead = -1;
+    pthread_mutex_lock(&S->mu);
+    if (S->air_fd >= 0) {
+        uint8_t b;
+        ssize_t r = recv(S->air_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { dead = S->air_fd; S->air_fd = -1; }
+        else if (r > 0 && (!S->air_told || S->now - S->air_told > TOLD_MS)) { S->air_told = S->now; tell = 1; }
+    }
+    pthread_mutex_unlock(&S->mu);
+    if (dead >= 0) close(dead);
+    if (tell) tell_live(S, LIVE_AIRPLAY);
+}
+
+static void tell_work(svc_core *S, svc_job *j) { j->rc = S->os->ask(S->os->ctx, SOCK_DMR_OUT, j->s1, NULL, 0, 1000); }
+
+static void dlna_tick(svc_core *S)
+{
+    svc_job j = { .work = tell_work };
+    pthread_mutex_lock(&S->mu);
+    int fin = S->dl.finished, dur = S->dl.dur && !S->dl.told ? S->dl.dur : 0;
+    S->dl.finished = 0;
+    if (dur) S->dl.told = 1;
+    pthread_mutex_unlock(&S->mu);
+    if (dur) { snprintf(j.s1, sizeof j.s1, "set_duration@%d", dur); svc_job_add(S, &j); }
+    if (fin) { svc_copy(j.s1, sizeof j.s1, "play_finish"); svc_job_add(S, &j); }
+}
+
+void svc_live_tick(svc_core *S)
+{
+    pthread_mutex_lock(&S->mu);
+    int over = S->live_closed && !S->live_open && !S->live_pending;
+    S->live_closed = 0;
+    pthread_mutex_unlock(&S->mu);
+    if (over) svc_event_out(S, SVC_EV_LIVE, LIVE_NONE, NULL);
+    usb_tick(S);
+    air_tick(S);
+    dlna_tick(S);
+}
+
+void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
+{
+    int start = 0;
+    if (cap) reply[0] = 0;
+    S->now = S->os->now(S->os->ctx);
+    pthread_mutex_lock(&S->mu);
+    if (svc_starts(t, "set_uri:")) {
+        S->dl.url[0] = 0;
+        if (strlen(t + 8) < sizeof S->dl.url) svc_copy(S->dl.url, sizeof S->dl.url, t + 8);
+        S->dl.active = 0;                          /* the old track ends here */
+        S->dl.pos = S->dl.dur = S->dl.paused = S->dl.told = 0;
+        S->dl.seek = -1;
+    } else if (svc_starts(t, "play")) {
+        start = S->dl.url[0] && !S->dl.active;
+        S->dl.paused = 0;
+    } else if (svc_starts(t, "pause")) {
+        S->dl.paused = 1;
+    } else if (svc_starts(t, "stop")) {
+        S->dl.active = 0;
+        S->dl.paused = 0;
+        S->dl.pos = 0;
+    } else if (svc_starts(t, "seek@")) {
+        long s = svc_num(t + 5, -1);
+        if (s >= 0 && s < 360000) S->dl.seek = s;
+    } else if (svc_starts(t, "get_position_info")) {
+        snprintf(reply, cap, "%d@%d", (int)S->dl.pos, (int)S->dl.dur);
+    } else if (svc_starts(t, "get_volume")) {
+        snprintf(reply, cap, "%d", (int)cfg_get(CFG_VOLUME));
+    }
+    pthread_mutex_unlock(&S->mu);
+    if (start) tell_live(S, LIVE_DLNA);
+}

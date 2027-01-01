@@ -1,0 +1,5 @@
+Apple Lossless Audio Codec reference code. Apache License 2.0, see APPLE_LICENSE.txt.
+URL: https://github.com/macosforge/alac   commit: c38887c5c5e64a4b31108733bd79ca9b2496d987
+No source file is copied here. core/decode_lossless/dec_alac.c is a C rewrite that follows
+ALACDecoder.cpp, ag_dec.c, dp_dec.c and matrix_dec.c (Copyright Apple Inc.), modified
+to check every read and to keep arithmetic defined on hostile input.

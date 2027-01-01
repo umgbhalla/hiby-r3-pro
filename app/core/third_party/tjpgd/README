@@ -1,0 +1,5 @@
+URL: http://elm-chan.org/fsw/tjpgd/arc/tjpgd3.zip (R0.03; a zip, there is no commit)
+zip sha256: 052fe3efbc9a8be29f31597ad009c5b51a4f6905878eb28569e0ab3d46d0c013
+Copied: src/tjpgd.c, tjpgd.h, tjpgdcnf.h. Only change: JD_FASTDECODE 0 -> 1 in tjpgdcnf.h.
+build.flags has -fwrapv: a hostile quantiser table overflows int in the IDCT (found by our
+fuzzer, tjpgd.c:757). Wrapping is defined then, and output is clipped by table index (& 0x3FF).

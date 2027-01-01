@@ -1,0 +1,533 @@
+/* test_library.c - host tests of core/library. Usage: test_library <dir made by gen_files.py> */
+#include "lib_index.h"
+#include "lib_extra.h"
+#include "dsd.h"
+
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* the SACD reader belongs to core/dsd; these tests have no images */
+int dsd_iso_tracks(const dec_io *io, dsd_iso_track *out, int max, char album[CORE_TEXT])
+{
+    (void)io; (void)out; (void)max; (void)album;
+    return CORE_ERR_UNSUPP;
+}
+
+static int checks, failures;
+#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_STR(a, b) do { checks++; if (strcmp((a), (b))) { failures++; printf("FAIL %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b)); } } while (0)
+
+static char data[CORE_PATH], music[CORE_PATH], db[CORE_PATH];
+
+static const char *at(const char *base, const char *rel)
+{
+    static char p[4][CORE_PATH];
+    static int i;
+    i = (i + 1) & 3;
+    snprintf(p[i], CORE_PATH, "%s/%s", base, rel);
+    return p[i];
+}
+
+static lib_list *query(library *l, lib_kind kind, lib_kind pk, core_id parent, lib_sort sort, const char *search)
+{
+    lib_query q = { .kind = kind, .parent_kind = pk, .parent = parent, .sort = sort };
+    snprintf(q.search, sizeof q.search, "%s", search);
+    lib_list *s = lib_query_run(l, &q);
+    CHECK(s != NULL);
+    return s;
+}
+
+static bool find_row(library *l, const lib_list *s, const char *title, lib_row *r)
+{
+    for (int i = 0; i < lib_list_count(s); i++)
+        if (lib_list_rows(l, s, i, 1, r) == 1 && !strcmp(r->title, title)) return true;
+    return false;
+}
+
+static core_id find_song(library *l, const char *title)
+{
+    lib_list *s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    lib_row r;
+    core_id id = find_row(l, s, title, &r) ? r.id : 0;
+    lib_list_free(s);
+    return id;
+}
+
+/* for songs that must be there */
+static core_id song(library *l, const char *title)
+{
+    core_id id = find_song(l, title);
+    if (!id) printf("  no song \"%s\"\n", title);
+    return id;
+}
+
+static void test_text(void)
+{
+    char o[64];
+    lib_convert(o, sizeof o, "\xd4\xc2\xc1\xc1", 4, ENC_AUTO, false);
+    CHECK_STR(o, "月亮");
+    lib_convert(o, sizeof o, "\xca\xe8\xed\xee", 4, ENC_AUTO, false);
+    CHECK_STR(o, "Кино");
+    lib_convert(o, sizeof o, "\xc7\xe2\xe5\xe7\xe4\xe0 \xef\xee \xe8\xec\xe5\xed\xe8", 15, ENC_AUTO, false);
+    CHECK_STR(o, "Звезда по имени");
+    lib_convert(o, sizeof o, "\xd6\xd0\xb9\xfa\xc8\xcb", 6, ENC_AUTO, false);
+    CHECK_STR(o, "中国人");
+    lib_convert(o, sizeof o, "Bj\xf6rk", 5, ENC_AUTO, false);
+    CHECK_STR(o, "Björk");
+    lib_convert(o, sizeof o, "\xff\xfe" "a\0b\0", 6, ENC_AUTO, false);
+    CHECK_STR(o, "ab");
+    lib_convert(o, 6, "月亮", 6, ENC_UTF8, false);   /* cut on a character */
+    CHECK_STR(o, "月");
+    CHECK(lib_natcmp("Track 2", "Track 10") < 0);
+    CHECK(lib_natcmp("track 010", "Track 9") > 0);
+    CHECK(lib_natcmp("Éclair", "Eclipse") < 0);
+    /* full-width digits are digits: the order has to be total */
+    static const char *const names[] = {"9", "10", "１5", "a１", "a2", "a02", "Ａ3", "", "x9y", "x１0"};
+    const int nn = (int)(sizeof names / sizeof *names);
+    for (int i = 0; i < nn; i++)
+        for (int j = 0; j < nn; j++) {
+            CHECK(lib_natcmp(names[i], names[j]) == -lib_natcmp(names[j], names[i]));
+            for (int k = 0; k < nn; k++)
+                if (lib_natcmp(names[i], names[j]) < 0 && lib_natcmp(names[j], names[k]) < 0) CHECK(lib_natcmp(names[i], names[k]) < 0);
+        }
+    CHECK(lib_natcmp("10", "１5") < 0);
+    CHECK(lib_letter("Éclair") == 'E' && lib_letter("1999") == '#' && lib_letter("Кино") == '#');
+}
+
+static void test_tags(void)
+{
+    static const struct { const char *dir, *title, *artist, *album; } leg[] = {
+        {"GBK", "月亮代表我的心", "邓丽君", "经典歌曲"},
+        {"SJIS", "さくらのうた", "テスト楽団", "春の歌"},
+        {"CP1251", "Группа крови", "Кино", "Звезда по имени Солнце"},
+        {"Latin", "Für Élise", "Björk", "Señor Café"} };
+    for (int i = 0; i < 4; i++) {
+        core_tags t;
+        char rel[64];
+        snprintf(rel, sizeof rel, "Legacy/%s/song.mp3", leg[i].dir);
+        CHECK(lib_read_tags(at(music, rel), &t) == CORE_OK);
+        CHECK_STR(t.title, leg[i].title);
+        CHECK_STR(t.artist, leg[i].artist);
+        CHECK_STR(t.album, leg[i].album);
+        snprintf(rel, sizeof rel, "Legacy/%s/v1only.mp3", leg[i].dir);
+        CHECK(lib_read_tags(at(music, rel), &t) == CORE_OK);
+        CHECK_STR(t.artist, leg[i].artist);
+        CHECK(t.track_no == 7);
+        CHECK_STR(t.genre, "Rock");
+    }
+    core_tags t;
+    CHECK(lib_read_tags(at(music, "Tagged/v23.mp3"), &t) == CORE_OK);
+    CHECK_STR(t.title, "Twenty Three é");
+    CHECK_STR(t.genre, "Rock");
+    CHECK(t.track_no == 3 && t.disc_no == 1 && t.year == 2001);
+    CHECK(t.rg.track_cdb == -650 && t.rg.album_cdb == CORE_GAIN_NONE && t.rg.track_peak == 2048);
+    CHECK(t.art_size > 0 && t.art_offset > 0);
+    CHECK(lib_read_tags(at(music, "Tagged/v24.mp3"), &t) == CORE_OK);
+    CHECK_STR(t.title, "Twenty Four");
+    CHECK(t.track_no == 4 && t.year == 2004 && t.art_size > 0);
+    CHECK(lib_read_tags(at(music, "Formats/monkey.ape"), &t) == CORE_OK);
+    CHECK_STR(t.title, "Monkey");
+    CHECK(t.track_no == 2 && t.art_size > 0);
+    CHECK(lib_read_tags(at(music, "Formats/one.dsf"), &t) == CORE_OK);
+    CHECK_STR(t.title, "DSF Title");
+    CHECK(lib_read_tags(at(music, "Formats/two.dff"), &t) == CORE_OK);
+    CHECK_STR(t.title, "DFF song");
+    CHECK_STR(t.artist, "DFFman");
+    CHECK(lib_read_tags(at(music, "Formats/info.wav"), &t) == CORE_OK);
+    CHECK_STR(t.title, "Riff Song");
+    CHECK_STR(t.artist, "Кино");
+    CHECK(lib_read_tags(at(music, "Junk/empty.mp3"), &t) < 0 || !t.title[0]);
+    CHECK(lib_read_tags(at(music, "no such file"), &t) == CORE_ERR_NOENT);
+
+    static const char *real[] = {"a.flac", "b.ogg", "c.opus", "d.m4a", "e.m4a", "f.mp3", "g.aiff", "h.wv"};
+    static const core_codec codec[] = {CODEC_FLAC, CODEC_VORBIS, CODEC_OPUS, CODEC_AAC, CODEC_ALAC, CODEC_MP3, CODEC_PCM, CODEC_WAVPACK};
+    for (int i = 0; i < 8; i++) {
+        char rel[64], title[64];
+        snprintf(rel, sizeof rel, "Real/%s", real[i]);
+        if (access(at(music, rel), F_OK)) { printf("  skipped: no %s\n", rel); continue; }
+        lib_meta m;
+        CHECK(lib_meta_read(at(music, rel), &m, 0) == CORE_OK);
+        snprintf(title, sizeof title, "Real %s", real[i]);
+        if (i != 6) { CHECK_STR(m.tags.title, title); CHECK_STR(m.tags.artist, "FFmpeg"); }
+        CHECK(m.codec == codec[i]);
+        checks++;
+        if (m.duration_ms < 2900 || m.duration_ms > 3150 || m.fmt.rate != 48000 || m.fmt.channels != 2) {
+            failures++;
+            printf("FAIL %s: %u ms, %u Hz, %u ch\n", rel, m.duration_ms, m.fmt.rate, m.fmt.channels);
+        }
+        if (i == 0 || i == 3 || i == 5) CHECK(m.art_kind == ART_RAW);
+        lib_meta_free(&m);
+    }
+}
+
+/* red on the left, blue on the right */
+static bool red_blue(const uint16_t *p, int px)
+{
+    uint16_t l = p[px / 2 * px + px / 8], r = p[px / 2 * px + px - 1 - px / 8];
+    return (l >> 11) > 26 && (l & 31) < 6 && (r & 31) > 26 && (r >> 11) < 6;
+}
+
+static void test_images(void)
+{
+    static const char *names[] = {"pic.png", "pic.bmp", "base.jpg", "prog.jpg", "progbig.jpg", "gray.jpg"};
+    uint16_t *out = malloc(360 * 360 * 2);
+    for (int i = 0; i < 6; i++) {
+        size_t n = 0;
+        uint8_t *d = lib_slurp(at(data, names[i]), LIB_ART_MAX_BYTES, &n);
+        if (!d) { printf("  skipped: no %s\n", names[i]); continue; }
+        for (int k = 0; k < 4; k++) {
+            static const int px[] = {56, 240, 360, 64};
+            int err = lib_image(d, n, px[k], out);
+            checks++;
+            if (err != CORE_OK) { failures++; printf("FAIL %s at %d: %s\n", names[i], px[k], core_strerror(err)); }
+            else if (i != 5) { checks++; if (!red_blue(out, px[k])) { failures++; printf("FAIL %s at %d: colours\n", names[i], px[k]); } }
+        }
+        /* cut short at many places: an error or a picture, never a crash */
+        for (size_t cut = 0; cut < n; cut += n / 97 + 1) {
+            uint8_t *c = malloc(cut ? cut : 1);
+            memcpy(c, d, cut);
+            (void)lib_image(c, cut, 56, out);
+            free(c);
+        }
+        free(d);
+    }
+    free(out);
+}
+
+/* the UI thread reads rows while a scan runs */
+typedef struct scan_job { library *l; const char *root; int err; } scan_job;
+static void *scan_thread(void *arg)
+{
+    scan_job *j = arg;
+    const char *roots[] = { j->root };
+    for (int i = 0; i < 5; i++) j->err |= lib_scan(j->l, roots, 1, 1);
+    return NULL;
+}
+
+static void test_threads(void)
+{
+    library *l = lib_open(db, NULL);
+    const char *roots[] = { music };
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+    scan_job j = { l, music, 0 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, scan_thread, &j) == 0);
+    lib_list *s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    for (int i = 0; i < 400; i++) {
+        lib_row r[4];
+        lib_track t;
+        CHECK(lib_list_rows(l, s, i % lib_list_count(s), 4, r) > 0);
+        CHECK(lib_get_track(l, r[0].id, &t) == CORE_OK);
+        if (i % 50 == 0) CHECK(lib_set_favorite(l, r[0].id, i % 100 == 0) == CORE_OK);
+        if (i % 97 == 0) (void)lib_add_file(l, at(music, "Deep/1/2/3/4/5/6/7/8/9/10/eleven.wav"));
+    }
+    lib_list_free(s);
+    pthread_join(th, NULL);
+    CHECK(j.err == CORE_OK);
+    lib_close(l);
+}
+
+typedef struct seen { int calls, last_running; uint32_t tracks, failed; } seen_t;
+static void on_scan(void *ctx, const lib_scan_status *s)
+{
+    seen_t *v = ctx;
+    v->calls++;
+    v->last_running = s->running;
+    v->tracks = s->tracks;
+    v->failed = s->failed;
+}
+
+static void test_library(void)
+{
+    seen_t sv = {0};
+    lib_hooks h = { &sv, on_scan };
+    library *l = lib_open(db, &h);
+    CHECK(l != NULL);
+    const char *roots[] = { music };
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(sv.calls > 0 && !sv.last_running && sv.tracks > 25);
+    printf("  scanned %u tracks, %u failed\n", sv.tracks, sv.failed);
+
+    lib_list *s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    int total = lib_list_count(s);
+    CHECK(total == (int)sv.tracks);
+    lib_row r, prev = {0};
+    for (int i = 0; i < total; i++) {
+        CHECK(lib_list_rows(l, s, i, 1, &r) == 1);
+        CHECK(strcmp(r.title, "eleven"));
+        CHECK(!strstr(r.title, "hidden"));
+        if (i && (prev.letter != '#') && r.letter == '#') CHECK(!"# rows must come first");
+        if (i && prev.letter == r.letter) CHECK(lib_natcmp(prev.title, r.title) <= 0);
+        prev = r;
+    }
+    int m = lib_list_letter(l, s, 'M');
+    CHECK(m > 0 && lib_list_rows(l, s, m, 1, &r) == 1 && r.letter == 'M');
+    CHECK(lib_list_letter(l, s, 'Q') == -1);
+    lib_list_free(s);
+    CHECK(song(l, "ten.wav") != 0);                   /* depth 10 is the last */
+
+    /* CUE: three tracks, not the whole file */
+    CHECK(find_song(l, "CDImage.wav") == 0);
+    core_id c2 = song(l, "第二首歌");
+    lib_track t;
+    CHECK(lib_get_track(l, c2, &t) == CORE_OK);
+    CHECK(t.start75 == 750 && t.len75 == 20 * 75 + 37 - 750 && t.tags.track_no == 2 && t.tags.year == 1994);
+    CHECK_STR(t.tags.album, "忘情水");
+    CHECK_STR(t.tags.artist, "刘德华");
+    CHECK(strstr(t.path, "CDImage.wav") != NULL);
+    CHECK(lib_get_track(l, song(l, "第三首歌"), &t) == CORE_OK && t.len75 == -1 && t.duration_ms == 30000 - (20 * 75 + 37) * 1000 / 75);
+
+    /* albums, artists, genres, drill down */
+    s = query(l, LIB_ALBUMS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(find_row(l, s, "Art Album", &r) && r.count == 2 && r.art != 0);
+    CHECK_STR(r.subtitle, "The Testers");
+    core_id art_album = r.id;
+    lib_list_free(s);
+    s = query(l, LIB_SONGS, LIB_ALBUMS, art_album, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2);
+    CHECK(lib_list_rows(l, s, 0, 1, &r) == 1 && r.track_no == 3);
+    CHECK(lib_list_rows(l, s, 1, 1, &r) == 1 && r.track_no == 4);
+    lib_list_free(s);
+    s = query(l, LIB_ARTISTS, LIB_SONGS, 0, LIB_BY_NAME, "testers");
+    CHECK(lib_list_count(s) == 1 && lib_list_rows(l, s, 0, 1, &r) == 1);
+    lib_list *a = query(l, LIB_ALBUMS, LIB_ARTISTS, r.id, LIB_BY_NAME, "");
+    CHECK(lib_list_count(a) == 1);
+    lib_list_free(a);
+    lib_list_free(s);
+    for (lib_kind k = LIB_ALBUM_ARTISTS; k <= LIB_FORMATS; k++) {
+        s = query(l, k, LIB_SONGS, 0, LIB_BY_NAME, "");
+        CHECK(lib_list_count(s) > 1);
+        int sum = 0;
+        for (int i = 0; i < lib_list_count(s); i++) { CHECK(lib_list_rows(l, s, i, 1, &r) == 1); sum += r.count; }
+        CHECK(sum == total);
+        lib_list_free(s);
+    }
+
+    /* folders */
+    s = query(l, LIB_FOLDERS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 1 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.count == total);
+    core_id root = r.id;
+    lib_list_free(s);
+    s = query(l, LIB_FOLDERS, LIB_FOLDERS, root, LIB_BY_NAME, "");
+    CHECK(find_row(l, s, "Natural", &r) && r.kind == LIB_FOLDERS && r.count == 3);
+    core_id nat = r.id;
+    lib_list_free(s);
+    s = query(l, LIB_FOLDERS, LIB_FOLDERS, nat, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 3);
+    static const char *order[] = {"Track 1.wav", "Track 2.wav", "Track 10.wav"};
+    for (int i = 0; i < 3; i++) { CHECK(lib_list_rows(l, s, i, 1, &r) == 1); CHECK_STR(r.title, order[i]); CHECK(r.kind == LIB_SONGS); }
+    lib_list_free(s);
+
+    /* search: inside words, no case, no accents, several words */
+    s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "ELISE bjork");
+    CHECK(lib_list_count(s) == 2);
+    lib_list_free(s);
+    s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "групп");
+    CHECK(lib_list_count(s) == 2);
+    lib_list_free(s);
+
+    /* art */
+    uint16_t *px = malloc(240 * 240 * 2);
+    static const char *with_art[] = {"Twenty Three é", "Twenty Four", "Unsynced", "Monkey", "Ogg Picture", "第一首歌"};
+    for (int i = 0; i < 6; i++) {
+        CHECK(lib_get_track(l, song(l, with_art[i]), &t) == CORE_OK && t.art != 0);
+        int err = lib_art(l, t.art, 240, px);
+        checks++;
+        if (err != CORE_OK) { failures++; printf("FAIL art of %s: %s\n", with_art[i], core_strerror(err)); }
+        CHECK(lib_art(l, t.art, 56, px) == CORE_OK);
+    }
+    free(px);
+
+    /* lyrics */
+    lib_lyric ly[16];
+    char text[256];
+    CHECK(lib_lyrics(l, song(l, "Twenty Three é"), ly, 16, text, sizeof text) == 2);
+    CHECK(ly[0].ms == 1000);
+    CHECK_STR(text + ly[0].text, "first");
+    CHECK(lib_lyrics(l, song(l, "Track 2.wav"), ly, 16, text, sizeof text) == 3);
+    CHECK(ly[0].ms == 9500 && ly[1].ms == 15000 && ly[2].ms == 19500);
+    CHECK(lib_lyrics(l, song(l, "Track 1.wav"), ly, 16, text, sizeof text) == 0);
+
+    CHECK(lib_get_track(l, song(l, "Track 2.wav"), &t) == CORE_OK && t.has_lyrics);
+    CHECK(lib_get_track(l, song(l, "Track 1.wav"), &t) == CORE_OK && !t.has_lyrics);
+
+    /* favourites, plays, recent */
+    core_id fav = song(l, "Für Élise"), t1 = song(l, "Track 1.wav"), t10 = song(l, "Track 10.wav");
+    CHECK(lib_set_favorite(l, fav, 1) == CORE_OK);
+    CHECK(lib_set_favorite(l, c2, 1) == CORE_OK);
+    CHECK(lib_set_favorite(l, 999999, 1) == CORE_ERR_NOENT);
+    CHECK(lib_mark_played(l, t1) == CORE_OK && lib_mark_played(l, t10) == CORE_OK && lib_mark_played(l, t1) == CORE_OK);
+    s = query(l, LIB_FAVORITES, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2);
+    lib_list_free(s);
+    s = query(l, LIB_RECENT_PLAYED, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.id == t1);
+    lib_list_free(s);
+
+    core_id most[4];
+    CHECK(lib_most_played(l, most, 4) == 2 && most[0] == t1 && most[1] == t10);
+
+    /* playlists */
+    s = query(l, LIB_PLAYLISTS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(find_row(l, s, "list", &r) && r.count == 2);
+    core_id card = r.id;
+    lib_list_free(s);
+    s = query(l, LIB_SONGS, LIB_PLAYLISTS, card, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.id == t10);
+    lib_list_free(s);
+    CHECK(lib_playlist_delete(l, card) == CORE_ERR_UNSUPP);
+    core_id pl = lib_playlist_new(l, "Mine");
+    CHECK(pl != 0);
+    core_id three[] = {t1, t10, c2};
+    CHECK(lib_playlist_add(l, pl, three, 3) == CORE_OK);
+    CHECK(lib_playlist_move(l, pl, 2, 0) == CORE_OK);
+    CHECK(lib_playlist_remove(l, pl, 1) == CORE_OK);
+    CHECK(lib_playlist_remove(l, pl, 5) == CORE_ERR_ARG);
+    CHECK(lib_playlist_rename(l, pl, "Renamed") == CORE_OK);
+    CHECK(lib_playlist_export(l, pl, at(music, "out.m3u8")) == CORE_OK);
+    size_t n = 0;
+    char *ex = (char *)lib_slurp(at(music, "out.m3u8"), 4096, &n);
+    CHECK(ex && strstr(ex, "\nNatural/Track 10.wav\n"));
+    free(ex);
+    unlink(at(music, "out.m3u8"));
+
+    /* rescan: ids stay, unchanged files are not read again; reopen keeps everything */
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(song(l, "Für Élise") == fav && song(l, "第二首歌") == c2);
+    lib_close(l);
+    l = lib_open(db, NULL);
+    CHECK(l != NULL);
+    CHECK(song(l, "Für Élise") == fav && song(l, "第二首歌") == c2);
+    s = query(l, LIB_SONGS, LIB_PLAYLISTS, pl, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.id == c2 && r.favorite);
+    lib_list_free(s);
+
+    /* a new, a changed and a deleted file; lib_add_file */
+    char cmd[CORE_PATH * 3];
+    snprintf(cmd, sizeof cmd, "cp '%s/Natural/Track 1.wav' '%s/Natural/Track 3.wav' && rm '%s/Natural/Track 10.wav'", music, music, music);
+    CHECK(system(cmd) == 0);
+    core_id added = lib_add_file(l, at(music, "Natural/Track 3.wav"));
+    CHECK(added != 0 && lib_add_file(l, at(music, "Natural/Track 3.wav")) == added);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(find_song(l, "Track 10.wav") == 0);
+    CHECK(song(l, "Track 3.wav") == added);
+    s = query(l, LIB_RECENT_ADDED, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_rows(l, s, 0, 1, &r) == 1 && r.id == added);
+    lib_list_free(s);
+
+    /* the card is gone: the tracks stay, marked missing */
+    char away[CORE_PATH + 8];
+    snprintf(away, sizeof away, "%s.away", music);
+    CHECK(rename(music, away) == 0);
+    CHECK(mkdir(music, 0755) == 0);               /* the empty mount point */
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    s = query(l, LIB_FAVORITES, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.missing);
+    lib_list_free(s);
+    CHECK(rmdir(music) == 0 && rename(away, music) == 0);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(song(l, "Für Élise") == fav);
+
+    /* cancel from the hook keeps what was there */
+    s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    int before = lib_list_count(s);
+    lib_list_free(s);
+    lib_close(l);
+
+    /* damaged files on flash: a bad index or user file is "no file", never a crash */
+    static const char *ours[] = {"library.bin", "userdata.bin"};
+    for (int f = 0; f < 2; f++) {
+        size_t len = 0;
+        uint8_t *orig = lib_slurp(at(db, ours[f]), 10u << 20, &len);
+        CHECK(orig != NULL);
+        if (!orig) continue;
+        for (int i = 0; i < 300; i++) {
+            uint8_t *c = malloc(len + 1);
+            memcpy(c, orig, len);
+            size_t cl = len;
+            if (i & 1) cl = (size_t)(i * 2654435761u) % len;
+            else c[(size_t)(i * 2654435761u) % len] ^= (uint8_t)(1 + i % 255);
+            CHECK(lib_write_atomic(at(db, ours[f]), c, cl) == CORE_OK);
+            free(c);
+            library *x = lib_open(db, NULL);
+            CHECK(x != NULL);
+            lib_list *q = query(x, f ? LIB_FAVORITES : LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+            CHECK(lib_list_count(q) == 0);
+            lib_list_free(q);
+            lib_close(x);
+        }
+        CHECK(lib_write_atomic(at(db, ours[f]), orig, len) == CORE_OK);
+        free(orig);
+    }
+    /* the same with a correct checksum: only the reference checks stand in the way */
+    {
+        size_t len = 0;
+        uint8_t *orig = lib_slurp(at(db, "library.bin"), 10u << 20, &len);
+        CHECK(orig != NULL && len > 40);
+        int accepted = 0;
+        for (uint32_t i = 0; orig && i < 1500; i++) {
+            uint8_t *c = malloc(len);
+            memcpy(c, orig, len);
+            uint32_t r = i * 2654435761u + 12345u, v = i % 3 ? 0xFFFFFFF0u : i % 7;
+            size_t w = i % 5 ? 40 + r % (len - 44) : 8 + 4 * (r % 7);
+            memcpy(c + w, &v, 4);
+            memset(c + 36, 0, 4);
+            uint32_t crc = lib_crc32(0, c, len);
+            memcpy(c + 36, &crc, 4);
+            CHECK(lib_write_atomic(at(db, "library.bin"), c, len) == CORE_OK);
+            free(c);
+            library *x = lib_open(db, NULL);
+            CHECK(x != NULL);
+            for (lib_kind k = LIB_SONGS; k < LIB_KIND_COUNT; k++) {
+                lib_list *q = query(x, k, LIB_SONGS, 0, LIB_BY_NAME, i & 1 ? "a" : "");
+                lib_row row;
+                for (int j = 0; j < lib_list_count(q); j++) (void)lib_list_rows(x, q, j, 1, &row);
+                if (k == LIB_SONGS && lib_list_count(q)) accepted++;
+                lib_list_free(q);
+            }
+            lib_close(x);
+        }
+        printf("  %d of 1500 altered indexes with a good checksum passed the checks and were browsed\n", accepted);
+        if (orig) CHECK(lib_write_atomic(at(db, "library.bin"), orig, len) == CORE_OK);
+        free(orig);
+    }
+    /* a lost index costs nothing that belongs to the listener */
+    unlink(at(db, "library.bin"));
+    l = lib_open(db, NULL);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == before);
+    lib_list_free(s);
+    s = query(l, LIB_FAVORITES, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 2);
+    lib_list_free(s);
+    CHECK(lib_playlist_delete(l, pl) == CORE_OK);
+    CHECK(lib_playlist_new(l, "next") > pl);
+    FILE *fp = fopen(at(db, "radio.m3u8"), "w");
+    fputs("#EXTM3U\n#EXTINF:-1,A Station\nhttp://example.invalid/stream\n", fp);
+    fclose(fp);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    s = query(l, LIB_RADIO, LIB_SONGS, 0, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 1 && lib_list_rows(l, s, 0, 1, &r) == 1);
+    CHECK_STR(r.title, "A Station");
+    CHECK(lib_get_track(l, r.id, &t) == CORE_OK);
+    CHECK_STR(t.path, "http://example.invalid/stream");
+    lib_list_free(s);
+    lib_close(l);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) return 2;
+    snprintf(data, sizeof data, "%s", argv[1]);
+    snprintf(music, sizeof music, "%s/music", data);
+    snprintf(db, sizeof db, "%s/db", data);
+    test_text();
+    test_tags();
+    test_images();
+    test_library();
+    test_threads();
+    printf("test_library: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

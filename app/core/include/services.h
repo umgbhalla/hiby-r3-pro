@@ -1,0 +1,95 @@
+/* services.h - Bluetooth, Wi-Fi, USB, storage, battery, power, jacks and keys.
+ * svc_ calls post a job to the services thread and return at once. Results arrive as
+ * svc_event through the hook, on that thread. Owner: core/services.
+ *
+ * Radio work goes through the stock sys_server socket and scripts (CORE-SPEC section 8).
+ * Names, keys and addresses come from outside: nothing unchecked may reach a shell. */
+#ifndef SERVICES_H
+#define SERVICES_H
+
+#include "decoder.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum svc_event_type {
+    SVC_EV_STATUS = 1,   /* something in svc_status changed */
+    SVC_EV_JACK,         /* value: new jacks; unplug must silence within 50 ms */
+    SVC_EV_CARD,         /* value: new cards */
+    SVC_EV_BT_LIST,      /* scan or pairing changed the device list */
+    SVC_EV_WIFI_LIST,
+    SVC_EV_KEY,          /* value: svc_key. Headset button and Bluetooth remote */
+    SVC_EV_LIVE,         /* value: svc_live that now has sound for us, LIVE_NONE when it ended */
+    SVC_EV_RELEASE_AUDIO,/* hand over the audio device now, then call svc_audio_released */
+    SVC_EV_SLEEP_DUE,    /* the sleep timer ended: fade, pause, then power off */
+    SVC_EV_POWER_OFF,    /* value: 1 low battery. Save and go quiet; power goes in 5 s */
+    SVC_EV_RESUMED,      /* back from suspend: the output must be routed again */
+    SVC_EV_ERROR         /* value: CORE_ERR_*, text says what failed */
+} svc_event_type;
+
+typedef struct svc_event {
+    svc_event_type type;
+    int32_t        value;
+    char           text[64];
+} svc_event;
+
+typedef struct svc_hooks {
+    void *ctx;
+    void (*event)(void *ctx, const svc_event *ev);
+} svc_hooks;
+
+int  svc_start(const svc_hooks *hooks);
+void svc_stop(void);
+void svc_get_status(svc_status *out);      /* any thread, never blocks */
+
+/* ---- Bluetooth ---- */
+int svc_bt_enable(int on);
+int svc_bt_scan(int on);                   /* stops by itself after 20 s */
+int svc_bt_devices(svc_bt_device *out, int max);
+int svc_bt_pair(const char *addr);         /* and connect */
+int svc_bt_connect(const char *addr);
+int svc_bt_disconnect(const char *addr);
+int svc_bt_forget(const char *addr);
+int svc_bt_set_codec(svc_bt_codec codec);  /* takes effect at the next connection */
+/* What a car or headset shows. Times in ms. */
+int svc_bt_now_playing(const core_tags *tags, int64_t duration_ms, int64_t position_ms, int playing);
+
+/* ---- Wi-Fi ---- */
+int svc_wifi_enable(int on);
+int svc_wifi_scan(void);
+int svc_wifi_networks(svc_wifi_net *out, int max);
+int svc_wifi_connect(const char *ssid, const char *password);  /* NULL: open, or use the saved one */
+int svc_wifi_forget(const char *ssid);
+/* Receivers, through the stock helpers. Each needs Wi-Fi and takes over playback when used. */
+int svc_airplay(int on);
+int svc_dlna(int on);
+
+/* ---- live sound ---- */
+/* Call after SVC_EV_LIVE, then hand the result to eng_play_live. read() waits at most 200 ms and
+ * then gives silence; it returns 0 when the source stops or changes its rate (a new
+ * SVC_EV_LIVE follows). The engine closes it. */
+int svc_live_open(svc_live kind, decoder *out);
+/* Byte stream for an http:// address (radio, DLNA). https gives CORE_ERR_UNSUPP. Blocks up to 5 s. */
+int  svc_http_open(const char *url, dec_io *out);
+void svc_http_close(dec_io *io);
+
+/* ---- USB and storage ---- */
+int svc_usb_set_mode(svc_usb_mode mode);   /* raises SVC_EV_RELEASE_AUDIO first when it must */
+int svc_audio_released(void);
+int svc_card_eject(int card);              /* sync and unmount; CORE_ERR_BUSY event when in use */
+
+/* ---- power ---- */
+int svc_sleep_timer(int minutes);          /* 0 cancels */
+int svc_activity(void);                    /* a key or touch, or audio playing: restarts the idle timer */
+int svc_suspend(void);                     /* only when audio is released; off until check P1 passes */
+int svc_power_off(void);
+int svc_reboot(void);
+int svc_start_updater(void);               /* reboots into recovery; the UI must have asked twice */
+int svc_set_clock(int64_t unix_seconds);   /* system time and the hardware clock */
+int svc_led(int on);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

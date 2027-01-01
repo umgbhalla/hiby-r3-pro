@@ -1,0 +1,6 @@
+Monkey's Audio SDK 13.74. 3-clause BSD, see License.txt.
+URL: https://monkeysaudio.com/files/MAC_1374_SDK.zip (no commit; zip sha256
+f58a62e82105ce6488d95d9beb53e8f6dd89e51a94e573bb759641a175445ad1)
+No source file is copied here. core/decode_lossless/dec_ape.c is a C rewrite of the
+decoder in Source/MACLib (versions 3950 and later), modified to stream in one thread and
+to check its input.

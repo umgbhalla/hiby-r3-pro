@@ -1,0 +1,1 @@
+-DNDEBUG -fwrapv -Dmalloc=dec_wv_malloc -Dcalloc=dec_wv_calloc -Drealloc=dec_wv_realloc -Dfree=dec_wv_free

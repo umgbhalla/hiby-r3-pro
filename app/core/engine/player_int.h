@@ -1,0 +1,122 @@
+/* player_int.h - shared by player.c, player_work.c and player_store.c only. */
+#ifndef PLAYER_INT_H
+#define PLAYER_INT_H
+
+#include "eng_int.h"
+#include "library.h"
+#include "output.h"
+#include "player_api.h"
+#include "services.h"
+#include "settings.h"
+
+#define PL_LISTS   8
+#define PL_EVENTS  64
+#define PL_JOBS    64
+#define PL_MSGS    32
+#define PL_ART_MAX (4 * 1024 * 1024)
+#define PL_ARTS    160
+
+/* ---- a list the UI opened ---- */
+typedef struct pl_list {
+    uint32_t  handle;        /* 0: free */
+    int       refs, closed, ready;
+    lib_query q;
+    lib_list *l;
+} pl_list;
+
+/* ---- work for the worker thread ---- */
+typedef enum pl_job_type {
+    JOB_QUERY = 1, JOB_PLAY_LIST, JOB_PLAY_ITEM, JOB_ENQUEUE, JOB_NEXT_SET, JOB_LYRICS, JOB_FAVORITE, JOB_PLAYED,
+    JOB_PL_NEW, JOB_PL_RENAME, JOB_PL_DELETE, JOB_PL_ADD, JOB_PL_REMOVE, JOB_PL_MOVE, JOB_PL_EXPORT, JOB_SAVE
+} pl_job_type;
+
+typedef struct pl_job {
+    pl_job_type type;
+    int         a, b;
+    core_id     id, id2;
+    pl_list    *list;
+    char        text[CORE_TEXT];
+} pl_job;
+
+/* ---- messages for the player's control thread ---- */
+typedef enum pl_msg_type {
+    MSG_SVC = 1, MSG_OUTPUT, MSG_EJECT, MSG_POWER_OFF, MSG_REBOOT, MSG_UPDATER, MSG_USB_MODE
+} pl_msg_type;
+typedef struct pl_msg { pl_msg_type type; int a; svc_event ev; } pl_msg;
+
+enum {  /* pl_state.todo: things where only the last state counts */
+    DO_VOLUME = 1, DO_FILTER = 2, DO_ROUTE = 4, DO_TRACK = 8, DO_STATE = 16, DO_SAVE = 32, DO_UNFADE = 64
+};
+
+enum { ART_FREE = 0, ART_WANTED, ART_LOADING, ART_READY, ART_BAD };
+typedef struct pl_art_slot {
+    core_id   art;
+    int16_t   px;
+    uint8_t   state;
+    uint32_t  used;          /* poll number when the UI last asked */
+    uint32_t  order;
+    uint16_t *pix;
+} pl_art_slot;
+
+typedef struct pl_lyrics { core_id id; int n; lib_lyric line[1000]; char text[64 * 1024]; } pl_lyrics;
+
+typedef struct pl_state {
+    int        up;
+    char       dir[200], music[CORE_PATH];
+    int        wav;
+    output    *out;
+    engine    *eng;
+    library   *lib;
+    pthread_t  t_ctl, t_work, t_scan;
+    eng_sig    s_ctl, s_work;
+    _Atomic uint32_t quit;
+    pthread_mutex_t lk;      /* everything below. Never held during a call into another part */
+
+    pl_event   ev[PL_EVENTS];
+    int        ev_n;
+    int        fd[2], fd_full;
+
+    pl_list    list[PL_LISTS];
+    uint32_t   list_gen;
+    pl_job     job[PL_JOBS];
+    int        job_at, job_n;
+    pl_msg     msg[PL_MSGS];
+    int        msg_at, msg_n;
+    uint32_t   todo;
+
+    pl_art_slot art[PL_ARTS];
+    size_t     art_bytes;
+    uint32_t   polls, art_order;
+
+    pl_lyrics *lyr;
+    lib_scan_status scan;
+    int        scanning, scan_joinable, scan_again, scan_force;
+
+    core_port  port, forced;
+    uint8_t    jacks, cards;
+    char       bt[18];
+    uint32_t   played;       /* something was heard since the queue was set */
+    lib_kind   set_kind;     /* the album or folder that plays, for carrying on into the next one */
+    core_id    set_id;
+    lib_query  set_ctx;
+    uint32_t   saved_queue;  /* checksum of what queue.txt holds. Worker thread */
+} pl_state;
+
+extern pl_state pl_G;
+
+void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text);
+int  pl_job_add(const pl_job *j);
+void pl_todo(uint32_t what);
+void pl_modes(void);
+
+void *pl_worker(void *arg);      /* player_work.c */
+void  pl_scan_start(int force);
+void  pl_scan_end(void);
+void  pl_list_unref(pl_list *s);
+void  pl_art_trim(size_t need);  /* lk held */
+void  pl_art_forget(void);
+
+int   pl_store_save(void);       /* player_store.c. Worker thread, or any when the others are gone */
+void  pl_store_load(void);
+
+#endif

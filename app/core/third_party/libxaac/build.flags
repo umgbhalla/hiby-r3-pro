@@ -1,0 +1,1 @@
+-fno-sanitize=shift -Dmemset=dec_xmemset -D_FORTIFY_SOURCE=0 -U__ARM_NEON__ -Idecoder -Idecoder/drc_src -Icommon
