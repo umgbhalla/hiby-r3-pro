@@ -26,3 +26,4 @@
 
 # Ghidra project database (large binary; decompiled .c kept in re/decomp)
 /re/ghidra-proj/
+/third_party/lvgl/

@@ -79,9 +79,14 @@ int main(int argc,char**argv){
 
   /* static background drawn ONCE into a bg buffer; shadow starts as a copy; full present once */
   uint32_t *bg=malloc(FRAME);
-  fill(0x00101820);
-  for(int x=0;x<SW;x+=40)box(x,24,1,SH-24,0x00182838);
-  for(int y=24;y<SH;y+=40)box(0,y,SW,1,0x00182838);
+  fill(0x00eef2f7);                         /* light background */
+  box(0,0,SW,60,0x00d73b2a);                /* HiBy-red header bar */
+  box(0,60,SW,3,0x00b02a1c);
+  for(int x=0;x<SW;x+=40)box(x,64,1,SH-64,0x00dfe5ec);
+  for(int y=64;y<SH;y+=40)box(0,y,SW,1,0x00dfe5ec);
+  /* three placeholder "app tiles" so it reads as a UI */
+  box(30,90,130,130,0x002f80ff); box(200,90,130,130,0x0034b36b);
+  box(30,250,130,130,0x00ff8c1a); box(200,250,130,130,0x009b59b6);
   memcpy(bg,shadow,FRAME);
   present_full();                         /* the only full-frame DMA */
 
@@ -102,7 +107,7 @@ int main(int argc,char**argv){
 
     /* ---- damage-based redraw: only touch changed regions, present each ---- */
     /* battery bar changed? */
-    if(bat!=pbat){ int bw=(bat<0?0:bat)*SW/100; box(0,6,SW,14,0x00182430); box(0,6,bw,14,bat>20?0x0020c040:0x00d04020); present_rect(0,6,SW-1,19); pbat=bat; }
+    if(bat!=pbat){ int bw=(bat<0?0:bat)*(SW-40)/100; box(20,34,SW-40,16,0x00ffffff); box(20,34,bw,16,bat>20?0x0020c040:0x00ffd000); present_rect(0,30,SW-1,52); pbat=bat; }
 
     int cx=tx<0?0:tx>=SW?SW-1:tx, cy=ty<0?24:ty>=SH?SH-1:ty;
     int changed = (cx!=ptx||cy!=pty||tdown!=ptdown);
@@ -127,6 +132,7 @@ int main(int argc,char**argv){
       int cs[4][2]={{0,24},{SW-20,24},{0,SH-20},{SW-20,SH-20}};
       for(int k=0;k<4;k++){int X=cs[k][0],Y=cs[k][1]; for(int y=Y;y<Y+20;y++){int o=y*PXROW+X; memcpy(shadow+o,bg+o,20*4);} present_rect(X,Y,X+19,Y+19);} keyflash=0; }
 
+    { static int hb=0; static double hbt=0; if(now_s()-hbt>1.0){ hbt=now_s(); hb^=1; box(SW/2-14,SH-34,28,28, hb?0x00d73b2a:0x00eef2f7); present_rect(SW/2-14,SH-34,SW/2+14,SH-6); } }
     frames++;
     if(dumpflag){ dumpflag=0; int df=open("/tmp/rdbg.fb",O_WRONLY|O_CREAT|O_TRUNC,0644); if(df>=0){ (void)!write(df,shadow,FRAME); close(df);} }
     snprintf(status,sizeof status,"BAT %d%% %s | touch %d,%d %s | key %d(v%d) | frame %ld | up %.0fs",bat,bs,tx,ty,tdown?"DOWN":"up",lastkey,keyval,frames,now_s()-t0);

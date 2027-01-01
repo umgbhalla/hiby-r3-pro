@@ -1,0 +1,13 @@
+#!/bin/sh
+# S11_adb_always — always bring up adb/test-mode at boot (HiBy stock test mode is runtime-only).
+case "$1" in
+  start)
+    pidof adbd >/dev/null 2>&1 && exit 0
+    cd /sys/class/android_usb/android0 2>/dev/null && {
+      echo 0 > enable; echo 18d1 > idVendor; echo d002 > idProduct; echo adb > functions; echo 1 > enable
+    }
+    /sbin/adbserver.sh >/dev/null 2>&1 &
+    ;;
+  stop) ;;
+esac
+exit 0
