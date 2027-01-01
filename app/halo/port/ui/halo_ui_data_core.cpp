@@ -258,13 +258,14 @@ static int power_down(bool restart) {
   if (!g_silent) {
     rc = restart ? pl_reboot() : pl_power_off();
   } else {
-    char path[24];
-    snprintf(path, sizeof path, "/sbin/%s", restart ? "reboot" : "poweroff");
-    char *argv[] = {path, nullptr};
+    // sync() can hang for ever on a broken card, so it runs beside the shutdown and gets 10 s
+    char sh[] = "sh", c[] = "-c", cmd[200];
+    snprintf(cmd, sizeof cmd, "(sync; >/tmp/synced) & n=0; while [ ! -e /tmp/synced ] && [ $n -lt 10 ]; do sleep 1; n=$((n+1)); done; "
+             "[ -e /tmp/synced ] && exec /sbin/%s; exec /sbin/%s -n", restart ? "reboot" : "poweroff", restart ? "reboot" : "poweroff");
+    char *argv[] = {sh, c, cmd, nullptr};
     extern char **environ;
     pid_t pid;
-    sync();
-    if (posix_spawn(&pid, path, nullptr, nullptr, argv, environ) != 0) rc = HUI_ERR_IO;
+    if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, argv, environ) != 0) rc = HUI_ERR_IO;
   }
   if (rc < 0) unlink("/tmp/poweroff");
   return rc;

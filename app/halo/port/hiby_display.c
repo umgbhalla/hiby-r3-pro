@@ -16,10 +16,11 @@
 #define BACKLIGHT     "/sys/class/backlight/pwm-backlight.0/brightness"
 
 static uint16_t shadow[HIBY_W * HIBY_H] __attribute__((aligned(32))); /* RGB565, upright: what the panel should show */
-static int16_t lo[2][HIBY_H], hi[2][HIBY_H];                          /* run owed to each buffer, per row; lo > hi: none */
+static uint64_t owed[2][HIBY_H];                                      /* per buffer and row: bit g = pixels 8g..8g+7 must be sent */
+#define ALL ((1ull << HIBY_W / 8) - 1)
 static uint32_t HI[256], LO[256];                                     /* 565 -> XRGB8888 = HI[c >> 8] + LO[c & 255] */
 static uint32_t *fb[2];
-static int fd = -1, irqfd = -1, dirty, asleep, light_due, level = 120, inflight;
+static int fd = -1, irqfd = -1, dirty, asleep, light_due = 1, level = 120, inflight;   /* light_due: no light before the first frame */
 static long eof_seen;
 static volatile sig_atomic_t resumed;   /* SIGCONT: another program may have drawn, lit the panel or lost a buffer */
 static void on_cont(int s) { (void)s; resumed = 1; }
@@ -49,16 +50,14 @@ static void wait_eof(void) {
   if (!inflight) return;
   const double t = now_ms();
   while (eof_count() == eof_seen) {
-    if (now_ms() - t > 700) { st.eof_timeouts++; break; }   /* longer than the kernel's own 500 ms wait for the panel */
+    if (now_ms() - t > 2000) { st.eof_timeouts++; break; }  /* a panel stall can last about 1 s plus its reset (read in the driver) */
     usleep(200);
   }
   inflight = 0;
 }
 
-static void owe(int i, int y, int a, int b) { if (a < lo[i][y]) lo[i][y] = a; if (b > hi[i][y]) hi[i][y] = b; }
-
 void hiby_display_invalidate(void) {
-  for (int i = 0; i < 2; i++) for (int y = 0; y < HIBY_H; y++) lo[i][y] = 0, hi[i][y] = HIBY_W - 1;
+  for (int i = 0; i < 2; i++) for (int y = 0; y < HIBY_H; y++) owed[i][y] = ALL;
   dirty = 1;
 }
 
@@ -87,29 +86,34 @@ int hiby_display_init(void) {
   return 0;
 }
 
-/* Finds the first and last changed pixel of each row, two pixels per compare, and copies only that run. Colour conversion
- * happens once, on the way to the framebuffer. */
+/* Compares in groups of 8 pixels, two pixels per compare, and copies and marks only the groups that changed. So a still
+ * wallpaper between moving icons is not sent. Colour conversion happens once, on the way to the framebuffer. */
 void hiby_display_band(int y, int rows, int x0, int x1, const uint16_t *px, int stride) {
+  typedef uint32_t __attribute__((may_alias)) pair;
   if (x0 < 0) x0 = 0;
   if (x1 >= HIBY_W) x1 = HIBY_W - 1;
   if (x0 > x1) return;
   for (int r = 0; r < rows; r++, px += stride) {
     if (y + r < 0 || y + r >= HIBY_H) continue;
-    uint16_t *d = shadow + (y + r) * HIBY_W;
-    int a = x0, b = x1;
-    if (!((uintptr_t)px & 2)) {                                 /* d is always 4-byte aligned: 360 is even */
-      typedef uint32_t __attribute__((may_alias)) pair;
-      if ((a & 1) && d[a] == px[a]) a++;
-      if (!(a & 1)) while (a + 1 <= b && *(const pair *)(d + a) == *(const pair *)(px + a)) a += 2;
-      if (!(b & 1) && b > a && d[b] == px[b]) b--;
-      if (b & 1) while (b - 1 > a && *(const pair *)(d + b - 1) == *(const pair *)(px + b - 1)) b -= 2;
+    uint16_t *row = shadow + (y + r) * HIBY_W;
+    const int even = !((uintptr_t)px & 2);                      /* row is always 4-byte aligned: 360 is even */
+    uint64_t m = 0;
+    for (int g = x0 >> 3; g <= x1 >> 3; g++) {
+      const int a = g * 8 < x0 ? x0 : g * 8, b = g * 8 + 7 > x1 ? x1 : g * 8 + 7;
+      if (even && b - a == 7) {
+        pair *d = (pair *)(row + a); const pair *s = (const pair *)(px + a);
+        const uint32_t p = s[0], q = s[1], t = s[2], u = s[3];
+        if (!((d[0] ^ p) | (d[1] ^ q) | (d[2] ^ t) | (d[3] ^ u))) continue;
+        d[0] = p; d[1] = q; d[2] = t; d[3] = u;
+      } else {
+        const size_t n = (size_t)(b - a + 1) * 2;
+        if (!memcmp(row + a, px + a, n)) continue;
+        memcpy(row + a, px + a, n);
+      }
+      m |= 1ull << (HIBY_W / 8 - 1 - g);                        /* the framebuffer is turned by 180 degrees */
     }
-    while (a <= b && d[a] == px[a]) a++;
-    if (a > b) continue;
-    while (d[b] == px[b]) b--;
-    memcpy(d + a, px + a, (size_t)(b - a + 1) * 2);
-    const int fy = HIBY_H - 1 - (y + r);
-    owe(0, fy, HIBY_W - 1 - b, HIBY_W - 1 - a); owe(1, fy, HIBY_W - 1 - b, HIBY_W - 1 - a);
+    if (!m) continue;
+    owed[0][HIBY_H - 1 - (y + r)] |= m; owed[1][HIBY_H - 1 - (y + r)] |= m;
     dirty = 1;
   }
 }
@@ -126,7 +130,10 @@ static void put8(volatile uint32_t *d, const uint16_t *s, int n) {
 }
 
 void hiby_display_present(void) {
-  if (asleep) return;
+  if (asleep) {
+    if (resumed == 1) { resumed = 2; light(0); }                /* the other program may have left it on; the rest waits for the wake */
+    return;
+  }
   if (resumed && fd >= 0) {
     resumed = 0;
     int z = 0; ioctl(fd, START_DMA, &z); usleep(40000);         /* as in init: gives a lost buffer back */
@@ -140,11 +147,13 @@ void hiby_display_present(void) {
     const double t0 = now_ms();
     if (ioctl(fd, GET_EMPTY_BUF, &i) == 0 && (i == 0 || i == 1)) {
       for (int y = 0; y < HIBY_H; y++) {
-        if (lo[i][y] > hi[i][y]) continue;
-        const int a = lo[i][y] & ~7, b = hi[i][y] | 7;          /* 360 = 45 * 8 */
-        put8(fb[i] + y * HIBY_W + a, shadow + (HIBY_H - 1 - y) * HIBY_W + HIBY_W - 1 - a, b - a + 1);
-        st.pixels += b - a + 1;
-        lo[i][y] = HIBY_W; hi[i][y] = -1;
+        for (uint64_t m = owed[i][y]; m;) {                     /* one put8 per run of marked groups */
+          const int g = __builtin_ctzll(m), n = __builtin_ctzll(~(m >> g));
+          put8(fb[i] + y * HIBY_W + g * 8, shadow + (HIBY_H - 1 - y) * HIBY_W + HIBY_W - 1 - g * 8, n * 8);
+          st.pixels += n * 8;
+          m &= ~(((1ull << n) - 1) << g);
+        }
+        owed[i][y] = 0;
       }
       const double t1 = now_ms();
       wait_eof();                                               /* the kernel queue is not a FIFO: one frame in flight */
@@ -159,7 +168,7 @@ void hiby_display_present(void) {
   if (light_due && !dirty) { wait_eof(); light_due = 0; light(level); }
 }
 
-void hiby_display_backlight(int v) { level = v < 0 ? 0 : v > 255 ? 255 : v; if (!asleep && !light_due) light(level); }
+void hiby_display_backlight(int v) { level = v < 0 ? 0 : v > 255 ? 255 : v; if (!asleep && !light_due && !resumed) light(level); }
 int hiby_display_sleep(int on) {
   const int was = asleep;
   if (on && !was) { asleep = 1; light_due = 0; light(0); }

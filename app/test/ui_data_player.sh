@@ -15,7 +15,8 @@ start_adb() {
   cd /sys/class/android_usb/android0 2>/dev/null && {
     echo 0 > enable; echo 18d1 > idVendor; echo d002 > idProduct; echo adb > functions; echo 1 > enable
   }
-  pidof adbd >/dev/null 2>&1 || /sbin/adbserver.sh >/dev/null 2>&1 &
+  # adbserver.sh restarts adbd for ever: a second one must not start while adbd is between two lives
+  ps | grep -q '[a]dbserver.sh' || /sbin/adbserver.sh >/dev/null 2>&1 &
 }
 start_adb
 

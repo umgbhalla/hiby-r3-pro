@@ -679,11 +679,13 @@ static void enter_dim(void) {
   if (g_disp_on) hw_backlight_now(min_int(g_bright, (int)g_dim_bright));
 }
 
+static void set_input_asleep(bool asleep);
 static void enter_off(uint32_t now) {
   if (g_state >= HALO_SYSTEM_OFF) {
     g_off_since_ms = now;
     return;
   }
+  set_input_asleep(true);  // before the light goes off: a press from here on counts as a wake and is not lost
   g_state = HALO_SYSTEM_OFF;
   g_off_since_ms = now;
   if (g_disp_on) hw_display_off();
@@ -772,7 +774,6 @@ int halo_system_activity(void) {
 void halo_system_screen_off(void) {
   enter_off((uint32_t)halo_system_monotonic_ms());
   g_key_off = true;
-  set_input_asleep(true);  // at once: drops wake flags from before, and the next press counts as a wake
 }
 
 uint8_t halo_system_tick(uint32_t now_ms) {

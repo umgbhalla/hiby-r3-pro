@@ -411,6 +411,7 @@ static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
        * wakes is not a click: a click turns the screen off. */
       if (g_asleep) {
         g_wake_pending = HALO_WAKE_PWR;
+        g_pwr_pending &= (uint8_t)~HALO_PWR_CLICK;  // an unread click from before would switch it off again
         g_stats.wake_events++;
         k.suppress = true;
       }

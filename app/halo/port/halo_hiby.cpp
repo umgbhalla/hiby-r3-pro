@@ -41,6 +41,7 @@
 #include "halo_input.h"
 #include "halo_system.h"
 #include "ui/halo_music_ui.h"
+#include "ui/halo_ui_data.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -397,13 +398,7 @@ static void power_off_now(void) {
   halo_system_screen_off();
   LOG("halo: power key held, switching off\n");
 #if defined(__mips__)
-  close(open("/tmp/poweroff", O_WRONLY | O_CREAT | O_CLOEXEC, 0644));  // tells app/test/ui_data_player.sh to start nothing more
-  sync();
-  pid_t pid;
-  char arg0[] = "poweroff";
-  char *argv[] = {arg0, nullptr};
-  extern char **environ;
-  if (posix_spawn(&pid, "/sbin/poweroff", nullptr, nullptr, argv, environ) != 0) LOG("halo: poweroff failed\n");
+  if (hui_power_off() < 0) LOG("halo: poweroff failed\n");
 #endif
 }
 
