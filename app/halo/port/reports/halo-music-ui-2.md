@@ -79,8 +79,10 @@ Screen catalogue (`halo_music_ui_screen_count() == 38`):
   Playlists, Favourites, Recently Played, Search and Now Playing.
 - Folder browser descends folder -> folder -> songs (`HUI_LIB_FOLDERS` rows),
   songs play through `hui_play_list`.
-- Search has a 6 x 5 on-screen keyboard (A-Z, space, del, clr, go); "go" opens a
-  library list with `hui_query.search`.
+- Search has a 6 x 5 on-screen keyboard (A-Z, space, del, clr, go) on the
+  content grid: keys 52 x 54 px inside x=16..344 (3.2 px gaps), top y=162,
+  bottom edge y=456 (24 px bottom margin); "go" opens a library list with
+  `hui_query.search`.
 - Settings list is scrollable: inline Brightness/Volume sliders plus Equalizer,
   Shuffle, Repeat, DSD mode, Gain, Digital filter, Balance, Max volume, Gapless,
   Replay gain, USB mode, Bluetooth, Wi-Fi, Sleep timer, Language, Storage,

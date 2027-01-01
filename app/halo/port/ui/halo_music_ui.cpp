@@ -2226,6 +2226,16 @@ static const char *const kKeyLabels[30] = {
     "Y", "Z", "SPC", "DEL", "CLR", "GO",
 };
 
+// Keyboard geometry: content grid x 16..344 (328 px), keys 52 x 54 px with
+// 3.2 px horizontal gaps and 60 px row pitch, top y 162, bottom edge 456
+// (24 px bottom margin). All hit boxes stay inside the design margins.
+static const float KEY_X0 = 16.0f;
+static const float KEY_W = 52.0f;
+static const float KEY_PITCH_X = 55.2f;  // (328 - 6*52) / 5
+static const float KEY_TOP = 162.0f;
+static const float KEY_H = 54.0f;
+static const float KEY_PITCH_Y = 60.0f;
+
 static void search_key_activate(Slot &s, int idx, int key) {
   size_t len = strlen(s.search);
   if (key >= 0 && key < 26) {
@@ -2259,9 +2269,10 @@ static void search_update(Slot &s, int idx, float dt) {
       s.arm_back = true;
     } else if (f.y0 < STATUS_H) {
       if (g_has_track) s.arm_status = true;
-    } else if (f.y0 >= 160.0f && f.y0 < 480.0f) {
-      int col = (int)(f.x0 / 60.0f);
-      int row = (int)((f.y0 - 160.0f) / 64.0f);
+    } else if (f.x0 >= KEY_X0 && f.x0 < KEY_X0 + CONTENT_W && f.y0 >= KEY_TOP &&
+               f.y0 < KEY_TOP + KEY_PITCH_Y * 5.0f) {
+      int col = (int)((f.x0 - KEY_X0) / KEY_PITCH_X);
+      int row = (int)((f.y0 - KEY_TOP) / KEY_PITCH_Y);
       if (col >= 0 && col < 6 && row >= 0 && row < 5) s.pressed_row = row * 6 + col;
     }
   }
@@ -2307,17 +2318,17 @@ static void search_layout(Slot &s, int idx, const HaloView &v) {
   for (int row = 0; row < 5; row++) {
     for (int col = 0; col < 6; col++) {
       int key = row * 6 + col;
-      float cx = col * 60.0f + 30.0f;
-      float cy = 160.0f + row * 64.0f + 32.0f;
+      float cx = KEY_X0 + KEY_W * 0.5f + col * KEY_PITCH_X;
+      float cy = KEY_TOP + KEY_H * 0.5f + row * KEY_PITCH_Y;
       bool pressed = finger_active && s.pressed_row == key;
       bool go = (key == 29);
       uint32_t bgcol = go ? (pressed ? 0x2F6FA8 : COL_ACCENT) : (pressed ? COL_PRESS : COL_SURF);
-      HaloItem *bg = add_rrect(s, cx, cy, 56.0f, 60.0f, 8.0f, bgcol, 1.0f);
+      HaloItem *bg = add_rrect(s, cx, cy, KEY_W, KEY_H, 8.0f, bgcol, 1.0f);
       uint32_t tcol = go ? 0xFFFFFF : COL_TEXT;
       if (key >= 26 && key < 29) {
-        add_text_mid(s, inter_18, kKeyLabels[key], cx, cy, 1, tcol, 1.0f, 50.0f, bg);
+        add_text_mid(s, inter_18, kKeyLabels[key], cx, cy, 1, tcol, 1.0f, 48.0f, bg);
       } else {
-        add_text_mid(s, inter_23, kKeyLabels[key], cx, cy, 1, tcol, 1.0f, 50.0f, bg);
+        add_text_mid(s, inter_23, kKeyLabels[key], cx, cy, 1, tcol, 1.0f, 48.0f, bg);
       }
     }
   }
