@@ -27,7 +27,17 @@ This replaces the first version of this file, whose numbers (40 fps ceiling, 11 
 
 ## Display module for the Halo port (`app/halo/port/hiby_display.c`, checked with `app/test/displaytest.c`)
 - 400 random updates, both buffers used 200 times each, 40 frames compared with an independent reference: 0 wrong pixels.
-- Worst case, all 172,800 pixels changing every frame: 47.4 fps including the test pattern (convert and rotate 7.7 ms, write 8.4 ms). Smaller areas reach 60.
+- Worst case, all 172,800 pixels changing every frame: 59.3 fps including the test pattern (compare 2.3 ms, convert + rotate + write 7.9 ms). The first version converted every pixel before comparing and reached 47.4.
+
+## Halo on this device (`app/test/halobench.cpp`, vendored Halo, Inter fonts, no audio running)
+| Screen | fps | draw | compare | convert + write | of the 16.9 ms frame |
+|---|---|---|---|---|---|
+| Song list scrolling 240 px/s, whole screen redrawn | 59.2 | 2.79 ms | 1.89 ms | 3.18 ms | 47% |
+| Now playing, only bar and time | 59.2 | 0.37 ms | 0.22 ms | 0.09 ms | 4% |
+| Now playing with 240 px cover, whole screen redrawn | 59.5 | 3.26 ms | 2.10 ms | 0.05 ms | 32% |
+| Slide from list to now playing | refresh rate while moving | 3.48 ms | 2.04 ms | 3.87 ms | 56% |
+
+The port's four Halo patches (arc edge, UTF-8, light text gamma, damage gaps) change these by at most 0.15 ms. "Slide" averages frames where nothing moved, so its raw rate is not a frame rate.
 
 ## Rules for any code that presents
 1. Map smem_len bytes. Buffer 1 is at smem_len / 2. With 691200 every buffer-1 frame shows shifted by 256 pixels: that was the visible flicker.

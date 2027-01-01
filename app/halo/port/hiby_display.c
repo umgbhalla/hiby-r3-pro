@@ -15,7 +15,7 @@
 #define START_DMA     0x80044661u   /* never use 0x80044620: that is SET_SLEEP */
 #define BACKLIGHT     "/sys/class/backlight/pwm-backlight.0/brightness"
 
-static uint32_t shadow[HIBY_W * HIBY_H] __attribute__((aligned(32))); /* framebuffer orientation */
+static uint16_t shadow[HIBY_W * HIBY_H] __attribute__((aligned(32))); /* RGB565, upright: what the panel should show */
 static int16_t lo[2][HIBY_H], hi[2][HIBY_H];                          /* run owed to each buffer, per row; lo > hi: none */
 static uint32_t HI[256], LO[256];                                     /* 565 -> XRGB8888 = HI[c >> 8] + LO[c & 255] */
 static uint32_t *fb[2];
@@ -65,7 +65,7 @@ int hiby_display_init(void) {
   fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
   if (fd < 0) { perror("fb0"); return -1; }
   if (ioctl(fd, FBIOGET_VSCREENINFO, &v) || ioctl(fd, FBIOGET_FSCREENINFO, &f)) { perror("fb info"); return -2; }
-  if (v.xres != HIBY_W || v.yres != HIBY_H || v.bits_per_pixel != 32 || f.line_length != HIBY_W * 4 || f.smem_len / 2 < sizeof shadow) {
+  if (v.xres != HIBY_W || v.yres != HIBY_H || v.bits_per_pixel != 32 || f.line_length != HIBY_W * 4 || f.smem_len / 2 < HIBY_W * HIBY_H * 4) {
     fprintf(stderr, "unexpected framebuffer %ux%u %u bpp\n", v.xres, v.yres, v.bits_per_pixel); return -3;
   }
   char *m = mmap(0, f.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -84,33 +84,42 @@ int hiby_display_init(void) {
   return 0;
 }
 
+/* Finds the first and last changed pixel of each row, two pixels per compare, and copies only that run. Colour conversion
+ * happens once, on the way to the framebuffer. */
 void hiby_display_band(int y, int rows, int x0, int x1, const uint16_t *px, int stride) {
   if (x0 < 0) x0 = 0;
   if (x1 >= HIBY_W) x1 = HIBY_W - 1;
+  if (x0 > x1) return;
   for (int r = 0; r < rows; r++, px += stride) {
     if (y + r < 0 || y + r >= HIBY_H) continue;
-    const int fy = HIBY_H - 1 - (y + r);
-    uint32_t *d = shadow + fy * HIBY_W + HIBY_W - 1;            /* column x is d[-x] */
-    int a = HIBY_W, b = -1;
-    for (int x = x0; x <= x1; x++) {
-      const uint32_t c = HI[px[x] >> 8] + LO[px[x] & 255];
-      if (d[-x] == c) continue;
-      d[-x] = c;
-      if (a > x) a = x;
-      b = x;
+    uint16_t *d = shadow + (y + r) * HIBY_W;
+    int a = x0, b = x1;
+    if (!((uintptr_t)px & 2)) {                                 /* d is always 4-byte aligned: 360 is even */
+      typedef uint32_t __attribute__((may_alias)) pair;
+      if ((a & 1) && d[a] == px[a]) a++;
+      if (!(a & 1)) while (a + 1 <= b && *(const pair *)(d + a) == *(const pair *)(px + a)) a += 2;
+      if (!(b & 1) && b > a && d[b] == px[b]) b--;
+      if (b & 1) while (b - 1 > a && *(const pair *)(d + b - 1) == *(const pair *)(px + b - 1)) b -= 2;
     }
-    if (b < 0) continue;
+    while (a <= b && d[a] == px[a]) a++;
+    if (a > b) continue;
+    while (d[b] == px[b]) b--;
+    memcpy(d + a, px + a, (size_t)(b - a + 1) * 2);
+    const int fy = HIBY_H - 1 - (y + r);
     owe(0, fy, HIBY_W - 1 - b, HIBY_W - 1 - a); owe(1, fy, HIBY_W - 1 - b, HIBY_W - 1 - a);
     dirty = 1;
   }
 }
 
-/* Whole 32-byte groups: musl memcpy is over 6 times slower on this mapping. n % 8 == 0, d aligned to 32 bytes. */
-static void copy8(volatile uint32_t *d, const uint32_t *s, int n) {
-  for (; n > 0; n -= 8, d += 8, s += 8) {
-    const uint32_t a = s[0], b = s[1], c = s[2], e = s[3], f = s[4], g = s[5], h = s[6], i = s[7];
+/* Converts, rotates and writes n pixels. Whole 32-byte groups: single stores or musl memcpy are over 6 times slower on this
+ * mapping. n % 8 == 0, d aligned to 32 bytes; s is the pixel for d[0] and is read backwards. */
+static void put8(volatile uint32_t *d, const uint16_t *s, int n) {
+#define CONV(k) (HI[s[-(k)] >> 8] + LO[s[-(k)] & 255])
+  for (; n > 0; n -= 8, d += 8, s -= 8) {
+    const uint32_t a = CONV(0), b = CONV(1), c = CONV(2), e = CONV(3), f = CONV(4), g = CONV(5), h = CONV(6), i = CONV(7);
     d[0] = a; d[1] = b; d[2] = c; d[3] = e; d[4] = f; d[5] = g; d[6] = h; d[7] = i;
   }
+#undef CONV
 }
 
 void hiby_display_present(void) {
@@ -124,7 +133,7 @@ void hiby_display_present(void) {
       for (int y = 0; y < HIBY_H; y++) {
         if (lo[i][y] > hi[i][y]) continue;
         const int a = lo[i][y] & ~7, b = hi[i][y] | 7;          /* 360 = 45 * 8 */
-        copy8(fb[i] + y * HIBY_W + a, shadow + y * HIBY_W + a, b - a + 1);
+        put8(fb[i] + y * HIBY_W + a, shadow + (HIBY_H - 1 - y) * HIBY_W + HIBY_W - 1 - a, b - a + 1);
         st.pixels += b - a + 1;
         lo[i][y] = HIBY_W; hi[i][y] = -1;
       }
@@ -149,4 +158,9 @@ int hiby_display_sleep(int on) {
   return was;
 }
 void hiby_display_stats(HibyDisplayStats *o) { *o = st; }
-const uint32_t *hiby_display_shadow(void) { return shadow; }
+const uint32_t *hiby_display_shadow(void) {                     /* converted on demand */
+  static uint32_t *out;
+  if (!out && !(out = malloc(HIBY_W * HIBY_H * 4))) return 0;
+  for (int k = 0; k < HIBY_W * HIBY_H; k++) out[HIBY_W * HIBY_H - 1 - k] = HI[shadow[k] >> 8] + LO[shadow[k] & 255];
+  return out;
+}
