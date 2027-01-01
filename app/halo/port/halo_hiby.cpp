@@ -40,6 +40,7 @@
 #include "hiby_display.h"
 #include "halo_input.h"
 #include "halo_system.h"
+#include "halo_fallback.h"
 #include "ui/halo_music_ui.h"
 #include "ui/halo_ui_data.h"
 
@@ -574,6 +575,7 @@ int halo_hiby_setup_app(void) {
   cfg.report_ms = 0;
 
   if (!backend_init(cfg)) return 1;
+  halo_fallback_init();
   halo_music_ui_setup();
   if (!halo_begin(app_update, app_draw, cfg)) return 2;
   m_loop_hook = app_loop;

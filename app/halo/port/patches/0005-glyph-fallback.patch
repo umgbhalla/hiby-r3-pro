@@ -1,0 +1,34 @@
+diff -ru a/app/halo/vendor/Halo/src/Halo.h b/app/halo/vendor/Halo/src/Halo.h
+--- a/app/halo/vendor/Halo/src/Halo.h
++++ b/app/halo/vendor/Halo/src/Halo.h
+@@ -310,6 +310,9 @@
+ // color — fonts are subsets, a "…" is rarely in them), as Wear OS truncates titles and lines rather than shrink them
+ void halo_text(const HaloFont &f, const char *s, float x, float y, uint32_t rgb, float alpha = 1, int align = 0,
+                float scale = 1, int spacing = 0, int32_t bg = -1, float fit = 0);
++// Asked for a letter the font does not have; nullptr: the letter is left out. The mask must stay valid while the text
++// (up to 64 letters) is drawn
++extern const HaloMask *(*halo_glyph_fallback)(const HaloFont &f, uint32_t code);
+ // The width the text takes with fit (as halo_text draws it), px at scale 1
+ int halo_text_fit_width(const HaloFont &f, const char *s, int spacing, float fit);
+ // Light-on-dark mask coverage lift (linear-light blending): gamma 1.8 by default, 1.0 disables the lift. Rebuilds the
+diff -ru a/app/halo/vendor/Halo/src/halo_draw.cpp b/app/halo/vendor/Halo/src/halo_draw.cpp
+--- a/app/halo/vendor/Halo/src/halo_draw.cpp
++++ b/app/halo/vendor/Halo/src/halo_draw.cpp
+@@ -864,6 +864,8 @@
+   return v;
+ }
+ 
++const HaloMask *(*halo_glyph_fallback)(const HaloFont &f, uint32_t code);
++
+ static const HaloMask *glyph(const HaloFont &f, uint32_t cp) {
+   int lo = 0, hi = f.count - 1;
+   while (lo <= hi) {
+@@ -872,7 +874,7 @@
+     if (f.codes[mid] < cp) lo = mid + 1;
+     else hi = mid - 1;
+   }
+-  return nullptr;
++  return halo_glyph_fallback ? halo_glyph_fallback(f, cp) : nullptr;
+ }
+ 
+ const HaloMask *halo_glyph(const HaloFont &f, uint32_t code) {
