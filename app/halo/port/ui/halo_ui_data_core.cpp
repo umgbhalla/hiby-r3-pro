@@ -31,6 +31,8 @@ struct OpenList {
 
 OpenList g_lists[8];
 int g_language;
+int g_lyrics_count;
+uint32_t g_lyrics_track;
 
 void copy_str(char *dst, size_t cap, const char *src) {
   if (!cap) return;
@@ -194,11 +196,15 @@ extern "C" {
 void hui_init(void) {
   memset(g_lists, 0, sizeof(g_lists));
   g_language = 0;
+  g_lyrics_count = 0;
+  g_lyrics_track = 0;
   pl_init(nullptr);
 }
 
 void hui_shutdown(void) {
   memset(g_lists, 0, sizeof(g_lists));
+  g_lyrics_count = 0;
+  g_lyrics_track = 0;
   pl_shutdown();
 }
 
@@ -216,6 +222,8 @@ int hui_poll_event(hui_event *out) {
       l->ready = 1;
       l->count = pe.value >= 0 ? pe.value : 0;
     }
+  } else if (pe.type == PL_EV_LYRICS) {
+    if (pe.id == g_lyrics_track) g_lyrics_count = pe.value >= 0 ? pe.value : 0;
   }
   memset(out, 0, sizeof(*out));
   out->type = (hui_event_type)pe.type;
@@ -360,6 +368,27 @@ void hui_list_close(uint32_t list) {
 }
 
 const uint16_t *hui_art(uint32_t art, int px) { return pl_art(art, px); }
+
+int hui_lyrics_load(uint32_t track) {
+  int rc = pl_lyrics_load(track);
+  if (rc < 0) {
+    g_lyrics_count = 0;
+    g_lyrics_track = 0;
+    return rc;
+  }
+  g_lyrics_count = 0;
+  g_lyrics_track = track;
+  return rc;
+}
+
+int hui_lyrics_line(int i, int64_t *ms, char *text, size_t size) {
+  int32_t m32 = 0;
+  int rc = pl_lyrics_line(i, ms ? &m32 : nullptr, text, size);
+  if (rc == CORE_OK && ms) *ms = (int64_t)m32;
+  return rc;
+}
+
+int hui_lyrics_count(void) { return g_lyrics_count; }
 
 int hui_scan(int force) { return pl_scan(force); }
 int hui_scan_cancel(void) { return pl_scan_cancel(); }

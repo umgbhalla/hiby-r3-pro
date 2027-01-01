@@ -18,8 +18,36 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#endif
+
+#ifndef EV_KEY
+#define EV_KEY 1
+#endif
+#ifndef KEY_POWER
+#define KEY_POWER 116
+#endif
+#ifndef KEY_VOLUMEDOWN
+#define KEY_VOLUMEDOWN 114
+#endif
+#ifndef KEY_VOLUMEUP
+#define KEY_VOLUMEUP 115
+#endif
+#ifndef KEY_NEXTSONG
+#define KEY_NEXTSONG 163
+#endif
+#ifndef KEY_PLAYPAUSE
+#define KEY_PLAYPAUSE 164
+#endif
+#ifndef KEY_PREVIOUSSONG
+#define KEY_PREVIOUSSONG 165
+#endif
 
 // ===========================================================================
 // Weak defaults for optional providers
@@ -45,12 +73,20 @@ extern "C" __attribute__((weak)) void hiby_display_stats(HibyDisplayStats *out) 
 // ===========================================================================
 static char g_in_bat[256], g_in_usb[256], g_in_mem[256], g_in_stat[256], g_in_load[256],
     g_in_uptime[256];
+static char g_in_input[256], g_in_led_pattern[256], g_in_leds[256], g_in_mounts[256],
+    g_in_sd_mount[256], g_in_sd_block[256];
 static char g_bat_dir[256] = "/sys/class/power_supply/battery";
 static char g_usb_dir[256] = "/sys/class/power_supply/usb";
 static char g_mem_path[256] = "/proc/meminfo";
 static char g_stat_path[256] = "/proc/stat";
 static char g_load_path[256] = "/proc/loadavg";
 static char g_uptime_path[256] = "/proc/uptime";
+static char g_input_dir[256] = "/dev/input";
+static char g_led_pattern_path[256] = "/sys/bus/i2c/devices/2-0030/led_pattern";
+static char g_leds_dir[256] = "/sys/class/leds";
+static char g_mounts_path[256] = "/proc/mounts";
+static char g_sd_mount_point[256] = "/mnt/sd_0";
+static char g_sd_block_path[256] = "/sys/block/mmcblk0/size";
 
 static void copy_str(char *dst, size_t n, const char *src) {
   if (!dst || n == 0) return;
@@ -65,6 +101,15 @@ static void resolve_paths(void) {
   copy_str(g_stat_path, sizeof g_stat_path, g_in_stat[0] ? g_in_stat : "/proc/stat");
   copy_str(g_load_path, sizeof g_load_path, g_in_load[0] ? g_in_load : "/proc/loadavg");
   copy_str(g_uptime_path, sizeof g_uptime_path, g_in_uptime[0] ? g_in_uptime : "/proc/uptime");
+  copy_str(g_input_dir, sizeof g_input_dir, g_in_input[0] ? g_in_input : "/dev/input");
+  copy_str(g_led_pattern_path, sizeof g_led_pattern_path,
+           g_in_led_pattern[0] ? g_in_led_pattern : "/sys/bus/i2c/devices/2-0030/led_pattern");
+  copy_str(g_leds_dir, sizeof g_leds_dir, g_in_leds[0] ? g_in_leds : "/sys/class/leds");
+  copy_str(g_mounts_path, sizeof g_mounts_path, g_in_mounts[0] ? g_in_mounts : "/proc/mounts");
+  copy_str(g_sd_mount_point, sizeof g_sd_mount_point,
+           g_in_sd_mount[0] ? g_in_sd_mount : "/mnt/sd_0");
+  copy_str(g_sd_block_path, sizeof g_sd_block_path,
+           g_in_sd_block[0] ? g_in_sd_block : "/sys/block/mmcblk0/size");
 }
 
 // ===========================================================================
@@ -156,6 +201,449 @@ static void join_path(char *out, size_t n, const char *dir, const char *leaf) {
   size_t len = strlen(dir);
   const char *sep = (len > 0 && dir[len - 1] == '/') ? "" : "/";
   snprintf(out, n, "%s%s%s", dir, sep, leaf);
+}
+
+static bool write_int_file(const char *path, int value) {
+  if (!path || !*path) return false;
+  char b[16];
+  int n = snprintf(b, sizeof b, "%d\n", value);
+  if (n <= 0 || (size_t)n >= sizeof b) return false;
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  ssize_t w;
+  do {
+    w = write(fd, b, (size_t)n);
+  } while (w < 0 && errno == EINTR);
+  close(fd);
+  return w == n;
+}
+
+// ===========================================================================
+// Buttons: read-only evdev snapshot (separate client; never disturbs halo_input)
+// ===========================================================================
+typedef struct HaloDiagInputEvent {
+  int32_t sec;
+  int32_t usec;
+  uint16_t type;
+  uint16_t code;
+  int32_t value;
+} HaloDiagInputEvent;
+static_assert(sizeof(HaloDiagInputEvent) == 16, "evdev record must be 16 bytes");
+
+struct KeyDef {
+  uint16_t code;
+  uint8_t bit;
+  const char *name;
+};
+
+static const KeyDef kKeys[HALO_DIAG_KEY_COUNT] = {
+    {KEY_POWER, HALO_DIAG_KEY_BIT_POWER, "Power"},
+    {KEY_PREVIOUSSONG, HALO_DIAG_KEY_BIT_PREV, "Previous"},
+    {KEY_PLAYPAUSE, HALO_DIAG_KEY_BIT_PLAYPAUSE, "Play"},
+    {KEY_NEXTSONG, HALO_DIAG_KEY_BIT_NEXT, "Next"},
+    {KEY_VOLUMEUP, HALO_DIAG_KEY_BIT_VOLUP, "Vol+"},
+    {KEY_VOLUMEDOWN, HALO_DIAG_KEY_BIT_VOLDOWN, "Vol-"},
+};
+
+enum { KEYDEV_GPIO = 0, KEYDEV_ADC = 1, KEYDEV_COUNT = 2 };
+
+static int g_key_fd[KEYDEV_COUNT] = {-1, -1};
+static uint8_t g_key_carry[KEYDEV_COUNT][32];
+static size_t g_key_carry_n[KEYDEV_COUNT];
+static bool g_keys_opened;
+static bool g_key_injected;
+static HaloDiagKeys g_keys;
+
+static int key_find(uint16_t code) {
+  for (int i = 0; i < HALO_DIAG_KEY_COUNT; i++) {
+    if (kKeys[i].code == code) return i;
+  }
+  return -1;
+}
+
+static void key_apply(uint16_t type, uint16_t code, int32_t value) {
+  if (type != EV_KEY) return;
+  const int idx = key_find(code);
+  if (idx < 0) return;
+  const KeyDef &k = kKeys[idx];
+  const uint64_t now_ms = mono_us() / 1000ULL;
+  if (value == 2) {
+    // Autorepeat: never a press, never a wake source (#501).
+    g_keys.repeat_count++;
+    g_keys.last_ok = true;
+    g_keys.last_value = 2;
+    g_keys.last_code = code;
+    copy_str(g_keys.last_name, sizeof g_keys.last_name, k.name);
+    g_keys.last_event_ms = now_ms;
+    return;
+  }
+  const bool was_down = (g_keys.down_mask & k.bit) != 0;
+  if (value != 0) {
+    g_keys.last_ok = true;
+    g_keys.last_value = 1;
+    g_keys.last_code = code;
+    copy_str(g_keys.last_name, sizeof g_keys.last_name, k.name);
+    g_keys.last_event_ms = now_ms;
+    g_keys.down_mask = (uint8_t)(g_keys.down_mask | k.bit);
+    if (!was_down) {
+      g_keys.press_count[idx]++;
+      // Only press edges are wake events; releases and repeats are ignored (#501).
+      g_keys.wake_count++;
+    }
+    g_keys.last_pressed_ok = true;
+    g_keys.last_pressed_code = code;
+    copy_str(g_keys.last_pressed_name, sizeof g_keys.last_pressed_name, k.name);
+  } else {
+    g_keys.down_mask = (uint8_t)(g_keys.down_mask & (uint8_t)~k.bit);
+    // gpio-keys reports the initial (released) state on open; do not count a
+    // release for a key that was never seen down.
+    if (!was_down) return;
+    g_keys.last_ok = true;
+    g_keys.last_value = 0;
+    g_keys.last_code = code;
+    copy_str(g_keys.last_name, sizeof g_keys.last_name, k.name);
+    g_keys.last_event_ms = now_ms;
+    g_keys.release_count[idx]++;
+    g_keys.last_released_ok = true;
+    g_keys.last_released_code = code;
+    copy_str(g_keys.last_released_name, sizeof g_keys.last_released_name, k.name);
+  }
+}
+
+static void keys_close_all(void) {
+  for (int i = 0; i < KEYDEV_COUNT; i++) {
+    if (g_key_fd[i] >= 0) close(g_key_fd[i]);
+    g_key_fd[i] = -1;
+    g_key_carry_n[i] = 0;
+  }
+  g_keys_opened = false;
+}
+
+static int key_open_file(const char *path) {
+  return open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+
+static void keys_open_if_needed(void) {
+  if (g_keys_opened) return;
+  g_keys_opened = true;
+
+  // Host fixtures may provide files named after the input device directly.
+  char path[384];
+  join_path(path, sizeof path, g_input_dir, "gpio-keys");
+  if (g_key_fd[KEYDEV_GPIO] < 0) {
+    int fd = key_open_file(path);
+    if (fd >= 0) g_key_fd[KEYDEV_GPIO] = fd;
+  }
+  join_path(path, sizeof path, g_input_dir, "adc_key");
+  if (g_key_fd[KEYDEV_ADC] < 0) {
+    int fd = key_open_file(path);
+    if (fd >= 0) g_key_fd[KEYDEV_ADC] = fd;
+  }
+  if (g_key_fd[KEYDEV_GPIO] >= 0 && g_key_fd[KEYDEV_ADC] >= 0) return;
+
+  // Otherwise scan event0..31 and match by device name/uniq (event numbers vary).
+  for (int i = 0; i < 32; i++) {
+    if (g_key_fd[KEYDEV_GPIO] >= 0 && g_key_fd[KEYDEV_ADC] >= 0) break;
+    snprintf(path, sizeof path, "%s/event%d", g_input_dir, i);
+    int fd = key_open_file(path);
+    if (fd < 0) continue;
+
+    char name[64] = {0};
+    char uniq[32] = {0};
+#if defined(__linux__)
+    if (ioctl(fd, EVIOCGNAME((int)sizeof name - 1), name) < 0) name[0] = 0;
+    if (ioctl(fd, EVIOCGUNIQ((int)sizeof uniq - 1), uniq) < 0) uniq[0] = 0;
+    name[sizeof name - 1] = 0;
+    uniq[sizeof uniq - 1] = 0;
+#endif
+    // Host fixtures: optional sidecar files eventN.name / eventN.uniq.
+    if (!name[0]) {
+      char sp[400], sb[64];
+      snprintf(sp, sizeof sp, "%s.name", path);
+      if (read_text(sp, sb, sizeof sb)) copy_str(name, sizeof name, sb);
+    }
+    if (!uniq[0]) {
+      char sp[400], sb[64];
+      snprintf(sp, sizeof sp, "%s.uniq", path);
+      if (read_text(sp, sb, sizeof sb)) copy_str(uniq, sizeof uniq, sb);
+    }
+
+    int which = -1;
+    if (strcmp(name, "gpio-keys") == 0 || strcmp(uniq, "gpio-keys") == 0) {
+      which = KEYDEV_GPIO;
+    } else if (strcmp(name, "adc_key") == 0 || strcmp(uniq, "adc_key") == 0) {
+      which = KEYDEV_ADC;
+    }
+    if (which >= 0 && g_key_fd[which] < 0) {
+      g_key_fd[which] = fd;
+      fd = -1;
+    }
+    if (fd >= 0) close(fd);
+  }
+}
+
+static int key_drain_dev(int slot) {
+  const int fd = g_key_fd[slot];
+  if (fd < 0) return 0;
+  int processed = 0;
+  for (;;) {
+    uint8_t buf[16 * 16];
+    const size_t have = g_key_carry_n[slot];
+    if (have > 0) memcpy(buf, g_key_carry[slot], have);
+    ssize_t r = read(fd, buf + have, sizeof(buf) - have);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break;  // EAGAIN or read error
+    }
+    if (r == 0) break;
+    const size_t total = have + (size_t)r;
+    size_t off = 0;
+    while (total - off >= sizeof(HaloDiagInputEvent)) {
+      HaloDiagInputEvent ev;
+      memcpy(&ev, buf + off, sizeof ev);
+      off += sizeof ev;
+      key_apply(ev.type, ev.code, ev.value);
+      processed++;
+    }
+    const size_t rem = total - off;
+    if (rem > 0) memmove(g_key_carry[slot], buf + off, rem);
+    g_key_carry_n[slot] = rem;
+  }
+  return processed;
+}
+
+int halo_diag_keys_read(HaloDiagKeys *out) {
+  if (!out) return -1;
+  keys_open_if_needed();
+  key_drain_dev(KEYDEV_GPIO);
+  key_drain_dev(KEYDEV_ADC);
+  g_keys.poll_count++;
+  g_keys.gpio_ok = g_key_fd[KEYDEV_GPIO] >= 0;
+  g_keys.adc_ok = g_key_fd[KEYDEV_ADC] >= 0;
+  g_keys.available = g_keys.gpio_ok || g_keys.adc_ok || g_key_injected;
+  *out = g_keys;
+  return 0;
+}
+
+int halo_diag_key_inject(uint16_t code, int value) {
+  if (key_find(code) < 0) return HALO_DIAG_ERR_ARG;
+  g_key_injected = true;
+  key_apply(EV_KEY, code, value);
+  return 0;
+}
+
+void halo_diag_keys_reset(void) {
+  keys_close_all();
+  g_key_injected = false;
+  memset(&g_keys, 0, sizeof g_keys);
+}
+
+const char *halo_diag_key_name(uint16_t code) {
+  const int idx = key_find(code);
+  return idx >= 0 ? kKeys[idx].name : "Unknown";
+}
+
+bool halo_diag_key_is_wake(int value) { return value == 1; }
+
+// ===========================================================================
+// LED self-test (LP5562: pattern 0, then RGBW brightness; restore pattern 1)
+// ===========================================================================
+struct LedColor {
+  const char *name;
+  uint8_t r, g, b, w;
+};
+
+static const LedColor kLedColors[HALO_DIAG_LED_STEPS] = {
+    {"red", 255, 0, 0, 0},
+    {"green", 0, 255, 0, 0},
+    {"blue", 0, 0, 255, 0},
+    {"white", 0, 0, 0, 255},
+};
+
+static HaloDiagLedStatus g_led;
+static bool g_led_inited;
+
+static void led_ensure_init(void) {
+  if (g_led_inited) return;
+  memset(&g_led, 0, sizeof g_led);
+  g_led.ok = true;
+  g_led.step = -1;
+  copy_str(g_led.color, sizeof g_led.color, "idle");
+  g_led_inited = true;
+}
+
+static bool led_write_channels(uint8_t r, uint8_t g, uint8_t b, uint8_t w) {
+  static const char *const names[4] = {"R", "G", "B", "W"};
+  const uint8_t vals[4] = {r, g, b, w};
+  bool all = true;
+  for (int i = 0; i < 4; i++) {
+    char dir[384], path[400];
+    join_path(dir, sizeof dir, g_leds_dir, names[i]);
+    join_path(path, sizeof path, dir, "brightness");
+    if (!write_int_file(path, vals[i])) all = false;
+  }
+  g_led.r = r;
+  g_led.g = g;
+  g_led.b = b;
+  g_led.w = w;
+  return all;
+}
+
+static bool led_apply_step(int step) {
+  if (step < 0 || step >= HALO_DIAG_LED_STEPS) return false;
+  const LedColor &c = kLedColors[step];
+  g_led.step = step;
+  copy_str(g_led.color, sizeof g_led.color, c.name);
+  return led_write_channels(c.r, c.g, c.b, c.w);
+}
+
+int halo_diag_led_start(void) {
+  led_ensure_init();
+  const bool p0 = write_int_file(g_led_pattern_path, 0);
+  g_led.pattern_zero_ok = p0;
+  if (!p0) {
+    g_led.active = false;
+    g_led.ok = false;
+    g_led.last_result = HALO_DIAG_ERR_IO;
+    g_led.pattern_restore_ok = false;
+    g_led.restored = false;
+    g_led.step = -1;
+    copy_str(g_led.color, sizeof g_led.color, "error");
+    return HALO_DIAG_ERR_IO;
+  }
+  g_led.active = true;
+  g_led.restored = false;
+  g_led.pattern_restore_ok = false;
+  g_led.steps_taken = 0;
+  if (!led_apply_step(0)) {
+    g_led.ok = false;
+    g_led.last_result = HALO_DIAG_ERR_IO;
+    return HALO_DIAG_ERR_IO;
+  }
+  g_led.steps_taken = 1;
+  g_led.ok = true;
+  g_led.last_result = 0;
+  return 0;
+}
+
+int halo_diag_led_step(void) {
+  led_ensure_init();
+  if (!g_led.active) {
+    g_led.ok = false;
+    g_led.last_result = HALO_DIAG_ERR_STATE;
+    return HALO_DIAG_ERR_STATE;
+  }
+  const int next = (g_led.step + 1) % HALO_DIAG_LED_STEPS;
+  if (!led_apply_step(next)) {
+    g_led.ok = false;
+    g_led.last_result = HALO_DIAG_ERR_IO;
+    return HALO_DIAG_ERR_IO;
+  }
+  g_led.steps_taken++;
+  g_led.ok = true;
+  g_led.last_result = 0;
+  return 0;
+}
+
+int halo_diag_led_stop(void) {
+  led_ensure_init();
+  const bool ch = led_write_channels(0, 0, 0, 0);
+  const bool pat = write_int_file(g_led_pattern_path, 1);
+  g_led.active = false;
+  g_led.pattern_zero_ok = false;
+  g_led.pattern_restore_ok = pat;
+  g_led.restored = pat;
+  g_led.step = -1;
+  copy_str(g_led.color, sizeof g_led.color, "off");
+  g_led.ok = ch && pat;
+  g_led.last_result = g_led.ok ? 0 : HALO_DIAG_ERR_IO;
+  return g_led.last_result;
+}
+
+void halo_diag_led_restore(void) { (void)halo_diag_led_stop(); }
+
+int halo_diag_led_status(HaloDiagLedStatus *out) {
+  if (!out) return -1;
+  led_ensure_init();
+  *out = g_led;
+  return 0;
+}
+
+// ===========================================================================
+// SD card (/proc/mounts + statvfs + /sys/block/mmcblk0/size)
+// ===========================================================================
+static bool mounts_has_mount(const char *path, const char *mount_point, bool *read_ok,
+                             bool *mounted) {
+  *read_ok = false;
+  *mounted = false;
+  char buf[8192];
+  if (!read_text(path, buf, sizeof buf)) return false;
+  *read_ok = true;
+  char *p = buf;
+  while (p && *p) {
+    char *e = strchr(p, '\n');
+    if (e) *e = 0;
+    char *t1 = p;
+    while (*t1 == ' ' || *t1 == '\t') t1++;
+    char *sp1 = strpbrk(t1, " \t");
+    if (sp1) {
+      *sp1 = 0;
+      char *t2 = sp1 + 1;
+      while (*t2 == ' ' || *t2 == '\t') t2++;
+      char *sp2 = strpbrk(t2, " \t");
+      if (sp2) *sp2 = 0;
+      if (strcmp(t2, mount_point) == 0) {
+        *mounted = true;
+        break;
+      }
+    }
+    if (!e) break;
+    p = e + 1;
+  }
+  return true;
+}
+
+static void read_sd(HaloDiagnostics *d) {
+  d->sd_error = HALO_DIAG_SD_ERR_UNAVAILABLE;
+  bool mounts_known = false, mounted = false;
+  mounts_has_mount(g_mounts_path, g_sd_mount_point, &mounts_known, &mounted);
+  unsigned long long sectors = 0;
+  const bool block_known = read_u64_file(g_sd_block_path, &sectors);
+  const bool present = mounted || (block_known && sectors > 0);
+  if (!mounts_known && !block_known && !mounted) {
+    d->sd_ok = false;
+    d->sd_present = false;
+    d->sd_mounted = false;
+    d->sd_space_ok = false;
+    d->sd_error = HALO_DIAG_SD_ERR_UNAVAILABLE;
+    return;
+  }
+  d->sd_ok = true;
+  d->sd_present = present;
+  d->sd_mounted = present && mounted;
+  d->sd_space_ok = false;
+  if (!present) {
+    d->sd_error = HALO_DIAG_SD_ERR_ABSENT;
+    return;
+  }
+  if (!d->sd_mounted) {
+    d->sd_error = HALO_DIAG_SD_ERR_UNMOUNTED;
+    return;
+  }
+  struct statvfs sv;
+  memset(&sv, 0, sizeof sv);
+  if (statvfs(g_sd_mount_point, &sv) == 0 && sv.f_blocks > 0) {
+    uint64_t fr = (uint64_t)sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+    if (fr > 0) {
+      d->sd_total_bytes = (uint64_t)sv.f_blocks * fr;
+      d->sd_free_bytes = (uint64_t)sv.f_bavail * fr;
+      if (d->sd_free_bytes > d->sd_total_bytes) d->sd_free_bytes = d->sd_total_bytes;
+      d->sd_space_ok = true;
+      d->sd_error = HALO_DIAG_SD_ERR_NONE;
+      return;
+    }
+  }
+  d->sd_error = HALO_DIAG_SD_ERR_STATVFS;
 }
 
 // ===========================================================================
@@ -500,7 +988,14 @@ void halo_diag_set_paths(const HaloDiagPaths *p) {
   copy_str(g_in_stat, sizeof g_in_stat, p ? p->stat_path : nullptr);
   copy_str(g_in_load, sizeof g_in_load, p ? p->loadavg_path : nullptr);
   copy_str(g_in_uptime, sizeof g_in_uptime, p ? p->uptime_path : nullptr);
+  copy_str(g_in_input, sizeof g_in_input, p ? p->input_dir : nullptr);
+  copy_str(g_in_led_pattern, sizeof g_in_led_pattern, p ? p->led_pattern_path : nullptr);
+  copy_str(g_in_leds, sizeof g_in_leds, p ? p->leds_dir : nullptr);
+  copy_str(g_in_mounts, sizeof g_in_mounts, p ? p->mounts_path : nullptr);
+  copy_str(g_in_sd_mount, sizeof g_in_sd_mount, p ? p->sd_mount_point : nullptr);
+  copy_str(g_in_sd_block, sizeof g_in_sd_block, p ? p->sd_block_path : nullptr);
   resolve_paths();
+  halo_diag_keys_reset();
   halo_diag_reset();
 }
 
@@ -529,6 +1024,7 @@ int halo_diag_read(HaloDiagnostics *out) {
   read_uptime(out);
   read_clock(out);
   read_loadavg(out);
+  read_sd(out);
 
   FrameNow f;
   fetch_frame_stats(&f);
@@ -578,6 +1074,7 @@ int halo_diag_read(HaloDiagnostics *out) {
   if (out->fps_ok) groups++;
   if (out->uptime_ok) groups++;
   if (out->clock_ok) groups++;
+  if (out->sd_ok) groups++;
   return groups;
 }
 
@@ -672,5 +1169,70 @@ int halo_diag_format_load(char *buf, size_t n, const HaloDiagnostics *d) {
   if (!d || !d->load_ok) return fmt_unavailable(buf, n);
   int r = snprintf(buf, n, "%.2f %.2f %.2f", (double)d->load1, (double)d->load5,
                    (double)d->load15);
+  return r > 0 ? r : 0;
+}
+
+int halo_diag_format_sd(char *buf, size_t n, const HaloDiagnostics *d) {
+  if (!buf || n == 0) return 0;
+  if (!d || !d->sd_ok) return fmt_unavailable(buf, n);
+  if (!d->sd_present) {
+    int r = snprintf(buf, n, "No card");
+    return r > 0 ? r : 0;
+  }
+  if (!d->sd_mounted) {
+    int r = snprintf(buf, n, "Not mounted");
+    return r > 0 ? r : 0;
+  }
+  if (!d->sd_space_ok) {
+    int r = snprintf(buf, n, "Space unavailable");
+    return r > 0 ? r : 0;
+  }
+  const double gb = 1000.0 * 1000.0 * 1000.0;
+  int r;
+  if (d->sd_total_bytes >= (uint64_t)gb) {
+    r = snprintf(buf, n, "%.1f / %.1f GB", (double)d->sd_free_bytes / gb,
+                 (double)d->sd_total_bytes / gb);
+  } else {
+    r = snprintf(buf, n, "%.0f / %.0f MB", (double)d->sd_free_bytes / (1000.0 * 1000.0),
+                 (double)d->sd_total_bytes / (1000.0 * 1000.0));
+  }
+  return r > 0 ? r : 0;
+}
+
+int halo_diag_format_keys(char *buf, size_t n, const HaloDiagKeys *k) {
+  if (!buf || n == 0) return 0;
+  if (!k || !k->available) return fmt_unavailable(buf, n);
+  char tmp[96];
+  size_t used = 0;
+  tmp[0] = 0;
+  if (k->down_mask == 0) {
+    copy_str(tmp, sizeof tmp, "none down");
+  } else {
+    for (int i = 0; i < HALO_DIAG_KEY_COUNT; i++) {
+      if (!(k->down_mask & kKeys[i].bit)) continue;
+      int w = snprintf(tmp + used, sizeof tmp - used, "%s%s", used ? "+" : "", kKeys[i].name);
+      if (w < 0) break;
+      if ((size_t)w >= sizeof tmp - used) {
+        used = sizeof tmp - 1;
+        break;
+      }
+      used += (size_t)w;
+    }
+  }
+  int r = snprintf(buf, n, "%s", tmp);
+  return r > 0 ? r : 0;
+}
+
+int halo_diag_format_led(char *buf, size_t n, const HaloDiagLedStatus *s) {
+  if (!buf || n == 0) return 0;
+  if (!s) return fmt_unavailable(buf, n);
+  int r;
+  if (s->active) {
+    r = snprintf(buf, n, "test: %s", s->color[0] ? s->color : "?");
+  } else if (s->last_result < 0) {
+    r = snprintf(buf, n, "error");
+  } else {
+    r = snprintf(buf, n, "idle");
+  }
   return r > 0 ? r : 0;
 }

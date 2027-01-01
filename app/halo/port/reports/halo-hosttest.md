@@ -320,3 +320,185 @@ failures.
   `/proc/stat`); host timing does not measure real performance or 60 fps.
 - PNGs are in the temp directory only (not committed); full log at
   `.../out/run.log` and manifest at `.../out/pngs.txt`.
+
+---
+
+# Round 3 update (halo-hosttest-3) - real covers, EQ centre, sheet, lyrics, diagnostics, progress
+
+Owner: `halo-hosttest-3` (round 3, 2027-01-02). This section supersedes the round-2
+counts above. Files owned/written: `app/halo/port/hosttest/hosttest.cpp` and
+`app/halo/port/reports/halo-hosttest.md` only. Static/host only: no adb, no device,
+no emulator, no flashing, no git commit/push; PopkaStudio read-only; no UI files
+modified.
+
+## R3.1 What changed in the harness
+
+- Real RGB565 cover art (`hui_art` 64/240) is now detected as pixels that are neither
+  background (`0`) nor `COL_SURF`; old surface-fill scans were replaced.
+- List covers (Albums, Playlists) and the 200 px Now Playing cover are checked for
+  expected bboxes, 48/200 px geometry, centre art pixel vs dark rounded corners
+  (2x2 corner patch max channel <= 48, top-edge inset >= 2 for 64 px / >= 4 for 240 px
+  source radius, no square-corner bleed), and cover change on track change.
+- Gear adapted to the new hinted font assets and UI round-4 fixes: `COL_TEXT` source is
+  `0xFFFFFF` and Halo's neutral-gray paint stores it as `0xFFDF` on host, so exact
+  text/knob checks use `0xFFDF` or `bright()`. Sheet geometry now expects the 4-button
+  sheet (Shuffle/Repeat/Heart/Lyrics at cx=57,139,221,303, cy=132, labels ymid=174,
+  panel x=16..343 y=88..289, volume track y=258) and the header Up Next icon at
+  (332,60); the old sheet Queue button is gone.
+- Named-state catalogue extended from 32 to 49 (17 round-3 names/aliases), keeping all
+  38 catalogue screens: `now_playing_sheet`, `now_playing_cover_tap`, `cover_tap`,
+  `now_playing_lyrics`, `lyrics`, `now_playing_lyrics_unavailable`,
+  `lyrics_unavailable`, `diagnostics_lower`, `diagnostics_buttons`,
+  `diagnostics_led`, `diagnostics_sd`, `diagnostics_buttons_led_sd`,
+  `diagnostics_led_active`, `eq_center`, `eq_bands`, `eq_curve`, `album_covers`.
+- Touch drags for exact-position tests now hold the final position >60 ms so the
+  `HALO_HIBY_TOUCH_LOOKBACK_US=5000` finger lookback sees zero velocity; scroll drags
+  keep the original fling behavior.
+- New diagnostics fixtures under the temp output dir: empty read-only `gpio-keys` /
+  `adc_key` files, writable LP5562 pattern + R/G/B/W brightness files, mounted /
+  unmounted / absent SD mounts + block fixture. `set_diag_missing()` now also routes
+  input/LED/SD paths to missing temp paths (no host `/sys` or `/dev/input` access).
+
+## R3.2 Exact commands and output (final tree)
+
+### Host harness build (staged default fake provider + Halo + 4 patches)
+
+```text
+$ nice -n 10 env HIBY_HOSTTEST_WORK=/private/var/folders/w4/_pd1qs2x6z96c1rzpc6y8gz80000gn/T/opencode/halo-hosttest \
+    ./app/halo/port/hosttest/build.sh
+  patch 0001..0004 (...)
+build.sh: compiled 14 sources for host
+build.sh: compile-only: .../halo-hosttest/build/host/obj
+build.sh: linked .../halo-hosttest
+rc=0
+```
+
+Only the pre-existing vendor `HALO_INLINE` macro warning. No warnings from
+`hosttest/hosttest.cpp`.
+
+### Harness run (38 screens + 49 states + round-3 checks)
+
+```text
+$ nice -n 10 /private/var/folders/w4/_pd1qs2x6z96c1rzpc6y8gz80000gn/T/opencode/halo-hosttest/halo-hosttest \
+    /private/var/folders/w4/_pd1qs2x6z96c1rzpc6y8gz80000gn/T/opencode/halo-hosttest/out
+setup rc=0
+screen_count=38
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+states_rendered=87 pngs=104
+damage: checks=1693 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=5220 static_states=67 static_dirty=0 live_states=20 live_dirty=16 live_presents=47
+frames=45873 checks=1786 fails=0
+rc=0
+UI-FINDING: sheet-open first tap on transport (180,438) closes the sheet but does not toggle
+play/pause (state stayed 3); progress bar is directly draggable, transport needs a second tap
+```
+
+All 104 PNGs in `pngs.txt` (87 state captures + 17 extra/fixture captures) decode as
+360x480 PNGs (`pngs 104 bad 0`). Temp directory only, not committed.
+
+### Existing full builds (both providers)
+
+```text
+$ nice -n 10 ./app/halo/port/build.sh all
+build.sh: compiled 14 sources for host
+build.sh: linked .../app/halo/build/host/halo_host
+build.sh: compiled 14 sources for mips
+build.sh: linked .../app/halo/build/mips/hibyui
+rc=0
+
+$ nice -n 10 env HIBY_CORE=1 ./app/halo/port/build.sh all
+build.sh: compiled 13 sources for host
+build.sh: linked .../app/halo/build/host/halo_host
+build.sh: compiled 13 sources for mips
+build.sh: linked .../app/halo/build/mips/hibyui
+rc=0
+```
+
+Both only emit the pre-existing vendor `HALO_INLINE` warning.
+
+## R3.3 Round-3 check results
+
+- **Real rounded covers:** Albums found 6 tiles at x=12..59, y=96..143 + 64*i
+  (centres 119,183,247,311,375,439; pitch 64; art_px 2290-2292). Playlists found 4
+  tiles same geometry. Every tile passes rounded-corner checks (corner patch dark,
+  centre cover non-background, top-edge inset, no square bleed). Now Playing cover
+  bbox x=80..279 y=90..289 (200x200, 39,922 art px), below header/back arrow
+  (arrow y=48..71), header surface px=0, passes the same rounded check. Track change
+  2 -> 3 changed 39,915 cover pixels and kept the 200x200 rounded bbox.
+  *Not host-testable:* the NULL-art placeholder fallback (`hui_art` returns NULL) has no
+  public test hook and the fake provider always returns nonzero art for valid rows;
+  the fallback path remains source-inspected only, not exercised.
+- **EQ centre fill:** At 0 dB all 4 visible band rows (2..5) have track_px=310,
+  knob x=179 (centre 180), 0 accent pixels left/right, and a visible dim centre tick.
+  `eq_curve` top rows +70/+45/+20/0 put knobs at 275/241/207/179 with accent fill only
+  right of centre (left=0; visible widths 87/52/18 after the radius-9 knob covers the
+  outer ~9 px). Dragging band 0 from +70 to -70 gives value -70, knob x=84, fill only
+  left of centre (right=0) and width 87 (= +70 width 87). Dragging to x=180 gives
+  value 0, knob 179, 0 fill, centre tick visible.
+- **Cover-tap sheet:** panel surface x=16..343 y=88..289 (59,199 surface px); all 4
+  buttons have icon ink (361-592 px) and labels (160-243 bright px); volume track at
+  y=258 with fill meeting knob (knob 223 vs expected 224, gap 9 px). Title row remains
+  uncovered (1,308 bright px below y=290), progress/transport visible (2,584 / 614
+  accent px), 0 surface px below y=290. Shuffle toggles 0->1 with icon redraw (419 px);
+  repeat cycles 0->1->2; heart toggles favourite 1->0 with icon redraw (592 px);
+  volume drag 60->50; Lyrics opens the x=16..343 y=88..407 panel and back returns to
+  NP; header Up Next button opens the queue panel pixel-identical to
+  `state_now_playing_queue` (diff 0) and back closes it staying on NP; tapping outside
+  closes with no track/state/position change; progress drag while sheet-open closes
+  the sheet and seeks directly.
+- **Lyrics:** 8 rendered line clusters at pitch 32 (y=146..387); current-line accent is
+  index 2 at 25 s and index 0 at 0.5 s; panel surface x=16..343 y=88..407, header/
+  border clean; back closes panel and stays NP (no surface left). has_lyrics=0 state
+  renders 2 dim/text messages (y=223..245, 257..274), 0 accent pixels, no lyric list.
+- **Diagnostics round 3:** scrolled bottom shows rows 8/9/10 (Buttons/LED test/SD card)
+  at y=288/352/416 with bright enabled text (1,411-1,417 / 1,119 / 1,401 px).
+  Mounted SD fixture reads `ok=1 present=1 mounted=1 space=1 err=0`, formats
+  `46.4 / 494.3 GB`; input fixtures make keys available (`none down`); LED idle.
+  Injected Power press updates the row (`Power`, wake=1, down=0x20), redraws row 8
+  (3,047 px changed, accent title 0->352 px). LED row tap starts red (pattern 0,
+  R=255, files verified; row active accent=377, 1,952 px diff), second tap steps green
+  (R=0 G=255), leaving Diagnostics via back arrow restores pattern 1 and zero channels
+  (status active=0 restored=1). Named `diagnostics_led_active` also starts red and
+  restores on back. SD absent fixture renders `No card` / dim disabled row (0 bright,
+  781 dim px); unmounted renders `Not mounted` / dim disabled (0 bright, 1,049 dim px).
+- **Status bar:** Now Playing paused/playing/sheet/lyrics/queue panels have 0 pixels in
+  the status song-title area x=28..249 y=4..28, while battery/state area still has 425
+  px; Settings with the same track playing still shows the title (540 px).
+- **Draggable progress:** paused drag x=100..250 at y=366 seeks to 152,671 ms (expected
+  152,671 of 214,000 ms), track and paused state unchanged, accent bar x=17..248
+  (expected right ~250). With sheet open, drag x=100..200 closes the sheet and seeks to
+  120,049 ms (expected 120,049), no transport/cover action.
+- **Damage/idle:** 1,693 shadow/framebuffer-vs-full-redraw comparisons, 0 mismatches;
+  all 1,406 screen pairs 0 mismatches; 67/67 static states 60 idle frames 0 dirty; 20
+  live states only expected progress/diagnostics/rescan/scan updates.
+
+## R3.4 UI findings for halo-music-ui-3 / ui-4 / opencode
+
+1. **Sheet-open first transport tap only closes the sheet (low severity, behavior/docs
+   mismatch).** With the cover sheet open, tapping play/pause at (180,438) closes the
+   sheet but leaves playback paused (state 3 -> 3); a second tap is required. The
+   progress bar is explicitly special-cased to close-and-scrub directly, and the round-4
+   sheet comment says title/artist/progress/transport stay "visible and usable", while
+   `np_update()`'s `strip_open` branch routes all non-sheet/non-progress taps to
+   `arm_sheet=7` (close only). Suggested fix: either document transport as needing a
+   second tap after the sheet, or route `f.y0 >= 396` to `arm_btn` like the progress
+   branch. Not changed by this task (UI files owned elsewhere).
+2. No other UI bugs found in round 3. The earlier Search keyboard 2 px margin finding
+   stays fixed (rechecked in all 38-screen passes).
+
+## R3.5 Limits / not run
+
+- Static host-only; no device, adb, emulator, flashing, audio or panel measurement.
+- `HIBY_CORE=1` was compile/link verified only (host + static MIPS); the core adapter
+  was not run in the harness (default fake provider renders all states).
+- NULL-art placeholder fallback is source-inspected only (no injectable NULL from the
+  fake provider / test hooks).
+- Host LED fixture files are opened without truncation by the diagnostics writer (like
+  sysfs); the harness reads the first line/value of the fixture file as the current
+  value.
+- PNG captures: 104 files in the temp output dir (87 state captures + 17 extras:
+  `settings_scrolled`, `search_typed`, `diag_unavailable`, `diag_fixture`,
+  `diag_fixture_scrolled`, `cover_sheet`, `lyrics_panel`, `lyrics_unavailable`,
+  `eq_center`, `eq_curve_top`, `eq_curve_negative`, `diag_round3_bottom`,
+  `diag_round3_buttons`, `diag_round3_led_active`, `diag_round3_led_state`,
+  `diag_sd_absent`, `diag_sd_unmounted`).

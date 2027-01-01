@@ -166,7 +166,7 @@ typedef enum hui_event_type {
   HUI_EV_LIBRARY,        /* scan/playlist/favourite changed: reopen lists */
   HUI_EV_SCAN,           /* see hui_scan_status */
   HUI_EV_ART,            /* id: art id; value: px or error */
-  HUI_EV_LYRICS,         /* id: track; value: line count (reserved) */
+  HUI_EV_LYRICS,         /* id: track; value: line count or error */
   HUI_EV_SERVICES,       /* services status changed */
   HUI_EV_BT_LIST,
   HUI_EV_WIFI_LIST,
@@ -412,8 +412,18 @@ int  hui_list_rows(uint32_t list, int first, int n, hui_row *out); /* pl_list_ro
 int  hui_list_letter(uint32_t list, uint8_t letter); /* pl_list_letter */
 void hui_list_close(uint32_t list);            /* pl_list_close */
 
-/* ---- cover art (px one of 64,120,240,360; NULL while absent) ------------ */
+/* ---- cover art (px one of 64,120,240,360; NULL while absent).  Core pointer
+ * stays valid until the next pl_poll; fake pointer until the next hui_art call
+ * for the same px. ---------------------------------------------------------- */
 const uint16_t *hui_art(uint32_t art, int px); /* pl_art */
+
+/* ---- lyrics for now playing ---------------------------------------------- */
+/* load starts loading; HUI_EV_LYRICS follows (the fake provider emits it at
+ * once).  line copies line i (0..count-1); ms may be NULL; text is always
+ * NUL-terminated.  count is the line count of the last loaded song. */
+int  hui_lyrics_load(uint32_t track);            /* pl_lyrics_load */
+int  hui_lyrics_line(int i, int64_t *ms, char *text, size_t size); /* pl_lyrics_line */
+int  hui_lyrics_count(void);                     /* PL_EV_LYRICS value */
 
 /* ---- library changes ----------------------------------------------------- */
 int  hui_scan(int force);                      /* pl_scan */

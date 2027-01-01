@@ -1,9 +1,10 @@
 // halo_music_ui.h — Halo music player UI (iPod nano 7 style) for HiBy R3 Pro, 360x480.
 //
-// Owned by halo-music-ui-2 (assignment #454 round 2). Pure Halo core API drawing, no fbdev,
-// no evdev, no libc I/O beyond string formatting. All library/playback/settings/services
-// data and actions go through halo_ui_data.h (hui_*); live system diagnostics go through
-// halo_diagnostics.h (halo_diag_*). Unavailable hardware features are shown disabled.
+// Owned by halo-music-ui-3 (round 3: claude #508 UI items). Pure Halo core API drawing, no
+// fbdev, no evdev, no libc I/O beyond string formatting. All library/playback/settings/
+// services data and actions go through halo_ui_data.h (hui_*); live system diagnostics,
+// buttons, LED self-test and SD card go through halo_diagnostics.h (halo_diag_*).
+// Unavailable hardware features/values are shown disabled/unavailable, never invented.
 //
 // Wiring (matches app/halo/port/halo_hiby.cpp):
 //   setup():  halo_music_ui_setup(); then halo_begin(app_update, app_draw, cfg);
@@ -56,13 +57,23 @@ int         halo_music_ui_screen_current(void);   // catalogue index of top scre
 // Named states for screens that have sub-states or need playback:
 //   "home", "home_page1", "home_page2",
 //   "now_playing", "now_playing_playing", "now_playing_paused",
-//   "now_playing_strip", "now_playing_queue", "queue_panel",
-//   "queue", "diagnostics", "settings", "search", "search_keyboard",
-//   "search_results", "rescan_running", "eq",
+//   "now_playing_strip" (alias "now_playing_sheet"/"now_playing_cover_tap"):
+//       cover-tap control sheet (shuffle/repeat/heart/lyrics + volume; queue is the
+//       Now Playing header button or the queue panel state below),
+//   "now_playing_lyrics" (alias "lyrics"): readable lyrics panel (track with lyrics),
+//   "now_playing_lyrics_unavailable" (alias "lyrics_unavailable"),
+//   "now_playing_queue", "queue_panel", "queue",
+//   "diagnostics", "diagnostics_lower", "diagnostics_buttons", "diagnostics_led",
+//   "diagnostics_sd", "diagnostics_buttons_led_sd", "diagnostics_led_active",
+//   "settings", "search", "search_keyboard", "search_results", "rescan_running",
+//   "eq", "eq_center", "eq_bands", "eq_curve", "album_covers",
 //   "disabled_bt", "disabled_wifi", "disabled_usb", "disabled_dsd",
 //   "storage", "about", "bluetooth", "wifi", "usb_mode", "dsd_mode",
 //   "language", "sleep_timer", "folder", "folder_songs", "playlist_songs".
 // Returns 0 on success, negative for an unknown name.
+// Diagnostics states use the live halo_diag_* providers (no fake values): host tests set
+// HaloDiagPaths fixtures before calling them; "diagnostics_led_active" starts the LED test
+// which the UI restores when leaving the Diagnostics screen.
 int         halo_music_ui_test_state(const char *name);
 
 #ifdef __cplusplus

@@ -172,7 +172,8 @@ static void tap(int x, int y) {
   settle();
 }
 
-static void drag(int x0, int y0, int x1, int y1, int move_frames = 10) {
+static void drag(int x0, int y0, int x1, int y1, int move_frames = 10,
+                 bool hold_final = false) {
   halo_input_set_now_us(g_now_us);
   halo_input_inject_touch_logical(1, x0, y0, g_now_us);
   frame_once();
@@ -182,6 +183,16 @@ static void drag(int x0, int y0, int x1, int y1, int move_frames = 10) {
     halo_input_set_now_us(g_now_us);
     halo_input_inject_touch_logical(1, x, y, g_now_us);
     frame_once();
+  }
+  if (hold_final) {
+    // Hold the final position long enough (>60 ms ring history) that the Halo
+    // finger lookback (now_us - HALO_HIBY_TOUCH_LOOKBACK_US) sees zero velocity and
+    // interpolates to exactly x1,y1; otherwise release extrapolates past the target.
+    for (int i = 0; i < 6; i++) {
+      halo_input_set_now_us(g_now_us);
+      halo_input_inject_touch_logical(1, x1, y1, g_now_us);
+      frame_once();
+    }
   }
   halo_input_set_now_us(g_now_us);
   halo_input_inject_touch_logical(0, x1, y1, g_now_us);
@@ -195,7 +206,36 @@ static void drag(int x0, int y0, int x1, int y1, int move_frames = 10) {
 // ---------------------------------------------------------------------------
 static std::string s_sys_bat, s_sys_usb, s_sys_bl, s_sys_prefs;
 static std::string s_miss_bat, s_miss_usb, s_miss_mem, s_miss_stat, s_miss_load, s_miss_up;
+static std::string s_miss_input, s_miss_led_pattern, s_miss_leds, s_miss_mounts, s_miss_sd,
+    s_miss_sd_block;
 static std::string s_full_bat, s_full_usb, s_full_mem, s_full_stat, s_full_load, s_full_up;
+static std::string s_full_input, s_full_led_pattern, s_full_leds, s_full_mounts, s_full_sd,
+    s_full_sd_block, s_full_mounts_unmounted;
+
+static bool read_text_file(const std::string &path, std::string &out) {
+  out.clear();
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  char buf[256];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+  fclose(f);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ' ||
+                          out.back() == '\t'))
+    out.pop_back();
+  return true;
+}
+
+static std::string read_fixture_trimmed(const std::string &path) {
+  std::string v;
+  if (!read_text_file(path, v)) return "<missing>";
+  // The diagnostics writer opens host fixture files without O_TRUNC (like sysfs);
+  // interpret the first line as the current value.
+  size_t nl = v.find_first_of("\r\n");
+  if (nl != std::string::npos) v.resize(nl);
+  while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+  return v;
+}
 
 static void write_live_stat_values(void) {
   char buf[256];
@@ -230,12 +270,28 @@ static void write_stat_fixture(int phase) {
   g_stat_phase = phase;
 }
 
+static void write_led_fixture(const char *pattern, int r, int g, int b, int w) {
+  char buf[32];
+  write_text_file(s_full_led_pattern, pattern);
+  static const char *const names[4] = {"R", "G", "B", "W"};
+  const int vals[4] = {r, g, b, w};
+  for (int i = 0; i < 4; i++) {
+    mkdir_p(s_full_leds + "/" + names[i]);
+    snprintf(buf, sizeof buf, "%d\n", vals[i]);
+    write_text_file(s_full_leds + "/" + names[i] + "/brightness", buf);
+  }
+}
+
 static void setup_fixtures(void) {
   g_fx = g_out + "/fixtures";
   mkdir_p(g_fx);
   mkdir_p(g_fx + "/sys");
   mkdir_p(g_fx + "/full/battery");
   mkdir_p(g_fx + "/full/usb");
+  mkdir_p(g_fx + "/full/input");
+  mkdir_p(g_fx + "/full/leds");
+  mkdir_p(g_fx + "/full/sd");
+  mkdir_p(g_fx + "/missing");
 
   s_sys_bat = g_fx + "/sys/battery";
   s_sys_usb = g_fx + "/sys/usb";
@@ -255,6 +311,30 @@ static void setup_fixtures(void) {
   s_full_stat = g_fx + "/full/stat";
   s_full_load = g_fx + "/full/loadavg";
   s_full_up = g_fx + "/full/uptime";
+
+  s_miss_input = g_fx + "/missing/input";
+  s_miss_led_pattern = g_fx + "/missing/led_pattern";
+  s_miss_leds = g_fx + "/missing/leds";
+  s_miss_mounts = g_fx + "/missing/mounts";
+  s_miss_sd = g_fx + "/missing/sd";
+  s_miss_sd_block = g_fx + "/missing/mmcblk0_size";
+
+  s_full_input = g_fx + "/full/input";
+  s_full_led_pattern = g_fx + "/full/led_pattern";
+  s_full_leds = g_fx + "/full/leds";
+  s_full_mounts = g_fx + "/full/mounts";
+  s_full_mounts_unmounted = g_fx + "/full/mounts_unmounted";
+  s_full_sd = g_fx + "/full/sd";
+  s_full_sd_block = g_fx + "/full/mmcblk0_size";
+
+  // Round-3 diagnostics fixtures: read-only key device files (empty = available,
+  // no events), writable LED pattern/channel files, and a mounted SD fixture.
+  write_text_file(s_full_input + "/gpio-keys", "");
+  write_text_file(s_full_input + "/adc_key", "");
+  write_led_fixture("1\n", 0, 0, 0, 0);
+  write_text_file(s_full_mounts, ("/dev/mmcblk0p1 " + s_full_sd + " vfat rw 0 0\n").c_str());
+  write_text_file(s_full_mounts_unmounted, "/dev/root / ext4 rw 0 0\n");
+  write_text_file(s_full_sd_block, "249737216\n");
 
   write_text_file(s_full_bat + "/capacity", "87\n");
   write_text_file(s_full_bat + "/voltage_now", "4020000\n");
@@ -284,6 +364,12 @@ static void set_diag_missing(void) {
   p.stat_path = s_miss_stat.c_str();
   p.loadavg_path = s_miss_load.c_str();
   p.uptime_path = s_miss_up.c_str();
+  p.input_dir = s_miss_input.c_str();
+  p.led_pattern_path = s_miss_led_pattern.c_str();
+  p.leds_dir = s_miss_leds.c_str();
+  p.mounts_path = s_miss_mounts.c_str();
+  p.sd_mount_point = s_miss_sd.c_str();
+  p.sd_block_path = s_miss_sd_block.c_str();
   halo_diag_set_paths(&p);
 }
 
@@ -296,6 +382,31 @@ static void set_diag_full(void) {
   p.stat_path = s_full_stat.c_str();
   p.loadavg_path = s_full_load.c_str();
   p.uptime_path = s_full_up.c_str();
+  p.input_dir = s_full_input.c_str();
+  p.led_pattern_path = s_full_led_pattern.c_str();
+  p.leds_dir = s_full_leds.c_str();
+  p.mounts_path = s_full_mounts.c_str();
+  p.sd_mount_point = s_full_sd.c_str();
+  p.sd_block_path = s_full_sd_block.c_str();
+  halo_diag_set_paths(&p);
+}
+
+static void set_diag_variant(const char *mounts_path, const char *sd_mount,
+                             const char *sd_block) {
+  HaloDiagPaths p;
+  memset(&p, 0, sizeof p);
+  p.battery_dir = s_full_bat.c_str();
+  p.usb_dir = s_full_usb.c_str();
+  p.meminfo_path = s_full_mem.c_str();
+  p.stat_path = s_full_stat.c_str();
+  p.loadavg_path = s_full_load.c_str();
+  p.uptime_path = s_full_up.c_str();
+  p.input_dir = s_full_input.c_str();
+  p.led_pattern_path = s_full_led_pattern.c_str();
+  p.leds_dir = s_full_leds.c_str();
+  p.mounts_path = mounts_path;
+  p.sd_mount_point = sd_mount;
+  p.sd_block_path = sd_block;
   halo_diag_set_paths(&p);
 }
 
@@ -337,10 +448,121 @@ static inline bool bright(uint16_t c) { return maxch(c) >= 150; }
 
 static uint16_t col_surf(void) { return (uint16_t)halo_565(0x181818); }
 static uint16_t col_press(void) { return (uint16_t)halo_565(0x303030); }
-static uint16_t col_text(void) { return (uint16_t)halo_565(0xF0F0F0); }
+static uint16_t col_text(void) { return (uint16_t)0xFFDF; }  // Halo gray-neutral 0xFFFFFF (r5=31,g6=62,b5=31)
 static uint16_t col_text2(void) { return (uint16_t)halo_565(0xA0A0A0); }
 static uint16_t col_accent(void) { return (uint16_t)halo_565(0x48A4F8); }
 static uint16_t col_dim(void) { return (uint16_t)halo_565(0x787878); }
+
+// Real RGB565 cover art now occupies the list/NP tiles. "Art" pixels are anything
+// that is neither the black background nor the COL_SURF placeholder tile.
+static inline bool is_art_pixel(uint16_t c) { return c != 0 && c != col_surf(); }
+
+struct ArtBox {
+  int minx = 0, maxx = -1, miny = 0, maxy = -1;
+  uint64_t px = 0;
+  int width() const { return maxx >= minx ? maxx - minx + 1 : 0; }
+  int height() const { return maxy >= miny ? maxy - miny + 1 : 0; }
+  int cx() const { return (minx + maxx) / 2; }
+  int cy() const { return (miny + maxy) / 2; }
+};
+
+static ArtBox art_bbox(const Snap &s, int x0, int y0, int x1, int y1) {
+  ArtBox b;
+  b.minx = W;
+  b.maxx = -1;
+  b.miny = H;
+  b.maxy = -1;
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      if (!is_art_pixel(s.fb[y * W + x])) continue;
+      if (x < b.minx) b.minx = x;
+      if (x > b.maxx) b.maxx = x;
+      if (y < b.miny) b.miny = y;
+      if (y > b.maxy) b.maxy = y;
+      b.px++;
+    }
+  }
+  return b;
+}
+
+// A rounded tile must have dark/background outer corners (outside the alpha mask),
+// a non-background cover center, and no square-corner bleed into the corner patches.
+static int corner_patch_max(const Snap &s, int x0, int y0, int dx, int dy) {
+  int m = 0;
+  for (int oy = 0; oy < 2; oy++) {
+    for (int ox = 0; ox < 2; ox++) {
+      int x = (dx >= 0) ? x0 + ox : x0 - ox;
+      int y = (dy >= 0) ? y0 + oy : y0 - oy;
+      int v = maxch(s.fb[y * W + x]);
+      if (v > m) m = v;
+    }
+  }
+  return m;
+}
+
+static bool check_rounded_box(const Snap &s, const ArtBox &b, int radius_min, const char *what,
+                              const char *label) {
+  bool ok = true;
+  uint16_t center = s.fb[b.cy() * W + b.cx()];
+  int cch = maxch(center);
+  bool center_ok = is_art_pixel(center) && cch >= 80;
+  check(center_ok, "%s: %s center (%d,%d) not cover art (c=%04x maxch=%d)", label, what, b.cx(),
+        b.cy(), center, cch);
+  if (!center_ok) ok = false;
+  static const int dxs[4] = {-1, 1, -1, 1};  // 0 TL, 1 TR, 2 BL, 3 BR
+  static const int dys[4] = {-1, -1, 1, 1};
+  int corner_max[4];
+  for (int k = 0; k < 4; k++) {
+    int cx = (dxs[k] < 0) ? b.minx : b.maxx;
+    int cy = (dys[k] < 0) ? b.miny : b.maxy;
+    corner_max[k] = corner_patch_max(s, cx, cy, dxs[k], dys[k]);
+    bool dark = corner_max[k] <= 48;
+    bool differs = cch - corner_max[k] >= 60;
+    check(dark && differs, "%s: %s corner %d not rounded/background (corner maxch=%d center maxch=%d)",
+          label, what, k, corner_max[k], cch);
+    if (!(dark && differs)) ok = false;
+  }
+  // No square-corner bleed: on the top edge the art must start inset from the corner.
+  int top_art_x = -1;
+  for (int x = b.minx; x <= b.maxx; x++)
+    if (maxch(s.fb[b.miny * W + x]) > 48) {
+      top_art_x = x;
+      break;
+    }
+  check(top_art_x >= b.minx + radius_min,
+        "%s: %s square corner bleed on top edge (first bright x=%d, bbox minx=%d, expect inset>=%d)",
+        label, what, top_art_x, b.minx, radius_min);
+  if (top_art_x < b.minx + radius_min) ok = false;
+  return ok;
+}
+
+static ArtBox color_bbox(const Snap &s, uint16_t col, int x0, int y0, int x1, int y1) {
+  ArtBox b;
+  b.minx = W;
+  b.maxx = -1;
+  b.miny = H;
+  b.maxy = -1;
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      if (s.fb[y * W + x] != col) continue;
+      if (x < b.minx) b.minx = x;
+      if (x > b.maxx) b.maxx = x;
+      if (y < b.miny) b.miny = y;
+      if (y > b.maxy) b.maxy = y;
+      b.px++;
+    }
+  }
+  return b;
+}
+
+static int count_region(const Snap &s, int x0, int y0, int x1, int y1,
+                        bool (*pred)(uint16_t)) {
+  int n = 0;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++)
+      if (pred(s.fb[y * W + x])) n++;
+  return n;
+}
 
 struct DamageRes {
   uint64_t shadow_diff = 0;
@@ -572,74 +794,88 @@ static const char *const kScreenNamesExpected[38] = {
     "About",        "Diagnostics",
 };
 
-static const char *const kStateNames[32] = {
-    "home",           "home_page1",   "home_page2",     "now_playing",  "now_playing_playing",
-    "now_playing_paused", "now_playing_strip", "now_playing_queue", "queue_panel", "queue",
-    "diagnostics",    "settings",     "search",         "search_keyboard", "search_results",
-    "rescan_running", "eq",           "disabled_bt",    "disabled_wifi", "disabled_usb",
-    "disabled_dsd",   "storage",      "about",          "bluetooth",    "wifi",
-    "usb_mode",       "dsd_mode",     "language",       "sleep_timer",  "folder",
-    "folder_songs",   "playlist_songs",
+static const char *const kStateNames[49] = {
+    "home", "home_page1", "home_page2", "now_playing", "now_playing_playing", "now_playing_paused",
+    "now_playing_strip", "now_playing_queue", "queue_panel", "queue", "diagnostics", "settings",
+    "search", "search_keyboard", "search_results", "rescan_running", "eq", "disabled_bt",
+    "disabled_wifi", "disabled_usb", "disabled_dsd", "storage", "about", "bluetooth",
+    "wifi", "usb_mode", "dsd_mode", "language", "sleep_timer", "folder",
+    "folder_songs", "playlist_songs", "now_playing_sheet", "now_playing_cover_tap", "cover_tap", "now_playing_lyrics",
+    "lyrics", "now_playing_lyrics_unavailable", "lyrics_unavailable", "diagnostics_lower", "diagnostics_buttons", "diagnostics_led",
+    "diagnostics_sd", "diagnostics_buttons_led_sd", "diagnostics_led_active", "eq_center", "eq_bands", "eq_curve",
+    "album_covers",
 };
 
-static const int kStateCur[32] = {
-    0, 0, 0, 17, 17, 17, 17, 17, 17, 16,
-    37, 18, 14, 14, 15,
-    35, 19, 30, 31, 29,
-    20, 34, 36, 30, 31,
-    29, 20, 33, 32, 8,
-    9, 11,
+static const int kStateCur[49] = {
+    0, 0, 0, 17, 17, 17, 17, 17,
+    17, 16, 37, 18, 14, 14, 15, 35,
+    19, 30, 31, 29, 20, 34, 36, 30,
+    31, 29, 20, 33, 32, 8, 9, 11,
+    17, 17, 17, 17, 17, 17, 17, 37,
+    37, 37, 37, 37, 37, 19, 19, 19,
+    3,
 };
 
-static const bool kStateLive[32] = {
-    false, false, false, true, true, false, true, false, false, false,
-    true, false, false, false, false,
-    true, false, false, false, false,
-    false, false, false, false, false,
-    false, false, false, false, false,
-    false, false,
+static const bool kStateLive[49] = {
+    false, false, false, true, true, false, true, false,
+    false, false, true, false, false, false, false, true,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    true, true, true, true, true, true, true, true,
+    true, true, true, true, true, false, false, false,
+    false,
 };
 
 // ---------------------------------------------------------------------------
 // Specific geometry / interaction checks
 // ---------------------------------------------------------------------------
+static int check_thumb_covers(const Snap &s, const char *label, int expect_rows) {
+  // List cover tiles: 48x48 rounded tiles at x=12..59, y=96+i*64..143+i*64
+  // (centered at x=36, y=120+i*64).
+  int found = 0;
+  int prev_center = -1;
+  for (int i = 0; i < expect_rows; i++) {
+    int ry = 88 + i * 64;
+    int ey0 = ry + 8;
+    ArtBox b = art_bbox(s, 4, ey0, 66, ey0 + 48);
+    if (b.px < 1200) {
+      check(false, "%s: row %d cover art missing (art px=%llu bbox=%d..%d,%d..%d)", label, i,
+            (unsigned long long)b.px, b.minx, b.maxx, b.miny, b.maxy);
+      continue;
+    }
+    found++;
+    logf("// %s cover row %d bbox x=%d..%d y=%d..%d art_px=%llu center=(%d,%d)\n", label, i, b.minx,
+         b.maxx, b.miny, b.maxy, (unsigned long long)b.px, b.cx(), b.cy());
+    check(abs(b.minx - 12) <= 1 && abs(b.maxx - 59) <= 1, "%s: row %d cover x bbox %d..%d expected 12..59",
+          label, i, b.minx, b.maxx);
+    check(abs(b.miny - ey0) <= 1 && abs(b.maxy - (ey0 + 47)) <= 1,
+          "%s: row %d cover y bbox %d..%d expected %d..%d", label, i, b.miny, b.maxy, ey0, ey0 + 47);
+    check(abs(b.cy() - (120 + i * 64)) <= 2, "%s: row %d cover center y=%d expected %d", label, i, b.cy(),
+          120 + i * 64);
+    if (prev_center >= 0)
+      check(abs((b.cy() - prev_center) - 64) <= 1, "%s: cover row pitch %d != 64", label, b.cy() - prev_center);
+    prev_center = b.cy();
+    check_rounded_box(s, b, 2, "list tile", label);
+  }
+  return found;
+}
+
 static void check_album_row_rhythm(void) {
   halo_music_ui_screen_show(3);  // Albums
   settle();
   Snap s = take_snap();
-  uint16_t surf = col_surf();
-  // Cover tiles: 48x48 surface rounded rect at x=36, y=ry+32 (ry=88+i*64).
-  // Scan column x=18 (inside tile, outside central icon) for exact surface runs.
-  std::vector<int> centers;
-  bool in = false;
-  int start = 0;
-  for (int y = 80; y < H; y++) {
-    bool is = s.fb[y * W + 18] == surf;
-    if (is && !in) {
-      in = true;
-      start = y;
-    } else if (!is && in) {
-      in = false;
-      int end = y - 1;
-      if (end - start + 1 >= 30) centers.push_back((start + end) / 2);
-    }
-  }
-  if (in) {
-    int end = H - 1;
-    if (end - start + 1 >= 30) centers.push_back((start + end) / 2);
-  }
-  logf("// albums cover tile centers:");
-  for (int c : centers) logf(" %d", c);
-  logf("\n");
-  check(centers.size() >= 5, "albums: expected >=5 cover tiles, found %zu", centers.size());
-  if (centers.size() >= 2) {
-    for (size_t i = 0; i < centers.size(); i++) {
-      int expect = 120 + (int)i * 64;
-      check(abs(centers[i] - expect) <= 2, "albums: cover tile %zu center y=%d expected %d", i, centers[i], expect);
-      if (i > 0) check(abs((centers[i] - centers[i - 1]) - 64) <= 1, "albums: row pitch %d != 64",
-                       centers[i] - centers[i - 1]);
-    }
-  }
+  int albums = check_thumb_covers(s, "albums", 6);
+  logf("// albums cover tiles found=%d\n", albums);
+  check(albums == 6, "albums: expected 6 real cover tiles, found %d", albums);
+
+  // Playlists list also draws rounded 64 px covers in 48 px tiles.
+  halo_music_ui_screen_show(10);  // Playlists
+  settle();
+  Snap pl = take_snap();
+  int playlists = check_thumb_covers(pl, "playlists", 4);
+  logf("// playlist cover tiles found=%d\n", playlists);
+  check(playlists == 4, "playlists: expected 4 real cover tiles, found %d", playlists);
+
   // Hit-test row rhythm through the Music menu: row 0 center -> Artists, row 1 -> Albums.
   // Reference images from the catalogue hooks let us also confirm the right child screen opened.
   halo_music_ui_screen_show(2);  // Artists
@@ -750,35 +986,50 @@ static void check_transport_and_np_back(void) {
     }
   }
   uint16_t surf = col_surf();
-  int cover_miny = H, cover_maxy = -1, cover_minx = W, cover_maxx = -1;
   int surf_in_header = 0;
   for (int y = 32; y < 88; y++) {
     for (int x = 0; x < W; x++)
       if (s.fb[y * W + x] == surf) surf_in_header++;
   }
-  for (int y = 88; y < 320; y++) {
-    for (int x = 60; x < 300; x++) {
-      if (s.fb[y * W + x] == surf) {
-        if (y < cover_miny) cover_miny = y;
-        if (y > cover_maxy) cover_maxy = y;
-        if (x < cover_minx) cover_minx = x;
-        if (x > cover_maxx) cover_maxx = x;
-      }
-    }
-  }
-  logf("// NP back arrow bbox x=%d..%d y=%d..%d; cover surface bbox x=%d..%d y=%d..%d; header surf px=%d\n",
-       arrow_minx, arrow_maxx, arrow_miny, arrow_maxy, cover_minx, cover_maxx, cover_miny, cover_maxy,
-       surf_in_header);
-  check(arrow_maxy >= 0 && cover_miny < H, "NP: arrow or cover missing (arrow maxy=%d cover miny=%d)", arrow_maxy,
-        cover_miny);
-  check(arrow_maxy < cover_miny, "NP: back arrow (maxy=%d) overlaps/touches cover (miny=%d)", arrow_maxy,
-        cover_miny);
-  check(cover_miny >= 90 && cover_miny <= 94, "NP: cover top y=%d expected ~90 (below header y88)", cover_miny);
-  check(cover_maxx - cover_minx >= 190 && cover_maxx - cover_minx <= 206, "NP: cover width %d expected ~200",
-        cover_maxx - cover_minx + 1);
-  check(cover_maxy - cover_miny >= 190 && cover_maxy - cover_miny <= 206, "NP: cover height %d expected ~200",
-        cover_maxy - cover_miny + 1);
+  ArtBox cover = art_bbox(s, 60, 88, 300, 292);
+  logf("// NP back arrow bbox x=%d..%d y=%d..%d; cover art bbox x=%d..%d y=%d..%d art_px=%llu; "
+       "header surf px=%d\n",
+       arrow_minx, arrow_maxx, arrow_miny, arrow_maxy, cover.minx, cover.maxx, cover.miny, cover.maxy,
+       (unsigned long long)cover.px, surf_in_header);
+  check(arrow_maxy >= 0 && cover.px > 10000, "NP: arrow or cover missing (arrow maxy=%d cover art px=%llu)",
+        arrow_maxy, (unsigned long long)cover.px);
+  check(arrow_maxy < cover.miny, "NP: back arrow (maxy=%d) overlaps/touches cover (miny=%d)", arrow_maxy,
+        cover.miny);
+  check(cover.miny >= 90 && cover.miny <= 94, "NP: cover top y=%d expected ~90 (below header y88)", cover.miny);
+  check(abs(cover.minx - 80) <= 1 && abs(cover.maxx - 279) <= 1, "NP: cover x bbox %d..%d expected 80..279",
+        cover.minx, cover.maxx);
+  check(abs(cover.width() - 200) <= 2, "NP: cover width %d expected ~200", cover.width());
+  check(abs(cover.height() - 200) <= 2, "NP: cover height %d expected ~200", cover.height());
   check(surf_in_header == 0, "NP: cover/surface pixels inside header y32..87 (%d px)", surf_in_header);
+  check_rounded_box(s, cover, 4, "NP cover", "NP");
+
+  // Cover art must change when the track changes, while keeping the rounded tile.
+  hui_playback cpb0, cpb1;
+  hui_get_playback(&cpb0);
+  Snap before_change = take_snap();
+  hui_next();
+  settle();
+  hui_get_playback(&cpb1);
+  Snap after_change = take_snap();
+  uint32_t cover_diff = 0;
+  for (int y = cover.miny; y <= cover.maxy; y++)
+    for (int x = cover.minx; x <= cover.maxx; x++)
+      cover_diff += (before_change.fb[y * W + x] != after_change.fb[y * W + x]);
+  ArtBox cover2 = art_bbox(after_change, 60, 88, 300, 292);
+  logf("// NP cover track change %u -> %u cover_diff=%u new bbox x=%d..%d y=%d..%d\n",
+       (unsigned)cpb0.track_id, (unsigned)cpb1.track_id, cover_diff, cover2.minx, cover2.maxx, cover2.miny,
+       cover2.maxy);
+  check(cpb1.track_id != cpb0.track_id, "NP cover: next did not change track (%u)", (unsigned)cpb1.track_id);
+  check(cover_diff > 5000, "NP cover: art did not change on track change (%u px)", cover_diff);
+  check(cover2.px > 10000 && abs(cover2.width() - 200) <= 2 && abs(cover2.height() - 200) <= 2,
+        "NP cover: changed track tile bbox %dx%d art_px=%llu", cover2.width(), cover2.height(),
+        (unsigned long long)cover2.px);
+  check_rounded_box(after_change, cover2, 4, "NP cover after track change", "NP");
 
   // --- transport icon geometry ---
   uint16_t acc = col_accent();
@@ -1275,6 +1526,874 @@ static void check_no_stale_damage_sequence(void) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Round-3 rendering / geometry checks (real covers, EQ centre, sheet, lyrics,
+// diagnostics Buttons/LED/SD, status bar, draggable progress)
+// ---------------------------------------------------------------------------
+struct SliderStats {
+  int track_px = 0;
+  int knob_x = -1;
+  int acc_minx = W, acc_maxx = -1;
+  int acc_total = 0, acc_left = 0, acc_right = 0;
+  int tick_dim = 0;
+};
+
+static SliderStats eq_slider_stats(const Snap &s, int by) {
+  SliderStats st;
+  uint16_t accent = col_accent();
+  uint16_t text = col_text();
+  uint16_t dim = col_dim();
+  int kmin = W, kmax = -1;
+  for (int y = by - 4; y <= by + 4; y++) {
+    for (int x = 16; x <= 344; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (y == by && (c == col_press() || c == accent)) st.track_px++;
+      if (c == text) {
+        if (x < kmin) kmin = x;
+        if (x > kmax) kmax = x;
+      }
+      if (c == accent) {
+        st.acc_total++;
+        if (x < 178) st.acc_left++;
+        if (x > 182) st.acc_right++;
+        if (x < st.acc_minx) st.acc_minx = x;
+        if (x > st.acc_maxx) st.acc_maxx = x;
+      }
+    }
+  }
+  if (kmax >= kmin) st.knob_x = (kmin + kmax) / 2;
+  for (int y = by - 12; y <= by + 12; y++)
+    for (int x = 178; x <= 182; x++)
+      if (s.fb[y * W + x] == dim) st.tick_dim++;
+  return st;
+}
+
+static void check_status_bar_title_hidden(void) {
+  auto title_px = [&](const Snap &s) -> int {
+    int n = 0;
+    for (int y = 4; y < 29; y++)
+      for (int x = 28; x < 250; x++)
+        if (s.fb[y * W + x] != 0) n++;
+    return n;
+  };
+  auto batt_px = [&](const Snap &s) -> int {
+    int n = 0;
+    for (int y = 4; y < 29; y++)
+      for (int x = 280; x < 352; x++)
+        if (s.fb[y * W + x] != 0) n++;
+    return n;
+  };
+
+  halo_music_ui_test_state("now_playing_paused");
+  settle();
+  Snap np = take_snap();
+  int t_np = title_px(np), b_np = batt_px(np);
+  logf("// NP status bar: title_px=%d battery_px=%d\n", t_np, b_np);
+  check(t_np == 0, "NP status bar: repeated song title still drawn (%d px in x28..249,y4..28)", t_np);
+  check(b_np > 20, "NP status bar: battery/state area missing (%d px)", b_np);
+
+  static const char *const panels[4] = {"now_playing_playing", "now_playing_strip",
+                                        "now_playing_lyrics", "now_playing_queue"};
+  for (int i = 0; i < 4; i++) {
+    int rc = halo_music_ui_test_state(panels[i]);
+    check(rc == 0, "status bar: test_state(%s) rc=%d", panels[i], rc);
+    settle();
+    Snap s = take_snap();
+    int t = title_px(s);
+    check(t == 0, "%s: status bar song title not hidden (%d px)", panels[i], t);
+    check(batt_px(s) > 20, "%s: status bar battery area missing", panels[i]);
+  }
+
+  // Reference: a non-Now-Playing screen while the same track is active still shows
+  // the playing song title in the status bar.
+  halo_music_ui_screen_show(18);  // Settings
+  settle();
+  Snap ref = take_snap();
+  int t_ref = title_px(ref);
+  logf("// Settings status bar title_px=%d\n", t_ref);
+  check(t_ref >= 200, "status bar reference: Settings should still show playing title (%d px)", t_ref);
+}
+
+static void check_draggable_progress(void) {
+  halo_music_ui_test_state("now_playing_paused");
+  settle();
+  hui_pause();
+  settle();
+  hui_playback pb0;
+  hui_get_playback(&pb0);
+  int64_t expect = (int64_t)lroundf((250.0f - 16.0f) / 328.0f * (float)pb0.duration_ms);
+  drag(100, 366, 250, 366, 10, true);
+  settle();
+  hui_playback pb1;
+  hui_get_playback(&pb1);
+  logf("// progress drag: seek old=%lld new=%lld expect=%lld dur=%d track=%u->%u state=%d->%d\n",
+       (long long)pb0.position_ms, (long long)pb1.position_ms, (long long)expect, pb0.duration_ms,
+       (unsigned)pb0.track_id, (unsigned)pb1.track_id, (int)pb0.state, (int)pb1.state);
+  check(llabs((long long)pb1.position_ms - (long long)expect) <= 100,
+        "progress drag: position %lld expected %lld (dur %d)", (long long)pb1.position_ms,
+        (long long)expect, pb0.duration_ms);
+  check(pb1.track_id == pb0.track_id, "progress drag: track changed %u -> %u", (unsigned)pb0.track_id,
+        (unsigned)pb1.track_id);
+  check(pb1.state == pb0.state, "progress drag: play state changed %d -> %d", (int)pb0.state,
+        (int)pb1.state);
+  check(halo_music_ui_screen_current() == 17, "progress drag: left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+
+  Snap s = take_snap();
+  int aminx = W, amaxx = -1;
+  for (int y = 362; y <= 370; y++)
+    for (int x = 16; x <= 344; x++)
+      if (s.fb[y * W + x] == col_accent()) {
+        if (x < aminx) aminx = x;
+        if (x > amaxx) amaxx = x;
+      }
+  int expect_x = 16 + (int)floorf((float)pb1.position_ms / (float)pb0.duration_ms * 328.0f + 0.5f);
+  logf("// progress bar accent x=%d..%d expect right=%d\n", aminx, amaxx, expect_x);
+  check(amaxx >= 0 && abs(amaxx - expect_x) <= 3,
+        "progress drag: bar fill end x=%d expected ~%d", amaxx, expect_x);
+}
+
+static void open_sheet_paused(void) {
+  halo_music_ui_test_state("now_playing_strip");
+  hui_pause();
+  settle();
+}
+
+static int surface_px_region(const Snap &s, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  uint16_t surface = col_surf();
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++)
+      if (s.fb[y * W + x] == surface) n++;
+  return n;
+}
+
+static void check_cover_sheet(void) {
+  // Use a track that has lyrics so the Lyrics button is fully enabled.
+  halo_music_ui_test_state("now_playing_lyrics");
+  hui_pause();
+  settle();
+  open_sheet_paused();
+  Snap sheet = take_snap();
+  save_png(g_out + "/cover_sheet.png", sheet.fb);
+
+  ArtBox panel = color_bbox(sheet, col_surf(), 0, 88, W, 300);
+  logf("// sheet panel surface bbox x=%d..%d y=%d..%d px=%llu\n", panel.minx, panel.maxx, panel.miny,
+       panel.maxy, (unsigned long long)panel.px);
+  check(panel.px > 40000, "sheet: panel surface missing (%llu px)", (unsigned long long)panel.px);
+  check(abs(panel.minx - 16) <= 1 && abs(panel.maxx - 343) <= 1, "sheet: panel x bbox %d..%d expected 16..343",
+        panel.minx, panel.maxx);
+  check(abs(panel.miny - 88) <= 1 && abs(panel.maxy - 289) <= 1, "sheet: panel y bbox %d..%d expected 88..289",
+        panel.miny, panel.maxy);
+
+  static const int cx[4] = {57, 139, 221, 303};
+  static const char *const labels[4] = {"shuffle", "repeat", "heart", "lyrics"};
+  uint16_t surface = col_surf();
+  for (int i = 0; i < 4; i++) {
+    int icon_ink = 0, label_ink = 0;
+    for (int y = 114; y < 152; y++)
+      for (int x = cx[i] - 24; x <= cx[i] + 24; x++) {
+        uint16_t c = sheet.fb[y * W + x];
+        if (c != 0 && c != surface) icon_ink++;
+      }
+    for (int y = 162; y < 190; y++)
+      for (int x = cx[i] - 30; x <= cx[i] + 30; x++)
+        if (bright(sheet.fb[y * W + x])) label_ink++;
+    logf("// sheet button %s cx=%d icon_ink=%d label_ink=%d\n", labels[i], cx[i], icon_ink, label_ink);
+    check(icon_ink > 20, "sheet: %s icon missing (%d px)", labels[i], icon_ink);
+    check(label_ink > 10, "sheet: %s label missing (%d bright px)", labels[i], label_ink);
+  }
+
+  // Volume slider at y=258, track x=68..328.
+  hui_playback pb;
+  hui_get_playback(&pb);
+  int vtrack = 0, vmin = W, vmax = -1, knob_min = W, knob_max = -1;
+  for (int y = 254; y <= 262; y++)
+    for (int x = 68; x <= 328; x++) {
+      uint16_t c = sheet.fb[y * W + x];
+      if (c == col_press() || c == col_accent()) {
+        if (y == 258) vtrack++;
+        if (c == col_accent()) {
+          if (x < vmin) vmin = x;
+          if (x > vmax) vmax = x;
+        }
+      }
+    }
+  for (int y = 254; y <= 262; y++)
+    for (int x = 68; x <= 336; x++)
+      if (sheet.fb[y * W + x] == col_text()) {
+        if (x < knob_min) knob_min = x;
+        if (x > knob_max) knob_max = x;
+      }
+  int vexpect = 68 + (int)lroundf((float)pb.volume / 100.0f * 260.0f);
+  int vknob = knob_max >= knob_min ? (knob_min + knob_max) / 2 : -1;
+  logf("// sheet volume=%d track_px=%d fill x=%d..%d knob=%d expect=%d\n", (int)pb.volume, vtrack, vmin,
+       vmax, vknob, vexpect);
+  check(vtrack >= 240, "sheet: volume track missing (%d px)", vtrack);
+  // The white knob (radius 9) covers the last ~10 px of the accent fill.
+  check(vknob >= 0 && abs((vknob - vmax) - 9) <= 3,
+        "sheet: volume fill end %d does not meet knob %d (gap %d expected ~9)", vmax, vknob, vknob - vmax);
+  check(abs(vknob - vexpect) <= 3, "sheet: volume knob center %d expected ~%d", vknob, vexpect);
+
+  // New round-3 sheet ends at the cover bottom (y=290): title/artist, progress
+  // and transport stay uncovered, and no surface is painted below the panel.
+  int lower_surface = surface_px_region(sheet, 0, 291, W, H);
+  int title_px_sheet = count_region(sheet, 16, 294, 344, 330, [](uint16_t c) { return bright(c); });
+  int progress_px = 0, transport_accent = 0;
+  for (int y = 362; y <= 370; y++)
+    for (int x = 16; x <= 344; x++)
+      if (sheet.fb[y * W + x] == col_press() || sheet.fb[y * W + x] == col_accent()) progress_px++;
+  for (int y = 395; y < 480; y++)
+    for (int x = 130; x < 230; x++)
+      if (sheet.fb[y * W + x] == col_accent()) transport_accent++;
+  logf("// sheet lower surface px=%d title_px=%d progress_px=%d transport_accent_px=%d\n", lower_surface,
+       title_px_sheet, progress_px, transport_accent);
+  check(lower_surface == 0, "sheet: %d surface pixels below panel y>=291", lower_surface);
+  check(title_px_sheet > 100, "sheet: title row not visible/uncovered (%d px)", title_px_sheet);
+  check(progress_px > 400, "sheet: progress bar not visible/uncovered (%d px)", progress_px);
+  check(transport_accent > 80, "sheet: centre transport button not visible/uncovered (%d px)",
+        transport_accent);
+
+  // Shuffle toggles from the sheet and stays on Now Playing.
+  open_sheet_paused();
+  hui_playback sb0, sb1;
+  hui_get_playback(&sb0);
+  Snap before_shuffle = take_snap();
+  tap(57, 132);
+  settle();
+  hui_get_playback(&sb1);
+  Snap after_shuffle = take_snap();
+  uint32_t shuf_diff = 0;
+  for (int y = 112; y < 152; y++)
+    for (int x = 32; x <= 82; x++)
+      shuf_diff += (before_shuffle.fb[y * W + x] != after_shuffle.fb[y * W + x]);
+  logf("// sheet shuffle %d -> %d icon_diff=%u surface=%04x\n", (int)sb0.shuffle, (int)sb1.shuffle,
+       shuf_diff, after_shuffle.fb[280 * W + 180]);
+  check(sb1.shuffle != sb0.shuffle, "sheet shuffle: state did not toggle (%d -> %d)", (int)sb0.shuffle,
+        (int)sb1.shuffle);
+  check(halo_music_ui_screen_current() == 17, "sheet shuffle: left Now Playing");
+  check(shuf_diff > 20, "sheet shuffle: icon did not redraw (%u px)", shuf_diff);
+  check(after_shuffle.fb[280 * W + 180] == surface, "sheet shuffle: sheet closed unexpectedly");
+  hui_set_shuffle(sb0.shuffle);
+  settle();
+
+  // Repeat cycles off -> all -> one from the sheet.
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  int rep0 = (int)sb0.repeat;
+  tap(139, 132);
+  settle();
+  hui_get_playback(&sb1);
+  int rep1 = (int)sb1.repeat;
+  check(rep1 == (rep0 + 1) % 3, "sheet repeat: %d -> %d expected %d", rep0, rep1, (rep0 + 1) % 3);
+  tap(139, 132);
+  settle();
+  hui_playback sb2;
+  hui_get_playback(&sb2);
+  int rep2 = (int)sb2.repeat;
+  logf("// sheet repeat cycle %d -> %d -> %d\n", rep0, rep1, rep2);
+  check(rep2 == (rep1 + 1) % 3, "sheet repeat: second tap %d -> %d expected %d", rep1, rep2,
+        (rep1 + 1) % 3);
+  check(halo_music_ui_screen_current() == 17, "sheet repeat: left Now Playing");
+  check(take_snap().fb[280 * W + 180] == surface, "sheet repeat: sheet closed unexpectedly");
+  hui_set_repeat((hui_repeat)rep0);
+  settle();
+
+  // Heart toggles favourite for the current track and redraws accent.
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  hui_track tr0, tr1;
+  hui_get_track(sb0.track_id, &tr0);
+  Snap before_heart = take_snap();
+  tap(221, 132);
+  settle();
+  hui_get_track(sb0.track_id, &tr1);
+  Snap after_heart = take_snap();
+  uint32_t heart_diff = 0;
+  for (int y = 112; y < 152; y++)
+    for (int x = 196; x <= 246; x++)
+      heart_diff += (before_heart.fb[y * W + x] != after_heart.fb[y * W + x]);
+  logf("// sheet heart track=%u fav=%d -> %d icon_diff=%u\n", (unsigned)sb0.track_id, (int)tr0.favorite,
+       (int)tr1.favorite, heart_diff);
+  check(tr1.favorite != tr0.favorite, "sheet heart: favourite did not toggle (%d -> %d)", (int)tr0.favorite,
+        (int)tr1.favorite);
+  check(heart_diff > 20, "sheet heart: icon did not redraw (%u px)", heart_diff);
+  check(halo_music_ui_screen_current() == 17, "sheet heart: left Now Playing");
+  hui_set_favorite(sb0.track_id, tr0.favorite);
+  settle();
+
+  // Volume drag from the sheet (x=120..198 => 50% of 0..100).
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  int vol0 = sb0.volume;
+  drag(120, 258, 198, 258, 10, true);
+  settle();
+  hui_get_playback(&sb1);
+  logf("// sheet volume drag %d -> %d expected 50\n", vol0, (int)sb1.volume);
+  check(sb1.volume == 50, "sheet volume drag: volume %d expected 50", (int)sb1.volume);
+  check(halo_music_ui_screen_current() == 17, "sheet volume drag: left Now Playing");
+  check(take_snap().fb[280 * W + 180] == surface, "sheet volume drag: sheet closed unexpectedly");
+  hui_set_volume(vol0);
+  settle();
+
+  // Lyrics button opens the lyrics panel; back closes it and stays on NP.
+  open_sheet_paused();
+  tap(303, 132);
+  settle();
+  Snap lyr = take_snap();
+  ArtBox lpanel = color_bbox(lyr, surface, 0, 88, W, 420);
+  logf("// sheet lyrics tap: cur=%d surface bbox x=%d..%d y=%d..%d px=%llu\n",
+       halo_music_ui_screen_current(), lpanel.minx, lpanel.maxx, lpanel.miny, lpanel.maxy,
+       (unsigned long long)lpanel.px);
+  check(halo_music_ui_screen_current() == 17, "sheet lyrics: left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+  check(lpanel.px > 40000 && abs(lpanel.maxy - 407) <= 1,
+        "sheet lyrics: lyrics panel not open (surface px=%llu maxy=%d)",
+        (unsigned long long)lpanel.px, lpanel.maxy);
+  tap(28, 60);
+  settle();
+  check(halo_music_ui_screen_current() == 17, "sheet lyrics: back left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+  check(take_snap().fb[400 * W + 180] != surface, "sheet lyrics: panel still visible after back");
+
+  // Header Up Next queue button (x=304..359, y=32..87) opens the queue panel
+  // even while the sheet is open; back closes it and stays on NP.
+  open_sheet_paused();
+  tap(332, 60);
+  settle();
+  Snap got_queue = take_snap();
+  check(halo_music_ui_screen_current() == 17, "queue button: left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+  halo_music_ui_test_state("now_playing_queue");
+  hui_pause();
+  settle();
+  Snap ref_queue = take_snap();
+  uint64_t qdiff = 0;
+  for (int i = 0; i < W * H; i++) qdiff += (got_queue.fb[i] != ref_queue.fb[i]);
+  logf("// header queue button panel diff vs state_now_playing_queue=%llu\n", (unsigned long long)qdiff);
+  check(qdiff == 0, "queue button: rendered panel differs from queue state (%llu px)",
+        (unsigned long long)qdiff);
+  tap(28, 60);
+  settle();
+  check(halo_music_ui_screen_current() == 17, "queue button: back left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+  check(take_snap().fb[100 * W + 180] != 0, "queue button: panel content still visible after back");
+
+  // Tap just below the sheet (but above progress hit band) closes it without action.
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  tap(180, 345);
+  settle();
+  hui_get_playback(&sb1);
+  Snap after_out = take_snap();
+  ArtBox after_panel = color_bbox(after_out, col_surf(), 0, 88, W, 300);
+  logf("// sheet tap outside: surface_px=%llu track=%u->%u state=%d->%d pos=%lld->%lld\n",
+       (unsigned long long)after_panel.px, (unsigned)sb0.track_id, (unsigned)sb1.track_id, (int)sb0.state,
+       (int)sb1.state, (long long)sb0.position_ms, (long long)sb1.position_ms);
+  check(halo_music_ui_screen_current() == 17, "sheet outside tap: left Now Playing");
+  check(after_panel.px < 1000, "sheet outside tap: sheet still open (%llu surface px)",
+        (unsigned long long)after_panel.px);
+  check(sb1.track_id == sb0.track_id && sb1.state == sb0.state,
+        "sheet outside tap: underlying transport acted (state %d -> %d)", (int)sb0.state, (int)sb1.state);
+  check(sb1.position_ms == sb0.position_ms, "sheet outside tap: position changed %lld -> %lld",
+        (long long)sb0.position_ms, (long long)sb1.position_ms);
+
+  // Progress bar stays directly draggable while the sheet is open: it closes the
+  // sheet and seeks on release without hitting cover/transport.
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  int64_t expect2 = (int64_t)lroundf((200.0f - 16.0f) / 328.0f * (float)sb0.duration_ms);
+  drag(100, 366, 200, 366, 10, true);
+  settle();
+  hui_get_playback(&sb1);
+  Snap after_prog_drag = take_snap();
+  int prog_surface = surface_px_region(after_prog_drag, 0, 88, W, 300);
+  logf("// sheet progress drag: pos %lld -> %lld expect=%lld surface_px=%d state=%d->%d\n",
+       (long long)sb0.position_ms, (long long)sb1.position_ms, (long long)expect2, prog_surface,
+       (int)sb0.state, (int)sb1.state);
+  check(abs(sb1.position_ms - expect2) <= 100, "sheet progress drag: position %lld expected %lld",
+        (long long)sb1.position_ms, (long long)expect2);
+  check(sb1.track_id == sb0.track_id, "sheet progress drag: track changed");
+  check(prog_surface < 1000, "sheet progress drag: sheet did not close (%d surface px)", prog_surface);
+
+  // Probe first transport tap while sheet is open (documented observation).
+  open_sheet_paused();
+  hui_get_playback(&sb0);
+  tap(180, 438);
+  settle();
+  hui_get_playback(&sb1);
+  if (sb1.state == sb0.state) {
+    logf("UI-FINDING: sheet-open first tap on transport (180,438) closes the sheet but does not "
+         "toggle play/pause (state stayed %d); progress bar is directly draggable, transport needs a "
+         "second tap\n", (int)sb1.state);
+  }
+  check(halo_music_ui_screen_current() == 17, "sheet transport probe: left Now Playing");
+  hui_set_volume(60);
+  settle();
+}
+
+static int count_line_clusters(const Snap &s, int x0, int x1, int y0, int y1,
+                               std::vector<std::pair<int, int>> &clusters) {
+  clusters.clear();
+  bool in = false;
+  int start = 0;
+  uint16_t surface = col_surf();
+  for (int y = y0; y <= y1; y++) {
+    bool any = false;
+    for (int x = x0; x <= x1; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c != 0 && c != surface) {
+        any = true;
+        break;
+      }
+    }
+    if (any && !in) {
+      in = true;
+      start = y;
+    } else if (!any && in) {
+      in = false;
+      clusters.push_back({start, y - 1});
+    }
+  }
+  if (in) clusters.push_back({start, y1});
+  return (int)clusters.size();
+}
+
+static int accent_line_index(const Snap &s, const std::vector<std::pair<int, int>> &clusters) {
+  uint16_t accent = col_accent();
+  int found = -1, best = 0;
+  for (size_t i = 0; i < clusters.size(); i++) {
+    int n = 0;
+    for (int y = clusters[i].first; y <= clusters[i].second; y++)
+      for (int x = 32; x <= 328; x++)
+        if (s.fb[y * W + x] == accent) n++;
+    if (n > 10 && n > best) {
+      best = n;
+      found = (int)i;
+    }
+  }
+  return found;
+}
+
+static void check_lyrics_panel(void) {
+  int rc = halo_music_ui_test_state("now_playing_lyrics");
+  check(rc == 0, "lyrics: state rc=%d", rc);
+  hui_pause();
+  settle();
+  settle();
+  hui_seek(25000);
+  settle();
+  Snap ly = take_snap();
+  save_png(g_out + "/lyrics_panel.png", ly.fb);
+
+  ArtBox panel = color_bbox(ly, col_surf(), 0, 88, W, 420);
+  logf("// lyrics panel surface bbox x=%d..%d y=%d..%d px=%llu\n", panel.minx, panel.maxx, panel.miny,
+       panel.maxy, (unsigned long long)panel.px);
+  check(panel.px > 40000, "lyrics: panel surface missing (%llu px)", (unsigned long long)panel.px);
+  check(abs(panel.minx - 16) <= 1 && abs(panel.maxx - 343) <= 1, "lyrics: panel x bbox %d..%d",
+        panel.minx, panel.maxx);
+  check(abs(panel.miny - 88) <= 1 && abs(panel.maxy - 407) <= 1, "lyrics: panel y bbox %d..%d",
+        panel.miny, panel.maxy);
+  EdgeInfo e = analyze_edges(ly, true);
+  check(e.border_nonblack == 0 && e.arrow_px >= 20 && e.title_px >= 30,
+        "lyrics: header/edge failed border=%llu arrow=%d title=%d", (unsigned long long)e.border_nonblack,
+        e.arrow_px, e.title_px);
+
+  std::vector<std::pair<int, int>> clusters;
+  int ncl = count_line_clusters(ly, 32, 328, 130, 396, clusters);
+  logf("// lyrics line clusters=%d", ncl);
+  for (auto &c : clusters) logf(" %d..%d", c.first, c.second);
+  logf("\n");
+  check(ncl == 8, "lyrics: expected 8 rendered lines, found %d", ncl);
+  for (size_t i = 1; i < clusters.size(); i++) {
+    int pitch = clusters[i].first - clusters[i - 1].first;
+    check(abs(pitch - 32) <= 2, "lyrics: line pitch %d != 32 (line %zu)", pitch, i);
+  }
+  int aline = accent_line_index(ly, clusters);
+  logf("// lyrics current line at 25s = %d (expected index 2)\n", aline);
+  check(aline == 2, "lyrics: highlighted line index %d expected 2 at 25 s", aline);
+
+  // Before the first timed line, line 0 is current (seek 0.5 s).
+  hui_seek(500);
+  settle();
+  Snap ly0 = take_snap();
+  std::vector<std::pair<int, int>> clusters0;
+  int ncl0 = count_line_clusters(ly0, 32, 328, 130, 396, clusters0);
+  int aline0 = accent_line_index(ly0, clusters0);
+  logf("// lyrics current line at 0.5s = %d (lines=%d)\n", aline0, ncl0);
+  check(ncl0 == 8 && aline0 == 0, "lyrics: highlighted line at 0.5 s is %d (lines=%d), expected 0/8",
+        aline0, ncl0);
+
+  // Back closes the lyrics panel and stays on Now Playing.
+  tap(28, 60);
+  settle();
+  check(halo_music_ui_screen_current() == 17, "lyrics: back left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+  Snap closed = take_snap();
+  int closed_surface = surface_px_region(closed, 0, 88, W, 420);
+  check(closed_surface < 1000 && closed.fb[400 * W + 180] != col_surf(),
+        "lyrics: panel still visible after back (%d surface px)", closed_surface);
+
+  // Track with has_lyrics=0 -> readable unavailable message, no list/highlight.
+  rc = halo_music_ui_test_state("now_playing_lyrics_unavailable");
+  check(rc == 0, "lyrics unavailable: state rc=%d", rc);
+  hui_pause();
+  settle();
+  Snap no = take_snap();
+  save_png(g_out + "/lyrics_unavailable.png", no.fb);
+  ArtBox npanel = color_bbox(no, col_surf(), 0, 88, W, 420);
+  check(npanel.px > 40000, "lyrics unavailable: panel missing (%llu px)", (unsigned long long)npanel.px);
+  std::vector<std::pair<int, int>> nclusters;
+  int nn = count_line_clusters(no, 32, 328, 120, 396, nclusters);
+  int nacc = 0;
+  for (int y = 120; y <= 396; y++)
+    for (int x = 32; x <= 328; x++)
+      if (no.fb[y * W + x] == col_accent()) nacc++;
+  logf("// lyrics unavailable clusters=%d", nn);
+  for (auto &c : nclusters) logf(" %d..%d", c.first, c.second);
+  logf(" accent_px=%d\n", nacc);
+  check(nn == 2, "lyrics unavailable: expected 2 message lines, found %d", nn);
+  check(nacc == 0, "lyrics unavailable: unexpected highlighted accent text (%d px)", nacc);
+  if (nn >= 2) {
+    check(nclusters[0].first > 210 && nclusters[0].second < 380, "lyrics unavailable: message y=%d..%d",
+          nclusters[0].first, nclusters[0].second);
+  }
+  tap(28, 60);
+  settle();
+  check(halo_music_ui_screen_current() == 17, "lyrics unavailable: back left Now Playing (cur=%d)",
+        halo_music_ui_screen_current());
+}
+
+static void check_eq_center_and_fill(void) {
+  // 0 dB baseline: all 10 bands zero, visible band rows 2..5.
+  for (int i = 0; i < HUI_EQ_BANDS; i++)
+    hui_setting_set((uint8_t)(HUI_SET_EQ_B0 + i), 0);
+  int rc = halo_music_ui_test_state("eq_center");
+  check(rc == 0, "eq center: state rc=%d", rc);
+  settle();
+  Snap zero = take_snap();
+  save_png(g_out + "/eq_center.png", zero.fb);
+  const int rows[4] = {2, 3, 4, 5};
+  for (int i = 0; i < 4; i++) {
+    int by = 88 + rows[i] * 64 + 46;
+    SliderStats st = eq_slider_stats(zero, by);
+    logf("// eq center row=%d y=%d track_px=%d knob=%d accent=%d tick_dim=%d\n", rows[i], by,
+         st.track_px, st.knob_x, st.acc_total, st.tick_dim);
+    check(st.track_px >= 300, "eq center: row %d track missing (%d px)", rows[i], st.track_px);
+    check(abs(st.knob_x - 180) <= 2, "eq center: row %d knob x=%d expected 180", rows[i], st.knob_x);
+    check(st.acc_total == 0, "eq center: row %d has %d fill px at 0 dB", rows[i], st.acc_total);
+    check(st.tick_dim > 0, "eq center: row %d centre 0 dB tick missing", rows[i]);
+  }
+
+  // Deterministic curve: +70, +45, +20, 0 on visible rows; fill grows right from center.
+  rc = halo_music_ui_test_state("eq_curve");
+  check(rc == 0, "eq curve: state rc=%d", rc);
+  settle();
+  Snap curve = take_snap();
+  save_png(g_out + "/eq_curve_top.png", curve.fb);
+  const int vals[4] = {70, 45, 20, 0};
+  int pos_width[3] = {0, 0, 0};
+  for (int i = 0; i < 4; i++) {
+    int by = 88 + (2 + i) * 64 + 46;
+    SliderStats st = eq_slider_stats(curve, by);
+    int xpos = 16 + (int)lroundf((float)(vals[i] + 120) / 240.0f * 328.0f);
+    int width = st.acc_maxx >= st.acc_minx ? st.acc_maxx - st.acc_minx + 1 : 0;
+    logf("// eq curve row=%d v=%d y=%d track_px=%d knob=%d expect_x=%d accent=%d left=%d right=%d tick_dim=%d width=%d\n",
+         i, vals[i], by, st.track_px, st.knob_x, xpos, st.acc_total, st.acc_left, st.acc_right,
+         st.tick_dim, width);
+    check(st.track_px >= 300, "eq curve: row %d track missing", i);
+    check(abs(st.knob_x - xpos) <= 3, "eq curve: row %d value %d knob x=%d expected %d", i, vals[i],
+          st.knob_x, xpos);
+    check(hui_setting_get((uint8_t)(HUI_SET_EQ_B0 + i)) == vals[i], "eq curve: row %d setting not %d", i,
+          vals[i]);
+    if (vals[i] > 0) {
+      check(st.acc_left == 0 && st.acc_right > 0,
+            "eq curve: row %d positive fill not right of center (left=%d right=%d)", i, st.acc_left,
+            st.acc_right);
+      // The knob circle (radius 9) covers the outer ~9 px of the accent fill.
+      int expect_w = xpos - 180 - 9;
+      check(abs(width - expect_w) <= 4, "eq curve: row %d fill width %d expected ~%d", i, width,
+            expect_w);
+      if (i < 3) pos_width[i] = width;
+    } else {
+      check(st.acc_total == 0, "eq curve: row %d zero band has %d fill px", i, st.acc_total);
+      check(st.tick_dim > 0, "eq curve: row %d zero band centre tick missing", i);
+    }
+  }
+
+  // Drag band 0 from +70 to -70 (symmetric x around 180): left fill must mirror
+  // the positive fill width and have no right-side bleed.
+  int xplus = 16 + (int)lroundf(190.0f / 240.0f * 328.0f);
+  int xminus = 360 - xplus;
+  drag(xplus, 262, xminus, 262, 10, true);
+  settle();
+  Snap neg = take_snap();
+  save_png(g_out + "/eq_curve_negative.png", neg.fb);
+  SliderStats neg_st = eq_slider_stats(neg, 262);
+  int neg_w = neg_st.acc_maxx >= neg_st.acc_minx ? neg_st.acc_maxx - neg_st.acc_minx + 1 : 0;
+  int neg_val = (int)hui_setting_get(HUI_SET_EQ_B0);
+  logf("// eq symmetry +70 -> %d: knob=%d expect=%d accent=%d left=%d right=%d width=%d (+70 width=%d)\n",
+       neg_val, neg_st.knob_x, xminus, neg_st.acc_total, neg_st.acc_left, neg_st.acc_right, neg_w,
+       pos_width[0]);
+  check(abs(neg_val + 70) <= 1, "eq symmetry: dragged band value %d expected -70", neg_val);
+  check(abs(neg_st.knob_x - xminus) <= 3, "eq symmetry: knob x=%d expected %d", neg_st.knob_x, xminus);
+  check(neg_st.acc_left > 0 && neg_st.acc_right == 0,
+        "eq symmetry: -70 fill not left of center (left=%d right=%d)", neg_st.acc_left, neg_st.acc_right);
+  check(abs(neg_w - pos_width[0]) <= 2, "eq symmetry: -70 width %d != +70 width %d", neg_w, pos_width[0]);
+
+  // Drag back to the exact 0 dB centre: no fill, knob centered, tick visible.
+  drag(xminus, 262, 180, 262, 10, true);
+  settle();
+  Snap back_zero = take_snap();
+  SliderStats zst = eq_slider_stats(back_zero, 262);
+  int zval = (int)hui_setting_get(HUI_SET_EQ_B0);
+  logf("// eq drag to center: value=%d knob=%d accent=%d tick_dim=%d\n", zval, zst.knob_x,
+       zst.acc_total, zst.tick_dim);
+  check(zval == 0, "eq symmetry: dropped value %d expected 0", zval);
+  check(abs(zst.knob_x - 180) <= 2, "eq symmetry: 0 dB knob x=%d expected 180", zst.knob_x);
+  check(zst.acc_total == 0, "eq symmetry: 0 dB has %d fill px", zst.acc_total);
+  check(zst.tick_dim > 0, "eq symmetry: 0 dB centre tick missing after drag");
+}
+
+static void reset_led_fixture_files(void) { write_led_fixture("1\n", 0, 0, 0, 0); }
+
+static bool led_files_are(const char *what, const char *pattern, int r, int g, int b, int w) {
+  std::string pat = read_fixture_trimmed(s_full_led_pattern);
+  std::string cr = read_fixture_trimmed(s_full_leds + "/R/brightness");
+  std::string cg = read_fixture_trimmed(s_full_leds + "/G/brightness");
+  std::string cb = read_fixture_trimmed(s_full_leds + "/B/brightness");
+  std::string cw = read_fixture_trimmed(s_full_leds + "/W/brightness");
+  char expect_r[16], expect_g[16], expect_b[16], expect_w[16];
+  snprintf(expect_r, sizeof expect_r, "%d", r);
+  snprintf(expect_g, sizeof expect_g, "%d", g);
+  snprintf(expect_b, sizeof expect_b, "%d", b);
+  snprintf(expect_w, sizeof expect_w, "%d", w);
+  bool ok = pat == pattern && cr == expect_r && cg == expect_g && cb == expect_b && cw == expect_w;
+  if (!ok)
+    logf("// LED files %s: pattern=%s R=%s G=%s B=%s W=%s expected pattern=%s R=%d G=%d B=%d W=%d\n", what,
+         pat.c_str(), cr.c_str(), cg.c_str(), cb.c_str(), cw.c_str(), pattern, r, g, b, w);
+  return ok;
+}
+
+static void open_diag_bottom(void) {
+  int rc = halo_music_ui_test_state("diagnostics_buttons_led_sd");
+  check(rc == 0, "diag round3: state diagnostics_buttons_led_sd rc=%d", rc);
+  settle();
+}
+
+static void check_diagnostics_round3(void) {
+  write_stat_fixture(0);
+  set_diag_full();
+  reset_led_fixture_files();
+  halo_diag_led_stop();  // valid fixture paths, resets last_result and writes pattern 1
+  g_stat_live = true;
+
+  open_diag_bottom();
+  advance_frames(6);
+  settle();
+  Snap bottom = take_snap();
+  save_png(g_out + "/diag_round3_bottom.png", bottom.fb);
+
+  EdgeInfo e = analyze_edges(bottom, true);
+  check(e.border_nonblack == 0 && e.arrow_px >= 20 && e.title_px >= 30,
+        "diag round3: edge/header failed border=%llu arrow=%d title=%d",
+        (unsigned long long)e.border_nonblack, e.arrow_px, e.title_px);
+
+  // Scroll to bottom places rows 8 (Buttons), 9 (LED test), 10 (SD card) at
+  // y=288..351, 352..415, 416..479.
+  static const int row_y0[3] = {288, 352, 416};
+  static const char *const row_names[3] = {"Buttons", "LED test", "SD card"};
+  for (int r = 0; r < 3; r++) {
+    int ink = 0, bright_px = 0;
+    for (int y = row_y0[r] + 4; y < row_y0[r] + 60 && y < H; y++)
+      for (int x = 16; x <= 344; x++) {
+        uint16_t c = bottom.fb[y * W + x];
+        if (c != 0) ink++;
+        if (bright(c)) bright_px++;
+      }
+    logf("// diag round3 row %d %s y=%d..%d ink=%d bright=%d\n", r + 8, row_names[r], row_y0[r],
+         row_y0[r] + 63, ink, bright_px);
+    check(bright_px > 60, "diag round3: %s row has too little bright text (%d px)", row_names[r],
+          bright_px);
+  }
+
+  HaloDiagnostics dg;
+  halo_diag_read(&dg);
+  char sd[64];
+  halo_diag_format_sd(sd, sizeof sd, &dg);
+  HaloDiagKeys k;
+  halo_diag_keys_read(&k);
+  char keys_txt[64];
+  halo_diag_format_keys(keys_txt, sizeof keys_txt, &k);
+  HaloDiagLedStatus leds;
+  halo_diag_led_status(&leds);
+  char led_txt[32];
+  halo_diag_format_led(led_txt, sizeof led_txt, &leds);
+  logf("// diag round3 fixture: sd ok=%d present=%d mounted=%d space=%d err=%d fmt='%s'; "
+       "keys avail=%d gpio=%d adc=%d down=%u fmt='%s'; led '%s' active=%d\n",
+       (int)dg.sd_ok, (int)dg.sd_present, (int)dg.sd_mounted, (int)dg.sd_space_ok, dg.sd_error, sd,
+       (int)k.available, (int)k.gpio_ok, (int)k.adc_ok, (unsigned)k.down_mask, keys_txt, led_txt,
+       (int)leds.active);
+  check(dg.sd_ok && dg.sd_present && dg.sd_mounted && dg.sd_space_ok &&
+            dg.sd_error == HALO_DIAG_SD_ERR_NONE,
+        "diag round3: mounted SD fixture not reported (ok=%d present=%d mounted=%d space=%d err=%d)",
+        (int)dg.sd_ok, (int)dg.sd_present, (int)dg.sd_mounted, (int)dg.sd_space_ok, dg.sd_error);
+  check(strstr(sd, " / ") != nullptr && (strstr(sd, "GB") || strstr(sd, "MB")),
+        "diag round3: SD formatted value '%s'", sd);
+  check(k.available && k.gpio_ok && k.adc_ok, "diag round3: key fixtures not available");
+  check(strcmp(keys_txt, "none down") == 0, "diag round3: idle keys text '%s'", keys_txt);
+  check(strcmp(led_txt, "idle") == 0 && !leds.active, "diag round3: LED idle text '%s' active=%d",
+        led_txt, (int)leds.active);
+
+  // Buttons row: inject a press through the host injection API so the live down
+  // mask/current row redraws. (Read-only rendering check, no input-device grab.)
+  halo_diag_key_inject(116, 1);  // KEY_POWER
+  advance_frames(3);
+  settle();
+  Snap press = take_snap();
+  int row8_diff = 0, row8_accent_before = 0, row8_accent_after = 0;
+  for (int y = 288; y < 352; y++)
+    for (int x = 16; x < 344; x++) {
+      if (bottom.fb[y * W + x] != press.fb[y * W + x]) row8_diff++;
+      if (bottom.fb[y * W + x] == col_accent()) row8_accent_before++;
+      if (press.fb[y * W + x] == col_accent()) row8_accent_after++;
+    }
+  halo_diag_keys_read(&k);
+  halo_diag_format_keys(keys_txt, sizeof keys_txt, &k);
+  logf("// diag round3 buttons press: fmt='%s' wake=%u down=%u row8_diff=%d accent %d->%d\n", keys_txt,
+       (unsigned)k.wake_count, (unsigned)k.down_mask, row8_diff, row8_accent_before, row8_accent_after);
+  check(strcmp(keys_txt, "Power") == 0, "diag round3: pressed keys text '%s' expected Power", keys_txt);
+  check((k.down_mask & HALO_DIAG_KEY_BIT_POWER) != 0 && k.wake_count >= 1,
+        "diag round3: Power press not in snapshot (down=%u wake=%u)", (unsigned)k.down_mask,
+        (unsigned)k.wake_count);
+  check(row8_diff > 40 && row8_accent_after > row8_accent_before + 15,
+        "diag round3: Buttons row did not redraw active (diff=%d accent %d->%d)", row8_diff,
+        row8_accent_before, row8_accent_after);
+  save_png(g_out + "/diag_round3_buttons.png", press.fb);
+  halo_diag_key_inject(116, 0);
+  advance_frames(2);
+  settle();
+
+  // LED test row: tap starts red (pattern 0 + R=255); second tap -> green;
+  // leaving Diagnostics restores pattern 1 and zero channels.
+  open_diag_bottom();
+  reset_led_fixture_files();
+  halo_diag_led_stop();
+  settle();
+  Snap led_idle = take_snap();
+  tap(180, 384);
+  settle();
+  halo_diag_led_status(&leds);
+  logf("// diag round3 led tap start: active=%d color=%s step=%d files=%d\n", (int)leds.active,
+       leds.color, leds.step, (int)led_files_are("after start", "0", 255, 0, 0, 0));
+  check(leds.active && leds.step == 0 && strcmp(leds.color, "red") == 0,
+        "diag round3 LED start: active=%d color='%s' step=%d", (int)leds.active, leds.color, leds.step);
+  check(led_files_are("after start", "0", 255, 0, 0, 0), "diag round3 LED start: LED files wrong");
+  Snap led_red = take_snap();
+  int row9_acc = 0, row9_diff = 0;
+  for (int y = 352; y < 416; y++)
+    for (int x = 16; x < 344; x++) {
+      if (led_red.fb[y * W + x] == col_accent()) row9_acc++;
+      if (led_red.fb[y * W + x] != led_idle.fb[y * W + x]) row9_diff++;
+    }
+  logf("// diag round3 led active row: accent=%d diff=%d\n", row9_acc, row9_diff);
+  check(row9_acc > 15 && row9_diff > 40, "diag round3: LED test active row not highlighted (accent=%d diff=%d)",
+        row9_acc, row9_diff);
+  save_png(g_out + "/diag_round3_led_active.png", led_red.fb);
+
+  tap(180, 384);
+  settle();
+  halo_diag_led_status(&leds);
+  logf("// diag round3 led tap step: active=%d color=%s step=%d files=%d\n", (int)leds.active,
+       leds.color, leds.step, (int)led_files_are("after step", "0", 0, 255, 0, 0));
+  check(leds.active && leds.step == 1 && strcmp(leds.color, "green") == 0,
+        "diag round3 LED step: active=%d color='%s' step=%d", (int)leds.active, leds.color, leds.step);
+  check(led_files_are("after step", "0", 0, 255, 0, 0), "diag round3 LED step: LED files wrong");
+
+  tap(28, 60);  // leave Diagnostics while LED test is active
+  settle();
+  halo_diag_led_status(&leds);
+  logf("// diag round3 led leave: cur=%d active=%d restored=%d files=%d\n",
+       halo_music_ui_screen_current(), (int)leds.active, (int)leds.restored,
+       (int)led_files_are("after leave", "1", 0, 0, 0, 0));
+  check(halo_music_ui_screen_current() == 0, "diag round3 LED leave: expected Home, cur=%d",
+        halo_music_ui_screen_current());
+  check(!leds.active && leds.restored && leds.last_result == 0,
+        "diag round3 LED leave: not restored (active=%d restored=%d result=%d)", (int)leds.active,
+        (int)leds.restored, leds.last_result);
+  check(led_files_are("after leave", "1", 0, 0, 0, 0), "diag round3 LED leave: files not restored");
+
+  // Named state diagnostics_led_active starts the test via the hook and the UI
+  // restores it when leaving via the back arrow.
+  reset_led_fixture_files();
+  halo_diag_led_stop();
+  int src = halo_music_ui_test_state("diagnostics_led_active");
+  check(src == 0, "diag round3: state diagnostics_led_active rc=%d", src);
+  settle();
+  halo_diag_led_status(&leds);
+  Snap state_led = take_snap();
+  save_png(g_out + "/diag_round3_led_state.png", state_led.fb);
+  check(halo_music_ui_screen_current() == 37, "diag round3 state LED: cur=%d",
+        halo_music_ui_screen_current());
+  check(leds.active && leds.step == 0 && led_files_are("state active", "0", 255, 0, 0, 0),
+        "diag round3 state diagnostics_led_active not active red (active=%d color=%s)",
+        (int)leds.active, leds.color);
+  tap(28, 60);
+  settle();
+  halo_diag_led_status(&leds);
+  check(halo_music_ui_screen_current() == 0 && !leds.active && leds.restored &&
+            led_files_are("state restore", "1", 0, 0, 0, 0),
+        "diag round3 state diagnostics_led_active did not restore on back");
+
+  // SD card row fixture variants: absent / unmounted rows are dim and disabled.
+  set_diag_variant(s_full_mounts_unmounted.c_str(), s_full_sd.c_str(), s_miss_sd_block.c_str());
+  int rc = halo_music_ui_test_state("diagnostics_sd");
+  check(rc == 0, "diag round3 sd absent state rc=%d", rc);
+  settle();
+  halo_diag_read(&dg);
+  halo_diag_format_sd(sd, sizeof sd, &dg);
+  Snap sd_abs = take_snap();
+  save_png(g_out + "/diag_sd_absent.png", sd_abs.fb);
+  int abs_bright = 0, abs_dim = 0;
+  for (int y = 416; y < H; y++)
+    for (int x = 0; x < W; x++) {
+      if (bright(sd_abs.fb[y * W + x])) abs_bright++;
+      if (sd_abs.fb[y * W + x] == col_dim()) abs_dim++;
+    }
+  logf("// diag round3 sd absent: present=%d mounted=%d err=%d fmt='%s' row_bright=%d row_dim=%d\n",
+       (int)dg.sd_present, (int)dg.sd_mounted, dg.sd_error, sd, abs_bright, abs_dim);
+  check(dg.sd_ok && !dg.sd_present && dg.sd_error == HALO_DIAG_SD_ERR_ABSENT, "diag round3: absent SD flags");
+  check(strcmp(sd, "No card") == 0, "diag round3: absent SD text '%s'", sd);
+  check(abs_bright == 0 && abs_dim > 100, "diag round3: absent SD row not dim (bright=%d dim=%d)",
+        abs_bright, abs_dim);
+
+  set_diag_variant(s_full_mounts_unmounted.c_str(), s_full_sd.c_str(), s_full_sd_block.c_str());
+  rc = halo_music_ui_test_state("diagnostics_sd");
+  check(rc == 0, "diag round3 sd unmounted state rc=%d", rc);
+  settle();
+  halo_diag_read(&dg);
+  halo_diag_format_sd(sd, sizeof sd, &dg);
+  Snap sd_unm = take_snap();
+  save_png(g_out + "/diag_sd_unmounted.png", sd_unm.fb);
+  int unm_bright = 0, unm_dim = 0;
+  for (int y = 416; y < H; y++)
+    for (int x = 0; x < W; x++) {
+      if (bright(sd_unm.fb[y * W + x])) unm_bright++;
+      if (sd_unm.fb[y * W + x] == col_dim()) unm_dim++;
+    }
+  logf("// diag round3 sd unmounted: present=%d mounted=%d err=%d fmt='%s' row_bright=%d row_dim=%d\n",
+       (int)dg.sd_present, (int)dg.sd_mounted, dg.sd_error, sd, unm_bright, unm_dim);
+  check(dg.sd_ok && dg.sd_present && !dg.sd_mounted &&
+            dg.sd_error == HALO_DIAG_SD_ERR_UNMOUNTED,
+        "diag round3: unmounted SD flags");
+  check(strcmp(sd, "Not mounted") == 0, "diag round3: unmounted SD text '%s'", sd);
+  check(unm_bright == 0 && unm_dim > 100, "diag round3: unmounted SD row not dim (bright=%d dim=%d)",
+        unm_bright, unm_dim);
+
+  g_stat_live = false;
+  set_diag_missing();
+}
+
 static void check_hooks(void) {
   int n = halo_music_ui_screen_count();
   logf("screen_count=%d\n", n);
@@ -1340,8 +2459,8 @@ int main(int argc, char **argv) {
     run_state(label, base, i, i != 0, live);
   }
 
-  // Named test states (32).
-  for (int i = 0; i < 32; i++) {
+  // Named test states (32 round-2 + 17 round-3 names/aliases).
+  for (int i = 0; i < 49; i++) {
     int src = halo_music_ui_test_state(kStateNames[i]);
     check(src == 0, "test_state(%s) rc=%d", kStateNames[i], src);
     char label[64], base[96];
@@ -1363,6 +2482,12 @@ int main(int argc, char **argv) {
   check_settings_scrolled();
   check_search_interaction();
   check_diagnostics();
+  check_status_bar_title_hidden();
+  check_draggable_progress();
+  check_cover_sheet();
+  check_lyrics_panel();
+  check_eq_center_and_fill();
+  check_diagnostics_round3();
   check_no_stale_damage_sequence();
   check_all_pairs();
 

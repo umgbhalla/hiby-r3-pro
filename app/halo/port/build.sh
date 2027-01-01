@@ -1,9 +1,9 @@
 #!/bin/sh
 # HiBy R3 Pro Halo port build script.
 #
-#   ./build.sh host [--display=auto|host] [--compile-only]
-#   ./build.sh mips [--display=auto|real|host] [--compile-only]
-#   ./build.sh all  [--display=auto|real|host] [--compile-only]
+#   ./build.sh host [--display=auto|host] [--core] [--compile-only]
+#   ./build.sh mips [--display=auto|real|host] [--core] [--compile-only]
+#   ./build.sh all  [--display=auto|real|host] [--core] [--compile-only]
 #   ./build.sh smoke                 # host smoke run + mips static smoke link
 #
 # Host target: native clang/gcc, always links the in-memory host display stub.
@@ -12,6 +12,12 @@
 #
 # Env:
 #   HIBY_DISPLAY_SRC=auto|real|host   (same as --display; default auto)
+#   HIBY_CORE=0|1                     1: core adapter + app/core (default 0: fake data)
+#   CORE_OUT=<dir>                    app/core build output (default $TMPDIR/hiby-core)
+#   HIBY_CORE_LIB=<path>              libcore.a path override for HIBY_CORE=1
+#   HIBY_CORE_BUILD=1                 build app/core automatically when libcore.a is missing
+#   HIBY_CORE_VARIANT=plain|host|mips host default plain (falls back to host);
+#                                     mips default mips
 #   HIBY_BUILD_DIR=<dir>              (default app/halo/build)
 #   HIBY_SHIM_DIR=<dir>               override the Linux shim directory
 #   HIBY_EXTRA_SOURCES="a.cpp b.c"    extra source files appended to the link
@@ -26,7 +32,7 @@
 set -eu
 
 usage() {
-  sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^set -eu$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -40,6 +46,12 @@ STAGE=""
 TARGET=all
 DISPLAY_SRC="${HIBY_DISPLAY_SRC:-auto}"
 COMPILE_ONLY=0
+CORE_MODE=0
+case "${HIBY_CORE:-0}" in
+  0|''|false|no|off) CORE_MODE=0 ;;
+  1|true|yes|on) CORE_MODE=1 ;;
+  *) echo "build.sh: bad HIBY_CORE='$HIBY_CORE' (0|1)" >&2; exit 2 ;;
+esac
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -50,6 +62,7 @@ while [ $# -gt 0 ]; do
       [ $# -gt 0 ] || { echo "build.sh: --display needs a value" >&2; exit 2; }
       DISPLAY_SRC="$1"
       ;;
+    --core) CORE_MODE=1 ;;
     --compile-only|-c) COMPILE_ONLY=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "build.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -178,7 +191,14 @@ collect_sources() {
     ! -path "$PORT/docs/*" ! -path "$PORT/smoke/*" ! -path "$PORT/build/*" \
     ! -name 'hiby_display.c' ! -name 'verify_*' ! -name '*_test.c' ! -name '*_test.cpp' \
     ! -name 'test_*.c' ! -name 'test_*.cpp' | sort)
-  for f in $port_list; do add "$f"; done
+  for f in $port_list; do
+    if [ "$CORE_MODE" = 1 ]; then
+      case "${f##*/}" in
+        halo_ui_data_fake.cpp) continue ;;
+      esac
+    fi
+    add "$f"
+  done
 
   if [ -n "${HIBY_EXTRA_SOURCES:-}" ]; then
     for f in $HIBY_EXTRA_SOURCES; do add "$f"; done
@@ -222,10 +242,77 @@ make_includes() {
            "$ROOT/app/halo/sketch" "$ROOT/app/halo/sketch/src"; do
     if [ -d "$d" ]; then INCS="$INCS -I $d"; fi
   done
+  if [ "$CORE_MODE" = 1 ]; then INCS="$INCS -I $ROOT/app/core/include"; fi
   HOST_CXXFLAGS="-std=gnu++17 -O2 -g -pthread -DHALO_BOARD_HIBY -DHALO_R3PRO -Wno-unknown-pragmas -Wno-ignored-pragmas"
   HOST_CFLAGS="-std=gnu11 -O2 -g -pthread"
   MIPS_CXXFLAGS="-std=gnu++17 -O2 -g -pthread -DHALO_BOARD_HIBY -DHALO_R3PRO -Wno-unknown-pragmas -Wno-ignored-pragmas"
   MIPS_CFLAGS="-std=gnu11 -O2 -g -pthread"
+  if [ "$CORE_MODE" = 1 ]; then
+    HOST_CXXFLAGS="$HOST_CXXFLAGS -DHALO_UI_DATA_CORE_ADAPTER"
+    MIPS_CXXFLAGS="$MIPS_CXXFLAGS -DHALO_UI_DATA_CORE_ADAPTER"
+  fi
+}
+
+core_out_dir() {
+  printf '%s\n' "${CORE_OUT:-${TMPDIR:-/tmp}/hiby-core}"
+}
+
+core_lib_path() {
+  mode="$1"
+  if [ -n "${HIBY_CORE_LIB:-}" ]; then
+    printf '%s\n' "$HIBY_CORE_LIB"
+    return 0
+  fi
+  co=$(core_out_dir)
+  variant="${HIBY_CORE_VARIANT:-}"
+  if [ -z "$variant" ]; then
+    if [ "$mode" = host ]; then
+      if [ -f "$co/plain/libcore.a" ] || [ ! -f "$co/host/libcore.a" ]; then
+        variant=plain
+      else
+        variant=host
+      fi
+    else
+      variant=mips
+    fi
+  fi
+  printf '%s\n' "$co/$variant/libcore.a"
+}
+
+ensure_core_lib() {
+  mode="$1"
+  co=$(core_out_dir)
+  path=$(core_lib_path "$mode")
+  if [ ! -f "$path" ] && [ -z "${HIBY_CORE_LIB:-}" ]; then
+    case "${HIBY_CORE_BUILD:-0}" in
+      1|true|yes|on)
+        variant="${HIBY_CORE_VARIANT:-}"
+        if [ -z "$variant" ]; then
+          if [ "$mode" = host ]; then variant=plain; else variant=mips; fi
+        fi
+        echo "build.sh: building app/core $variant -> $co/$variant/libcore.a" >&2
+        CORE_OUT="$co" bash "$ROOT/app/core/build.sh" "$variant" >&2 || die "app/core build failed ($variant)"
+        path="$co/$variant/libcore.a"
+        ;;
+    esac
+  fi
+  if [ ! -f "$path" ]; then
+    if [ "$mode" = host ]; then hint=plain; else hint=mips; fi
+    die "HIBY_CORE=1: missing $path (build it: CORE_OUT=$co app/core/build.sh $hint; or set HIBY_CORE_LIB=<libcore.a> or HIBY_CORE_BUILD=1)"
+  fi
+  printf '%s\n' "$path"
+}
+
+core_link_flags() {
+  path="$1"
+  flags=""
+  case "$path" in
+    */host/libcore.a) flags="-fsanitize=address,undefined -fno-sanitize-recover=all" ;;
+  esac
+  if [ "${HIBY_CORE_SAN:-0}" = 1 ] && [ -z "$flags" ]; then
+    flags="-fsanitize=address,undefined -fno-sanitize-recover=all"
+  fi
+  if [ -n "$flags" ]; then printf '%s\n' "$flags"; fi
 }
 
 obj_name() {
@@ -274,10 +361,22 @@ build_sources() {
   fi
 
   if [ "$mode" = host ]; then
-    run "$HOST_CXX" $HOST_CXXFLAGS $OBJS -lm -o "$OUTDIR/halo_host"
+    if [ "$CORE_MODE" = 1 ]; then
+      CORE_LIB=$(ensure_core_lib host)
+      CORE_LDFLAGS=$(core_link_flags "$CORE_LIB")
+      run "$HOST_CXX" $HOST_CXXFLAGS $CORE_LDFLAGS $OBJS "$CORE_LIB" -lm -o "$OUTDIR/halo_host"
+    else
+      run "$HOST_CXX" $HOST_CXXFLAGS $OBJS -lm -o "$OUTDIR/halo_host"
+    fi
     echo "build.sh: linked $OUTDIR/halo_host"
   else
-    run "$ZIG" c++ -target "$ZIG_TARGET" $ZIG_CPU -static -pthread $OBJS -lm -o "$OUTDIR/hibyui"
+    if [ "$CORE_MODE" = 1 ]; then
+      CORE_LIB=$(ensure_core_lib mips)
+      CORE_LDFLAGS=$(core_link_flags "$CORE_LIB")
+      run "$ZIG" c++ -target "$ZIG_TARGET" $ZIG_CPU -static -pthread $CORE_LDFLAGS $OBJS "$CORE_LIB" -lm -o "$OUTDIR/hibyui"
+    else
+      run "$ZIG" c++ -target "$ZIG_TARGET" $ZIG_CPU -static -pthread $OBJS -lm -o "$OUTDIR/hibyui"
+    fi
     echo "build.sh: linked $OUTDIR/hibyui"
   fi
 }

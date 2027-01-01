@@ -31,7 +31,7 @@
 static const uint32_t COL_BG = 0x000000;
 static const uint32_t COL_SURF = 0x181818;
 static const uint32_t COL_PRESS = 0x303030;
-static const uint32_t COL_TEXT = 0xF0F0F0;
+static const uint32_t COL_TEXT = 0xFFFFFF;  // pure white titles/main text (no RGB565 pink cast)
 static const uint32_t COL_TEXT2 = 0xA0A0A0;
 static const uint32_t COL_ACCENT = 0x48A4F8;
 static const uint32_t COL_DIM = 0x787878;
@@ -88,6 +88,23 @@ static uint32_t g_services_last_ms = 0;
 static int g_brightness = 70;  // percent 0..100, derived from halo_system_brightness_get
 static float g_np_time = 0.0f;
 
+// Diagnostics round-3 live data (buttons snapshot + LED test state), polled while the
+// Diagnostics screen is on top.
+static HaloDiagKeys g_keys;
+static HaloDiagLedStatus g_led;
+static bool g_diag_screen_was_active = false;
+
+// Now Playing lyrics panel cache. hui_lyrics_line copies one line at a time; we keep a
+// bounded copy (128 lines) so layout is a plain array walk and does not call into the
+// data provider for every line on every layout. Untimed lines keep ms = -1.
+enum { LYR_NONE = 0, LYR_LOADING, LYR_READY, LYR_NO_LYRICS, LYR_UNAVAILABLE };
+enum { LYR_MAX = 128, LYR_LINE = 96 };
+static int g_lyrics_state = LYR_NONE;
+static uint32_t g_lyrics_track = 0;
+static int g_lyrics_count = 0;
+static int64_t g_lyrics_ms[LYR_MAX];
+static char g_lyrics_text[LYR_MAX][LYR_LINE];
+
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static void copy_str(char *dst, size_t n, const char *src) {
@@ -132,6 +149,147 @@ static int char_section(char c) {
   if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
   if (c >= 'A' && c <= 'Z') return c - 'A';
   return 26;
+}
+
+// ---------------------------------------------------------------------------
+// Cover art: bounded RGB565 copies + rounded-corner alpha masks for HI_IMAGE
+// ---------------------------------------------------------------------------
+// hui_art(art, px) returns host-order RGB565, row-major top-left (app/core lib_art and
+// the fake provider agree; board.h HALO_PX is identity), and only 64/120/240/360 are
+// valid. Its pointer is good only until the next poll (core) or the next hui_art call
+// for the same size (fake) - the fake provider has a single buffer per size, so two
+// visible thumbnails with different art ids cannot both keep the returned pointer.
+// We therefore copy into small fixed caches (no heap): ten 64 px thumbnail slots (eight
+// visible rows + slack, LRU) and one 240 px Now Playing cover slot (200 px tile).
+// Rounded corners are baked into HaloImage's 4-bit alpha mask once per source size; the
+// mask is independent of the artwork. Alpha is the same distance coverage formula as
+// Halo's rrect, 15 inside and 0 outside. Ext rows list the first/last non-empty column.
+struct ArtMask64 {
+  bool built = false;
+  uint8_t alpha[((64 + 1) / 2) * 64];
+  uint8_t ext[64 * 2];
+};
+struct ArtMask240 {
+  bool built = false;
+  uint8_t alpha[((240 + 1) / 2) * 240];
+  uint8_t ext[240 * 2];
+};
+static ArtMask64 g_mask64;
+static ArtMask240 g_mask240;
+
+struct ArtSlot64 {
+  bool valid = false;
+  uint32_t art = 0;
+  uint32_t stamp = 0;
+  uint16_t px[64 * 64];
+};
+enum { ART64_SLOTS = 10 };
+static ArtSlot64 g_art64[ART64_SLOTS];
+static HaloImage g_im64[ART64_SLOTS];
+static uint32_t g_art64_stamp = 0;
+
+static bool g_art240_valid = false;
+static uint32_t g_art240_art = 0;
+static uint32_t g_art240_stamp = 0;
+static uint16_t g_art240_px[240 * 240];
+static HaloImage g_im240;
+
+static void build_art_mask(int px, float radius, uint8_t *alpha, uint8_t *ext) {
+  const int stride = (px + 1) / 2;
+  memset(alpha, 0, (size_t)stride * (size_t)px);
+  const float half = (float)px * 0.5f;
+  const float rr = radius;
+  const float inner = half - rr;
+  for (int y = 0; y < px; y++) {
+    int e0 = px, e1 = -1;
+    for (int x = 0; x < px; x++) {
+      const float qx = fabsf((float)x + 0.5f - half) - inner;
+      const float qy = fabsf((float)y + 0.5f - half) - inner;
+      const float mx = qx > 0.0f ? qx : 0.0f;
+      const float my = qy > 0.0f ? qy : 0.0f;
+      const float outside = sqrtf(mx * mx + my * my) + fminf(fmaxf(qx, qy), 0.0f) - rr;
+      const float cov = clampf(0.5f - outside, 0.0f, 1.0f);
+      int a = (int)lroundf(cov * 15.0f);
+      if (a < 0) a = 0;
+      if (a > 15) a = 15;
+      if (!a) continue;
+      if (x < e0) e0 = x;
+      e1 = x;
+      if (x & 1)
+        alpha[y * stride + (x >> 1)] |= (uint8_t)a;
+      else
+        alpha[y * stride + (x >> 1)] |= (uint8_t)(a << 4);
+    }
+    ext[2 * y] = e1 < 0 ? (uint8_t)1 : (uint8_t)e0;
+    ext[2 * y + 1] = e1 < 0 ? (uint8_t)0 : (uint8_t)e1;
+  }
+}
+
+static void ensure_mask64(void) {
+  if (g_mask64.built) return;
+  // 48 px list tile (radius 6) sampled from the 64 px cover: radius 6 * 64 / 48 = 8.
+  build_art_mask(64, 8.0f, g_mask64.alpha, g_mask64.ext);
+  g_mask64.built = true;
+}
+
+static void ensure_mask240(void) {
+  if (g_mask240.built) return;
+  // 200 px Now Playing tile (radius 12) sampled from the 240 px cover: 12 * 240 / 200.
+  build_art_mask(240, 14.4f, g_mask240.alpha, g_mask240.ext);
+  g_mask240.built = true;
+}
+
+static const HaloImage *cover_image64(uint32_t art) {
+  if (!art) return nullptr;
+  int free_i = -1;
+  int oldest_i = 0;
+  uint32_t oldest = 0xFFFFFFFFu;
+  for (int i = 0; i < ART64_SLOTS; i++) {
+    if (g_art64[i].valid && g_art64[i].art == art) {
+      g_art64[i].stamp = ++g_art64_stamp;
+      return &g_im64[i];
+    }
+    if (!g_art64[i].valid && free_i < 0) free_i = i;
+    if (g_art64[i].stamp < oldest) {
+      oldest = g_art64[i].stamp;
+      oldest_i = i;
+    }
+  }
+  const uint16_t *src = hui_art(art, 64);
+  if (!src) return nullptr;
+  ensure_mask64();
+  const int slot = free_i >= 0 ? free_i : oldest_i;
+  memcpy(g_art64[slot].px, src, sizeof(g_art64[slot].px));
+  g_art64[slot].art = art;
+  g_art64[slot].valid = true;
+  g_art64[slot].stamp = ++g_art64_stamp;
+  g_im64[slot].w = 64;
+  g_im64[slot].h = 64;
+  g_im64[slot].px = g_art64[slot].px;
+  g_im64[slot].alpha = g_mask64.alpha;
+  g_im64[slot].ext = g_mask64.ext;
+  return &g_im64[slot];
+}
+
+static const HaloImage *cover_image240(uint32_t art) {
+  if (!art) return nullptr;
+  if (g_art240_valid && g_art240_art == art) {
+    g_art240_stamp = ++g_art64_stamp;
+    return &g_im240;
+  }
+  const uint16_t *src = hui_art(art, 240);
+  if (!src) return nullptr;
+  ensure_mask240();
+  memcpy(g_art240_px, src, sizeof(g_art240_px));
+  g_art240_art = art;
+  g_art240_valid = true;
+  g_art240_stamp = ++g_art64_stamp;
+  g_im240.w = 240;
+  g_im240.h = 240;
+  g_im240.px = g_art240_px;
+  g_im240.alpha = g_mask240.alpha;
+  g_im240.ext = g_mask240.ext;
+  return &g_im240;
 }
 
 // ---------------------------------------------------------------------------
@@ -269,10 +427,12 @@ struct RowDesc {
   bool cover = false;
   bool folder = false;
   bool chevron = false;
+  uint32_t art = 0;          // cover art id for RT_LIB cover rows (0 = none)
   int slider_val = 0;
   int slider_min = 0;
   int slider_max = 0;
   bool has_slider = false;
+  bool bipolar = false;      // EQ band: fill/knob from the 0 dB centre, not the left
 };
 
 struct Slot {
@@ -331,9 +491,13 @@ struct Slot {
   float np_scrub_base = 0.0f;
   bool np_scrub_fine = false;
   int arm_btn = 0;
-  bool strip_open = false;
+  bool arm_queue = false;    // Now Playing header queue button pressed
+  bool strip_open = false;   // cover-tap control sheet/overlay (nano 7 style)
   uint32_t strip_until = 0;
   bool queue_panel = false;
+  bool np_lyrics = false;    // lyrics panel open over the cover/title area
+  bool np_vol_drag = false;  // dragging the sheet volume slider
+  int arm_sheet = 0;         // sheet pressed control: 1..4 buttons, 6 volume, 7 outside/close
 
   HaloItem items[SLOT_MAX_ITEMS];
   int used = 0;
@@ -461,18 +625,40 @@ static HaloItem *add_mask_c(Slot &s, const HaloMask &m, float cx, float cy, floa
   return it;
 }
 
+// Centred HI_IMAGE scaled to screen_px (square source). color is not drawn for HI_IMAGE
+// but Halo hashes it, so putting the art id there makes an art change at the same cache
+// pointer damage the old and new tile.
+static HaloItem *add_image_c(Slot &s, const HaloImage *im, float cx, float cy, float screen_px, float alpha,
+                             uint32_t art_key) {
+  HaloItem *it = add_item(s);
+  it->kind = HI_IMAGE;
+  it->image = im;
+  it->x = cx;
+  it->y = cy;
+  it->scale = screen_px / (float)(im && im->w > 0 ? im->w : 1);
+  it->alpha = alpha;
+  it->color = art_key;
+  it->on_black = false;
+  it->on = nullptr;
+  return it;
+}
+
 // ---------------------------------------------------------------------------
 // Data refresh helpers
 // ---------------------------------------------------------------------------
+static void refresh_current_track(void) {
+  if (g_track_id && hui_get_track(g_track_id, &g_tr) == HUI_OK)
+    g_has_track = true;
+  else
+    g_has_track = false;
+}
+
 static void refresh_playback(void) {
   hui_get_playback(&g_pb);
   if (g_pb.track_id != g_track_id) {
     g_track_id = g_pb.track_id;
     g_np_time = 0.0f;
-    if (g_track_id && hui_get_track(g_track_id, &g_tr) == HUI_OK)
-      g_has_track = true;
-    else
-      g_has_track = false;
+    refresh_current_track();
   }
 }
 
@@ -637,7 +823,7 @@ static int page_row_count(Slot &s) {
       if (!g_caps.wifi) return 1;
       return 3 + s.wifi_n;
     case SM_DIAG:
-      return g_caps.diagnostics ? 8 : 1;
+      return g_caps.diagnostics ? 11 : 1;
     case SM_STORAGE: {
       if (!g_caps.storage_info) return 1;
       hui_storage_info st;
@@ -702,6 +888,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
       d.type = RT_LIB;
       d.cover = (hr.kind == HUI_LIB_ALBUMS || hr.kind == HUI_LIB_PLAYLISTS);
       d.folder = (hr.kind == HUI_LIB_FOLDERS);
+      d.art = d.cover ? hr.art : 0;
       d.chevron = (hr.kind != HUI_LIB_SONGS);
       d.current = (hr.kind == HUI_LIB_SONGS && g_pb.track_id != 0 && hr.id == g_pb.track_id);
       return;
@@ -934,6 +1121,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
       copy_str(title, HUI_TEXT, def->label);
       d.type = RT_SLIDER;
       d.has_slider = true;
+      d.bipolar = true;
       d.slider_val = v;
       d.slider_min = mn;
       d.slider_max = mx;
@@ -1119,13 +1307,81 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
           d.disabled = !dg.display_stats_ok;
           break;
         }
-        default: {
+        case 7: {
           copy_str(title, HUI_TEXT, "Uptime");
           halo_diag_format_uptime(val, 32, &dg);
           halo_diag_format_clock(sub, HUI_TEXT, &dg);
           d.disabled = !dg.uptime_ok && !dg.clock_ok;
           break;
         }
+        case 8: {
+          // Buttons: read-only key snapshot from halo_diagnostic's separate evdev client
+          // (never grabs/drains halo_input). Value is the live down mask; sub is the last
+          // pressed edge and wake count.
+          copy_str(title, HUI_TEXT, "Buttons");
+          halo_diag_format_keys(val, 32, &g_keys);
+          if (!g_keys.available) {
+            copy_str(sub, HUI_TEXT, "No input device");
+            d.disabled = true;
+          } else if (g_keys.last_pressed_ok) {
+            snprintf(sub, HUI_TEXT, "Last: %s (%u), %u wakes", g_keys.last_pressed_name,
+                     (unsigned)g_keys.last_pressed_code, (unsigned)g_keys.wake_count);
+            d.current = g_keys.down_mask != 0;
+          } else {
+            copy_str(sub, HUI_TEXT, "No key pressed yet");
+          }
+          break;
+        }
+        case 9: {
+          // LED self-test row: tap starts red, then steps green/blue/white, then stops
+          // (zero channels + pattern 1). Leaving Diagnostics or normal cleanup also calls
+          // halo_diag_led_restore(); never leave the LP5562 on pattern 0.
+          copy_str(title, HUI_TEXT, "LED test");
+          char lb[32];
+          halo_diag_format_led(lb, sizeof(lb), &g_led);
+          if (g_led.active) {
+            copy_str(val, 32, lb);
+            copy_str(sub, HUI_TEXT, g_led.step >= HALO_DIAG_LED_STEPS - 1 ? "Tap to stop test" : "Tap: next colour");
+            d.current = true;
+          } else if (g_led.last_result < 0) {
+            copy_str(val, 32, "unavailable");
+            copy_str(sub, HUI_TEXT, "LED control unavailable");
+            d.disabled = true;
+          } else {
+            copy_str(val, 32, "idle");
+            copy_str(sub, HUI_TEXT, "Tap to start test");
+          }
+          d.type = RT_LINK;
+          break;
+        }
+        case 10: {
+          copy_str(title, HUI_TEXT, "SD card");
+          halo_diag_format_sd(val, 32, &dg);
+          switch (dg.sd_error) {
+            case HALO_DIAG_SD_ERR_NONE:
+              copy_str(sub, HUI_TEXT, "Mounted, free / total");
+              break;
+            case HALO_DIAG_SD_ERR_ABSENT:
+              copy_str(sub, HUI_TEXT, "No card inserted");
+              d.disabled = true;
+              break;
+            case HALO_DIAG_SD_ERR_UNMOUNTED:
+              copy_str(sub, HUI_TEXT, "Card present, not mounted");
+              d.disabled = true;
+              break;
+            case HALO_DIAG_SD_ERR_STATVFS:
+              copy_str(sub, HUI_TEXT, "Mounted, space unavailable");
+              d.disabled = true;
+              break;
+            default:
+              copy_str(sub, HUI_TEXT, "SD status unavailable");
+              d.disabled = true;
+              break;
+          }
+          break;
+        }
+        default:
+          break;
       }
       return;
     }
@@ -1256,10 +1512,12 @@ static const HaloMask *battery_mask(void) {
   return &ic_battery_empty_24;
 }
 
-static void add_status_bar(Slot &s) {
+static void add_status_bar(Slot &s, bool show_title = true) {
   if (g_has_track) {
     add_circle(s, 18.0f, 16.0f, 4.0f, COL_ACCENT, 1.0f);
-    add_text_mid(s, inter_18, g_tr.title, 28.0f, 16.0f, 0, COL_TEXT2, 1.0f, 220.0f, nullptr);
+    // Now Playing hides the repeated song title; the play-state dot and battery stay.
+    if (show_title)
+      add_text_mid(s, inter_18, g_tr.title, 28.0f, 16.0f, 0, COL_TEXT2, 1.0f, 220.0f, nullptr);
   }
   if (g_diag.battery_percent_ok && g_diag.battery_percent >= 0)
     snprintf(s.bat_buf, sizeof(s.bat_buf), "%d%%", (int)g_diag.battery_percent);
@@ -1336,10 +1594,24 @@ static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool
       add_text_top(s, inter_18, d.value, 344.0f, ry + 8.0f, 2, vcol, 1.0f, 120.0f, bg);
     float by = ry + 46.0f;
     add_rrect(s, 180.0f, by, CONTENT_W, 8.0f, 4.0f, COL_PRESS, 1.0f);
-    float fill = floorf(frac * CONTENT_W + 0.5f);
-    if (fill >= 8.0f)
-      add_rrect(s, MARGIN + fill * 0.5f, by, fill, 8.0f, 4.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
-    add_circle(s, MARGIN + fill, by, 9.0f, d.disabled ? COL_DIM : COL_TEXT, 1.0f);
+    if (d.bipolar && d.slider_min < 0 && d.slider_max > 0) {
+      // EQ bands (-120..120): 0 dB sits at the track centre; fill grows left or right
+      // from that centre, with a centre tick visible above/below the knob.
+      float zero_frac = clampf((float)(0 - d.slider_min) / (float)span, 0.0f, 1.0f);
+      float cx0 = MARGIN + zero_frac * CONTENT_W;
+      float xpos = MARGIN + frac * CONTENT_W;
+      add_rrect(s, cx0, by, 2.0f, 24.0f, 1.0f, COL_DIM, 1.0f);
+      float fx0 = fminf(cx0, xpos), fx1 = fmaxf(cx0, xpos);
+      float fw = fx1 - fx0;
+      if (fw >= 2.0f)
+        add_rrect(s, (fx0 + fx1) * 0.5f, by, fw, 8.0f, 4.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
+      add_circle(s, xpos, by, 9.0f, d.disabled ? COL_DIM : COL_TEXT, 1.0f);
+    } else {
+      float fill = floorf(frac * CONTENT_W + 0.5f);
+      if (fill >= 8.0f)
+        add_rrect(s, MARGIN + fill * 0.5f, by, fill, 8.0f, 4.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
+      add_circle(s, MARGIN + fill, by, 9.0f, d.disabled ? COL_DIM : COL_TEXT, 1.0f);
+    }
     return;
   }
 
@@ -1348,9 +1620,15 @@ static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool
   if (rail_shown) right = RAIL_X - 8.0f;
   if (d.cover || d.folder) {
     add_rrect(s, 36.0f, ry + 32.0f, 48.0f, 48.0f, 6.0f, COL_SURF, 1.0f);
-    if (d.folder)
+    const HaloImage *cover = d.cover ? cover_image64(d.art) : nullptr;
+    if (d.folder) {
       add_mask_c(s, ic_folder_24, 36.0f, ry + 32.0f, 22.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f, nullptr);
-    else {
+    } else if (cover) {
+      // Rounded 64 px RGB565 cover scaled to the 48 px tile; alpha mask carries the
+      // 6 px corner radius (source radius 8) and the surface tile stays underneath.
+      add_image_c(s, cover, 36.0f, ry + 32.0f, 48.0f, d.disabled ? 0.45f : 1.0f, d.art);
+    } else {
+      // Loading / no art: keep the plain surface tile with the note/disc mark.
       add_circle(s, 36.0f, ry + 32.0f, 10.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
       add_circle(s, 36.0f, ry + 32.0f, 3.0f, COL_SURF, 1.0f);
     }
@@ -1523,9 +1801,13 @@ static void slot_enter(Slot &s, int slot_index) {
     s.np_scrub_base = 0.0f;
     s.np_scrub_fine = false;
     s.arm_btn = 0;
+    s.arm_queue = false;
     s.strip_open = false;
     s.strip_until = 0;
     s.queue_panel = false;
+    s.np_lyrics = false;
+    s.np_vol_drag = false;
+    s.arm_sheet = 0;
     return;
   }
   if (s.kind != SK_PAGE) return;
@@ -1541,6 +1823,8 @@ static void slot_enter(Slot &s, int slot_index) {
   } else if (s.mode == SM_DIAG) {
     halo_diag_reset();
     halo_diag_read(&g_diag);
+    halo_diag_keys_read(&g_keys);
+    halo_diag_led_status(&g_led);
     g_diag_last_ms = halo_ms();
     g_diag_primed = true;
     page_list_set_count(s, page_row_count(s), false);
@@ -1730,7 +2014,7 @@ static void home_layout(Slot &s, int idx, const HaloView &v) {
       float cy = HOME_ROW_CY[row];
       bool pressed = finger_active && s.pressed_row == icon;
       HaloItem *bg = add_circle(s, cx, cy, HOME_ICON_R, pressed ? COL_PRESS : kHomeColors[icon], 1.0f);
-      add_mask_c(s, *kHomeIcons[icon], cx, cy, 44.0f, 0xF0F0F0, 1.0f, bg);
+      add_mask_c(s, *kHomeIcons[icon], cx, cy, 44.0f, COL_TEXT, 1.0f, bg);
       add_text_mid(s, inter_18, kHomeLabels[icon], cx, cy + HOME_LABEL_DY, 1, COL_TEXT, 1.0f, 140.0f, nullptr);
     }
   }
@@ -2021,6 +2305,24 @@ static void page_activate_row(Slot &s, int idx, int row) {
         int32_t cur = hui_setting_get(HUI_SET_SCAN_AUTO);
         apply_setting_set(HUI_SET_SCAN_AUTO, cur ? 0 : 1);
         return;
+      }
+      return;
+    }
+    case SM_DIAG: {
+      // Row 9 is the LED test action: start (red) -> step green/blue/white -> stop
+      // (zero channels + pattern 1). Other Diagnostics rows are read-only info.
+      if (row == 9) {
+        HaloDiagLedStatus st;
+        if (halo_diag_led_status(&st) != 0) return;
+        if (!st.active) {
+          if (st.last_result < 0) return;
+          halo_diag_led_start();
+        } else if (st.step >= HALO_DIAG_LED_STEPS - 1) {
+          halo_diag_led_stop();
+        } else {
+          halo_diag_led_step();
+        }
+        halo_diag_led_status(&g_led);
       }
       return;
     }
@@ -2356,8 +2658,144 @@ static int np_transport_hit(float x, float y) {
   return 0;
 }
 
+// Now Playing geometry: cover sheet ends at the cover bottom (y 88..290) above the
+// title row (y 294..329) and artist (y 331..354), so neither is half-cut; progress
+// hit band y 350..390 and transport y 396..478 stay uncovered/tappable. Lyrics panel
+// is y 88..408 (leaves transport alone).
+static const float SHEET_X0 = 16.0f, SHEET_X1 = 344.0f, SHEET_Y0 = 88.0f, SHEET_Y1 = 290.0f;
+// Four 64 px buttons, 82 px apart (18 px gaps), 16 px sheet margins.
+static const float SHEET_BTN_CX[4] = {57.0f, 139.0f, 221.0f, 303.0f};
+static const float SHEET_BTN_CY = 132.0f;
+static const float SHEET_LABEL_CY = 174.0f;
+static const float SHEET_BTN_HALF_W = 32.0f;
+static const float SHEET_BTN_HIT_Y0 = 104.0f, SHEET_BTN_HIT_Y1 = 192.0f;
+static const float SHEET_DIV_Y = 200.0f;
+static const float SHEET_VOL_HIT_Y0 = 200.0f;
+static const float NP_VOL_LABEL_TOP = 210.0f;
+static const float NP_VOL_X0 = 68.0f, NP_VOL_X1 = 328.0f, NP_VOL_CY = 258.0f;
+static const float NP_QUEUE_CX = 332.0f, NP_QUEUE_CY = 60.0f;
+static const float LYR_X0 = 16.0f, LYR_X1 = 344.0f, LYR_Y0 = 88.0f, LYR_Y1 = 408.0f;
+
+static bool np_progress_hit(float x, float y) {
+  return y >= 350.0f && y < 390.0f && x >= 4.0f && x < 356.0f;
+}
+
+static bool np_queue_hit(float x, float y) {
+  return x >= 304.0f && x < 360.0f && y >= 32.0f && y < 88.0f;
+}
+
+static int np_sheet_btn_hit(float x, float y) {
+  if (y < SHEET_BTN_HIT_Y0 || y >= SHEET_BTN_HIT_Y1) return 0;
+  for (int i = 0; i < 4; i++)
+    if (x >= SHEET_BTN_CX[i] - SHEET_BTN_HALF_W && x < SHEET_BTN_CX[i] + SHEET_BTN_HALF_W) return i + 1;
+  return 0;
+}
+
+static bool np_vol_hit(float x, float y) {
+  return x >= SHEET_X0 && x < SHEET_X1 && y >= SHEET_VOL_HIT_Y0 && y < SHEET_Y1;
+}
+
+static void np_vol_from_x(Slot &s, float x) {
+  if (g_pb.volume_fixed) return;
+  float frac = clampf((x - NP_VOL_X0) / (NP_VOL_X1 - NP_VOL_X0), 0.0f, 1.0f);
+  int pct = (int)lroundf(frac * 100.0f);
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  if (pct != (int)g_pb.volume) {
+    hui_set_volume(pct);
+    refresh_playback();
+  }
+  s.strip_until = halo_ms() + 4000;
+}
+
+static void lyrics_capture(int count) {
+  if (count > LYR_MAX) count = LYR_MAX;
+  int stored = 0;
+  for (int i = 0; i < count; i++) {
+    int64_t ms = -1;
+    char text[LYR_LINE];
+    text[0] = 0;
+    if (hui_lyrics_line(i, &ms, text, sizeof(text)) != HUI_OK) break;
+    g_lyrics_ms[i] = ms;
+    copy_str(g_lyrics_text[i], sizeof(g_lyrics_text[i]), text);
+    stored++;
+  }
+  g_lyrics_count = stored;
+  g_lyrics_state = stored > 0 ? LYR_READY : LYR_UNAVAILABLE;
+}
+
+static void lyrics_start_for_track(void) {
+  g_lyrics_track = g_track_id;
+  g_lyrics_count = 0;
+  if (!g_has_track || !g_track_id) {
+    g_lyrics_state = LYR_NO_LYRICS;
+    return;
+  }
+  if (!g_tr.has_lyrics) {
+    g_lyrics_state = LYR_NO_LYRICS;
+    return;
+  }
+  g_lyrics_state = LYR_LOADING;
+  int rc = hui_lyrics_load(g_track_id);
+  if (rc < 0) g_lyrics_state = LYR_UNAVAILABLE;
+}
+
+static int lyrics_current_line(int count, int64_t pos_ms) {
+  bool any_timed = false;
+  int cur = -1;
+  for (int i = 0; i < count; i++) {
+    if (g_lyrics_ms[i] < 0) continue;
+    any_timed = true;
+    if (g_lyrics_ms[i] <= pos_ms) cur = i;
+  }
+  if (!any_timed) return -1;
+  if (cur < 0) cur = 0;  // before the first timed line: highlight the first line
+  return cur;
+}
+
+static void np_sheet_button(Slot &s, int b) {
+  switch (b) {
+    case 1: {  // shuffle
+      int on = g_pb.shuffle ? 0 : 1;
+      hui_set_shuffle(on);
+      hui_setting_set(HUI_SET_SHUFFLE, on);
+      refresh_playback();
+      break;
+    }
+    case 2: {  // repeat off -> all -> one
+      hui_repeat r = (hui_repeat)(((int)g_pb.repeat + 1) % 3);
+      hui_set_repeat(r);
+      hui_setting_set(HUI_SET_REPEAT, (int)r);
+      refresh_playback();
+      break;
+    }
+    case 3: {  // favourite / heart
+      if (!g_has_track || !g_track_id) break;
+      hui_track t;
+      if (hui_get_track(g_track_id, &t) == HUI_OK) {
+        hui_set_favorite(g_track_id, t.favorite ? 0 : 1);
+        refresh_current_track();
+      }
+      break;
+    }
+    case 4: {  // lyrics panel
+      s.strip_open = false;
+      s.np_lyrics = true;
+      s.np_vol_drag = false;
+      s.arm_sheet = 0;
+      s.arm_btn = 0;
+      lyrics_start_for_track();
+      break;
+    }
+    default:
+      break;
+  }
+}
+
 static void np_do_back(Slot &s) {
-  if (s.queue_panel)
+  if (s.np_lyrics)
+    s.np_lyrics = false;
+  else if (s.queue_panel)
     s.queue_panel = false;
   else
     halo_nav_back();
@@ -2368,13 +2806,23 @@ static void np_update(Slot &s, int idx, float dt) {
   (void)dt;
   HaloFinger &f = halo_finger;
   bool has = g_has_track;
-  if (s.strip_open && (int32_t)(halo_ms() - s.strip_until) >= 0) s.strip_open = false;
+  if (s.np_lyrics && g_track_id != g_lyrics_track) lyrics_start_for_track();
+  if (!has) {
+    s.strip_open = false;
+    s.np_lyrics = false;
+    s.queue_panel = false;
+    s.np_vol_drag = false;
+  }
+  if (s.strip_open && !s.np_vol_drag && !f.down && (int32_t)(halo_ms() - s.strip_until) >= 0)
+    s.strip_open = false;
 
   if (f.pressed && !f.owner) {
     s.pressed_row = -1;
     s.arm_back = false;
     s.arm_status = false;
     s.arm_btn = 0;
+    s.arm_queue = false;
+    s.arm_sheet = 0;
     s.long_back_fired = false;
     if (np_back_hit(f.x0, f.y0)) {
       s.arm_back = true;
@@ -2385,14 +2833,44 @@ static void np_update(Slot &s, int idx, float dt) {
         int r = (int)((f.y0 - CONTENT_Y) / ROW_H);
         if (g_pb.index + r < g_pb.count) s.pressed_row = r;
       }
+    } else if (s.np_lyrics) {
+      // Back arrow / long press close the lyrics panel; taps inside the panel do nothing.
     } else if (has) {
-      bool in_strip = s.strip_open && in_rect(f.x0, f.y0, 80.0f, 234.0f, 280.0f, 290.0f);
-      if (in_strip) {
-        s.arm_btn = f.x0 < 140.0f ? 5 : (f.x0 < 220.0f ? 6 : 7);
-        s.strip_until = halo_ms() + 4000;
+      if (np_queue_hit(f.x0, f.y0)) {
+        s.arm_queue = true;  // header "Up Next" button, works with or without the sheet
+      } else if (s.strip_open) {
+        if (in_rect(f.x0, f.y0, SHEET_X0, SHEET_Y0, SHEET_X1, SHEET_Y1)) {
+          int b = np_sheet_btn_hit(f.x0, f.y0);
+          if (b) {
+            s.arm_sheet = b;
+            s.strip_until = halo_ms() + 4000;
+          } else if (np_vol_hit(f.x0, f.y0)) {
+            if (!g_pb.volume_fixed && halo_finger_claim(&s.np_vol_drag)) {
+              s.np_vol_drag = true;
+              s.arm_sheet = 6;
+              np_vol_from_x(s, f.x0);
+            } else {
+              s.arm_sheet = 6;
+            }
+          }
+        } else if (np_progress_hit(f.x0, f.y0)) {
+          // Progress bar stays directly draggable even with the sheet open; close the
+          // sheet and scrub (no conflict with cover tap/transport/header hit boxes).
+          if (halo_finger_claim(&s.np_scrub)) {
+            s.strip_open = false;
+            s.np_scrub = true;
+            s.np_scrub_base = (float)g_pb.position_ms;
+            s.np_scrub_fine = false;
+            float dur = g_pb.duration_ms > 0 ? (float)g_pb.duration_ms : (float)g_tr.duration_ms;
+            float frac = clampf((f.x0 - MARGIN) / CONTENT_W, 0.0f, 1.0f);
+            s.np_scrub_ms = frac * dur;
+          }
+        } else {
+          s.arm_sheet = 7;  // tap outside the sheet closes it, no underlying action
+        }
       } else if (in_rect(f.x0, f.y0, 80.0f, 90.0f, 280.0f, 290.0f)) {
-        s.arm_btn = 4;
-      } else if (f.y0 >= 350.0f && f.y0 < 390.0f && f.x0 >= 4.0f && f.x0 < 356.0f) {
+        s.arm_btn = 4;  // cover tap opens the control sheet
+      } else if (np_progress_hit(f.x0, f.y0)) {
         if (halo_finger_claim(&s.np_scrub)) {
           s.np_scrub = true;
           s.np_scrub_base = (float)g_pb.position_ms;
@@ -2432,9 +2910,24 @@ static void np_update(Slot &s, int idx, float dt) {
     }
   }
 
+  if (s.np_vol_drag) {
+    if (f.down && has) {
+      np_vol_from_x(s, f.x);
+    } else {
+      s.np_vol_drag = false;
+    }
+  }
+
   if (f.released && f.tap && !f.owner) {
     if (s.arm_back) {
       np_do_back(s);
+    } else if (s.arm_queue) {
+      s.queue_panel = true;
+      s.strip_open = false;
+      s.np_lyrics = false;
+      s.np_vol_drag = false;
+      s.arm_sheet = 0;
+      s.arm_btn = 0;
     } else if (s.queue_panel) {
       if (s.pressed_row >= 0 && g_pb.index >= 0) {
         int qi = g_pb.index + s.pressed_row;
@@ -2444,6 +2937,15 @@ static void np_update(Slot &s, int idx, float dt) {
           s.queue_panel = false;
         }
       }
+    } else if (s.arm_sheet) {
+      int a = s.arm_sheet;
+      if (a == 7) {
+        s.strip_open = false;
+      } else if (a >= 1 && a <= 4) {
+        np_sheet_button(s, a);
+        if (s.strip_open) s.strip_until = halo_ms() + 4000;
+      }
+      // a == 6: volume handled on press/drag
     } else if (s.arm_btn == 1) {
       hui_prev();
       g_np_time = 0.0f;
@@ -2459,26 +2961,14 @@ static void np_update(Slot &s, int idx, float dt) {
       g_np_time = 0.0f;
       refresh_playback();
     } else if (s.arm_btn == 4) {
+      s.strip_until = halo_ms() + 4000;
       if (s.strip_open) {
         s.strip_open = false;
       } else {
         s.strip_open = true;
-        s.strip_until = halo_ms() + 4000;
+        s.arm_sheet = 0;
+        s.arm_btn = 0;
       }
-    } else if (s.arm_btn == 5) {
-      hui_set_shuffle(g_pb.shuffle ? 0 : 1);
-      hui_setting_set(HUI_SET_SHUFFLE, g_pb.shuffle ? 0 : 1);
-      s.strip_until = halo_ms() + 4000;
-      refresh_playback();
-    } else if (s.arm_btn == 6) {
-      hui_repeat r = (hui_repeat)(((int)g_pb.repeat + 1) % 3);
-      hui_set_repeat(r);
-      hui_setting_set(HUI_SET_REPEAT, (int)r);
-      s.strip_until = halo_ms() + 4000;
-      refresh_playback();
-    } else if (s.arm_btn == 7) {
-      s.queue_panel = true;
-      s.strip_open = false;
     }
   }
 
@@ -2487,12 +2977,15 @@ static void np_update(Slot &s, int idx, float dt) {
     return;
   }
 
-  if (!f.down || f.dragging || (f.owner && f.owner != &s.np_scrub)) {
+  if (!f.down || f.dragging ||
+      (f.owner && f.owner != &s.np_scrub && f.owner != &s.np_vol_drag)) {
     if (f.released || f.dragging || !f.down) {
       s.arm_btn = 0;
       s.arm_back = false;
+      s.arm_queue = false;
       s.pressed_row = -1;
       s.arm_status = false;
+      s.arm_sheet = 0;
     }
   }
 }
@@ -2524,9 +3017,91 @@ static void np_layout_queue(Slot &s, const HaloView &v) {
   if (shown == 0)
     add_text_mid(s, inter_23, "Queue is empty", 180.0f, 220.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
   add_rrect(s, 180.0f, CONTENT_Y * 0.5f, 360.0f, CONTENT_Y, 0.0f, COL_BG, 1.0f);
-  add_status_bar(s);
+  add_status_bar(s, false);
   add_header(s, "Up Next", true);
   layout_commit(s, prev, v);
+}
+
+static void np_layout_lyrics(Slot &s, const HaloView &v) {
+  int prev = s.used;
+  layout_begin(s);
+  add_status_bar(s, false);
+  add_header(s, "Lyrics", true);
+  add_rrect(s, 180.0f, (LYR_Y0 + LYR_Y1) * 0.5f, LYR_X1 - LYR_X0, LYR_Y1 - LYR_Y0, 12.0f, COL_SURF, 1.0f);
+  if (g_lyrics_state == LYR_READY) {
+    int cur = lyrics_current_line(g_lyrics_count, g_pb.position_ms);
+    const int visible = 8;
+    int first = 0;
+    if (cur >= 0) {
+      first = cur - 2;
+      if (first < 0) first = 0;
+      if (first > g_lyrics_count - visible) first = g_lyrics_count - visible;
+    }
+    if (first < 0) first = 0;
+    for (int i = 0; i < visible && first + i < g_lyrics_count; i++) {
+      int idx = first + i;
+      bool is_cur = idx == cur;
+      float top = 142.0f + (float)i * 32.0f;
+      add_text_top(s, inter_18, g_lyrics_text[idx], 32.0f, top, 0, is_cur ? COL_ACCENT : COL_TEXT, 1.0f,
+                   296.0f, nullptr);
+    }
+  } else if (g_lyrics_state == LYR_LOADING) {
+    add_text_mid(s, inter_23, "Loading lyrics...", 180.0f, 240.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
+  } else if (g_lyrics_state == LYR_NO_LYRICS) {
+    add_text_mid(s, inter_23, "No lyrics for this track", 180.0f, 232.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
+    add_text_mid(s, inter_18, "This track has no lyrics", 180.0f, 264.0f, 1, COL_DIM, 1.0f, 300.0f, nullptr);
+  } else {
+    add_text_mid(s, inter_23, "Lyrics unavailable", 180.0f, 240.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
+  }
+  layout_commit(s, prev, v);
+}
+
+static void np_layout_sheet(Slot &s, bool finger_active) {
+  int arm_sheet = finger_active ? s.arm_sheet : 0;
+  add_rrect(s, (SHEET_X0 + SHEET_X1) * 0.5f, (SHEET_Y0 + SHEET_Y1) * 0.5f, SHEET_X1 - SHEET_X0,
+            SHEET_Y1 - SHEET_Y0, 12.0f, COL_SURF, 1.0f);
+
+  static const char *const labels[4] = {"Shuffle", "Repeat", "Heart", "Lyrics"};
+  const HaloMask *icons[4] = {&ic_shuffle, &ic_repeat, &ic_heart, &ic_list};
+  for (int i = 0; i < 4; i++) {
+    float cx = SHEET_BTN_CX[i];
+    if (arm_sheet == i + 1) add_circle(s, cx, SHEET_BTN_CY, 26.0f, COL_PRESS, 1.0f);
+    uint32_t col = COL_TEXT;
+    if (i == 0) col = g_pb.shuffle ? COL_ACCENT : COL_TEXT;
+    if (i == 1) col = g_pb.repeat != HUI_REPEAT_OFF ? COL_ACCENT : COL_TEXT;
+    if (i == 2) col = g_tr.favorite ? COL_ACCENT : COL_TEXT;
+    if (i == 3) col = g_has_track && g_tr.has_lyrics ? COL_TEXT : COL_DIM;
+    add_mask_c(s, *icons[i], cx, SHEET_BTN_CY, 30.0f, col, 1.0f, nullptr);
+    if (i == 1 && g_pb.repeat == HUI_REPEAT_ONE)
+      add_text_mid(s, inter_18, "1", cx + 19.0f, SHEET_BTN_CY + 8.0f, 1, COL_ACCENT, 1.0f, 20.0f, nullptr);
+    add_text_mid(s, inter_18, labels[i], cx, SHEET_LABEL_CY, 1, COL_TEXT2, 1.0f, 72.0f, nullptr);
+  }
+  add_rrect(s, 180.0f, SHEET_DIV_Y, 296.0f, 1.0f, 0.0f, COL_PRESS, 1.0f);
+
+  bool vfixed = g_pb.volume_fixed != 0;
+  add_text_top(s, inter_18, "Volume", 32.0f, NP_VOL_LABEL_TOP, 0, vfixed ? COL_DIM : COL_TEXT2, 1.0f, 120.0f,
+               nullptr);
+  if (vfixed) {
+    copy_str(s.row_val[0], 32, "Fixed");
+  } else {
+    snprintf(s.row_val[0], 32, "%d%%", (int)g_pb.volume);
+  }
+  add_text_top(s, inter_18, s.row_val[0], 328.0f, NP_VOL_LABEL_TOP, 2, vfixed ? COL_DIM : COL_TEXT, 1.0f, 100.0f,
+               nullptr);
+
+  uint32_t vol_col = vfixed ? COL_DIM : COL_TEXT2;
+  const HaloMask *vicon = (g_pb.volume == 0 || vfixed) ? &ic_volume_off
+                          : (g_pb.volume < 50)          ? &ic_volume_low
+                                                        : &ic_volume;
+  add_mask_c(s, *vicon, 36.0f, NP_VOL_CY, 30.0f, vol_col, 1.0f, nullptr);
+
+  float frac = clampf((float)g_pb.volume / 100.0f, 0.0f, 1.0f);
+  float xpos = NP_VOL_X0 + frac * (NP_VOL_X1 - NP_VOL_X0);
+  add_rrect(s, (NP_VOL_X0 + NP_VOL_X1) * 0.5f, NP_VOL_CY, NP_VOL_X1 - NP_VOL_X0, 8.0f, 4.0f, COL_PRESS, 1.0f);
+  float fill = xpos - NP_VOL_X0;
+  if (fill >= 8.0f)
+    add_rrect(s, NP_VOL_X0 + fill * 0.5f, NP_VOL_CY, fill, 8.0f, 4.0f, vfixed ? COL_DIM : COL_ACCENT, 1.0f);
+  add_circle(s, xpos, NP_VOL_CY, 9.0f, vfixed ? COL_DIM : COL_TEXT, 1.0f);
 }
 
 static void np_layout(Slot &s, int idx, const HaloView &v) {
@@ -2535,15 +3110,26 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
     np_layout_queue(s, v);
     return;
   }
+  if (s.np_lyrics) {
+    np_layout_lyrics(s, v);
+    return;
+  }
   int prev = s.used;
   layout_begin(s);
   bool has = g_has_track;
   bool playing = g_pb.state == HUI_ENG_PLAYING;
   bool finger_active = halo_finger.down && !halo_finger.dragging && !halo_finger.owner;
 
-  // Header row: back arrow has its own 56 px space above the cover (no overlap).
-  add_status_bar(s);
+  // Header row: back arrow has its own 56 px space above the cover (no overlap);
+  // the right 56 px holds the "Up Next" queue button when a track is loaded.
+  // The status bar hides the repeated song title on Now Playing.
+  add_status_bar(s, false);
   add_header(s, "Now Playing", true);
+  if (has) {
+    if (finger_active && s.arm_queue)
+      add_circle(s, NP_QUEUE_CX, NP_QUEUE_CY, 20.0f, COL_PRESS, 1.0f);
+    add_mask_c(s, ic_more_24, NP_QUEUE_CX, NP_QUEUE_CY, 24.0f, COL_TEXT, 1.0f, nullptr);
+  }
 
   if (!has) {
     add_text_mid(s, inter_23, "Nothing playing", 180.0f, 190.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
@@ -2561,11 +3147,18 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
   pos = clampf(pos, 0.0f, dur > 0 ? dur : 0.0f);
 
   // Art tile: 200 x 200 centred at (180, 190), y 90..290 (below the header row).
+  // Real 240 px RGB565 cover scaled to 200 px with the rounded 12 px alpha mask;
+  // while absent/loading keep the surface tile and note mark.
   add_rrect(s, 180.0f, 190.0f, 200.0f, 200.0f, 12.0f, COL_SURF, 1.0f);
-  add_circle(s, 170.0f, 220.0f, 16.0f, COL_ACCENT, 1.0f);
-  add_rrect(s, 187.0f, 190.0f, 7.0f, 70.0f, 3.5f, COL_ACCENT, 1.0f);
-  add_rrect(s, 201.0f, 160.0f, 28.0f, 9.0f, 4.5f, COL_ACCENT, 1.0f);
-  add_rrect(s, 199.0f, 176.0f, 24.0f, 7.0f, 3.5f, COL_ACCENT, 1.0f);
+  const HaloImage *cover = cover_image240(g_tr.art);
+  if (cover) {
+    add_image_c(s, cover, 180.0f, 190.0f, 200.0f, 1.0f, g_tr.art);
+  } else {
+    add_circle(s, 170.0f, 220.0f, 16.0f, COL_ACCENT, 1.0f);
+    add_rrect(s, 187.0f, 190.0f, 7.0f, 70.0f, 3.5f, COL_ACCENT, 1.0f);
+    add_rrect(s, 201.0f, 160.0f, 28.0f, 9.0f, 4.5f, COL_ACCENT, 1.0f);
+    add_rrect(s, 199.0f, 176.0f, 24.0f, 7.0f, 3.5f, COL_ACCENT, 1.0f);
+  }
 
   // Title 28 px at y 294..329.
   int tw = halo_text_width(inter_28, g_tr.title, 0);
@@ -2624,21 +3217,10 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
   if (arm == 3) add_circle(s, 276.0f, 438.0f, 36.0f, COL_PRESS, 1.0f);
   add_mask_c(s, ic_next_40, 276.0f, 438.0f, 0.0f, COL_TEXT, 1.0f, nullptr);
 
-  // Secondary strip over lower edge of the art (shuffle, repeat, queue).
-  if (s.strip_open) {
-    add_rrect(s, 180.0f, 262.0f, 200.0f, 56.0f, 12.0f, COL_PRESS, 1.0f);
-    float bx[3] = {116.0f, 180.0f, 244.0f};
-    for (int i = 0; i < 3; i++)
-      if (arm == 5 + i) add_circle(s, bx[i], 262.0f, 24.0f, COL_BG, 1.0f);
-    add_mask_c(s, ic_shuffle, bx[0], 262.0f, 0.0f, g_pb.shuffle ? COL_ACCENT : COL_TEXT, 1.0f, nullptr);
-    if (g_pb.repeat == HUI_REPEAT_ONE) {
-      add_mask_c(s, ic_repeat, bx[1] - 8.0f, 262.0f, 0.0f, COL_ACCENT, 1.0f, nullptr);
-      add_text_mid(s, inter_18, "1", bx[1] + 23.0f, 262.0f, 1, COL_ACCENT, 1.0f, 0.0f, nullptr);
-    } else {
-      add_mask_c(s, ic_repeat, bx[1], 262.0f, 0.0f, g_pb.repeat != HUI_REPEAT_OFF ? COL_ACCENT : COL_TEXT, 1.0f, nullptr);
-    }
-    add_mask_c(s, ic_list, bx[2], 262.0f, 0.0f, COL_TEXT, 1.0f, nullptr);
-  }
+  // Cover-tap control sheet (nano 7 style): shuffle, repeat, heart, lyrics and
+  // volume slider, over the cover only (ends above the title row), leaving the
+  // title/artist, progress and transport visible and usable.
+  if (s.strip_open) np_layout_sheet(s, finger_active);
 
   layout_commit(s, prev, v);
 }
@@ -2689,6 +3271,19 @@ static void app_tick(float dt) {
   hui_event ev;
   while (hui_poll_event(&ev)) {
     switch (ev.type) {
+      case HUI_EV_LIBRARY:
+        refresh_current_track();
+        break;
+      case HUI_EV_LYRICS:
+        if (ev.id == g_lyrics_track) {
+          if (ev.value > 0) {
+            lyrics_capture(ev.value);
+          } else {
+            g_lyrics_count = 0;
+            g_lyrics_state = ev.value == 0 ? LYR_NO_LYRICS : LYR_UNAVAILABLE;
+          }
+        }
+        break;
       case HUI_EV_SERVICES:
       case HUI_EV_BT_LIST:
       case HUI_EV_WIFI_LIST:
@@ -2712,6 +3307,16 @@ static void app_tick(float dt) {
   int depth = halo_nav_depth();
   bool diag_active = depth >= 0 && depth <= 4 && g_slots[depth].kind == SK_PAGE &&
                      g_slots[depth].mode == SM_DIAG;
+  if (g_diag_screen_was_active && !diag_active) {
+    // Leaving Diagnostics (or cleanup): never leave the LP5562 on pattern 0.
+    if (halo_diag_led_status(&g_led) == 0 && g_led.active) halo_diag_led_restore();
+    halo_diag_led_status(&g_led);
+  }
+  if (diag_active) {
+    halo_diag_keys_read(&g_keys);
+    halo_diag_led_status(&g_led);
+  }
+  g_diag_screen_was_active = diag_active;
   poll_diag(false, diag_active ? HALO_DIAG_WINDOW_US / 1000u + 50u : 1000u);
 
   if (g_has_track && halo_display_is_on()) g_np_time += dt;
@@ -2821,6 +3426,9 @@ static uint32_t first_row_id(hui_lib_kind kind, hui_lib_kind parent_kind, uint32
 }
 
 static void reset_to_home(void) {
+  if (halo_diag_led_status(&g_led) == 0 && g_led.active) halo_diag_led_restore();
+  halo_diag_led_status(&g_led);
+  g_diag_screen_was_active = false;
   for (int i = 0; i < 5; i++) {
     close_slot_resources(g_slots[i]);
     hide_slot_items(g_slots[i]);
@@ -3070,6 +3678,42 @@ extern "C" int halo_music_ui_screen_show(int index) {
   return 0;
 }
 
+static bool ensure_track_with_lyrics(bool want_lyrics) {
+  refresh_playback();
+  if (g_has_track && (g_tr.has_lyrics != 0) == want_lyrics) return true;
+  hui_query q;
+  memset(&q, 0, sizeof(q));
+  q.kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  uint32_t h = hui_list_open(&q);
+  if (!h) return false;
+  bool found = false;
+  int n = hui_list_count(h);
+  if (n > 128) n = 128;
+  for (int i = 0; i < n && !found; i++) {
+    hui_row r;
+    if (hui_list_rows(h, i, 1, &r) != 1 || r.missing) continue;
+    hui_track t;
+    if (hui_get_track(r.id, &t) != HUI_OK) continue;
+    if ((t.has_lyrics != 0) != want_lyrics) continue;
+    hui_play_list(h, i, 0);
+    refresh_playback();
+    found = g_has_track;
+  }
+  hui_list_close(h);
+  return found;
+}
+
+static void diag_scroll_bottom(void) {
+  if (halo_nav_depth() != 1) return;
+  Slot &p = g_slots[1];
+  int n = p.count > 0 ? p.count : page_row_count(p);
+  float min_scroll = (n * ROW_H > (HALO_H - CONTENT_Y)) ? (float)HALO_H - n * ROW_H : CONTENT_Y;
+  p.list.scroll = min_scroll;
+  p.list.fling_v = 0.0f;
+  p.list.flinging = false;
+}
+
 extern "C" int halo_music_ui_test_state(const char *name) {
   if (!name) return -1;
   if (strcmp(name, "home") == 0) return halo_music_ui_screen_show(SCR_HOME);
@@ -3090,10 +3734,28 @@ extern "C" int halo_music_ui_test_state(const char *name) {
     refresh_playback();
     return 0;
   }
-  if (strcmp(name, "now_playing_strip") == 0) {
+  if (strcmp(name, "now_playing_strip") == 0 || strcmp(name, "now_playing_sheet") == 0 ||
+      strcmp(name, "now_playing_cover_tap") == 0 || strcmp(name, "cover_tap") == 0) {
     halo_music_ui_screen_show(SCR_NOW_PLAYING);
     g_slots[1].strip_open = true;
     g_slots[1].strip_until = halo_ms() + 400000u;
+    g_slots[1].np_lyrics = false;
+    return 0;
+  }
+  if (strcmp(name, "now_playing_lyrics") == 0 || strcmp(name, "lyrics") == 0) {
+    ensure_track_with_lyrics(true);
+    halo_music_ui_screen_show(SCR_NOW_PLAYING);
+    g_slots[1].strip_open = false;
+    g_slots[1].np_lyrics = true;
+    lyrics_start_for_track();
+    return 0;
+  }
+  if (strcmp(name, "now_playing_lyrics_unavailable") == 0 || strcmp(name, "lyrics_unavailable") == 0) {
+    ensure_track_with_lyrics(false);
+    halo_music_ui_screen_show(SCR_NOW_PLAYING);
+    g_slots[1].strip_open = false;
+    g_slots[1].np_lyrics = true;
+    lyrics_start_for_track();
     return 0;
   }
   if (strcmp(name, "now_playing_queue") == 0 || strcmp(name, "queue_panel") == 0) {
@@ -3103,8 +3765,27 @@ extern "C" int halo_music_ui_test_state(const char *name) {
   }
   if (strcmp(name, "queue") == 0) return halo_music_ui_screen_show(SCR_QUEUE);
   if (strcmp(name, "diagnostics") == 0) return halo_music_ui_screen_show(SCR_DIAG);
+  if (strcmp(name, "diagnostics_lower") == 0 || strcmp(name, "diagnostics_buttons") == 0 ||
+      strcmp(name, "diagnostics_led") == 0 || strcmp(name, "diagnostics_sd") == 0 ||
+      strcmp(name, "diagnostics_buttons_led_sd") == 0 || strcmp(name, "diagnostics_led_active") == 0) {
+    halo_music_ui_screen_show(SCR_DIAG);
+    if (strcmp(name, "diagnostics_led_active") == 0) {
+      HaloDiagLedStatus st;
+      if (halo_diag_led_status(&st) == 0 && !st.active) halo_diag_led_start();
+      halo_diag_led_status(&g_led);
+    }
+    diag_scroll_bottom();
+    return 0;
+  }
   if (strcmp(name, "settings") == 0) return halo_music_ui_screen_show(SCR_SETTINGS);
-  if (strcmp(name, "eq") == 0) return halo_music_ui_screen_show(SCR_EQ);
+  if (strcmp(name, "eq") == 0 || strcmp(name, "eq_center") == 0 || strcmp(name, "eq_bands") == 0)
+    return halo_music_ui_screen_show(SCR_EQ);
+  if (strcmp(name, "eq_curve") == 0) {
+    static const int32_t vals[10] = {70, 45, 20, 0, -20, -45, -70, -30, 10, 50};
+    for (int i = 0; i < 10; i++) hui_setting_set((uint8_t)(HUI_SET_EQ_B0 + i), vals[i]);
+    return halo_music_ui_screen_show(SCR_EQ);
+  }
+  if (strcmp(name, "album_covers") == 0) return halo_music_ui_screen_show(SCR_ALBUMS);
   if (strcmp(name, "search") == 0 || strcmp(name, "search_keyboard") == 0)
     return halo_music_ui_screen_show(SCR_SEARCH);
   if (strcmp(name, "search_results") == 0) return halo_music_ui_screen_show(SCR_SEARCH_RESULTS);
@@ -3147,6 +3828,12 @@ extern "C" void halo_music_ui_setup(void) {
   g_diag_last_ms = 0;
   g_services_last_ms = 0;
   g_np_time = 0.0f;
+  memset(&g_keys, 0, sizeof(g_keys));
+  g_diag_screen_was_active = false;
+  g_lyrics_state = LYR_NONE;
+  g_lyrics_track = 0;
+  g_lyrics_count = 0;
+  halo_diag_led_status(&g_led);
 
   refresh_services();
   refresh_playback();
