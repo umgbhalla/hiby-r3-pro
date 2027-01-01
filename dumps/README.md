@@ -1,16 +1,26 @@
 # Device dumps
 
-Raw device dumps are local-only and git-ignored. They can contain personal data
-(serial, MAC addresses, Wi-Fi credentials, media library) and third-party
-binary code (U-Boot, vendor rootfs, recovery, kernel without corresponding
-source). Only checksums and sanitized inventory notes belong in this repo.
+Stock flash backup from the test unit, taken read-only over adb before any
+boot-ROM work.
 
-Tracked files under this directory:
+Tracked here:
 
-- `2027-01-01-stock/SHA256SUMS` — SHA-256 of the six stock MTD partitions.
-- `2027-01-01-stock/INVENTORY.md` — partition sizes, validation results and
-  publishing notes.
+- `2027-01-01-stock/mtd0-uboot.bin` — U-Boot SPL + U-Boot (512 KiB)
+- `2027-01-01-stock/mtd1-logo.bin` — boot logo (2.5 MiB)
+- `2027-01-01-stock/mtd2-kernel.bin` — stock 2.2 kernel uImage padded to 6 MiB
+- `2027-01-01-stock/mtd3-recovery.bin` — recovery/Updater uImage (7 MiB)
+- `2027-01-01-stock/mtd4-rootfs.bin` — stock rootfs UBI (64 MiB)
+- `2027-01-01-stock/SHA256SUMS` — SHA-256 of all six stock MTD partitions
+- `2027-01-01-stock/INVENTORY.md` — partition sizes, validation and notes
 
-Raw files stay under the same filenames locally so `shasum -a 256 -c` works.
-The `parts/` directory holds redundant 1 MiB verification chunks and is not
-needed in the repo.
+**Not tracked:**
+
+- `mtd5-data.bin` — `/data` partition. Contains personal Wi-Fi SSIDs/PSKs,
+  MAC/BSSID data and media library metadata. Never commit or publish it.
+- `parts/` — redundant 1 MiB verification chunks of mtd2–5. Not needed; the
+  full partitions and checksums are sufficient.
+
+mtd0–4 contain vendor binaries (bootloader, logo, recovery, rootfs) and the
+stock kernel without matching HiBy kernel source. They are included here as a
+unit-specific backup/reference; see the repository licence note before
+redistributing them further.
