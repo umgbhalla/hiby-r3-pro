@@ -1,0 +1,13 @@
+# local agent bus
+/.bus/
+
+# vendor firmware and third-party clones: never publish
+/third_party/
+/firmware/
+
+# device dumps (may hold serials, Wi-Fi/Bluetooth keys, personal library data)
+/dumps/
+
+.env*
+.claude/settings.local.json
+.DS_Store
