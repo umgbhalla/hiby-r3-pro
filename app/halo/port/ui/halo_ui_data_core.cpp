@@ -240,6 +240,15 @@ int sleep_choice_for_minutes(int minutes) {
 
 }  // namespace
 
+static int g_cap;   // volume limit in percent while sound is being tested, 0: none
+
+// The limit holds at low gain only: high gain is 6 dB louder. So with a limit, gain stays low.
+static int32_t set_setting(cfg_id id, int32_t v) {
+  if (g_cap && id == CFG_VOLUME_MAX && v > g_cap) v = g_cap;
+  if (g_cap && id == CFG_GAIN) v = 0;
+  return pl_set_setting(id, v);
+}
+
 // Switch off or restart. /tmp/poweroff tells app/test/ui_data_player.sh to start nothing more when this
 // program ends. Silent mode runs no services, so there init is asked directly; its SIGTERM ends us the usual way.
 static int power_down(bool restart) {
@@ -273,16 +282,24 @@ void hui_init(void) {
   g_lyrics_count = 0;
   g_lyrics_track = 0;
   g_lyrics_loading = 0;
-  // Silent until the owner has approved sound on this unit: then /ui_data/sound_on exists. Silent
+  // Silent until the owner has approved sound on this unit: then /ui_data/sound_on exists. A number in
+  // that file is the volume limit in percent; an empty or odd file means 49. Silent
   // mode plays at real speed but opens no sound device and starts no service.
   pl_config c = {};
   c.music_dir = getenv("HIBY_MUSIC_DIR");
   c.wav_out = getenv("HIBY_WAV_OUT");
   if (!c.wav_out && access("/ui_data/sound_on", F_OK) != 0) c.wav_out = "/dev/null";
-  if (c.wav_out && !c.music_dir && access("/data/testmusic", F_OK) == 0) c.music_dir = "/data/testmusic";
-  const int rc = pl_init(&c);
+  if (!c.music_dir && access("/data/testmusic", F_OK) == 0) c.music_dir = "/data/testmusic";
   g_silent = c.wav_out != nullptr;
-  fprintf(stderr, "core: pl_init %d, %s, music %s\n", rc, g_silent ? "SILENT" : "SOUND ON", c.music_dir ? c.music_dir : "cards");
+  g_cap = 0;
+  if (!g_silent) {
+    int cap = 0;
+    if (FILE *f = fopen("/ui_data/sound_on", "r")) { if (fscanf(f, "%d", &cap) != 1) cap = 0; fclose(f); }
+    g_cap = cap > 0 && cap <= 100 ? cap : 49;
+  }
+  const int rc = pl_init(&c);
+  if (g_cap && rc >= 0) { set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  fprintf(stderr, "core: pl_init %d, %s, volume limit %d, music %s\n", rc, g_silent ? "SILENT" : "SOUND ON", g_cap, c.music_dir ? c.music_dir : "cards");
 }
 
 void hui_shutdown(void) {
@@ -594,7 +611,7 @@ int32_t hui_setting_set(uint8_t id, int32_t value) {
     uint32_t mins = kSleepMinutes[value];
     int rc = pl_sleep_timer((int)mins);
     if (rc < 0) return rc;
-    if (mins > 0) pl_set_setting(CFG_SLEEP_MIN, (int32_t)mins);
+    if (mins > 0) set_setting(CFG_SLEEP_MIN, (int32_t)mins);
     return value;
   }
   if (d->kind == HUI_SET_CHOICE || d->kind == HUI_SET_TOGGLE) {
@@ -605,10 +622,14 @@ int32_t hui_setting_set(uint8_t id, int32_t value) {
   }
   int cfg = cfg_for_setting(id);
   if (cfg < 0) return HUI_VALUE_INVALID;
-  return pl_set_setting((cfg_id)cfg, value);
+  return set_setting((cfg_id)cfg, value);
 }
 
-int hui_settings_reset(void) { return pl_settings_reset(); }
+int hui_settings_reset(void) {
+  const int rc = pl_settings_reset();
+  if (g_cap) { set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  return rc;
+}
 
 int hui_eq_preset_count(void) {
   for (int i = 0; i < 32; i++)
