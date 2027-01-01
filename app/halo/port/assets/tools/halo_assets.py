@@ -72,6 +72,28 @@ def render_glyph(font, ch):
     return np.array(img), x0, y0
 
 
+def hinted_face(path, size):
+    """Full autohinting puts vertical strokes on whole pixels too. Pillow only snaps heights, which leaves every stem
+    with grey sides. None without freetype-py: glyphs then come from Pillow as before."""
+    try:
+        import freetype as ft
+    except ImportError:
+        print("halo_assets: freetype-py missing, text will be softer", file=sys.stderr)
+        return None
+    face = ft.Face(path)
+    face.set_pixel_sizes(0, size)
+    return face
+
+
+def render_hinted(face, ch):
+    import freetype as ft
+    face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_FORCE_AUTOHINT | ft.FT_LOAD_TARGET_NORMAL)
+    g = face.glyph
+    b = g.bitmap
+    a = np.array(b.buffer, np.uint8).reshape(b.rows, b.pitch)[:, :b.width] if b.rows and b.width else np.zeros((1, 1), np.uint8)
+    return a, g.bitmap_left, -g.bitmap_top, int(round(g.advance.x / 64))
+
+
 def trim(a):
     """Trim empty mask borders: (mask, x shift, y shift)."""
     ys, xs = np.nonzero(a)
@@ -181,6 +203,7 @@ def fallback_font(spec, main):
 def do_font(out, name, path, size, chars, preview, axes="", fx="", alt="", tnum=False):
     font = ImageFont.truetype(path, size)
     set_axes(font, size, axes)
+    face = None if axes or fx else hinted_face(path, size)
     spare = fallback_font(alt, font) if alt else None
     has = font_cmap(path) if alt else None
     spare_has = font_cmap(fallback_font.path) if alt else None
@@ -198,7 +221,11 @@ def do_font(out, name, path, size, chars, preview, axes="", fx="", alt="", tnum=
             else:
                 missing.append(ch)
                 continue
-        a, x0, y0 = render_glyph(f, ch)
+        adv = None
+        if face is not None and f is font:
+            a, x0, y0, adv = render_hinted(face, ch)
+        else:
+            a, x0, y0 = render_glyph(f, ch)
         a, tx, ty = trim(a)
         if fx.startswith("glow=") and a.any():
             sd1, sd2 = (float(v) for v in fx[5:].split(":"))
@@ -211,7 +238,8 @@ def do_font(out, name, path, size, chars, preview, axes="", fx="", alt="", tnum=
             tx, ty = tx + tx2, ty + ty2
         a4 = q4(a)
         b, e = pack4(a4)
-        adv = int(round(f.getlength(ch)))
+        if adv is None:
+            adv = int(round(f.getlength(ch)))
         glyphs.append([cp, a4.shape[1], a4.shape[0], x0 + tx, ascent + y0 + ty, adv, len(bits), len(ext)])
         bits += b
         ext += e

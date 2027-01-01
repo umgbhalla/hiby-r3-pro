@@ -55,3 +55,5 @@ The port's four Halo patches (arc edge, UTF-8, light text gamma, damage gaps) ch
 
 ## Touch direction
 Raw GT9XX coordinates are upright: use them as they are and rotate only the pixels. With the 180 degree flip from `docs/re/p33-touch-input.md` switched on, the owner saw touch inverted on the device. Injected events cannot show this, because they go through the same mapping as the test expects.
+
+The stock driver queues every touch read with a fixed 30 ms wait (`goodix_ts_irq_handler`), so it reports at most about 33 times a second. `app/test/touchfast.c` sets that constant to 0 in RAM at boot, after comparing the kernel code; a reboot undoes it. Applied on the device and stable. The report rate with a real finger is not measured yet: the tool logs it with `touchfast log FILE`.

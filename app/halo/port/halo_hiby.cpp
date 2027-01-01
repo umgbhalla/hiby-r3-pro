@@ -21,7 +21,7 @@
 //       - clean frame = zero damaged spans: no m_draw, no hiby_display_band, no present/GET/START.
 //       - one present per dirty frame; display present blocks on GET/EOF and paces motion;
 //         the loop only sleeps when idle (or when a host stub returns immediately).
-//       - touch look-ahead hf_finger_t = wall_now - 15000 us (half a ~33 Hz GT40XX report,
+//       - touch look-ahead hf_finger_t = wall_now - 5000 us (app/test/touchfast lifts the ~33 Hz cap;
 //         paired with the halo_ui.cpp extrapolation cap; RENDERING-PRINCIPLES section 7).
 //       - sleep/wake/display state come from halo_system (battery/backlight/idle/prefs/clock)
 //         and halo_input (evdev touch + keys). Display off/on transitions drive

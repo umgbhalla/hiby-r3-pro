@@ -24,9 +24,8 @@ extern "C" {
 // Animation frame tick period (1/60 s, microseconds).
 #define HALO_HIBY_TICK_US 16667
 
-// Touch look-ahead: hf_finger_t = wall_now - 15000 us (RENDERING-PRINCIPLES section 7:
-// half of the ~30 ms GT9XX report period; paired with the halo_ui.cpp extrapolation cap).
-#define HALO_HIBY_TOUCH_LOOKBACK_US 15000
+// Touch look-ahead: hf_finger_t = wall_now - this, paired with the 8 ms extrapolation cap in halo_ui.cpp.
+#define HALO_HIBY_TOUCH_LOOKBACK_US 5000  // app/test/touchfast removes the driver's 30 ms wait; 15000 suits the stock 33 reports/s
 
 // ---- Lifecycle (main entry points) ------------------------------------------------
 

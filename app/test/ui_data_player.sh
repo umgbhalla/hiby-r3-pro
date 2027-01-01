@@ -21,6 +21,9 @@ start_adb
 [ -f /mnt/sd_0/hiby_stock ] && exec /usr/bin/hiby_player.sh
 [ -x /ui_data/keyheld ] && /ui_data/keyheld /dev/input/event5 165 500 && exec /usr/bin/hiby_player.sh
 
+# RAM-only kernel tweak: drop the touch driver's 30 ms wait. It checks the kernel first; failing is harmless.
+[ -x "$D/touchfast" ] && "$D/touchfast" 0 >> "$LOG" 2>&1
+
 # 3) supervise. The music UI runs first; the debug UI takes over when the UI is missing, exits cleanly,
 #    crashes 3 times within 60 s of starting, or when $STATE/debug exists.
 #    On any crash, re-assert adb. NEVER fall to stock automatically, because stock reclaims the USB

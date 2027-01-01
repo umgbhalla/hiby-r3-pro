@@ -1,7 +1,7 @@
 #!/bin/sh
 # Regenerate halo_assets.{h,cpp} from halo.conf using OFL fonts in ./fonts.
 # Hermetic: only reads ./fonts and writes ./halo_assets.* and previews under /private/tmp.
-# Set HALO_PYTHON=/path/to/python3 to choose a Python with Pillow+numpy.
+# Needs Pillow, numpy and freetype-py (without it text is softer): HALO_PYTHON, or uv fetches them.
 set -eu
 cd "$(dirname "$0")"
 export HALO_PX_LE=1   # board.h HALO_PX(c) is identity (little-endian RGB565)
