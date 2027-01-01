@@ -2,7 +2,8 @@
  * One composited present per loop, only changed pixels reach the (uncached) framebuffer, anti-aliased shapes,
  * event-driven loop, idle/manual sleep (backlight off, no drawing).
  * --duration N : run N s then restore (0 = forever).  --idle N : sleep after N s idle (default 30, 0 = never).
- * Display only: no on-screen controls. Any touch or key wakes it, the power key sleeps it.
+ * Display only: no on-screen controls. Any touch or key wakes it. Power: short press sleeps, 2 s hold powers off.
+ * Every button is logged with its hold time and lights the status LED in its own colour while held.
  * SIGUSR1 dumps the composited frame to /tmp/rdbg.fb, SIGUSR2 (or --bench) runs the FPS test and shows the result for 30 s. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <spawn.h>
 #include "font.h"
 
 #define SW 360
@@ -47,6 +49,21 @@ static void onusr1(int s){(void)s;dumpflag=1;}
 static void onalarm(int s){(void)s;}
 static void onusr2(int s){(void)s;benchsig=1;}
 static void oncont(int s){(void)s;resumed=1;} /* another program may have drawn while we were stopped */
+
+/* ---- buttons and status LED ---- */
+static const struct{int code;const char*name;unsigned char r,g,b,w;}BTN[]={ /* LED colour while held */
+  {KEY_POWER,"Power",255,0,0,0},{KEY_PREVIOUSSONG,"Previous",255,0,255,0},{KEY_PLAYPAUSE,"Play",0,255,0,0},
+  {KEY_NEXTSONG,"Next",0,0,255,0},{KEY_VOLUMEUP,"Volume up",0,0,0,255},{KEY_VOLUMEDOWN,"Volume down",255,160,0,0}};
+enum{NBTN=sizeof BTN/sizeof*BTN};
+static double btn_t[NBTN]; static int btn_seen[NBTN],btn_last=-1,led_idle=-1,led_err;
+#define LEDPAT "/sys/bus/i2c/devices/2-0030/led_pattern"
+static int wrint(const char*p,int v){ char b[16]; int n=snprintf(b,sizeof b,"%d\n",v),f=open(p,O_WRONLY|O_CLOEXEC); if(f<0)return -1; int r=(int)write(f,b,n); close(f); return r==n?0:-1; }
+static void led_rgbw(int r,int g,int b,int w){ /* pattern 0 stops the LED engines, then the channels follow brightness */
+  int e=wrint(LEDPAT,0); e|=wrint("/sys/class/leds/R/brightness",r); e|=wrint("/sys/class/leds/G/brightness",g);
+  e|=wrint("/sys/class/leds/B/brightness",b); e|=wrint("/sys/class/leds/W/brightness",w); led_err=e; }
+static void led_restore(void){ led_rgbw(0,0,0,0); if(led_idle>0)led_err|=wrint(LEDPAT,led_idle); }
+static int btn_index(int code){ for(int i=0;i<NBTN;i++)if(BTN[i].code==code)return i; return -1; }
+static int btn_count(void){ int n=0; for(int i=0;i<NBTN;i++)n+=btn_seen[i]; return n; }
 
 /* ---- drawing: logical coords in, panel is mounted rotated 180 ---- */
 static inline uint32_t mix(uint32_t o,uint32_t n,int a){ /* a 0..255 */
@@ -210,33 +227,42 @@ int main(int argc,char**argv){
     int ts=strstr(nm,"GT9")!=0; if(!ts&&!strstr(nm,"key")){close(f);continue;} /* skip jack and motion sensors */
     fprintf(stderr,"event%d=%s\n",e,nm); pf[nfd].fd=f; pf[nfd].events=POLLIN; touch[nfd++]=ts; }
 
-  int tx=0,ty=0,down=0,lastkey=-1,slept=0,lightup=0; double t0=now_s(),last_input=t0,tick=0,draw_ms=0; long wakes=0; double page_t=0;
+  led_idle=rdint(LEDPAT); int pwr_woke=0,off=0;
+  int tx=0,ty=0,down=0,slept=0,lightup=0; double t0=now_s(),last_input=t0,tick=0,draw_ms=0; long wakes=0; double page_t=0;
   irqfd=open("/proc/interrupts",O_RDONLY|O_CLOEXEC);
   send(); usleep(40000); /* gives back a buffer lost by a program that died between GET and START */
   redraw_all();
   while(!quitsig){
     double t=now_s(); if(duration&&t-t0>=duration)break;
-    double wait=slept?5:tick+1-t; if(duration&&t0+duration-t<wait)wait=t0+duration-t; if(pend.x2>=0||lightup)wait=0.003;
+    double wait=slept?5:tick+1-t; if(duration&&t0+duration-t<wait)wait=t0+duration-t; if(pend.x2>=0||lightup)wait=0.003; if(btn_t[0]>0&&btn_t[0]+2-t<wait)wait=btn_t[0]+2-t;
     int ms=wait<0?0:(int)(wait*1000)+1; int pr=poll(pf,nfd,ms); wakes++;
-    int input=0,req_sleep=0,keydown=0;
+    int input=0,req_sleep=0,refresh=0;
     if(pr>0)for(int i=0;i<nfd;i++)if(pf[i].revents&POLLIN){ struct input_event ev;
       while(read(pf[i].fd,&ev,sizeof ev)==sizeof ev){
         if(touch[i]){ if(ev.type==EV_ABS&&(ev.code==ABS_X||ev.code==ABS_MT_POSITION_X)){tx=ev.value;input=1;}
           else if(ev.type==EV_ABS&&(ev.code==ABS_Y||ev.code==ABS_MT_POSITION_Y)){ty=ev.value;input=1;}
           else if(ev.type==EV_KEY&&ev.code==BTN_TOUCH){down=ev.value!=0;input=1;}
           }
-        else if(ev.type==EV_KEY){ input=1; if(ev.value==1){keydown=1;lastkey=ev.code;} } } }
+        else if(ev.type==EV_KEY&&ev.value!=2){ int b=btn_index(ev.code); double n=now_s(); /* a release must not count as activity: it would undo the sleep */
+          if(b<0){ fprintf(stderr,"%.2f KEY code %d %s (unknown)\n",n-t0,ev.code,ev.value?"down":"up"); if(ev.value)input=1; continue; }
+          if(ev.value){ input=1; btn_seen[b]=1; btn_last=b; btn_t[b]=n; if(b==0)pwr_woke=slept; led_rgbw(BTN[b].r,BTN[b].g,BTN[b].b,BTN[b].w); fprintf(stderr,"%.2f KEY %s down led=%s\n",n-t0,BTN[b].name,led_err?"error":"ok"); }
+          else if(btn_t[b]>0){ fprintf(stderr,"%.2f KEY %s up after %.0f ms\n",n-t0,BTN[b].name,(n-btn_t[b])*1000); btn_t[b]=0; refresh=1;
+            int held=-1; for(int k=0;k<NBTN;k++)if(btn_t[k]>0)held=k;
+            if(held<0)led_restore(); else led_rgbw(BTN[held].r,BTN[held].g,BTN[held].b,BTN[held].w);
+            if(b==0&&!pwr_woke&&!slept)req_sleep=1; } } } }
     t=now_s();
     if(resumed){ resumed=0; hwvalid[0]=hwvalid[1]=0; inflight=0; mark(0,0,SW,SH); }
     if(benchsig){ benchsig=0; runbench=1; input=1; }
     if(input){ last_input=t;
-      if(slept){ slept=0; keydown=0; lightup=1; tick=0; } /* light comes on after fresh values are on the panel */
-      if(keydown&&lastkey==KEY_POWER)req_sleep=1; }
+      if(slept){ slept=0; lightup=1; tick=0; } } /* light comes on after fresh values are on the panel */
+    if(btn_t[0]>0&&t-btn_t[0]>=2&&!off){ off=1; fprintf(stderr,"%.2f POWER OFF asked\n",t-t0); header(shown_cap,shown_chg); row(9,"Sleep","powering off",WARN); flush();
+      sync(); pid_t pid; char*a[]={"poweroff",0}; extern char**environ; if(posix_spawn(&pid,"/sbin/poweroff",0,0,a,environ))fprintf(stderr,"poweroff failed\n"); }
+    if(off){ flush(); usleep(50000); continue; }
     if(slept){flush();goto dump;}
     double d0=now_s();
     if(runbench){ runbench=0; bench(); last_input=t=page_t=now_s(); }
     else if(page&&t-page_t>30){ page=0; redraw_all(); tick=0; } /* results stay for 30 s */
-    if(t-tick>=1||tick==0||input){ char b[64],st[24],he[16]; static int cap,ac,usb,mv,cpu,mem; static char sst[24],she[16];
+    if(t-tick>=1||tick==0||input||refresh){ char b[64],st[24],he[16]; static int cap,ac,usb,mv,cpu,mem; static char sst[24],she[16];
       if(t-tick>=1||tick==0){ tick=t; cap=rdint(PS"battery/capacity"); rdstr(PS"battery/status",st,sizeof st); strcpy(sst,st); mv=rdint(PS"battery/voltage_now")/1000;
         rdstr(PS"battery/health",he,sizeof he); strcpy(she,he); ac=rdint(PS"ac/online"); usb=rdint(PS"usb/online"); cpu=cpu_pct(); mem=mem_mb(); }
       int chg=!strcmp(sst,"Charging")||!strcmp(sst,"Full"); header(cap,chg);
@@ -244,11 +270,13 @@ int main(int argc,char**argv){
       snprintf(b,sizeof b,"%d%%  %s",cap,sst); row(0,"Battery",b,cap<=20?WARN:chg?OK:FG);
       snprintf(b,sizeof b,"%d mV  %s",mv,she); row(1,"Voltage",b,FG);
       row(2,"Power in",usb>0&&ac>0?"USB + AC":usb>0?"USB":ac>0?"AC":"none",usb>0||ac>0?OK:DIM);
-      row(3,"Temp","no working sensor",DIM);
+      { FILE*f=fopen("/sys/block/mmcblk0/size","r"); unsigned long long s=0; if(f){ if(fscanf(f,"%llu",&s)!=1)s=0; fclose(f); }
+        if(s)snprintf(b,sizeof b,"%.1f GB inserted",s*512/1e9); else snprintf(b,sizeof b,"none"); row(3,"SD card",b,s?OK:DIM); }
       snprintf(b,sizeof b,"%d%%",cpu); row(4,"CPU",b,cpu>70?WARN:FG);
       snprintf(b,sizeof b,"%d MB available",mem); row(5,"Memory",b,mem<8?WARN:FG);
-      snprintf(b,sizeof b,"%.1f ms present",present_ms); row(6,"Display",b,FG);
-      if(down||lastkey<0)snprintf(b,sizeof b,down?"%d, %d":"none",tx,ty); else snprintf(b,sizeof b,"key %d",lastkey); row(7,"Input",b,down?OK:FG);
+      { int h=-1; for(int k=0;k<NBTN;k++)if(btn_t[k]>0)h=k; static const char*const cn[NBTN]={"red","purple","green","blue","white","yellow"};
+        row(6,"LED",led_err?"write failed":h>=0?cn[h]:"idle",led_err?HOT:h>=0?OK:FG); }
+      if(down)snprintf(b,sizeof b,"touch %d, %d",tx,ty); else if(btn_last>=0)snprintf(b,sizeof b,"%s, %d of %d seen",BTN[btn_last].name,btn_count(),NBTN); else snprintf(b,sizeof b,"none pressed yet"); row(7,"Buttons",b,down||btn_count()==NBTN||(btn_last>=0&&btn_t[btn_last]>0)?OK:FG);
       int u=(int)(t-t0); snprintf(b,sizeof b,"%d:%02d:%02d",u/3600,u/60%60,u%60); row(8,"Uptime",b,FG);
       if(idle_s){int left=idle_s-(int)(t-last_input);snprintf(b,sizeof b,"in %d s",left<0?0:left);}else snprintf(b,sizeof b,"off"); row(9,"Sleep",b,FG); } }
     if(req_sleep||(idle_s&&t-last_input>=idle_s)){
@@ -259,7 +287,7 @@ int main(int argc,char**argv){
   dump:
     if(dumpflag){ dumpflag=0; int df=open("/tmp/rdbg.fb",O_WRONLY|O_CREAT|O_TRUNC,0644); if(df>=0){ if(write(df,shadow,FRAME)!=FRAME)perror("dump"); close(df); } }
   }
-  set_bl(saved_bl);
+  led_restore(); set_bl(saved_bl);
   fprintf(stderr,"%.1f EXIT sig=%d presents=%ld px=%ld loops=%ld worst_frame=%.1fms\n",now_s()-t0,quitsig,presents,pxwritten,wakes,draw_ms);
   fprintf(stderr,"transfer avg=%.1f max=%.1f ms n=%ld lost=%ld, buffer use 0:%d 1:%d\n",xfer_n?xfer_sum/xfer_n*1000:0,xfer_max*1000,xfer_n,xfer_lost,idxhist[0],idxhist[1]);
   return quitsig?128+quitsig:0; /* the boot wrapper relaunches on any non-zero code */
