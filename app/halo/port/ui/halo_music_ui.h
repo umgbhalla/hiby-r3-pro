@@ -1,8 +1,9 @@
 // halo_music_ui.h — Halo music player UI (iPod nano 7 style) for HiBy R3 Pro, 360x480.
 //
-// Owned by halo-music-ui (assignment #3 item 6). Pure Halo core API: no fbdev, no evdev,
-// no libc I/O beyond snprintf/string formatting. Fake static library and fake playback
-// state (no audio backend); halo-core owns the frame loop and calls these entry points.
+// Owned by halo-music-ui-2 (assignment #454 round 2). Pure Halo core API drawing, no fbdev,
+// no evdev, no libc I/O beyond string formatting. All library/playback/settings/services
+// data and actions go through halo_ui_data.h (hui_*); live system diagnostics go through
+// halo_diagnostics.h (halo_diag_*). Unavailable hardware features are shown disabled.
 //
 // Wiring (matches app/halo/port/halo_hiby.cpp):
 //   setup():  halo_music_ui_setup(); then halo_begin(app_update, app_draw, cfg);
@@ -11,9 +12,9 @@
 //   draw():   halo_music_ui_draw();
 //   loop():   halo_music_ui_loop();
 //
-// tick() runs halo_finger_update(), app state (fake playback clock, marquee/strip timers)
-// and then halo_nav_update(dt); draw() calls halo_nav_draw(). All damage comes from
-// HaloItem commit, so an idle screen produces zero damage.
+// tick() calls halo_finger_update(), advances hui_tick(), drains hui events, polls
+// halo_diagnostics, runs the UI state and then halo_nav_update(dt); draw() calls
+// halo_nav_draw(). All damage comes from HaloItem commit, so an idle screen is clean.
 #pragma once
 
 #include <stdint.h>
@@ -31,21 +32,38 @@ extern "C" {
 #define HALO_MUSIC_KEY_VOLDOWN   (1u << 4)
 #define HALO_MUSIC_KEY_POWER     (1u << 5)
 
-// One-time UI init: builds fake library tables, initialises item pools and registers the
-// Halo nav home screen. Call before halo_begin(). Does not call halo_begin().
-void halo_music_ui_setup(void);
+// Normal UI entry points.
+void halo_music_ui_setup(void);              // hui_init(), slots, home pager, nav root
+void halo_music_ui_tick(float dt);           // halo_finger_update(), hui tick/events, state
+void halo_music_ui_draw(void);               // halo_nav_draw()
+void halo_music_ui_loop(void);               // sketch loop hook (no per-loop work)
+void halo_music_ui_key(uint8_t mask);        // media keys (HALO_MUSIC_KEY_*)
 
-// Halo update callback (after halo_finger_update and key dispatch in core).
-void halo_music_ui_tick(float dt);
+// ---- Host/debug test hooks (never drawn on screen, not touch controls) -------------
+//
+// These let halo-hosttest / a temporary harness show every screen or UI state and read
+// the screen catalogue. They are plain C functions, safe to call at any time between
+// ticks; screen_show* resets navigation to Home and opens the target as one level above
+// Home (Back returns to Home). No fake data is changed except starting playback where a
+// screen needs a current track (Now Playing, Queue).
+//
+// Screen catalogue:
+int         halo_music_ui_screen_count(void);
+const char *halo_music_ui_screen_name(int index); // NULL for bad index
+int         halo_music_ui_screen_show(int index); // 0 ok, negative bad index
+int         halo_music_ui_screen_current(void);   // catalogue index of top screen, -1 unknown
 
-// Halo draw callback (per damaged band; calls halo_nav_draw()).
-void halo_music_ui_draw(void);
-
-// Sketch loop housekeeping (optional, cheap; safe to call every loop / frame).
-void halo_music_ui_loop(void);
-
-// Hardware/media key pressed-edge bitmask (HALO_MUSIC_KEY_*). Idempotent per call.
-void halo_music_ui_key(uint8_t mask);
+// Named states for screens that have sub-states or need playback:
+//   "home", "home_page1", "home_page2",
+//   "now_playing", "now_playing_playing", "now_playing_paused",
+//   "now_playing_strip", "now_playing_queue", "queue_panel",
+//   "queue", "diagnostics", "settings", "search", "search_keyboard",
+//   "search_results", "rescan_running", "eq",
+//   "disabled_bt", "disabled_wifi", "disabled_usb", "disabled_dsd",
+//   "storage", "about", "bluetooth", "wifi", "usb_mode", "dsd_mode",
+//   "language", "sleep_timer", "folder", "folder_songs", "playlist_songs".
+// Returns 0 on success, negative for an unknown name.
+int         halo_music_ui_test_state(const char *name);
 
 #ifdef __cplusplus
 }

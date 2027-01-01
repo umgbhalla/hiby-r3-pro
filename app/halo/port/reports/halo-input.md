@@ -20,10 +20,12 @@ PORT-SPEC), and `app/halo/vendor/Halo/src/{Halo.h,halo_ui.cpp}`.
   containing `GT9`/`gt9`/`Goodix`/`TS`/`_ts`, logged); parse 16-byte evdev records with
   single-contact `BTN_TOUCH` + `ABS_MT_POSITION_X/Y` + `SYN_MT_REPORT` + `SYN_REPORT`,
   plus the gslx680/ft6x06 `ABS_X/ABS_Y/ABS_PRESSURE` single-touch form; drop frames with
-  `>= 2` contacts (like the GT911 kernel driver, including their release); 180° flip
-  `logical = clamp(359 - rawx, 0, 359)`, `clamp(479 - rawy, 0, 479)` matching the
-  180°-rotated framebuffer; 8-entry newest-first ring served through the Halo ABI
-  `halo_touch_samples()`.
+  `>= 2` contacts (like the GT911 kernel driver, including their release); raw coordinates
+  are upright on the device (measured; `docs/design/MEASURED-DISPLAY.md` "Touch direction"):
+  default `HIBY_TOUCH_FLIP` is **0** and raw→logical passes through with clamping only,
+  `logical = clamp(rawx, 0, 359)`, `clamp(rawy, 0, 479)`; only the pixels are rotated 180°
+  on the way to the framebuffer. The optional `359-x`/`479-y` flip is opt-in legacy/debug
+  only; 8-entry newest-first ring served through the Halo ABI `halo_touch_samples()`.
 - **Keys**: `adc_key` PlayPause 164, Next 163, VolUp 115, VolDown 114 (accepted
   immediately, kernel already debounces 4×10 ms and emits edges only); `gpio-keys`
   Previous 165 (also Halo BOOT) and Power 116 (wakeup) with our own 20 ms stable filter
@@ -71,7 +73,7 @@ proposal `halo_hiby_keys.h` together with `halo_input.h` in one TU (same enumera
 ```text
 evdev record (16 B) -> parser state (btn_down, tid_down, rawx/rawy, mt_reports)
    SYN_REPORT: multi? drop frame (>=2 contacts)
-               active && have_xy -> flip (359-x, 479-y) -> ring push (newest first, max 8)
+               active && have_xy -> map (default upright pass-through; opt-in flip 359-x,479-y) -> ring push (newest first, max 8)
                !active && down   -> lift: down=false, freeze ring (lift_pending)
 halo_touch_samples() (once per frame from halo_ui finger_now):
    lift_pending && !served -> return frozen ring once   (frame sees pressed)
@@ -102,9 +104,14 @@ halo_touch_samples() (once per frame from halo_ui finger_now):
   `sec/usec` is used only when within ±5 s of our monotonic clock (same domain as
   `hf_finger_t`); otherwise read time is used (protects against a CLOCK_REALTIME stamp).
   Injected timestamps are used as given.
-- **TL note on the flip**: task/measured rule is `359-x`, `479-y` (not `360-x` with
-  clamp); raw 0..359 / 0..479 maps onto 359..0 / 479..0 inclusive. Runtime switch
-  `halo_input_set_touch_flip(0)` supports the device corner-tap check without a rebuild.
+- **Measured touch direction / opt-in flip**: the owner confirmed on the device that raw
+  GT9XX coordinates are already upright and only the pixels are rotated 180°
+  (`docs/design/MEASURED-DISPLAY.md` "Touch direction"). Default `HIBY_TOUCH_FLIP=0`
+  therefore passes raw 0..359 / 0..479 through unchanged (clamped to the screen); no
+  `359-x` / `479-y` transform is applied in the default path. `halo_input_set_touch_flip(1)`
+  (or `-DHIBY_TOUCH_FLIP=1`) enables the legacy/debug 180° flip
+  `clamp(359-rawx, 0, 359)`, `clamp(479-rawy, 0, 479)`; it is off by default and not
+  needed on device.
 - **Multi-contact**: `SYN_MT_REPORT` counts contacts per frame; >1 drops the whole frame
   (same as `goodix_ts_work_func`, k13 §4.3). A later 0/1-contact frame recovers state.
 - **ST variants**: `ABS_X/ABS_Y/ABS_PRESSURE` + `BTN_TOUCH` (no `SYN_MT_REPORT`) parsed
@@ -192,7 +199,7 @@ Result: `rc=0`, no warnings; `file`: `ELF 32-bit LSB relocatable, MIPS, MIPS32 r
 Host compile of the same source (`c++ -std=gnu++17 -Wall -Wextra -DHALO_BOARD_HIBY ... -c`)
 also `rc=0`, no warnings.
 
-### 5.3 Host functional test (201 checks)
+### 5.3 Host functional test (204 checks, raw-upright expectations)
 
 A temporary harness (in the approved temp dir, not committed — only the three owned
 files are in the repo) compiles `halo_input.cpp` against the vendored `Halo.h` with a
@@ -208,12 +215,13 @@ c++ ... halo_input_test.cpp halo_input_host.o -o halo_input_test && ./halo_input
 Output:
 
 ```text
-halo_input host tests: 201 checks, 0 failures
+halo_input host tests: 204 checks, 0 failures
 ```
 
 Covered cases:
 
-- flip `359-x`/`479-y`, four corners, out-of-range clamp, runtime flip-off;
+- raw-upright pass-through (default `HIBY_TOUCH_FLIP=0`), four corners, out-of-range
+  clamp, opt-in legacy/debug flip `359-x`/`479-y` on and back off;
 - tap whose down+up both land before the next frame: first call returns the down sample,
   next call returns 0 (never collapsed); move+up in one frame; ring cap 8 newest-first;
 - pure move sequence timestamps strictly decreasing newest-first;
@@ -243,11 +251,11 @@ Covered cases:
 
 1. `getevent -lt` / our log on `/dev/input/eventN`: check `uniq main_ts`, device name
    `GT9XX-TS`, and that `EVIOCGUNIQ` selects the touch node (not `earpods_adc`).
-2. Corner-tap orientation: tap top-left and bottom-right; confirm logical coordinates
-   match the rotated framebuffer (`359-x`, `479-y`); if not, call
-   `halo_input_set_touch_flip(0)` and re-test (PORT-SPEC §8 open question; k13 says raw
-   coords increase with visible screen, which this flip accounts for with the 180°
-   rotated fb copy).
+2. Corner-tap orientation: **resolved on device** — raw coordinates are upright
+   (top-left is small x,y), `HIBY_TOUCH_FLIP=0` passes them through, and only the pixels
+   are rotated 180° (`docs/design/MEASURED-DISPLAY.md` "Touch direction"). Re-check after
+   any input/display change that a top-left tap still hits top-left; the opt-in
+   `halo_input_set_touch_flip(1)` is legacy/debug only and not used on device.
 3. Long press / still finger: log `halo_touch_samples` report cadence and hold a finger
    still for 2 s; confirm the kernel still reports or that long-press works with stale
    timeout at default 0. Only then decide whether to enable

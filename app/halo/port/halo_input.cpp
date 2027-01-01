@@ -12,8 +12,10 @@
  *  - GT9XX touch is single contact: BTN_TOUCH + ABS_MT_POSITION_X/Y + SYN_MT_REPORT +
  *    SYN_REPORT. gslx680/ft6x06 variants: ABS_X/ABS_Y + BTN_TOUCH. Frames with >=2 contacts
  *    are dropped (the kernel GT9XX driver drops them too, including their release).
- *  - Optional 180-degree flip (HIBY_TOUCH_FLIP, default 0 = raw is upright): logical x = clamp(359 - rawx, 0, 359),
- *    logical y = clamp(479 - rawy, 0, 479) (matches the 180-degree rotated framebuffer).
+ *  - Touch raw coordinates are upright on the device (measured): pixels are rotated 180 degrees on
+ *    output, touch is not. HIBY_TOUCH_FLIP defaults to 0 = raw pass-through; the optional 180-degree
+ *    flip (logical x = clamp(359 - rawx, 0, 359), y = clamp(479 - rawy, 0, 479)) is opt-in legacy/debug
+ *    only (-DHIBY_TOUCH_FLIP=1 or halo_input_set_touch_flip(1)).
  *  - A tap whose down and up both land between two halo_touch_samples() calls is never
  *    collapsed: the ring is frozen on lift and served once, then the next call returns 0.
  *  - Every press and release of every key is processed; adc_key edges are kernel-debounced

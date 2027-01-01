@@ -234,8 +234,9 @@ uint32_t halo_input_stale_timeout_us(void);
 /* gpio-keys stable filter, default 20000 µs (0 = accept edges immediately). */
 void     halo_input_set_gpio_debounce_us(uint32_t us);
 uint32_t halo_input_gpio_debounce_us(void);
-/* Touch coordinate flip, default HIBY_TOUCH_FLIP (0, confirmed on the device): logical = clamp(359-rawx, 0, 359),
- * clamp(479-rawy, 0, 479). 0 = pass raw coordinates through (board corner-tap check). */
+/* Optional legacy/debug 180-degree touch flip. Default HIBY_TOUCH_FLIP=0 (measured on the device: raw
+ * coordinates are upright and pass-through is correct). 0 = pass raw coordinates through with clamp;
+ * 1 = logical = clamp(359-rawx, 0, 359), clamp(479-rawy, 0, 479). */
 void     halo_input_set_touch_flip(int on);
 int      halo_input_touch_flip(void);
 

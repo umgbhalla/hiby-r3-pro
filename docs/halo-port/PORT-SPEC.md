@@ -15,7 +15,7 @@ Sources synthesised (all under `docs/halo-port/` unless noted):
 
 Confidence labels: **[measured]** = device-measured (MEASURED-DISPLAY.md), **[obs]** = read in source /
 decompiled binary / repo docs, **[prop]** = proposal/decision in this spec, **[open]** = needs device
-measurement or owner decision (listed in §8).
+measurement or owner decision (listed in §6).
 
 Proposal skeletons (unbuilt, clearly marked): `app/halo/proposal/halo-port-spec/`
 (`board.h`, `halo_hiby_keys.h`, `halo_hiby.cpp`, `build.sh`, `README.md`, `vendor-patch.md`).
@@ -31,7 +31,7 @@ Proposal skeletons (unbuilt, clearly marked): `app/halo/proposal/halo-port-spec/
 | Rendering | Halo 565 band scratch (`16*360` uint16) → per damaged span: clear black → `m_draw()` → convert 565→`0x00RRGGBB` → write into a cached **fb-oriented 32-bit shadow** (691200 B) at `(359-x, 479-y)`; mark the rotated span in **per-buffer owed damage for both kernel buffers**. |
 | Present | One `GET_EMPTY_BUF (0x80044660)` + copy owed spans → `START_DMA (0x80044661)` per damaged frame, signals blocked across GET..START, alarm guard. Never call `SET_SLEEP 0x80044620`, never `0x80044630`; never read back fb memory; `fbbase[1] = map + 692224` (0xA9000), **not** `+691200`. Clean frame = no GET/START, no present. |
 | Pacing | 60 Hz logical tick quantised from wall time (`ticks=floor(elapsed/16667µs)` clamped 1..4, `dt=ticks/60`), exactly like `web_frame`; when damaged the blocking GET naturally caps at **~40 Hz partial** [measured 40.5]. Idle = timerfd/poll at 16.7 ms tick; no busy spin. `halo_us/ms` = virtual `m_clock` (starts 0, advances by `dt`); wall `CLOCK_MONOTONIC` µs is used for `esp_timer_get_time()`, touch `t_us`, `hf_finger_t`. |
-| Touch | Single input thread polls evdev devices; finds touch by `EVIOCGUNIQ == "main_ts"`; parses raw 16-byte records; `BTN_TOUCH` + `ABS_MT_POSITION_X/Y` (plus fallback `ABS_X/Y` for ST variants); maps raw→logical with 180° flip `clamp(360-x)` / `clamp(480-y)` to match the rotated pixels (compile-time switch to disable if device tap test says otherwise); 8-sample newest-first ring; lift/timeout clears ring; optional stationary repeats. |
+| Touch | Single input thread polls evdev devices; finds touch by `EVIOCGUNIQ == "main_ts"`; parses raw 16-byte records; `BTN_TOUCH` + `ABS_MT_POSITION_X/Y` (plus fallback `ABS_X/Y` for ST variants); raw coordinates are upright on the device [measured, `MEASURED-DISPLAY.md` "Touch direction"], so default `HIBY_TOUCH_FLIP 0` passes raw→logical through with clamp only (pixels alone are rotated 180°); optional `359-x`/`479-y` flip is opt-in legacy/debug only; 8-sample newest-first ring; lift/timeout clears ring; optional stationary repeats. |
 | Keys | `gpio-keys` Power 116 → `HALO_PWR_CLICK`/`HALO_PWR_LONG` (1.5 s hold, port-timed); Previous 165 → Halo BOOT (`halo_boot_click` on press, `halo_boot_long` at 1000 ms hold); `adc_key` PlayPause 164 / Next 163 / Vol+ 115 / Vol− 114 → HiBy extension bitmask `halo_hiby_key_take()` (input emits intents only; never writes mixer). |
 | Display / backlight | sysfs `/sys/class/backlight/pwm-backlight.0/brightness`; stock 0..100 → `trunc(x/100*241)+14`; `halo_display_on(false)` = backlight 0 + suppress presents (panel GRAM holds image); **never SET_SLEEP**. |
 | Battery | sysfs `/sys/class/power_supply/battery/{capacity,voltage_now,status,present}` + `/sys/class/power_supply/usb/online`, cached 2 s; unknown fields 0, never fake constants. |
@@ -394,22 +394,23 @@ on EV_ABS ABS_MT_POSITION_Y | ABS_Y: rawy = value; have_xy = true
 on EV_SYN SYN_REPORT:
   t = wall_us()
   if (pending_down && have_xy) {
-     int lx = clamp(360 - rawx, 0, 359);
-     int ly = clamp(480 - rawy, 0, 479);
+     int lx = HIBY_TOUCH_FLIP ? clamp(359 - rawx, 0, 359) : clamp(rawx, 0, 359);
+     int ly = HIBY_TOUCH_FLIP ? clamp(479 - rawy, 0, 479) : clamp(rawy, 0, 479);
      ring_push(lx, ly, t)      // newest-first 8-entry ring, strictly increasing t
      down=true; last_report_us=t
   } else if (!pending_down && down) {
      ring_clear(); down=false    // ONE release clears ring immediately -> halo_touch_samples returns 0
   }
 ```
-Coordinate transform: raw kernel coordinates are panel-native 0..360 × 0..480; the stock player rotates
-pixel output 180° (`p32` §6.2 blitter `(xres-1-x, yres-1-y)`) **and** flips touch `360-x`/`480-y` (`p33`
-§1.3 observed constants 0x168/0x1e0). Our port also rotates the fb copy 180°, so it must apply the same
-flip: `lx = clamp(360-rawx,0,359)`, `ly = clamp(480-rawy,0,479)` (for raw∈[0,359] that is `359-raw`,
-clamp makes `360-x` exact). Keep `#define HIBY_TOUCH_FLIP 1` compile switch; if the device corner-tap
-test contradicts (ARCHITECTURE.md says "touch passes through upright (NOT flipped)" and k13 says "use
-touch x/y directly" — conflicting static claims, see §8), set 0 and re-test. **Never mix pixel rotation
-and touch transform independently.**
+Coordinate transform [measured]: raw GT9XX coordinates are already upright relative to the user (raw
+0..359 left-to-right, 0..479 top-to-bottom; `MEASURED-DISPLAY.md` "Touch direction", owner corner-tap on
+device). Only the pixel output is rotated 180° (`p32` §6.2 blitter `(xres-1-x, yres-1-y)`; our fb copy
+does the same), so the default path passes raw touch through with clamp only: `lx = clamp(rawx,0,359)`,
+`ly = clamp(rawy,0,479)`, and **`HIBY_TOUCH_FLIP` stays 0**. The older static derivation (stock
+userspace flips `360-x`/`480-y`, `p33` §1.3) was wrong for this unit: with the flip on, the owner saw
+touch inverted on the device. The `359-x`/`479-y` flip (`clamp(359-x,0,359)`, `clamp(479-y,0,479)`) is
+opt-in legacy/debug only (`-DHIBY_TOUCH_FLIP=1` or `halo_input_set_touch_flip(1)`), not needed on device.
+**Never mix pixel rotation and touch transform independently.**
 
 Debounce / ring / repeats:
 - Kernel Goodix worker debounces 30 ms (≈33 Hz ceiling); no extra move debounce needed. Ignore duplicate
@@ -463,7 +464,7 @@ gpio-keys since `debounce_interval=0`, and edge-only for adc_key):
   call `halo_audio_volume()` via its volume code. The port itself never changes audio volume or switches
   port on key input (architecture invariant S13). Previous is also BOOT; the sketch should not treat
   PREV bit as transport prev when holding Previous is boot fallback — mapping optional (documented
-  conflict, §8).
+  conflict, §6).
 - Key commands for tests: `boot`, `boot long`, `pwr`, `pwr long` set the same pending flags from the
   command handler (web parity).
 
@@ -517,7 +518,7 @@ Sleep/wake (`Halo.h:122-141`):
   (panel still holds GRAM) write immediately. Avoids lighting a stale/black fb (damage-present B8).
 - **Never** call `ioctl(fd, 0x80044620, ...)` (SET_SLEEP; FBIO_WAITFORVSYNC collision) or use stock's
   screen-off sequence (`backlight 0 + SET_SLEEP(1)`). Do not use `FBIOPAN_DISPLAY`/blank ioctls.
-  Whether the panel itself goes dark from backlight 0 alone is to be verified on device (§8); if the
+  Whether the panel itself goes dark from backlight 0 alone is to be verified on device (§6); if the
   panel stays lit (black image is still acceptable initially), revisit only after measuring, never with
   the trap ioctl by accident.
 
@@ -839,7 +840,7 @@ the stock player SIGSTOP'd as in TEST-HARNESS, or install via hook only after he
 
 **Phase 2 — input:**
 - [ ] Touch discovery via `EVIOCGUNIQ=="main_ts"`; raw record parsing (both MT Goodix and ST fallback);
-      corner tap test resolves transform (`HIBY_TOUCH_FLIP`); ring newest-first, release clears;
+      raw upright pass-through confirmed on device (`HIBY_TOUCH_FLIP=0`); ring newest-first, release clears;
       coordinate clamp; timestamp monotonic; stale timeout; tap/drag/fling in a test button; scroll
       list; verify no stuck touch after multi-finger frame.
 - [ ] Keys: discover `adc_key`/`gpio-keys`; Power click/long timing; Previous boot click/long;
@@ -871,69 +872,63 @@ the stock player SIGSTOP'd as in TEST-HARNESS, or install via hook only after he
 
 Ordered by impact:
 
-1. **Touch orientation/transform (`HIBY_TOUCH_FLIP`)** [open]: static sources conflict — p33 §1.3
-   observed stock flips `360-x/480-y` while p32 §6.2 rotates the blitter 180°; ARCHITECTURE.md line 80
-   says "touch passes through upright (NOT flipped)" and k13 says "use touch x/y directly". Our
-   consistency derivation (rotate pixels + flip touch, mirror stock) is the default; resolve with a
-   one-tap corner test on device. Also verify physical vs logical screen orientation of Halo output
-   (does top-left Halo text appear top-left to the user holding the player upright?).
-2. **Touch report rate/timing** [open]: Goodix worker has 30 ms debounce (≈33 Hz) — measure actual
+1. **Touch report rate/timing** [open]: Goodix worker has 30 ms debounce (≈33 Hz) — measure actual
    cadence/latency with timestamps; decide whether stationary repeats (web parity) and `hf_finger_t`
    lead (`now-8ms` vs lead EMA) give acceptable drag/fling. Verify GT9XX sends stationary reports or
    needs synthesized repeats for velocity decay/hold filter.
-3. **`GET_EMPTY_BUF` index behaviour** [measured partially]: fbtest observed `{0: all}` with one
+2. **`GET_EMPTY_BUF` index behaviour** [measured partially]: fbtest observed `{0: all}` with one
    in-flight; verify with idx sentinel/rapid double-GET whether index 1 ever returns; our per-index
    `owed[2]` + `valid[2]` handles both (test both indices by forced rapid-GET in a /tmp probe if safe).
-4. **TE/render pacing & 40 Hz ceiling** [measured 40.6/40.5/11.2]: confirm partial fps with Halo bands
+3. **TE/render pacing & 40 Hz ceiling** [measured 40.6/40.5/11.2]: confirm partial fps with Halo bands
    and text/images; confirm `dt`/tick quantisation gives correct animation speed; measure fps during
    audio playback + list scroll; determine if the ~40 Hz cap is bus/panel limit (open question) and
    whether full-frame transitions need mitigation. Check full-screen copy cost from cached shadow
    (measured 86 ms via uncached fb; our extra shadow write negligible? measure).
-5. **Real `GET`/`START` failure recovery** [open]: alarm timeout path, leaked-buffer behavior and
+4. **Real `GET`/`START` failure recovery** [open]: alarm timeout path, leaked-buffer behavior and
    recovery discipline (never START after failed GET; if both leaked reboot needed). Decide whether
    process should `_exit` and let supervisor relaunch on repeated GET timeout to avoid permanent hang.
-6. **Panel space-off appearance** [open]: with backlight 0 only (no SET_SLEEP), does panel stay dark or
+5. **Panel space-off appearance** [open]: with backlight 0 only (no SET_SLEEP), does panel stay dark or
    visibly grey? Confirm acceptable and verify no panel watchdog reset (TE idle 0.2 Hz; kernel 500 ms
    vsync_monitor resets panel if TE dies only when enabled? check behavior while display off; k03 §2.5).
-7. **DAC family and ES9218 vs ES9219** [open]: target unit recorded Saber ES9218 path (`dac_choice=0`,
+6. **DAC family and ES9218 vs ES9219** [open]: target unit recorded Saber ES9218 path (`dac_choice=0`,
    driver logs `es9218`?), confirm actual dmesg `DAC is ...` after first analog port power-up; ES9218
    vs ES9219 volume init/mute differences (ES9219 unmuted loudest after port switch; ES9218 muted
    0xff). Our safe-volume-before-open + reapply after start covers both; verify audible. CS43131 units
    (dac_choice=1): port should warn/refuse or implement CS volume semantics (out of scope; Halo music
    player targets ES; clarify product requirement).
-8. **Audio path details** [open]: whether S16_LE on card0/dev0 works identically to S24_LE (stock uses
+7. **Audio path details** [open]: whether S16_LE on card0/dev0 works identically to S24_LE (stock uses
    raw S24_LE; p36; our S16_LE is in both masks); whether 44.1 kHz resample from 22.05 is clean;
    `pcm_writei` blocking behavior/latency; period/periods choice; volume mapping curve audible quality
    and safe max (0 = loudest; maybe cap attenuation max at 0 dB is too loud for IEMs — owner/product
    decision); default output port (`Output Port Switch` value 1/2/3?) and whether stock leaves it at a
    default; no mixer control for Sample Format/Volume Chip; `DAC is es...` detection at boot vs first
    port selection.
-9. **Keys mapping/extension** [open]: Previous is both USB-boot key at power-on and BOOT/PREV after
+8. **Keys mapping/extension** [open]: Previous is both USB-boot key at power-on and BOOT/PREV after
    boot; how should sketch treat PREV (transport prev vs home/back)? Volume keys: should port or sketch
    handle (S13 says sketch); define `halo_hiby_key_take` consumption in music sketch; long-press
    durations (Power ~1.5 s, BOOT 1.0 s) verify; adc_key debounce already ~4 samples (~40 ms).
-10. **Battery fields** [open]: `vbus_mv`/`vsys_mv`/`temp10` have no direct CW2015 attrs (k12: no temp,
+9. **Battery fields** [open]: `vbus_mv`/`vsys_mv`/`temp10` have no direct CW2015 attrs (k12: no temp,
     only battery voltage/capacity/status/present; AXP usb voltage may exist); mapping sets 0/unknown;
     confirm sysfs path `/sys/class/backlight/pwm-backlight.0/brightness` exists on device (stock
     string) and actual max_brightness/acceptable floor; confirm `/sys/class/power_supply/battery`
     exists and `status` strings.
-11. **Persistence & clock** [open]: shim `Preferences` path `/data/hibyui/halo.prefs` (dir creation,
+10. **Persistence & clock** [open]: shim `Preferences` path `/data/hibyui/halo.prefs` (dir creation,
     writable UBIFS); `HaloClock` validity threshold (2025 vs RTC 2014/2018 default) product decision;
     `settimeofday` on kernel 3.10/musl time64; `pthread_create` static musl on 3.10 (planned but not
     yet proven on device); TLS `__thread` static link on mips musl.
-12. **Sketch/layout & music backend** [open]: 360×480 layout coordinates unverified visually; HWM1 file
+11. **Sketch/layout & music backend** [open]: 360×480 layout coordinates unverified visually; HWM1 file
     vs SD MP3/WAV decoder choice; `music.h`/`music_sd.h` Linux adaption; `player_rect.h`/`volume.h`
     branch; `spacing` hash omission; `HaloPager` y=448 watch geometry if used; list/nav full-frame
     grow transitions at 11 fps (avoid `halo_nav_open_from`/rect grow with `halo_damage_all` per frame);
     full-screen transitions slow.
-13. **Fonts/characters** [open]: English/ASCII+baked Latin/Cyrillic subset vs localized UI; missing
+12. **Fonts/characters** [open]: English/ASCII+baked Latin/Cyrillic subset vs localized UI; missing
     glyphs silently skip; generated `.rodata` size vs rootfs headroom; no runtime font loader.
-14. **Power off** [open]: no `halo_power_off` on rectangle; if needed, app/supervisor clean exit
+13. **Power off** [open]: no `halo_power_off` on rectangle; if needed, app/supervisor clean exit
     semantics (ARCHITECTURE), not PMIC writes.
-15. **`halo_begin` partial failure / display absent** [open]: return false if fb0 fail; if touch
+14. **`halo_begin` partial failure / display absent** [open]: return false if fb0 fail; if touch
     missing with cfg.touch true return false (supervisor fallback); decide behavior for audio failure
     (begin false) and whether sketch retries/fake.
-16. **Panel power & AOD** [open]: brightness 0 vs display off; whether to implement pixel-level
+15. **Panel power & AOD** [open]: brightness 0 vs display off; whether to implement pixel-level
     dimming; fake sleep vs real suspend (`echo mem` kills audio; not for music).
 
 ---

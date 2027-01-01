@@ -1,0 +1,639 @@
+// halo_ui_data_core.cpp - optional core adapter for halo_ui_data.h.
+//
+// Compile-time disabled until the core is linked:
+//   -DHALO_UI_DATA_CORE_ADAPTER -I app/core/include
+// and link the app/core objects.  Without that define this file is an empty
+// translation unit, so the normal Halo port build uses halo_ui_data_fake.cpp and
+// never needs app/core headers.  This adapter only calls app/core/include/player_api.h
+// (never engine/library/services headers); the UI still includes only halo_ui_data.h.
+//
+// Mapping notes:
+//  - hui_* enums and structs mirror core_types.h so the casts below are exact.
+//  - hui_query -> lib_query, hui_row <- lib_row, hui_track <- lib_track.
+//  - hui_list_* -> pl_list_*; the row count arrives with PL_EV_LIST (call
+//    hui_poll_event every frame while lists are open).
+//  - hui_get_services.storage/diagnostics fields not in player_api.h are 0;
+//    fill them from halo-system/halo-diagnostics when wiring the device UI.
+#if defined(HALO_UI_DATA_CORE_ADAPTER)
+
+#include "halo_ui_data.h"
+#include "player_api.h"
+
+#include <string.h>
+
+namespace {
+
+struct OpenList {
+  uint32_t handle;
+  int count;
+  uint8_t ready;
+};
+
+OpenList g_lists[8];
+int g_language;
+
+void copy_str(char *dst, size_t cap, const char *src) {
+  if (!cap) return;
+  if (!src) src = "";
+  size_t i = 0;
+  for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+  dst[i] = 0;
+}
+
+OpenList *find_list(uint32_t handle) {
+  for (int i = 0; i < 8; i++)
+    if (g_lists[i].handle == handle && handle != 0) return &g_lists[i];
+  return nullptr;
+}
+
+void convert_row(const lib_row &in, hui_row *out) {
+  memset(out, 0, sizeof(*out));
+  out->id = in.id;
+  out->kind = (hui_lib_kind)in.kind;
+  out->art = in.art;
+  out->duration_ms = in.duration_ms;
+  out->count = in.count;
+  out->track_no = in.track_no;
+  out->favorite = in.favorite;
+  out->missing = in.missing;
+  out->letter = in.letter;
+  copy_str(out->title, sizeof(out->title), in.title);
+  copy_str(out->subtitle, sizeof(out->subtitle), in.subtitle);
+}
+
+void convert_track(const lib_track &in, hui_track *out) {
+  memset(out, 0, sizeof(*out));
+  out->id = in.id;
+  out->album_id = in.album_id;
+  out->artist_id = in.artist_id;
+  out->art = in.art;
+  copy_str(out->title, sizeof(out->title), in.tags.title);
+  copy_str(out->artist, sizeof(out->artist), in.tags.artist);
+  copy_str(out->album, sizeof(out->album), in.tags.album);
+  copy_str(out->album_artist, sizeof(out->album_artist), in.tags.album_artist);
+  copy_str(out->genre, sizeof(out->genre), in.tags.genre);
+  copy_str(out->composer, sizeof(out->composer), in.tags.composer);
+  out->year = in.tags.year;
+  out->track_no = in.tags.track_no;
+  out->disc_no = in.tags.disc_no;
+  out->rg_track_cdb = in.tags.rg.track_cdb;
+  out->rg_album_cdb = in.tags.rg.album_cdb;
+  out->rg_track_peak = in.tags.rg.track_peak;
+  out->rg_album_peak = in.tags.rg.album_peak;
+  out->codec = (hui_codec)in.codec;
+  out->bitrate = in.bitrate;
+  out->duration_ms = in.duration_ms;
+  out->file_rate = in.fmt.rate;
+  out->file_bits = in.fmt.bits;
+  out->file_channels = in.fmt.channels;
+  out->file_size = in.file_size;
+  out->favorite = in.favorite;
+  out->has_lyrics = in.has_lyrics;
+  copy_str(out->path, sizeof(out->path), in.path);
+}
+
+// ---- settings catalogue (same labels/options as the fake provider) --------
+const char *const kEqPresetNames[10] = {"Flat",   "Rock",  "Pop",   "Jazz", "Classical",
+                                        "Dance",  "Bass",  "Treble", "Vocal", "Custom"};
+const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native DSD"};
+const char *const kOptGain[2] = {"Low (-6 dB)", "High"};
+const char *const kOptFilter[4] = {"Fast filter Low latency", "Fast filter Phase compensated",
+                                   "Low filter Low latency", "Low filter Phase compensated"};
+const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
+const char *const kOptRepeat[3] = {"Off", "All", "One"};
+const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};
+const char *const kOptBtCodec[5] = {"Auto", "SBC", "AAC", "LDAC", "UAT"};
+const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
+const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
+                                     "Italiano", "Polski", "Русский"};
+
+#define HUI_DEF_ROW(ids, keys, labels, kinds, mn, mx, st, df, oc, opts, disopts, unit, dis, note) \
+  { (uint8_t)(ids), (keys), (labels), (kinds), (mn), (mx), (st), (df), (uint8_t)(oc), (opts), \
+    (uint32_t)(disopts), (unit), (uint8_t)(dis), (note) }
+
+const hui_setting_def kDefs[HUI_SET_COUNT] = {
+    HUI_DEF_ROW(HUI_SET_EQ_ON, "eq_on", "Equalizer", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_PRESET, "eq_preset", "EQ preset", HUI_SET_CHOICE, 0, 9, 1, 0, 10, kEqPresetNames, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B0, "eq_31", "31 Hz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B1, "eq_62", "62 Hz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B2, "eq_125", "125 Hz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B3, "eq_250", "250 Hz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B4, "eq_500", "500 Hz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B5, "eq_1k", "1 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B6, "eq_2k", "2 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B7, "eq_4k", "4 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B8, "eq_8k", "8 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_EQ_B9, "eq_16k", "16 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DSD_MODE, "dsd_mode", "DSD mode", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptDsd, 0x6, nullptr, 0, "DoP and native DSD unavailable"),
+    HUI_DEF_ROW(HUI_SET_GAIN, "gain", "Gain", HUI_SET_CHOICE, 0, 1, 1, 0, 2, kOptGain, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DAC_FILTER, "dac_filter", "Digital filter", HUI_SET_CHOICE, 0, 3, 1, 2, 4, kOptFilter, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_BALANCE, "balance", "Balance", HUI_SET_SLIDER, -10, 10, 1, 0, 0, nullptr, 0, "dB", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_VOLUME_MAX, "volume_max", "Max volume", HUI_SET_SLIDER, 0, 100, 1, 70, 0, nullptr, 0, "%", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_GAPLESS, "gapless", "Gapless", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_REPLAYGAIN, "replaygain", "Replay gain", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptReplayGain, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_SHUFFLE, "shuffle", "Shuffle", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_REPEAT, "repeat", "Repeat", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptRepeat, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_USB_MODE, "usb_mode", "USB mode", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptUsbMode, 0, nullptr, 1, "USB modes unavailable"),
+    HUI_DEF_ROW(HUI_SET_BT_ON, "bt_on", "Bluetooth", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Bluetooth unavailable"),
+    HUI_DEF_ROW(HUI_SET_BT_CODEC, "bt_codec", "Bluetooth codec", HUI_SET_CHOICE, 0, 4, 1, 0, 5, kOptBtCodec, 0, nullptr, 1, "Bluetooth unavailable"),
+    HUI_DEF_ROW(HUI_SET_WIFI_ON, "wifi_on", "Wi-Fi", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Wi-Fi unavailable"),
+    HUI_DEF_ROW(HUI_SET_SLEEP_TIMER, "sleep_timer", "Sleep timer", HUI_SET_CHOICE, 0, 5, 1, 0, 6, kOptSleep, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_LANGUAGE, "language", "Language", HUI_SET_CHOICE, 0, 6, 1, 0, 7, kOptLanguage, 0, nullptr, 0, "UI text is English only"),
+    HUI_DEF_ROW(HUI_SET_SCAN_AUTO, "scan_auto", "Auto rescan", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_RESCAN, "rescan", "Rescan library", HUI_SET_ACTION, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, "Scan card for music"),
+    HUI_DEF_ROW(HUI_SET_STORAGE, "storage", "Storage", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_ABOUT, "about", "About", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DIAGNOSTICS, "diagnostics", "Diagnostics", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+};
+#undef HUI_DEF_ROW
+
+int cfg_for_setting(uint8_t id) {
+  switch (id) {
+    case HUI_SET_EQ_ON:       return CFG_EQ_ON;
+    case HUI_SET_EQ_PRESET:   return CFG_EQ_PRESET;
+    case HUI_SET_EQ_B0:       return CFG_EQ_B0;
+    case HUI_SET_EQ_B1:       return CFG_EQ_B1;
+    case HUI_SET_EQ_B2:       return CFG_EQ_B2;
+    case HUI_SET_EQ_B3:       return CFG_EQ_B3;
+    case HUI_SET_EQ_B4:       return CFG_EQ_B4;
+    case HUI_SET_EQ_B5:       return CFG_EQ_B5;
+    case HUI_SET_EQ_B6:       return CFG_EQ_B6;
+    case HUI_SET_EQ_B7:       return CFG_EQ_B7;
+    case HUI_SET_EQ_B8:       return CFG_EQ_B8;
+    case HUI_SET_EQ_B9:       return CFG_EQ_B9;
+    case HUI_SET_DSD_MODE:    return CFG_DSD_MODE;
+    case HUI_SET_GAIN:        return CFG_GAIN;
+    case HUI_SET_DAC_FILTER:  return CFG_FILTER;
+    case HUI_SET_BALANCE:     return CFG_BALANCE;
+    case HUI_SET_VOLUME_MAX:  return CFG_VOLUME_MAX;
+    case HUI_SET_GAPLESS:     return CFG_GAPLESS;
+    case HUI_SET_REPLAYGAIN:  return CFG_REPLAYGAIN;
+    case HUI_SET_SHUFFLE:     return CFG_SHUFFLE;
+    case HUI_SET_REPEAT:      return CFG_REPEAT;
+    case HUI_SET_USB_MODE:    return CFG_USB_MODE;
+    case HUI_SET_BT_ON:       return CFG_BT_ON;
+    case HUI_SET_BT_CODEC:    return CFG_BT_CODEC;
+    case HUI_SET_WIFI_ON:     return CFG_WIFI_ON;
+    case HUI_SET_SCAN_AUTO:   return CFG_SCAN_AUTO;
+    default:                  return -1;
+  }
+}
+
+const uint32_t kSleepMinutes[6] = {0, 15, 30, 45, 60, 90};
+
+int sleep_choice_for_minutes(int minutes) {
+  for (int i = 0; i < 6; i++)
+    if ((int)kSleepMinutes[i] == minutes) return i;
+  return 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+void hui_init(void) {
+  memset(g_lists, 0, sizeof(g_lists));
+  g_language = 0;
+  pl_init(nullptr);
+}
+
+void hui_shutdown(void) {
+  memset(g_lists, 0, sizeof(g_lists));
+  pl_shutdown();
+}
+
+void hui_tick(uint32_t dt_ms) {
+  (void)dt_ms;  // engine advances on its own; drain events via hui_poll_event
+}
+
+int hui_poll_event(hui_event *out) {
+  if (!out) return 0;
+  pl_event pe;
+  if (!pl_poll(&pe)) return 0;
+  if (pe.type == PL_EV_LIST) {
+    OpenList *l = find_list(pe.id);
+    if (l) {
+      l->ready = 1;
+      l->count = pe.value >= 0 ? pe.value : 0;
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->type = (hui_event_type)pe.type;
+  out->id = pe.id;
+  out->value = pe.value;
+  copy_str(out->text, sizeof(out->text), pe.text);
+  return 1;
+}
+
+void hui_get_playback(hui_playback *out) {
+  if (!out) return;
+  pl_status st;
+  memset(&st, 0, sizeof(st));
+  pl_get_status(&st);
+  memset(out, 0, sizeof(*out));
+  out->state = (hui_state)st.play.state;
+  out->track_id = st.play.id;
+  out->index = st.play.index;
+  out->count = st.play.count;
+  out->position_ms = st.play.position_ms;
+  out->duration_ms = st.play.duration_ms;
+  out->volume = st.volume;
+  out->volume_fixed = st.volume_fixed;
+  out->shuffle = st.play.shuffle;
+  out->repeat = (hui_repeat)st.play.repeat;
+  out->port = (hui_port)st.port;
+  out->codec = (hui_codec)st.play.codec;
+  out->out = (hui_out_mode)st.play.out;
+  out->file_rate = st.play.file.rate;
+  out->file_bits = st.play.file.bits;
+  out->file_channels = st.play.file.channels;
+  out->out_rate = st.play.out_rate;
+  out->bit_perfect = st.play.bit_perfect;
+  out->dsp_bypassed = st.play.dsp_bypassed;
+  out->live = st.play.live;
+  out->underruns = st.play.underruns;
+}
+
+int hui_get_track(uint32_t id, hui_track *out) {
+  if (!out) return HUI_ERR_ARG;
+  lib_track lt;
+  memset(&lt, 0, sizeof(lt));
+  int rc = pl_get_track(id, &lt);
+  if (rc < 0) return rc;
+  convert_track(lt, out);
+  return HUI_OK;
+}
+
+int hui_play(void) { return pl_play(); }
+int hui_pause(void) { return pl_pause(); }
+int hui_toggle(void) { return pl_toggle(); }
+int hui_stop(void) { return pl_stop(); }
+int hui_next(void) { return pl_next(); }
+int hui_prev(void) { return pl_prev(); }
+int hui_seek(int64_t ms) { return pl_seek(ms); }
+int hui_set_volume(int percent) { return pl_set_volume(percent); }
+int hui_set_shuffle(int on) { return pl_set_shuffle(on); }
+int hui_set_repeat(hui_repeat r) { return pl_set_repeat((eng_repeat)r); }
+
+int hui_play_list(uint32_t list, int row, int shuffle) {
+  if (list == 0) return HUI_ERR_ARG;
+  return pl_play_list(list, row, shuffle);
+}
+
+int hui_play_item(hui_lib_kind kind, uint32_t id, int shuffle) {
+  return pl_play_item((lib_kind)kind, id, shuffle);
+}
+
+int hui_enqueue(hui_lib_kind kind, uint32_t id, int where) {
+  return pl_enqueue((lib_kind)kind, id, (pl_where)where);
+}
+
+int hui_queue_rows(int first, int n, hui_row *out) {
+  if (!out || n <= 0) return 0;
+  int copied = 0;
+  while (copied < n) {
+    lib_row tmp[16];
+    int chunk = n - copied;
+    if (chunk > 16) chunk = 16;
+    int got = pl_queue_rows(first + copied, chunk, tmp);
+    if (got <= 0) break;
+    for (int i = 0; i < got; i++) convert_row(tmp[i], &out[copied + i]);
+    copied += got;
+    if (got < chunk) break;
+  }
+  return copied;
+}
+
+int hui_queue_jump(int index) { return pl_queue_jump(index); }
+int hui_queue_move(int from, int to) { return pl_queue_move(from, to); }
+int hui_queue_remove(int index) { return pl_queue_remove(index); }
+int hui_queue_clear(void) { return pl_queue_clear(); }
+
+uint32_t hui_list_open(const hui_query *q) {
+  if (!q) return 0;
+  int slot = -1;
+  for (int i = 0; i < 8; i++)
+    if (g_lists[i].handle == 0) { slot = i; break; }
+  if (slot < 0) return 0;
+  lib_query lq;
+  memset(&lq, 0, sizeof(lq));
+  lq.kind = (lib_kind)q->kind;
+  lq.parent_kind = (lib_kind)q->parent_kind;
+  lq.parent = q->parent;
+  lq.sort = (lib_sort)q->sort;
+  copy_str(lq.search, sizeof(lq.search), q->search);
+  uint32_t h = pl_list_open(&lq);
+  if (h == 0) return 0;
+  g_lists[slot].handle = h;
+  g_lists[slot].count = 0;
+  g_lists[slot].ready = 0;
+  return h;
+}
+
+int hui_list_count(uint32_t list) {
+  OpenList *l = find_list(list);
+  return (l && l->ready) ? l->count : 0;
+}
+
+int hui_list_rows(uint32_t list, int first, int n, hui_row *out) {
+  if (!out || n <= 0) return 0;
+  int copied = 0;
+  while (copied < n) {
+    lib_row tmp[16];
+    int chunk = n - copied;
+    if (chunk > 16) chunk = 16;
+    int got = pl_list_rows(list, first + copied, chunk, tmp);
+    if (got <= 0) break;
+    for (int i = 0; i < got; i++) convert_row(tmp[i], &out[copied + i]);
+    copied += got;
+    if (got < chunk) break;
+  }
+  return copied;
+}
+
+int hui_list_letter(uint32_t list, uint8_t letter) { return pl_list_letter(list, letter); }
+
+void hui_list_close(uint32_t list) {
+  OpenList *l = find_list(list);
+  if (l) memset(l, 0, sizeof(*l));
+  if (list) pl_list_close(list);
+}
+
+const uint16_t *hui_art(uint32_t art, int px) { return pl_art(art, px); }
+
+int hui_scan(int force) { return pl_scan(force); }
+int hui_scan_cancel(void) { return pl_scan_cancel(); }
+
+void hui_get_scan_status(hui_scan_status *out) {
+  if (!out) return;
+  lib_scan_status st;
+  memset(&st, 0, sizeof(st));
+  pl_scan_status(&st);
+  out->running = st.running;
+  out->files = st.files;
+  out->tracks = st.tracks;
+  out->failed = st.failed;
+  copy_str(out->folder, sizeof(out->folder), st.folder);
+}
+
+int hui_set_favorite(uint32_t track, int on) { return pl_set_favorite(track, on); }
+int hui_playlist_new(const char *name) { return pl_playlist_new(name); }
+int hui_playlist_rename(uint32_t playlist, const char *name) {
+  return pl_playlist_rename(playlist, name);
+}
+int hui_playlist_delete(uint32_t playlist) { return pl_playlist_delete(playlist); }
+int hui_playlist_add(uint32_t playlist, hui_lib_kind kind, uint32_t id) {
+  return pl_playlist_add(playlist, (lib_kind)kind, id);
+}
+int hui_playlist_remove(uint32_t playlist, int index) {
+  return pl_playlist_remove(playlist, index);
+}
+int hui_playlist_move(uint32_t playlist, int from, int to) {
+  return pl_playlist_move(playlist, from, to);
+}
+int hui_playlist_export(uint32_t playlist) { return pl_playlist_export(playlist); }
+
+const hui_setting_def *hui_get_setting_def(uint8_t id) {
+  if (id >= HUI_SET_COUNT) return nullptr;
+  return &kDefs[id];
+}
+
+int32_t hui_setting_get(uint8_t id) {
+  if (id >= HUI_SET_COUNT) return HUI_VALUE_INVALID;
+  const hui_setting_def *d = &kDefs[id];
+  if (d->disabled) return HUI_VALUE_INVALID;
+  if (id == HUI_SET_STORAGE || id == HUI_SET_ABOUT || id == HUI_SET_DIAGNOSTICS) return 0;
+  if (id == HUI_SET_RESCAN) {
+    lib_scan_status st;
+    memset(&st, 0, sizeof(st));
+    pl_scan_status(&st);
+    return st.running ? 1 : 0;
+  }
+  if (id == HUI_SET_LANGUAGE) return g_language;
+  if (id == HUI_SET_SLEEP_TIMER) {
+    svc_status svc;
+    memset(&svc, 0, sizeof(svc));
+    pl_get_services(&svc);
+    if (svc.sleep_left_s <= 0) return 0;
+    int idx = sleep_choice_for_minutes(pl_setting(CFG_SLEEP_MIN));
+    return idx > 0 ? idx : 1;
+  }
+  int cfg = cfg_for_setting(id);
+  if (cfg < 0) return HUI_VALUE_INVALID;
+  return pl_setting((cfg_id)cfg);
+}
+
+int32_t hui_setting_set(uint8_t id, int32_t value) {
+  if (id >= HUI_SET_COUNT) return HUI_VALUE_INVALID;
+  const hui_setting_def *d = &kDefs[id];
+  if (d->disabled) return HUI_VALUE_INVALID;
+  if (id == HUI_SET_STORAGE || id == HUI_SET_ABOUT || id == HUI_SET_DIAGNOSTICS) return 0;
+  if (id == HUI_SET_RESCAN) {
+    pl_scan(1);
+    return 0;
+  }
+  if (id == HUI_SET_LANGUAGE) {
+    if (value < 0) value = 0;
+    if (value >= d->option_count) value = d->option_count - 1;
+    g_language = (int)value;
+    return value;
+  }
+  if (id == HUI_SET_SLEEP_TIMER) {
+    if (value < 0 || value >= (int32_t)d->option_count) return HUI_VALUE_INVALID;
+    if (d->disabled_options & (1u << (unsigned)value)) return HUI_VALUE_INVALID;
+    uint32_t mins = kSleepMinutes[value];
+    int rc = pl_sleep_timer((int)mins);
+    if (rc < 0) return rc;
+    if (mins > 0) pl_set_setting(CFG_SLEEP_MIN, (int32_t)mins);
+    return value;
+  }
+  if (d->kind == HUI_SET_CHOICE || d->kind == HUI_SET_TOGGLE) {
+    if (value < d->min) value = d->min;
+    if (value > d->max) value = d->max;
+    if (d->kind == HUI_SET_CHOICE && (d->disabled_options & (1u << (unsigned)value)))
+      return HUI_VALUE_INVALID;
+  }
+  int cfg = cfg_for_setting(id);
+  if (cfg < 0) return HUI_VALUE_INVALID;
+  return pl_set_setting((cfg_id)cfg, value);
+}
+
+int hui_settings_reset(void) { return pl_settings_reset(); }
+
+int hui_eq_preset_count(void) {
+  for (int i = 0; i < 32; i++)
+    if (!pl_eq_preset_name(i)) return i;
+  return 32;
+}
+
+const char *hui_eq_preset_name(int preset) { return pl_eq_preset_name(preset); }
+
+int hui_eq_preset_bands(int preset, int16_t out[HUI_EQ_BANDS]) {
+  if (!out) return HUI_ERR_ARG;
+  return pl_eq_preset_bands(preset, out);
+}
+
+void hui_get_caps(hui_caps *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  svc_status svc;
+  memset(&svc, 0, sizeof(svc));
+  pl_get_services(&svc);
+  // Conservative: enable service features only after the core/device checks pass.
+  out->card_sd = (svc.cards & 1) ? 1 : 0;
+  out->card_udisk = (svc.cards & 2) ? 1 : 0;
+  out->lineout = (svc.jacks & JACK_LINEOUT) ? 1 : 0;
+  out->balanced = (svc.jacks & JACK_BALANCED) ? 1 : 0;
+  out->spdif = (svc.jacks & JACK_SPDIF) ? 1 : 0;
+  out->usb_dac = (svc.jacks & JACK_USB_DAC) ? 1 : 0;
+  out->storage_info = 1;
+  out->about = 1;
+  out->diagnostics = 1;
+  // bt, bt_codecs, wifi, airplay, dlna, usb_storage, usb_charge, dsd_dop,
+  // dsd_native, mic, pedometer, ebook stay 0 until their checks pass.
+}
+
+void hui_get_services(hui_services *out) {
+  if (!out) return;
+  svc_status svc;
+  memset(&svc, 0, sizeof(svc));
+  pl_get_services(&svc);
+  memset(out, 0, sizeof(*out));
+  out->battery = svc.battery;
+  out->charging = svc.charging;
+  out->usb_power = svc.usb_power;
+  out->jacks = svc.jacks;
+  out->cards = svc.cards;
+  out->usb_connected = svc.usb_connected;
+  out->usb_mode = (hui_usb_mode)svc.usb_mode;
+  out->bt = (hui_link)svc.bt;
+  out->wifi = (hui_link)svc.wifi;
+  out->airplay = svc.airplay;
+  out->dlna = svc.dlna;
+  out->wifi_rssi = svc.wifi_rssi;
+  copy_str(out->bt_name, sizeof(out->bt_name), svc.bt_name);
+  copy_str(out->bt_addr, sizeof(out->bt_addr), svc.bt_addr);
+  copy_str(out->bt_codec, sizeof(out->bt_codec), svc.bt_codec);
+  copy_str(out->wifi_ssid, sizeof(out->wifi_ssid), svc.wifi_ssid);
+  copy_str(out->wifi_ip, sizeof(out->wifi_ip), svc.wifi_ip);
+  out->card_free = svc.card_free;
+  out->card_size = svc.card_size;
+  out->sleep_left_s = svc.sleep_left_s;
+}
+
+int hui_bt_enable(int on) { return pl_bt_enable(on); }
+int hui_bt_scan(int on) { return pl_bt_scan(on); }
+
+int hui_bt_devices(hui_bt_device *out, int max) {
+  if (!out || max <= 0) return 0;
+  int total = 0;
+  while (total < max) {
+    svc_bt_device tmp[8];
+    int want = max - total;
+    if (want > 8) want = 8;
+    int got = pl_bt_devices(tmp, want);
+    if (got <= 0) break;
+    for (int i = 0; i < got; i++) {
+      memset(&out[total + i], 0, sizeof(out[total + i]));
+      copy_str(out[total + i].addr, sizeof(out[total + i].addr), tmp[i].addr);
+      copy_str(out[total + i].name, sizeof(out[total + i].name), tmp[i].name);
+      out[total + i].paired = tmp[i].paired;
+      out[total + i].connected = tmp[i].connected;
+      out[total + i].audio = tmp[i].audio;
+    }
+    total += got;
+    if (got < want) break;
+  }
+  return total;
+}
+
+int hui_bt_pair(const char *addr) { return pl_bt_pair(addr); }
+int hui_bt_connect(const char *addr) { return pl_bt_connect(addr); }
+int hui_bt_disconnect(const char *addr) { return pl_bt_disconnect(addr); }
+int hui_bt_forget(const char *addr) { return pl_bt_forget(addr); }
+
+int hui_wifi_enable(int on) { return pl_wifi_enable(on); }
+int hui_wifi_scan(void) { return pl_wifi_scan(); }
+
+int hui_wifi_networks(hui_wifi_net *out, int max) {
+  if (!out || max <= 0) return 0;
+  int total = 0;
+  while (total < max) {
+    svc_wifi_net tmp[8];
+    int want = max - total;
+    if (want > 8) want = 8;
+    int got = pl_wifi_networks(tmp, want);
+    if (got <= 0) break;
+    for (int i = 0; i < got; i++) {
+      memset(&out[total + i], 0, sizeof(out[total + i]));
+      copy_str(out[total + i].ssid, sizeof(out[total + i].ssid), tmp[i].ssid);
+      out[total + i].rssi = tmp[i].rssi;
+      out[total + i].secured = tmp[i].secured;
+      out[total + i].saved = tmp[i].saved;
+      out[total + i].connected = tmp[i].connected;
+    }
+    total += got;
+    if (got < want) break;
+  }
+  return total;
+}
+
+int hui_wifi_connect(const char *ssid, const char *password) {
+  return pl_wifi_connect(ssid, password);
+}
+int hui_wifi_forget(const char *ssid) { return pl_wifi_forget(ssid); }
+int hui_set_usb_mode(hui_usb_mode mode) { return pl_usb_mode((svc_usb_mode)mode); }
+int hui_card_eject(int card) { return pl_card_eject(card); }
+int hui_sleep_timer(int minutes) { return pl_sleep_timer(minutes); }
+int hui_power_off(void) { return pl_power_off(); }
+int hui_reboot(void) { return pl_reboot(); }
+int hui_set_clock(int64_t unix_seconds) { return pl_set_clock(unix_seconds); }
+
+void hui_get_storage(hui_storage_info *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  svc_status svc;
+  memset(&svc, 0, sizeof(svc));
+  pl_get_services(&svc);
+  out->synthetic = 0;
+  out->sd_present = (svc.cards & 1) ? 1 : 0;
+  out->sd_free = svc.card_free;
+  out->sd_size = svc.card_size;
+  out->udisk_present = (svc.cards & 2) ? 1 : 0;
+  out->internal_ok = 0;  // player_api.h has no internal storage query
+}
+
+void hui_get_about(hui_about_info *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->synthetic = 0;
+  copy_str(out->device, sizeof(out->device), "HiBy R3 Pro");
+  copy_str(out->firmware, sizeof(out->firmware), "2.2 stock kernel");
+  copy_str(out->ui, sizeof(out->ui), "Halo music UI");
+  copy_str(out->core, sizeof(out->core), "player_api");
+  copy_str(out->dac, sizeof(out->dac), "unknown");
+  copy_str(out->serial, sizeof(out->serial), "");
+}
+
+void hui_get_diagnostics(hui_diagnostics *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  svc_status svc;
+  memset(&svc, 0, sizeof(svc));
+  pl_get_services(&svc);
+  out->synthetic = 0;
+  out->battery_ok = svc.battery >= 0 ? 1 : 0;
+  out->battery_present = svc.battery >= 0 ? 1 : 0;
+  out->charging = svc.charging;
+  out->usb = svc.usb_power;
+  out->battery_pct = svc.battery;
+  out->battery_mv = 0;
+  out->vbus_mv = 0;
+  out->cpu_temp_c10 = INT32_MIN;
+  // uptime/memory/CPU/fps/battery voltage are outside player_api.h: fill from
+  // halo_diagnostics.h / halo-system when wiring the device UI.
+}
+
+}  // extern "C"
+
+#endif  // HALO_UI_DATA_CORE_ADAPTER

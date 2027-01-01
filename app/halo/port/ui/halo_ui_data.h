@@ -1,0 +1,468 @@
+// halo_ui_data.h - the one data interface every Halo music UI screen includes.
+//
+// Owner: halo-ui-data (assignment #454 item 3). C++17, no core headers, no libc I/O.
+// The UI reads state and posts actions through hui_* only.  The fake provider
+// (halo_ui_data_fake.cpp) is the default.  A core adapter (halo_ui_data_core.cpp,
+// compiled with -DHALO_UI_DATA_CORE_ADAPTER and linked with app/core) implements the
+// same symbols on top of app/core/include/player_api.h; see
+// app/halo/port/reports/halo-ui-data.md for the function-by-function pl_* mapping.
+//
+// Conventions:
+//  - All calls are made from the UI thread; nothing blocks.
+//  - Strings are UTF-8 and always NUL-terminated; IDs are 0 when "none".
+//  - Action calls return HUI_OK (0) or a negative HUI_ERR_* (values match core
+//    CORE_ERR_* where they come from player_api.h).  Counts are >= 0.
+//  - State snapshots are plain structs: copy them and read the copy.
+#ifndef HALO_UI_DATA_H
+#define HALO_UI_DATA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HUI_TEXT 128
+#define HUI_PATH 512
+#define HUI_EQ_BANDS 10
+#define HUI_VALUE_INVALID INT32_MIN
+
+/* Result codes; numeric values mirror CORE_ERR_* in core_types.h. */
+enum {
+  HUI_OK          = 0,
+  HUI_ERR_ARG     = -1,
+  HUI_ERR_NOMEM   = -2,
+  HUI_ERR_IO      = -3,
+  HUI_ERR_CORRUPT = -4,
+  HUI_ERR_UNSUPP  = -5,
+  HUI_ERR_NOENT   = -6,
+  HUI_ERR_BUSY    = -7,
+  HUI_ERR_TIMEOUT = -8,
+  HUI_ERR_CANCEL  = -9,
+  HUI_ERR_NOSPC   = -10,
+  HUI_ERR_UNSAFE  = -11,
+  HUI_ERR_STATE   = -12
+};
+
+/* ---- enums; values mirror the core types so an adapter can cast ---------- */
+typedef enum hui_state {          /* eng_state */
+  HUI_ENG_STOPPED = 0,
+  HUI_ENG_LOADING,
+  HUI_ENG_PLAYING,
+  HUI_ENG_PAUSED
+} hui_state;
+
+typedef enum hui_repeat {         /* eng_repeat */
+  HUI_REPEAT_OFF = 0,
+  HUI_REPEAT_ALL,
+  HUI_REPEAT_ONE
+} hui_repeat;
+
+typedef enum hui_codec {          /* core_codec */
+  HUI_CODEC_NONE = 0,
+  HUI_CODEC_PCM,
+  HUI_CODEC_FLAC,
+  HUI_CODEC_ALAC,
+  HUI_CODEC_APE,
+  HUI_CODEC_WAVPACK,
+  HUI_CODEC_MP1,
+  HUI_CODEC_MP2,
+  HUI_CODEC_MP3,
+  HUI_CODEC_AAC,
+  HUI_CODEC_VORBIS,
+  HUI_CODEC_OPUS,
+  HUI_CODEC_WMA,
+  HUI_CODEC_DSD,
+  HUI_CODEC_DST,
+  HUI_CODEC_COUNT
+} hui_codec;
+
+typedef enum hui_port {           /* core_port */
+  HUI_PORT_OFF = 0,
+  HUI_PORT_HEADPHONE,
+  HUI_PORT_LINEOUT,
+  HUI_PORT_BALANCED,
+  HUI_PORT_SPDIF,
+  HUI_PORT_USB_DAC,
+  HUI_PORT_BLUETOOTH,
+  HUI_PORT_COUNT
+} hui_port;
+
+typedef enum hui_out_mode {       /* out_mode */
+  HUI_OUT_PCM = 0,
+  HUI_OUT_DOP,
+  HUI_OUT_DSD_NATIVE
+} hui_out_mode;
+
+typedef enum hui_lib_kind {       /* lib_kind */
+  HUI_LIB_SONGS = 0,
+  HUI_LIB_ALBUMS,
+  HUI_LIB_ARTISTS,
+  HUI_LIB_ALBUM_ARTISTS,
+  HUI_LIB_GENRES,
+  HUI_LIB_COMPOSERS,
+  HUI_LIB_FORMATS,
+  HUI_LIB_FOLDERS,
+  HUI_LIB_PLAYLISTS,
+  HUI_LIB_FAVORITES,
+  HUI_LIB_RECENT_PLAYED,
+  HUI_LIB_RECENT_ADDED,
+  HUI_LIB_RADIO,
+  HUI_LIB_KIND_COUNT
+} hui_lib_kind;
+
+typedef enum hui_lib_sort {       /* lib_sort */
+  HUI_SORT_NAME = 0,
+  HUI_SORT_NAME_DOWN,
+  HUI_SORT_ADDED,
+  HUI_SORT_ADDED_DOWN
+} hui_lib_sort;
+
+typedef enum hui_link {           /* svc_link; UNAVAILABLE is a UI extension */
+  HUI_LINK_OFF = 0,
+  HUI_LINK_STARTING,
+  HUI_LINK_IDLE,
+  HUI_LINK_CONNECTING,
+  HUI_LINK_CONNECTED,
+  HUI_LINK_FAILED,
+  HUI_LINK_UNAVAILABLE = 6
+} hui_link;
+
+typedef enum hui_usb_mode {       /* svc_usb_mode */
+  HUI_USB_STORAGE = 0,
+  HUI_USB_DAC,
+  HUI_USB_CHARGE
+} hui_usb_mode;
+
+typedef enum hui_live {           /* svc_live */
+  HUI_LIVE_NONE = 0,
+  HUI_LIVE_USB,
+  HUI_LIVE_AIRPLAY,
+  HUI_LIVE_DLNA
+} hui_live;
+
+enum {                            /* svc_status.jacks bits */
+  HUI_JACK_HEADSET = 1,
+  HUI_JACK_LINEOUT = 2,
+  HUI_JACK_BALANCED = 4,
+  HUI_JACK_SPDIF = 8,
+  HUI_JACK_USB_DAC = 16
+};
+
+enum { HUI_QUEUE_LAST = -1, HUI_QUEUE_NEXT = -2 };
+
+/* Events; values mirror pl_event_type. */
+typedef enum hui_event_type {
+  HUI_EV_NONE = 0,
+  HUI_EV_STATE,          /* value: hui_state */
+  HUI_EV_TRACK,          /* id: track now heard */
+  HUI_EV_QUEUE,          /* queue or order changed */
+  HUI_EV_QUEUE_END,
+  HUI_EV_PLAY_ERROR,     /* id, value: error, text: message */
+  HUI_EV_VOLUME,         /* value: new volume */
+  HUI_EV_PORT,           /* value: hui_port */
+  HUI_EV_LIST,           /* id: list handle; value: row count or error */
+  HUI_EV_LIBRARY,        /* scan/playlist/favourite changed: reopen lists */
+  HUI_EV_SCAN,           /* see hui_scan_status */
+  HUI_EV_ART,            /* id: art id; value: px or error */
+  HUI_EV_LYRICS,         /* id: track; value: line count (reserved) */
+  HUI_EV_SERVICES,       /* services status changed */
+  HUI_EV_BT_LIST,
+  HUI_EV_WIFI_LIST,
+  HUI_EV_SETTING,        /* value: hui_setting_id changed outside UI */
+  HUI_EV_LIVE,           /* value: hui_live, 0 ended */
+  HUI_EV_SLEEP_DUE,
+  HUI_EV_POWER_OFF,      /* value: 1 low battery */
+  HUI_EV_NOTICE          /* text: short message, value: error or 0 */
+} hui_event_type;
+
+typedef struct hui_event {
+  hui_event_type type;
+  uint32_t id;
+  int32_t value;
+  char text[64];
+} hui_event;
+
+/* ---- playback ------------------------------------------------------------ */
+typedef struct hui_playback {
+  hui_state state;
+  uint32_t track_id;       /* current track id, 0 none */
+  int32_t index, count;    /* place in queue and queue length; index -1 empty */
+  int64_t position_ms;     /* what is heard now */
+  int64_t duration_ms;     /* -1 unknown */
+  uint8_t volume;          /* 0..100 */
+  uint8_t volume_fixed;    /* 1: line out, volume keys do nothing */
+  uint8_t shuffle;
+  hui_repeat repeat;
+  hui_port port;
+  hui_codec codec;
+  hui_out_mode out;
+  uint32_t file_rate, out_rate;
+  uint8_t file_bits, file_channels;
+  uint8_t bit_perfect, dsp_bypassed;
+  uint8_t live;            /* hui_live */
+  uint32_t underruns;
+} hui_playback;
+
+typedef struct hui_track {
+  uint32_t id, album_id, artist_id, art;
+  char title[HUI_TEXT], artist[HUI_TEXT], album[HUI_TEXT];
+  char album_artist[HUI_TEXT], genre[HUI_TEXT], composer[HUI_TEXT];
+  uint16_t year, track_no, disc_no;   /* 0 unknown */
+  hui_codec codec;
+  uint32_t bitrate, duration_ms;
+  uint32_t file_rate;
+  uint8_t file_bits, file_channels;
+  uint64_t file_size;
+  uint8_t favorite, has_lyrics;
+  int16_t rg_track_cdb, rg_album_cdb; /* 0.01 dB; INT16_MIN = no tag */
+  uint16_t rg_track_peak, rg_album_peak;
+  char path[HUI_PATH];
+} hui_track;
+
+/* ---- library ------------------------------------------------------------- */
+typedef struct hui_query {        /* lib_query */
+  hui_lib_kind kind;
+  hui_lib_kind parent_kind;       /* used when parent != 0 */
+  uint32_t parent;
+  hui_lib_sort sort;
+  char search[64];                /* "" is everything; matches inside words */
+} hui_query;
+
+typedef struct hui_row {          /* lib_row; UI makes "12 songs" from count */
+  uint32_t id;
+  hui_lib_kind kind;              /* in a folder list: FOLDERS or SONGS */
+  uint32_t art;
+  uint32_t duration_ms;           /* song, or total of an album/playlist */
+  uint16_t count;                 /* songs inside; 0 for a song */
+  uint16_t track_no;
+  uint8_t favorite, missing;
+  uint8_t letter;                 /* 'A'..'Z' or '#' for the letter rail */
+  char title[HUI_TEXT];
+  char subtitle[HUI_TEXT];        /* artist of song/album; "" when none */
+} hui_row;
+
+typedef struct hui_scan_status {
+  uint8_t running;
+  uint32_t files, tracks, failed;
+  char folder[HUI_TEXT];
+} hui_scan_status;
+
+/* ---- services, capabilities, info --------------------------------------- */
+typedef struct hui_services {     /* svc_status */
+  int8_t battery;                 /* percent, -1 unknown */
+  uint8_t charging, usb_power;
+  uint8_t jacks;                  /* HUI_JACK_* bits */
+  uint8_t cards;                  /* bit0 /mnt/sd_0, bit1 /mnt/udisk_0 */
+  uint8_t usb_connected;
+  hui_usb_mode usb_mode;
+  hui_link bt, wifi;              /* HUI_LINK_UNAVAILABLE when not supported */
+  uint8_t airplay, dlna;
+  int8_t wifi_rssi;
+  char bt_name[64], bt_addr[18], bt_codec[16];
+  char wifi_ssid[33], wifi_ip[16];
+  uint64_t card_free, card_size;
+  int32_t sleep_left_s;           /* -1 off */
+} hui_services;
+
+/* Hardware/service capability flags.  0 means the feature is unavailable: the UI
+ * must show it disabled/greyed and must not call its action as if it worked. */
+typedef struct hui_caps {
+  uint8_t bt, bt_codecs;
+  uint8_t wifi;
+  uint8_t airplay, dlna;
+  uint8_t usb_storage, usb_dac, usb_charge;
+  uint8_t dsd_dop, dsd_native;
+  uint8_t lineout, balanced, spdif;
+  uint8_t card_sd, card_udisk;
+  uint8_t storage_info, about, diagnostics;
+  uint8_t mic;
+  uint8_t pedometer, ebook;       /* always 0 on this product */
+} hui_caps;
+
+typedef struct hui_bt_device {
+  char addr[18], name[64];
+  uint8_t paired, connected, audio;
+} hui_bt_device;
+
+typedef struct hui_wifi_net {
+  char ssid[33];
+  int8_t rssi;
+  uint8_t secured, saved, connected;
+} hui_wifi_net;
+
+typedef struct hui_storage_info {
+  uint8_t synthetic;              /* 1: fake provider values */
+  uint8_t sd_present, udisk_present, internal_ok;
+  uint64_t sd_free, sd_size;
+  uint64_t udisk_free, udisk_size;
+  uint64_t internal_free, internal_size;
+} hui_storage_info;
+
+typedef struct hui_about_info {
+  uint8_t synthetic;
+  char device[32];
+  char firmware[32];
+  char ui[32];
+  char core[32];
+  char dac[32];
+  char serial[32];
+} hui_about_info;
+
+typedef struct hui_diagnostics {
+  uint8_t synthetic;
+  uint8_t battery_ok, battery_present, charging, usb;
+  int8_t battery_pct;             /* -1 unknown */
+  uint16_t battery_mv, vbus_mv;
+  uint32_t uptime_s;
+  uint32_t mem_total_kb, mem_free_kb, mem_avail_kb;
+  int32_t cpu_temp_c10;           /* INT32_MIN: no sensor */
+  uint16_t cpu_load_permille;     /* 0..1000 */
+  uint16_t cpu_mhz;
+  uint16_t fps_x10;               /* frame rate x10, e.g. 590 = 59.0 fps */
+  uint32_t frames, dirty_frames;
+} hui_diagnostics;
+
+/* ---- settings catalogue -------------------------------------------------- */
+typedef enum hui_setting_id {
+  HUI_SET_EQ_ON = 0,
+  HUI_SET_EQ_PRESET,
+  HUI_SET_EQ_B0, HUI_SET_EQ_B1, HUI_SET_EQ_B2, HUI_SET_EQ_B3, HUI_SET_EQ_B4,
+  HUI_SET_EQ_B5, HUI_SET_EQ_B6, HUI_SET_EQ_B7, HUI_SET_EQ_B8, HUI_SET_EQ_B9,
+  HUI_SET_DSD_MODE,
+  HUI_SET_GAIN,
+  HUI_SET_DAC_FILTER,
+  HUI_SET_BALANCE,
+  HUI_SET_VOLUME_MAX,
+  HUI_SET_GAPLESS,
+  HUI_SET_REPLAYGAIN,
+  HUI_SET_SHUFFLE,
+  HUI_SET_REPEAT,
+  HUI_SET_USB_MODE,
+  HUI_SET_BT_ON,
+  HUI_SET_BT_CODEC,
+  HUI_SET_WIFI_ON,
+  HUI_SET_SLEEP_TIMER,
+  HUI_SET_LANGUAGE,
+  HUI_SET_SCAN_AUTO,
+  HUI_SET_RESCAN,
+  HUI_SET_STORAGE,
+  HUI_SET_ABOUT,
+  HUI_SET_DIAGNOSTICS,
+  HUI_SET_COUNT
+} hui_setting_id;
+
+typedef enum hui_set_kind {
+  HUI_SET_SLIDER = 0,             /* min..max step, unit */
+  HUI_SET_TOGGLE,                 /* value 0/1 */
+  HUI_SET_CHOICE,                 /* value is index into options */
+  HUI_SET_ACTION,                 /* tap triggers action; value 0 or running */
+  HUI_SET_INFO                    /* opens info screen; value 0 */
+} hui_set_kind;
+
+typedef struct hui_setting_def {
+  uint8_t id;                     /* hui_setting_id */
+  const char *key;                /* stable key (matches core settings name) */
+  const char *label;
+  hui_set_kind kind;
+  int32_t min, max, step, def;
+  uint8_t option_count;
+  const char *const *options;     /* CHOICE labels; value = option index */
+  uint32_t disabled_options;      /* bit i: option i unavailable */
+  const char *unit;               /* "dB", "%", "0.1 dB", "ms"; may be NULL */
+  uint8_t disabled;               /* whole row unavailable */
+  const char *note;               /* reason or help text; may be NULL */
+} hui_setting_def;
+
+/* ---- life and events ----------------------------------------------------- */
+void hui_init(void);              /* pl_init(NULL) */
+void hui_shutdown(void);          /* pl_shutdown() */
+void hui_tick(uint32_t dt_ms);    /* advance fake clock; adapter drains pl_poll */
+int  hui_poll_event(hui_event *out); /* pl_poll */
+
+/* ---- playback ------------------------------------------------------------ */
+void hui_get_playback(hui_playback *out);      /* pl_get_status */
+int  hui_get_track(uint32_t id, hui_track *out); /* pl_get_track */
+int  hui_play(void);                           /* pl_play */
+int  hui_pause(void);                          /* pl_pause */
+int  hui_toggle(void);                         /* pl_toggle */
+int  hui_stop(void);                           /* pl_stop */
+int  hui_next(void);                           /* pl_next */
+int  hui_prev(void);                           /* pl_prev */
+int  hui_seek(int64_t ms);                     /* pl_seek */
+int  hui_set_volume(int percent);              /* pl_set_volume */
+int  hui_set_shuffle(int on);                  /* pl_set_shuffle */
+int  hui_set_repeat(hui_repeat r);             /* pl_set_repeat */
+
+/* ---- library play and queue --------------------------------------------- */
+int  hui_play_list(uint32_t list, int row, int shuffle); /* pl_play_list */
+int  hui_play_item(hui_lib_kind kind, uint32_t id, int shuffle); /* pl_play_item */
+int  hui_enqueue(hui_lib_kind kind, uint32_t id, int where);     /* pl_enqueue */
+int  hui_queue_rows(int first, int n, hui_row *out);             /* pl_queue_rows */
+int  hui_queue_jump(int index);                /* pl_queue_jump */
+int  hui_queue_move(int from, int to);         /* pl_queue_move */
+int  hui_queue_remove(int index);              /* pl_queue_remove */
+int  hui_queue_clear(void);                    /* pl_queue_clear */
+
+/* ---- lists; up to 8 open; close when done; maps pl_list_* ------------- */
+uint32_t hui_list_open(const hui_query *q);    /* pl_list_open */
+int  hui_list_count(uint32_t list);            /* PL_EV_LIST value */
+int  hui_list_rows(uint32_t list, int first, int n, hui_row *out); /* pl_list_rows */
+int  hui_list_letter(uint32_t list, uint8_t letter); /* pl_list_letter */
+void hui_list_close(uint32_t list);            /* pl_list_close */
+
+/* ---- cover art (px one of 64,120,240,360; NULL while absent) ------------ */
+const uint16_t *hui_art(uint32_t art, int px); /* pl_art */
+
+/* ---- library changes ----------------------------------------------------- */
+int  hui_scan(int force);                      /* pl_scan */
+int  hui_scan_cancel(void);                    /* pl_scan_cancel */
+void hui_get_scan_status(hui_scan_status *out); /* pl_scan_status */
+int  hui_set_favorite(uint32_t track, int on); /* pl_set_favorite */
+int  hui_playlist_new(const char *name);       /* pl_playlist_new (id or 0) */
+int  hui_playlist_rename(uint32_t playlist, const char *name);
+int  hui_playlist_delete(uint32_t playlist);
+int  hui_playlist_add(uint32_t playlist, hui_lib_kind kind, uint32_t id);
+int  hui_playlist_remove(uint32_t playlist, int index);
+int  hui_playlist_move(uint32_t playlist, int from, int to);
+int  hui_playlist_export(uint32_t playlist);
+
+/* ---- settings ------------------------------------------------------------ */
+const hui_setting_def *hui_get_setting_def(uint8_t id); /* NULL for bad id */
+int32_t hui_setting_get(uint8_t id);   /* invalid/disabled -> HUI_VALUE_INVALID */
+int32_t hui_setting_set(uint8_t id, int32_t value); /* returns value after limits */
+int  hui_settings_reset(void);         /* pl_settings_reset */
+int  hui_eq_preset_count(void);
+const char *hui_eq_preset_name(int preset);     /* pl_eq_preset_name */
+int  hui_eq_preset_bands(int preset, int16_t out[HUI_EQ_BANDS]); /* pl_eq_preset_bands */
+
+/* ---- services, capabilities and screens --------------------------------- */
+void hui_get_caps(hui_caps *out);
+void hui_get_services(hui_services *out);      /* pl_get_services */
+int  hui_bt_enable(int on);                    /* pl_bt_enable */
+int  hui_bt_scan(int on);                      /* pl_bt_scan */
+int  hui_bt_devices(hui_bt_device *out, int max); /* pl_bt_devices */
+int  hui_bt_pair(const char *addr);            /* pl_bt_pair */
+int  hui_bt_connect(const char *addr);         /* pl_bt_connect */
+int  hui_bt_disconnect(const char *addr);      /* pl_bt_disconnect */
+int  hui_bt_forget(const char *addr);          /* pl_bt_forget */
+int  hui_wifi_enable(int on);                  /* pl_wifi_enable */
+int  hui_wifi_scan(void);                      /* pl_wifi_scan */
+int  hui_wifi_networks(hui_wifi_net *out, int max); /* pl_wifi_networks */
+int  hui_wifi_connect(const char *ssid, const char *password); /* pl_wifi_connect */
+int  hui_wifi_forget(const char *ssid);        /* pl_wifi_forget */
+int  hui_set_usb_mode(hui_usb_mode mode);      /* pl_usb_mode */
+int  hui_card_eject(int card);                 /* pl_card_eject */
+int  hui_sleep_timer(int minutes);             /* pl_sleep_timer */
+int  hui_power_off(void);                      /* pl_power_off */
+int  hui_reboot(void);                         /* pl_reboot */
+int  hui_set_clock(int64_t unix_seconds);      /* pl_set_clock */
+void hui_get_storage(hui_storage_info *out);
+void hui_get_about(hui_about_info *out);
+void hui_get_diagnostics(hui_diagnostics *out);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
