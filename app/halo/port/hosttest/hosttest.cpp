@@ -794,7 +794,8 @@ static const char *const kScreenNamesExpected[38] = {
     "About",        "Diagnostics",
 };
 
-static const char *const kStateNames[49] = {
+static const int kStateCount = 60;
+static const char *const kStateNames[kStateCount] = {
     "home", "home_page1", "home_page2", "now_playing", "now_playing_playing", "now_playing_paused",
     "now_playing_strip", "now_playing_queue", "queue_panel", "queue", "diagnostics", "settings",
     "search", "search_keyboard", "search_results", "rescan_running", "eq", "disabled_bt",
@@ -804,9 +805,13 @@ static const char *const kStateNames[49] = {
     "lyrics", "now_playing_lyrics_unavailable", "lyrics_unavailable", "diagnostics_lower", "diagnostics_buttons", "diagnostics_led",
     "diagnostics_sd", "diagnostics_buttons_led_sd", "diagnostics_led_active", "eq_center", "eq_bands", "eq_curve",
     "album_covers",
+    // Round 5 (#591): Settings end/confirm, toast, empty/loading/large/scanning.
+    "settings_end", "settings_confirm_off", "settings_confirm_restart",
+    "toast_notice", "toast_error", "toast_long",
+    "empty_library", "library_loading", "large_library", "large_albums", "scanning",
 };
 
-static const int kStateCur[49] = {
+static const int kStateCur[kStateCount] = {
     0, 0, 0, 17, 17, 17, 17, 17,
     17, 16, 37, 18, 14, 14, 15, 35,
     19, 30, 31, 29, 20, 34, 36, 30,
@@ -814,9 +819,12 @@ static const int kStateCur[49] = {
     17, 17, 17, 17, 17, 17, 17, 37,
     37, 37, 37, 37, 37, 19, 19, 19,
     3,
+    18, 18, 18,
+    0, 0, 0,
+    5, 5, 5, 3, 5,
 };
 
-static const bool kStateLive[49] = {
+static const bool kStateLive[kStateCount] = {
     false, false, false, true, true, false, true, false,
     false, false, true, false, false, false, false, true,
     false, false, false, false, false, false, false, false,
@@ -824,6 +832,9 @@ static const bool kStateLive[49] = {
     true, true, true, true, true, true, true, true,
     true, true, true, true, true, false, false, false,
     false,
+    false, false, false,
+    true, true, true,
+    false, false, false, false, false,
 };
 
 // ---------------------------------------------------------------------------
@@ -2394,6 +2405,1139 @@ static void check_diagnostics_round3(void) {
   set_diag_missing();
 }
 
+// ---------------------------------------------------------------------------
+// Round-5 checks (#591): delayed answers, toasts, Settings power confirm,
+// empty library/scanning, large library visible-only cover requests.
+// ---------------------------------------------------------------------------
+static uint64_t snap_diff_region(const Snap &a, const Snap &b, int x0, int y0, int x1, int y1) {
+  uint64_t n = 0;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) n += (a.fb[y * W + x] != b.fb[y * W + x]);
+  return n;
+}
+
+static uint64_t snap_diff(const Snap &a, const Snap &b) { return snap_diff_region(a, b, 0, 0, W, H); }
+
+static int bright_count(const Snap &s, int x0, int y0, int x1, int y1) {
+  return count_region(s, x0, y0, x1, y1, [](uint16_t c) { return bright(c); });
+}
+
+static int ink_count(const Snap &s, int x0, int y0, int x1, int y1) {
+  return count_region(s, x0, y0, x1, y1, [](uint16_t c) { return c != 0; });
+}
+
+static int text_ink_bbox(const Snap &s, int y0, int y1, bool only_bright, int *minx, int *maxx) {
+  int mn = W, mx = -1, n = 0;
+  for (int y = y0; y < y1; y++)
+    for (int x = 0; x < W; x++) {
+      uint16_t c = s.fb[y * W + x];
+      bool on = only_bright ? bright(c) : (c != 0);
+      if (!on) continue;
+      if (x < mn) mn = x;
+      if (x > mx) mx = x;
+      n++;
+    }
+  if (minx) *minx = mx >= mn ? mn : -1;
+  if (maxx) *maxx = mx >= mn ? mx : -1;
+  return n;
+}
+
+static void check_text_line(const Snap &s, int y0, int y1, bool only_bright, const HaloFont &font,
+                            const char *expect, const char *label, int tol = 22) {
+  int mn = -1, mx = -1;
+  int n = text_ink_bbox(s, y0, y1, only_bright, &mn, &mx);
+  int measured = mx >= mn ? mx - mn + 1 : 0;
+  int expected = expect ? halo_text_width(font, expect, 0) : 0;
+  int center = mx >= mn ? (mn + mx) / 2 : -1;
+  bool ok = n > 25 && measured > 0 && abs(measured - expected) <= tol && abs(center - 180) <= 8;
+  check(ok, "%s: text '%s' ink n=%d x=%d..%d width=%d expected~%d center=%d (expect ~180)", label,
+        expect ? expect : "?", n, mn, mx, measured, expected, center);
+}
+
+static int row_band_bright(const Snap &s) { return bright_count(s, 0, 88, W, 152); }
+
+static bool wait_scan_reopen_loading(Snap &out, int max_frames = 90) {
+  for (int i = 0; i < max_frames; i++) {
+    frame_once();
+    Snap s = take_snap();
+    if (row_band_bright(s) == 0 && bright_count(s, 64, 210, 296, 246) > 50) {
+      out = s;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void fake_restore_defaults(void) {
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(0, 0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  hui_fake_set_power_result(HUI_ERR_UNSUPP);
+  hui_fake_set_art_unavailable(0);
+  hui_fake_reset_stats();
+}
+
+struct ToastInfo {
+  bool present = false;
+  int minx = 0, maxx = -1, miny = 0, maxy = -1;
+  int surf_px = 0;
+  int bright_px = 0;
+};
+
+static ToastInfo toast_info(const Snap &s) {
+  ToastInfo t;
+  ArtBox b = color_bbox(s, col_surf(), 0, 400, W, H);
+  t.minx = b.minx;
+  t.maxx = b.maxx;
+  t.miny = b.miny;
+  t.maxy = b.maxy;
+  t.surf_px = (int)b.px;
+  t.present = b.px > 5000 && b.minx >= 14 && b.maxx <= 345 && b.miny >= 405 && b.maxy <= 476;
+  if (t.present) t.bright_px = bright_count(s, 28, 412, 332, 472);
+  return t;
+}
+
+static void check_toast_geometry(const Snap &s, const Snap &base, const char *label) {
+  ToastInfo t = toast_info(s);
+  logf("// %s toast: present=%d bbox x=%d..%d y=%d..%d surface_px=%d bright=%d\n", label, (int)t.present,
+       t.minx, t.maxx, t.miny, t.maxy, t.surf_px, t.bright_px);
+  check(t.present, "%s: toast panel missing geometry (surface=%d bbox=%d..%d,%d..%d)", label, t.surf_px,
+        t.minx, t.maxx, t.miny, t.maxy);
+  check(abs(t.minx - 16) <= 1 && abs(t.maxx - 343) <= 1, "%s: toast x bbox %d..%d expected 16..343", label,
+        t.minx, t.maxx);
+  check(abs(t.miny - 412) <= 1 && abs(t.maxy - 471) <= 1, "%s: toast y bbox %d..%d expected 412..471", label,
+        t.miny, t.maxy);
+  check(t.bright_px > 40, "%s: toast text ink missing (%d bright px)", label, t.bright_px);
+  uint64_t outside = snap_diff_region(s, base, 0, 0, W, 412) + snap_diff_region(s, base, 0, 472, W, H);
+  check(outside == 0, "%s: toast changed pixels outside bottom panel band (%llu px)", label,
+        (unsigned long long)outside);
+}
+
+static void check_round5_delayed_lists(void) {
+  logf("// --- round5 delayed lists ---\n");
+  static const int list_screens[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15};
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  for (int si = 0; si < (int)(sizeof(list_screens) / sizeof(list_screens[0])); si++) {
+    int scr = list_screens[si];
+    const char *nm = halo_music_ui_screen_name(scr);
+    std::string base = sanitize(nm ? nm : "list");
+    hui_fake_set_delay_frames(0);
+    halo_music_ui_screen_show(scr);
+    settle();
+    Snap ref = take_snap();
+    check(halo_music_ui_screen_current() == scr, "delayed list %s: show cur=%d", nm,
+          halo_music_ui_screen_current());
+
+    // Trigger HUI_EV_LIBRARY via scan completion so the active list reopens with a
+    // delayed answer on the already-settled screen.
+    hui_fake_set_delay_frames(12);
+    int src = hui_scan(1);
+    check(src == HUI_OK, "delayed list %s: hui_scan rc=%d", nm, src);
+    Snap load;
+    bool got_load = wait_scan_reopen_loading(load);
+    check(got_load, "delayed list %s: never showed Loading after reopen", nm);
+    if (!got_load) {
+      hui_fake_set_delay_frames(0);
+      continue;
+    }
+    check(row_band_bright(load) == 0, "delayed list %s: rows drawn on loading frame (bright=%d)", nm,
+          row_band_bright(load));
+    check_text_line(load, 208, 248, true, inter_23, "Loading...", (std::string("delayed list ") + nm + " loading").c_str());
+    save_png(g_out + "/delay_list_" + base + "_loading.png", load.fb);
+
+    // Still loading one frame and 11 frames later; filled exactly on frame 12.
+    frame_once();
+    check(row_band_bright(take_snap()) == 0, "delayed list %s: filled at frame 1 (expected loading)", nm);
+    for (int k = 2; k <= 11; k++) frame_once();
+    Snap still = take_snap();
+    check(row_band_bright(still) == 0, "delayed list %s: filled before due frame 12", nm);
+    frame_once();
+    Snap filled = take_snap();
+    check(row_band_bright(filled) > 40, "delayed list %s: no rows after due frame (%d bright)", nm,
+          row_band_bright(filled));
+
+    bool covers = (scr == 3 || scr == 10);
+    uint64_t fd = snap_diff(filled, ref);
+    if (covers && fd != 0) {
+      // Covers have their own delayed answer: first placeholder, then HUI_EV_ART.
+      ArtBox tile = art_bbox(filled, 4, 96, 66, 144);
+      int surf_tile = surface_px_region(filled, 4, 96, 66, 144);
+      logf("// delayed list %s placeholder tile art_px=%llu surface_px=%d\n", nm,
+           (unsigned long long)tile.px, surf_tile);
+      check(tile.px < 900 && surf_tile > 1000, "delayed list %s: expected placeholder tile (art=%llu surf=%d)",
+            nm, (unsigned long long)tile.px, surf_tile);
+      save_png(g_out + "/delay_list_" + base + "_placeholder.png", filled.fb);
+      for (int k = 1; k < 12; k++) frame_once();
+      Snap pre = take_snap();
+      check(art_bbox(pre, 4, 96, 66, 144).px < 900, "delayed list %s: cover arrived before due", nm);
+      frame_once();
+      filled = take_snap();
+      fd = snap_diff(filled, ref);
+      check(art_bbox(filled, 4, 96, 66, 144).px > 1200, "delayed list %s: cover missing after HUI_EV_ART",
+            nm);
+    }
+    check(fd == 0, "delayed list %s: filled screen differs from immediate reference (%llu px)", nm,
+          (unsigned long long)fd);
+    save_png(g_out + "/delay_list_" + base + "_filled.png", filled.fb);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0,
+          "delayed list %s: damage mismatch after fill shadow=%llu fb=%llu", nm,
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+    hui_fake_set_delay_frames(0);
+    hui_fake_set_scan_status(0, 0, 0, 0, "");
+  }
+
+  // Full deterministic delay range 1..20 on Songs: loading on frame 0, filled
+  // exactly on frame N, never before.
+  hui_fake_set_delay_frames(0);
+  halo_music_ui_screen_show(5);
+  settle();
+  Snap songs_ref = take_snap();
+  for (int N = 1; N <= 20; N++) {
+    hui_fake_set_delay_frames(N);
+    hui_scan(1);
+    Snap load;
+    bool ok = wait_scan_reopen_loading(load);
+    check(ok, "delay range %d: Songs never showed Loading", N);
+    if (!ok) continue;
+    std::string lab = "delay range " + std::to_string(N) + " loading";
+    check_text_line(load, 208, 248, true, inter_23, "Loading...", lab.c_str());
+    bool early = false;
+    for (int k = 1; k < N; k++) {
+      frame_once();
+      if (row_band_bright(take_snap()) != 0) early = true;
+    }
+    check(!early, "delay range %d: list filled before due frame", N);
+    frame_once();
+    Snap fill = take_snap();
+    uint64_t diff = snap_diff(fill, songs_ref);
+    check(row_band_bright(fill) > 40, "delay range %d: no rows at due frame", N);
+    check(diff == 0, "delay range %d: filled list differs from immediate reference (%llu px)", N,
+          (unsigned long long)diff);
+    if (N == 1 || N == 20) {
+      char nm[64];
+      snprintf(nm, sizeof nm, "delay_range_songs_%02d_loading.png", N);
+      save_png(g_out + "/" + nm, load.fb);
+      snprintf(nm, sizeof nm, "delay_range_songs_%02d_filled.png", N);
+      save_png(g_out + "/" + nm, fill.fb);
+    }
+  }
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+}
+
+static void check_round5_delayed_np_and_covers(void) {
+  logf("// --- round5 delayed track info, covers, lyrics ---\n");
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(0, 0);
+  hui_fake_set_art_unavailable(0);
+
+  // Now Playing: delayed track info (BUSY) and delayed 240 px cover (HU_EV_ART).
+  halo_music_ui_screen_show(17);
+  settle();
+  hui_pause();
+  settle();
+  // Seed the single 240 px UI art cache with album 1006 so album 1001 is a miss below.
+  hui_fake_set_delay_frames(0);
+  hui_play_item(HUI_LIB_ALBUMS, 1006, 0);
+  hui_pause();
+  settle();
+  static const int delays[] = {1, 2, 5, 12, 20};
+  for (int di = 0; di < (int)(sizeof(delays) / sizeof(delays[0])); di++) {
+    int N = delays[di];
+    uint32_t album_id = (uint32_t)(1001 + di);
+    hui_fake_set_delay_frames(N);
+    int rc = hui_play_item(HUI_LIB_ALBUMS, album_id, 0);
+    check(rc == HUI_OK, "delay np %d: play_item album %u rc=%d", N, (unsigned)album_id, rc);
+    hui_pause();
+    hui_playback pb;
+    hui_get_playback(&pb);
+    uint32_t tid = pb.track_id;
+    check(tid != 0, "delay np %d: no track id after play_item", N);
+    Snap loading_snap;
+    bool have_loading = false;
+    Snap placeholder;
+    uint32_t art_id = 0;
+    for (int k = 1; k <= N; k++) {
+      frame_once();
+      Snap s = take_snap();
+      hui_track tr;
+      memset(&tr, 0, sizeof tr);
+      int gr = hui_get_track(tid, &tr);
+      if (k < N) {
+        check(gr == HUI_ERR_BUSY, "delay np %d: hui_get_track at frame %d/%d rc=%d expected BUSY", N, k, N,
+              gr);
+        check(tr.id == 0 && tr.title[0] == 0, "delay np %d: BUSY track info not zeroed at frame %d", N, k);
+        if (k == 1) {
+          loading_snap = s;
+          have_loading = true;
+          check_text_line(s, 174, 206, true, inter_23, "Loading...",
+                          (std::string("delay np ") + std::to_string(N) + " loading").c_str());
+          if (N == 12) save_png(g_out + "/delay_np_loading.png", s.fb);
+        }
+      } else {
+        check(gr == HUI_OK && tr.id == tid && tr.title[0] != 0,
+              "delay np %d: track info not ready at due frame (rc=%d id=%u title='%s')", N, gr,
+              (unsigned)tr.id, tr.title);
+        placeholder = s;
+        art_id = tr.art;
+        check(art_id != 0, "delay np %d: track art id 0", N);
+        check(hui_art_pending(art_id, 240) == 1, "delay np %d: art not pending after track info", N);
+        ArtBox box = art_bbox(s, 60, 88, 300, 292);
+        int surf = surface_px_region(s, 80, 90, 280, 290);
+        logf("// delay np %d placeholder: art_px=%llu surface_px=%d bbox=%d..%d,%d..%d\n", N,
+             (unsigned long long)box.px, surf, box.minx, box.maxx, box.miny, box.maxy);
+        check(surf > 25000 && box.px < 6000,
+              "delay np %d: expected placeholder cover (surface=%d art=%llu)", N, surf,
+              (unsigned long long)box.px);
+        if (N == 12) save_png(g_out + "/delay_np_placeholder.png", s.fb);
+      }
+    }
+    if (N > 1) check(have_loading, "delay np %d: no Loading frame captured", N);
+    for (int k = 1; k < N; k++) frame_once();
+    if (N > 1) {
+      Snap pre = take_snap();
+      check(art_bbox(pre, 60, 88, 300, 292).px < 6000, "delay np %d: cover arrived early", N);
+      check(hui_art_pending(art_id, 240) == 1, "delay np %d: art pending cleared early", N);
+    }
+    frame_once();
+    Snap full = take_snap();
+    ArtBox full_box = art_bbox(full, 60, 88, 300, 292);
+    check(hui_art_pending(art_id, 240) == 0, "delay np %d: art still pending after due", N);
+    check(full_box.px > 10000 && abs(full_box.width() - 200) <= 2 && abs(full_box.height() - 200) <= 2,
+          "delay np %d: cover missing after HUI_EV_ART (art_px=%llu %dx%d)", N,
+          (unsigned long long)full_box.px, full_box.width(), full_box.height());
+    if (!placeholder.fb.empty())
+      check(snap_diff(full, placeholder) > 5000, "delay np %d: placeholder did not redraw to cover", N);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0,
+          "delay np %d: damage mismatch after cover shadow=%llu fb=%llu", N,
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+    if (N == 12) save_png(g_out + "/delay_np_cover_ready.png", full.fb);
+  }
+  hui_fake_set_delay_frames(0);
+
+  // Status bar on Home: late track info fills the title after N frames.
+  halo_music_ui_screen_show(0);
+  settle();
+  Snap home_base = take_snap();
+  int base_title = ink_count(home_base, 28, 4, 250, 29);
+  hui_fake_set_delay_frames(12);
+  hui_play_item(HUI_LIB_ALBUMS, 1006, 0);
+  hui_pause();
+  frame_once();
+  Snap home_load = take_snap();
+  save_png(g_out + "/delay_home_trackinfo_loading.png", home_load.fb);
+  int title_load = ink_count(home_load, 28, 4, 250, 29);
+  check(title_load == 0, "delay status bar: stale title shown while track info loads (%d px, old=%d)",
+        title_load, base_title);
+  for (int k = 2; k < 12; k++) frame_once();
+  Snap home_pre = take_snap();
+  check(ink_count(home_pre, 28, 4, 250, 29) == 0,
+        "delay status bar: title appeared before due frame");
+  frame_once();
+  Snap home_ready = take_snap();
+  save_png(g_out + "/delay_home_trackinfo_ready.png", home_ready.fb);
+  int title_ready = ink_count(home_ready, 28, 4, 250, 29);
+  logf("// delayed Home status title: load=%d ready=%d base=%d\n", title_load, title_ready, base_title);
+  check(title_ready > 150, "delay status bar: track title missing after due frame (%d px)", title_ready);
+  check(snap_diff_region(home_ready, home_load, 28, 4, 250, 29) > 100,
+        "delay status bar: status bar did not redraw after track info");
+  hui_fake_set_delay_frames(0);
+
+  // Lyrics panel: loading then filled on exact delayed frame (1..20 samples).
+  hui_fake_set_delay_frames(0);
+  int lrc = halo_music_ui_test_state("now_playing_lyrics");
+  check(lrc == 0, "delay lyrics: state rc=%d", lrc);
+  hui_pause();
+  settle();
+  settle();
+  hui_seek(25000);
+  settle();
+  Snap lyrics_ref = take_snap();
+  tap(28, 60);
+  settle();
+  check(halo_music_ui_screen_current() == 17, "delay lyrics: back left NP cur=%d",
+        halo_music_ui_screen_current());
+  for (int di = 0; di < (int)(sizeof(delays) / sizeof(delays[0])); di++) {
+    int N = delays[di];
+    tap(180, 190);  // cover -> control sheet
+    settle();
+    hui_fake_set_delay_frames(N);
+    tap_release_only(303, 132);  // Lyrics button
+    Snap load = take_snap();
+    check(halo_music_ui_screen_current() == 17, "delay lyrics %d: left NP", N);
+    ArtBox panel = color_bbox(load, col_surf(), 0, 88, W, 420);
+    check(panel.px > 40000 && abs(panel.miny - 88) <= 1 && abs(panel.maxy - 407) <= 1,
+          "delay lyrics %d: lyrics panel missing (surface=%llu maxy=%d)", N,
+          (unsigned long long)panel.px, panel.maxy);
+    check_text_line(load, 226, 254, true, inter_23, "Loading lyrics...",
+                    (std::string("delay lyrics ") + std::to_string(N) + " loading").c_str());
+    int acc_body = count_region(load, 32, 130, 328, 396, [](uint16_t c) { return c == col_accent(); });
+    check(acc_body == 0, "delay lyrics %d: accent lyric lines drawn while loading (%d px)", N, acc_body);
+    if (N == 12) save_png(g_out + "/delay_lyrics_loading.png", load.fb);
+    for (int k = 1; k < N; k++) frame_once();
+    if (N > 1) {
+      Snap pre = take_snap();
+      std::vector<std::pair<int, int>> pc;
+      int pn = count_line_clusters(pre, 32, 328, 130, 396, pc);
+      check(pn != 8, "delay lyrics %d: lyrics lines appeared before due frame", N);
+    }
+    frame_once();
+    Snap full = take_snap();
+    std::vector<std::pair<int, int>> clusters;
+    int ncl = count_line_clusters(full, 32, 328, 130, 396, clusters);
+    int aline = accent_line_index(full, clusters);
+    logf("// delay lyrics %d: lines=%d accent_line=%d\n", N, ncl, aline);
+    check(ncl == 8 && aline == 2, "delay lyrics %d: expected 8 lines with accent 2, got %d/%d", N, ncl,
+          aline);
+    uint64_t ldiff = snap_diff(full, lyrics_ref);
+    check(ldiff == 0, "delay lyrics %d: filled panel differs from immediate reference (%llu px)", N,
+          (unsigned long long)ldiff);
+    if (N == 12) save_png(g_out + "/delay_lyrics_ready.png", full.fb);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0,
+          "delay lyrics %d: damage mismatch shadow=%llu fb=%llu", N,
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+    tap(28, 60);  // close lyrics panel, stay NP
+    settle();
+    check(halo_music_ui_screen_current() == 17, "delay lyrics %d: back left NP cur=%d", N,
+          halo_music_ui_screen_current());
+  }
+  // Queue screen/panel rows come from the immediate queue, not the delayed list path:
+  // they must render rows (no stuck Loading) even with delay 12 enabled.
+  hui_fake_set_delay_frames(12);
+  halo_music_ui_screen_show(16);
+  settle();
+  Snap qscreen = take_snap();
+  int qrows = bright_count(qscreen, 16, 96, 340, 480);
+  logf("// delayed queue screen: bright rows px=%d\n", qrows);
+  check(qrows > 200, "delayed queue screen: rows missing/stuck loading (%d bright px)", qrows);
+  save_png(g_out + "/delay_queue_ready.png", qscreen.fb);
+  DamageRes dq = damage_check();
+  check(dq.shadow_diff == 0 && dq.fb_diff == 0,
+        "delayed queue screen: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)dq.shadow_diff, (unsigned long long)dq.fb_diff);
+  hui_fake_set_delay_frames(0);
+
+  // Art unavailable fallback on Now Playing: placeholder stays and cleans up.
+  // Seed the 240 px UI cache with album 1006 first so album 1001 must ask the provider.
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_art_unavailable(0);
+  hui_play_item(HUI_LIB_ALBUMS, 1006, 0);
+  hui_pause();
+  halo_music_ui_test_state("now_playing_paused");
+  settle();
+  hui_fake_set_art_unavailable(1);
+  hui_play_item(HUI_LIB_ALBUMS, 1001, 0);
+  hui_pause();
+  halo_music_ui_test_state("now_playing_paused");
+  settle();
+  Snap noart = take_snap();
+  ArtBox nbox = art_bbox(noart, 60, 88, 300, 292);
+  int nsurf = surface_px_region(noart, 80, 90, 280, 290);
+  logf("// art unavailable NP: art_px=%llu surface_px=%d\n", (unsigned long long)nbox.px, nsurf);
+  check(nsurf > 25000 && nbox.px < 6000, "art unavailable: placeholder tile missing (surf=%d art=%llu)",
+        nsurf, (unsigned long long)nbox.px);
+  IdleRes aidle = idle_frames(30);
+  check(aidle.bands == 0 && aidle.presents == 0, "art unavailable NP: not clean idle d=%u p=%u",
+        aidle.dirty_frames, aidle.presents);
+  hui_fake_set_art_unavailable(0);
+  settle();
+  Snap withart = take_snap();
+  ArtBox wbox = art_bbox(withart, 60, 88, 300, 292);
+  check(wbox.px > 10000, "art unavailable restore: cover did not appear (%llu px)",
+        (unsigned long long)wbox.px);
+  DamageRes d = damage_check();
+  check(d.shadow_diff == 0 && d.fb_diff == 0,
+        "art unavailable restore: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+}
+
+static void check_round5_toast(void) {
+  logf("// --- round5 toast ---\n");
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(0, 0);
+  halo_music_ui_screen_show(0);
+  settle();
+  Snap home = take_snap();
+
+  // 1) Event path HUI_EV_NOTICE (hui_playlist_export -> fake push_event).
+  int rc = hui_playlist_export(5001);
+  check(rc == HUI_ERR_UNSUPP, "toast notice: hui_playlist_export rc=%d", rc);
+  frame_once();
+  Snap first = take_snap();
+  check_toast_geometry(first, home, "toast notice event");
+  int vis = 1;
+  bool single = true;
+  for (int i = 0; i < 230; i++) {
+    frame_once();
+    Snap s = take_snap();
+    ToastInfo ti = toast_info(s);
+    if (!ti.present) break;
+    vis++;
+    if (ti.miny < 405 || ti.maxy > 476) single = false;
+  }
+  logf("// toast notice event visible frames=%d\n", vis);
+  check(vis >= 176 && vis <= 188, "toast notice: visible %d frames expected ~180 (3 s)", vis);
+  check(single, "toast notice: unexpected second panel geometry");
+  Snap gone = take_snap();
+  check(snap_diff(gone, home) == 0, "toast notice: screen did not restore to Home (%llu px)",
+        (unsigned long long)snap_diff(gone, home));
+  DamageRes d = damage_check();
+  check(d.shadow_diff == 0 && d.fb_diff == 0,
+        "toast notice: damage after dismiss shadow=%llu fb=%llu",
+        (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+
+  // 2) Empty-text HUI_EV_PLAY_ERROR fallback (named state uses the event helper).
+  rc = halo_music_ui_test_state("toast_error");
+  check(rc == 0, "toast error: state rc=%d", rc);
+  frame_once();
+  Snap err = take_snap();
+  check_toast_geometry(err, home, "toast error fallback");
+  {
+    int emn = -1, emx = -1;
+    int en = text_ink_bbox(err, 430, 456, true, &emn, &emx);
+    int ew = halo_text_width(inter_18, "Can't play this file (-4)", 0);
+    int emeas = emx >= emn ? emx - emn + 1 : 0;
+    check(en > 25 && emn >= 30 && emn <= 36 && abs(emeas - ew) <= 20,
+          "toast error fallback: text ink n=%d x=%d..%d width=%d expected~%d (left x~32)", en, emn, emx,
+          emeas, ew);
+  }
+  // auto-dismiss too
+  for (int i = 0; i < 200; i++) {
+    frame_once();
+    if (!toast_info(take_snap()).present) break;
+  }
+  check(!toast_info(take_snap()).present, "toast error: did not auto-dismiss");
+  check(snap_diff(take_snap(), home) == 0, "toast error: screen did not restore to Home");
+
+  // 3) Queue: one visible slot, second event waits for the 3 s expiry; never two at once.
+  rc = halo_music_ui_test_state("toast_notice");
+  check(rc == 0, "toast queue: toast_notice rc=%d", rc);
+  frame_once();
+  Snap t_first = take_snap();
+  check_toast_geometry(t_first, home, "toast queue first");
+  rc = hui_playlist_export(5001);
+  check(rc == HUI_ERR_UNSUPP, "toast queue: second notice push rc=%d", rc);
+  frame_once();
+  Snap t_still = take_snap();
+  check(snap_diff_region(t_first, t_still, 0, 400, W, H) == 0,
+        "toast queue: second message overlaid the first immediately");
+  bool overlapped = false;
+  int change_at = -1;
+  Snap t_second;
+  for (int i = 1; i <= 260; i++) {
+    frame_once();
+    Snap s = take_snap();
+    ToastInfo ti = toast_info(s);
+    if (!ti.present) {
+      check(false, "toast queue: panel vanished at frame %d before second message", i);
+      break;
+    }
+    if (ti.miny < 405 || ti.maxy > 476) overlapped = true;
+    if (snap_diff_region(s, t_first, 0, 400, W, H) != 0) {
+      change_at = i;
+      t_second = s;
+      break;
+    }
+  }
+  logf("// toast queue first->second change_at=%d overlapped=%d\n", change_at, (int)overlapped);
+  check(change_at >= 174 && change_at <= 190, "toast queue: second started at frame %d expected ~178",
+        change_at);
+  check(!overlapped, "toast queue: toast geometry left bottom band (two panels?)");
+  if (change_at > 0) {
+    check_toast_geometry(t_second, home, "toast queue second");
+    int vis2 = 1;
+    bool single2 = true;
+    for (int i = 0; i < 230; i++) {
+      frame_once();
+      Snap s = take_snap();
+      ToastInfo ti = toast_info(s);
+      if (!ti.present) break;
+      vis2++;
+      if (ti.miny < 405 || ti.maxy > 476) single2 = false;
+    }
+    logf("// toast queue second visible frames=%d\n", vis2);
+    check(vis2 >= 172 && vis2 <= 186, "toast queue: second visible %d frames expected ~180", vis2);
+    check(single2, "toast queue: two panels seen while second active");
+    check(snap_diff(take_snap(), home) == 0, "toast queue: did not restore to Home after both");
+  }
+
+  // 4) Long toast wraps inside the panel without clipping at the screen edge.
+  rc = halo_music_ui_test_state("toast_long");
+  check(rc == 0, "toast long: state rc=%d", rc);
+  frame_once();
+  Snap tl = take_snap();
+  check_toast_geometry(tl, home, "toast long");
+  int lminx = W, lmaxx = -1;
+  for (int y = 412; y < 472; y++)
+    for (int x = 0; x < W; x++) {
+      if (!bright(tl.fb[y * W + x])) continue;
+      if (x < lminx) lminx = x;
+      if (x > lmaxx) lmaxx = x;
+    }
+  check(lminx >= 30 && lmaxx <= 330, "toast long: text ink x=%d..%d outside panel fit", lminx, lmaxx);
+  // clear it
+  halo_music_ui_screen_show(0);
+  settle();
+}
+
+static void check_round5_settings(void) {
+  logf("// --- round5 settings end + confirm ---\n");
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_power_result(HUI_ERR_UNSUPP);
+  int rc = halo_music_ui_test_state("settings_end");
+  check(rc == 0, "settings_end: state rc=%d", rc);
+  settle();
+  Snap base = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings_end: cur=%d",
+        halo_music_ui_screen_current());
+  int b22 = bright_count(base, 16, 356, 344, 412);
+  int b23 = bright_count(base, 16, 420, 344, 476);
+  logf("// settings_end rows: switch_off bright=%d restart bright=%d\n", b22, b23);
+  check(b22 > 60 && b23 > 60, "settings_end: Switch off/Restart rows missing bright text (%d/%d)", b22, b23);
+
+  // Open Switch off sheet.
+  tap(180, 384);
+  Snap sheet = take_snap();
+  ArtBox card = color_bbox(sheet, col_surf(), 0, 80, 350, 420);
+  logf("// settings confirm off card x=%d..%d y=%d..%d px=%llu\n", card.minx, card.maxx, card.miny,
+       card.maxy, (unsigned long long)card.px);
+  check(card.px > 25000 && abs(card.minx - 24) <= 1 && abs(card.maxx - 335) <= 1 &&
+            abs(card.miny - 136) <= 1 && abs(card.maxy - 335) <= 1,
+        "settings confirm off: sheet card bbox x=%d..%d y=%d..%d px=%llu", card.minx, card.maxx,
+        card.miny, card.maxy, (unsigned long long)card.px);
+  int acc = count_region(sheet, 188, 252, 320, 308, [](uint16_t c) { return c == col_accent(); });
+  int cancel_bg = color_bbox(sheet, col_press(), 40, 252, 172, 308).px;
+  int card_text = bright_count(sheet, 40, 150, 320, 308);
+  logf("// settings confirm off: accent_px=%d cancel_bg=%llu card_bright=%d\n", acc,
+       (unsigned long long)cancel_bg, card_text);
+  check(acc > 2000, "settings confirm off: Confirm accent button missing (%d px)", acc);
+  check(cancel_bg > 2000, "settings confirm off: Cancel button missing (%llu px)",
+        (unsigned long long)cancel_bg);
+  check(card_text > 150, "settings confirm off: title/message/buttons text missing (%d px)", card_text);
+
+  // Cancel with UNSUPP: closes locally, no API call (else sheet would stay with error).
+  tap(106, 280);
+  Snap after_cancel = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings cancel: cur=%d", halo_music_ui_screen_current());
+  check(snap_diff(after_cancel, base) == 0, "settings cancel: did not return to Settings base (%llu px)",
+        (unsigned long long)snap_diff(after_cancel, base));
+
+  // Outside tap: no action, sheet stays unchanged.
+  tap(180, 384);
+  Snap sheet_before_out = take_snap();
+  tap(180, 400);
+  Snap sheet_after_out = take_snap();
+  check(snap_diff(sheet_after_out, sheet_before_out) == 0,
+        "settings outside tap: screen changed (%llu px)",
+        (unsigned long long)snap_diff(sheet_after_out, sheet_before_out));
+  check(color_bbox(sheet_after_out, col_surf(), 0, 80, 350, 420).px > 25000,
+        "settings outside tap: sheet closed unexpectedly");
+
+  // Back arrow cancels the sheet, stays in Settings and returns to base.
+  tap(28, 60);
+  Snap after_back = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings back sheet: cur=%d",
+        halo_music_ui_screen_current());
+  check(snap_diff(after_back, base) == 0, "settings back sheet: did not return to base (%llu px)",
+        (unsigned long long)snap_diff(after_back, base));
+
+  // Confirm with HUI_OK: calls fake hui_power_off -> closes sheet back to base.
+  hui_fake_set_power_result(HUI_OK);
+  tap(180, 384);
+  check(color_bbox(take_snap(), col_surf(), 0, 80, 350, 420).px > 25000, "settings off: sheet not open");
+  tap(254, 280);
+  Snap after_ok = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings off ok: cur=%d",
+        halo_music_ui_screen_current());
+  check(color_bbox(after_ok, col_surf(), 0, 80, 350, 420).px < 200,
+        "settings off ok: sheet still open after HUI_OK");
+  check(snap_diff(after_ok, base) == 0, "settings off ok: did not restore base (%llu px)",
+        (unsigned long long)snap_diff(after_ok, base));
+
+  // Restart row with HUI_OK: opens Restart sheet and confirms back to base.
+  tap(180, 448);
+  Snap rsheet = take_snap();
+  ArtBox rcard = color_bbox(rsheet, col_surf(), 0, 80, 350, 420);
+  check(rcard.px > 25000 && abs(rcard.minx - 24) <= 1 && abs(rcard.maxy - 335) <= 1,
+        "settings restart sheet: card missing bbox x=%d..%d y=%d..%d", rcard.minx, rcard.maxx,
+        rcard.miny, rcard.maxy);
+  save_png(g_out + "/settings_confirm_restart.png", rsheet.fb);
+  tap(254, 280);
+  Snap after_reboot = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings restart ok: cur=%d",
+        halo_music_ui_screen_current());
+  check(color_bbox(after_reboot, col_surf(), 0, 80, 350, 420).px < 200,
+        "settings restart ok: sheet still open after HUI_OK");
+  check(snap_diff(after_reboot, base) == 0, "settings restart ok: did not restore base (%llu px)",
+        (unsigned long long)snap_diff(after_reboot, base));
+
+  // Error keeps sheet open, dims Confirm, shows unavailable; cancel marks row Unavailable.
+  hui_fake_set_power_result(HUI_ERR_UNSUPP);
+  tap(180, 384);
+  Snap before_err = take_snap();
+  tap(254, 280);
+  Snap err = take_snap();
+  ArtBox ecard = color_bbox(err, col_surf(), 0, 80, 350, 420);
+  int eacc = count_region(err, 188, 252, 320, 308, [](uint16_t c) { return c == col_accent(); });
+  int errline = ink_count(err, 40, 214, 320, 238);
+  logf("// settings off error: card_px=%llu accent=%d errline=%d diff=%llu\n",
+       (unsigned long long)ecard.px, eacc, errline,
+       (unsigned long long)snap_diff(err, before_err));
+  check(halo_music_ui_screen_current() == 18, "settings off error: cur=%d",
+        halo_music_ui_screen_current());
+  check(ecard.px > 25000, "settings off error: sheet closed on error");
+  check(eacc == 0, "settings off error: Confirm still accent (%d px)", eacc);
+  check(errline > 40, "settings off error: unavailable detail text missing (%d px)", errline);
+  check(snap_diff(err, before_err) > 500, "settings off error: sheet did not redraw error");
+  save_png(g_out + "/settings_error_switch_off.png", err.fb);
+  tap(106, 280);  // cancel
+  Snap err_cancel = take_snap();
+  check(halo_music_ui_screen_current() == 18, "settings off error cancel: cur=%d",
+        halo_music_ui_screen_current());
+  check(color_bbox(err_cancel, col_surf(), 0, 80, 350, 420).px < 200,
+        "settings off error cancel: sheet still open");
+  int row22_bright = bright_count(err_cancel, 16, 356, 344, 412);
+  int row22_ink = ink_count(err_cancel, 16, 356, 344, 412);
+  int row23_bright = bright_count(err_cancel, 16, 420, 344, 476);
+  logf("// settings off error row: switch_off bright=%d ink=%d restart bright=%d\n", row22_bright,
+       row22_ink, row23_bright);
+  check(row22_bright == 0 && row22_ink > 100, "settings off error: Switch off row not dim/Unavailable (bright=%d ink=%d)",
+        row22_bright, row22_ink);
+  check(row23_bright > 60, "settings off error: Restart row wrongly dimmed");
+  // Disabled row tap does nothing.
+  tap(180, 384);
+  check(color_bbox(take_snap(), col_surf(), 0, 80, 350, 420).px < 200,
+        "settings off error: disabled Switch off row reopened sheet");
+  // Leaving Settings resets the per-visit error state.
+  tap(28, 60);
+  check(halo_music_ui_screen_current() == 0, "settings off leave: expected Home cur=%d",
+        halo_music_ui_screen_current());
+  rc = halo_music_ui_test_state("settings_end");
+  check(rc == 0, "settings end reenter: rc=%d", rc);
+  settle();
+  Snap reenter = take_snap();
+  int re_bright = bright_count(reenter, 16, 356, 344, 412);
+  check(re_bright > 60, "settings end reenter: Switch off row still dim (%d bright)", re_bright);
+  check(snap_diff(reenter, base) == 0, "settings end reenter: differs from base (%llu px)",
+        (unsigned long long)snap_diff(reenter, base));
+
+  // Restart error path (HUI_ERR_IO).
+  hui_fake_set_power_result(HUI_ERR_IO);
+  tap(180, 448);
+  tap(254, 280);
+  Snap rerr = take_snap();
+  int racc = count_region(rerr, 188, 252, 320, 308, [](uint16_t c) { return c == col_accent(); });
+  int rerrline = ink_count(rerr, 40, 214, 320, 238);
+  logf("// settings restart error: accent=%d errline=%d card_px=%llu\n", racc, rerrline,
+       (unsigned long long)color_bbox(rerr, col_surf(), 0, 80, 350, 420).px);
+  check(color_bbox(rerr, col_surf(), 0, 80, 350, 420).px > 25000,
+        "settings restart error: sheet closed on error");
+  check(racc == 0 && rerrline > 40, "settings restart error: not dimmed/error shown (acc=%d line=%d)",
+        racc, rerrline);
+  save_png(g_out + "/settings_error_restart.png", rerr.fb);
+  tap(106, 280);
+  Snap rerr_cancel = take_snap();
+  check(bright_count(rerr_cancel, 16, 356, 344, 412) > 60,
+        "settings restart error: Switch off row wrongly dimmed");
+  check(bright_count(rerr_cancel, 16, 420, 344, 476) == 0 &&
+            ink_count(rerr_cancel, 16, 420, 344, 476) > 100,
+        "settings restart error: Restart row not dim/Unavailable");
+  hui_fake_set_power_result(HUI_ERR_UNSUPP);
+  tap(28, 60);
+  check(halo_music_ui_screen_current() == 0, "settings restart leave: expected Home cur=%d",
+        halo_music_ui_screen_current());
+}
+
+static void check_round5_empty_scan(void) {
+  logf("// --- round5 empty library + scanning ---\n");
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  hui_fake_set_empty_library(1);
+  halo_music_ui_screen_show(5);
+  settle();
+  Snap empty = take_snap();
+  check(halo_music_ui_screen_current() == 5, "empty: cur=%d", halo_music_ui_screen_current());
+  check(bright_count(empty, 0, 88, W, 200) == 0, "empty: unexpected bright content above title");
+  check_text_line(empty, 212, 244, true, inter_23, "Library is empty", "empty library title");
+  check_text_line(empty, 248, 276, false, inter_18, "Insert a card or start a scan",
+                  "empty library sub", 28);
+  int empty_title_minx = -1, empty_title_maxx = -1;
+  text_ink_bbox(empty, 212, 244, true, &empty_title_minx, &empty_title_maxx);
+  int nosongs_w = halo_text_width(inter_23, "No songs", 0);
+  check(empty_title_minx >= 0 && (empty_title_maxx - empty_title_minx + 1) > nosongs_w + 20,
+        "empty: title looks like stuck 'No songs' (width=%d, No songs=%d)",
+        empty_title_maxx - empty_title_minx + 1, nosongs_w);
+  save_png(g_out + "/empty_library.png", empty.fb);
+  DamageRes de = damage_check();
+  check(de.shadow_diff == 0 && de.fb_diff == 0, "empty: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)de.shadow_diff, (unsigned long long)de.fb_diff);
+
+  // Empty library loading frame then Library is empty (no stuck No songs).
+  hui_fake_set_delay_frames(12);
+  hui_fake_set_empty_library(1);
+  frame_once();
+  Snap eload = take_snap();
+  check_text_line(eload, 208, 248, true, inter_23, "Loading...", "empty delayed loading");
+  check(row_band_bright(eload) == 0, "empty delayed: rows drawn on loading frame");
+  save_png(g_out + "/empty_library_loading.png", eload.fb);
+  for (int k = 1; k < 12; k++) frame_once();
+  Snap epre = take_snap();
+  check(bright_count(epre, 64, 210, 296, 246) > 30, "empty delayed: loading vanished early");
+  frame_once();
+  Snap efill = take_snap();
+  check(snap_diff(efill, empty) == 0, "empty delayed: filled differs from empty reference (%llu px)",
+        (unsigned long long)snap_diff(efill, empty));
+  DamageRes de2 = damage_check();
+  check(de2.shadow_diff == 0 && de2.fb_diff == 0, "empty delayed: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)de2.shadow_diff, (unsigned long long)de2.fb_diff);
+  hui_fake_set_delay_frames(0);
+
+  // Held scan status on empty library: clear Scanning.../progress/folder text.
+  hui_fake_set_scan_status(1, 12, 3, 1, "/mnt/sd_0/Music");
+  advance_frames(2);
+  settle();
+  Snap scan1 = take_snap();
+  check_text_line(scan1, 188, 220, true, inter_23, "Scanning...", "scanning title");
+  check_text_line(scan1, 226, 254, true, inter_18, "12 files, 3 tracks, 1 failed",
+                  "scanning progress", 26);
+  check_text_line(scan1, 258, 284, false, inter_18, "/mnt/sd_0/Music", "scanning folder", 28);
+  check(bright_count(scan1, 0, 88, W, 180) == 0, "scanning: unexpected rows/content above title");
+  save_png(g_out + "/scanning_held_progress.png", scan1.fb);
+  int scan_surface_above = surface_px_region(scan1, 0, 88, W, 184);
+  check(scan_surface_above == 0, "scanning: blank/surface box above title (%d px)", scan_surface_above);
+
+  // Live progress update changes the progress line without stale pixels.
+  hui_fake_set_scan_status(1, 120, 40, 0, "/mnt/sd_0/Music");
+  advance_frames(2);
+  settle();
+  Snap scan2 = take_snap();
+  check_text_line(scan2, 226, 254, true, inter_18, "120 files, 40 tracks", "scanning progress update", 26);
+  uint64_t sdiff = snap_diff_region(scan1, scan2, 16, 222, 344, 258);
+  logf("// scanning progress update diff=%llu\n", (unsigned long long)sdiff);
+  check(sdiff > 200, "scanning: progress update did not redraw (%llu px)", (unsigned long long)sdiff);
+  save_png(g_out + "/scanning_held_progress2.png", scan2.fb);
+  DamageRes ds = damage_check();
+  check(ds.shadow_diff == 0 && ds.fb_diff == 0, "scanning: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)ds.shadow_diff, (unsigned long long)ds.fb_diff);
+
+  // Completion/clear returns to Library is empty exactly.
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  advance_frames(2);
+  settle();
+  Snap scan_done = take_snap();
+  check(snap_diff(scan_done, empty) == 0, "scanning done: did not return to empty screen (%llu px)",
+        (unsigned long long)snap_diff(scan_done, empty));
+
+  // Auto scan on empty library: Scanning... then completion + HUI_EV_LIBRARY reopen
+  // (delayed) ends at Library is empty, never stuck No songs/blank.
+  hui_fake_set_delay_frames(0);
+  halo_music_ui_screen_show(5);
+  settle();
+  hui_fake_set_delay_frames(5);
+  hui_scan(1);
+  frame_once();
+  Snap auto_scan = take_snap();
+  check_text_line(auto_scan, 188, 220, true, inter_23, "Scanning...", "scanning auto start");
+  save_png(g_out + "/scanning_auto_start.png", auto_scan.fb);
+  for (int i = 0; i < 40; i++) frame_once();
+  settle();
+  Snap auto_done = take_snap();
+  int adiff = snap_diff(auto_done, empty);
+  logf("// scanning auto done diff vs empty=%d\n", adiff);
+  check(adiff == 0, "scanning auto done: did not settle to Library is empty (%d px)", adiff);
+  DamageRes da = damage_check();
+  check(da.shadow_diff == 0 && da.fb_diff == 0, "scanning auto: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)da.shadow_diff, (unsigned long long)da.fb_diff);
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  hui_fake_set_large_library(0, 0);
+}
+
+static void check_round5_large(void) {
+  logf("// --- round5 large library (5000 songs / 400 albums) ---\n");
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(400, 5000);
+  // Counts/rows through the data API.
+  hui_query q;
+  memset(&q, 0, sizeof q);
+  q.kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  uint32_t hs = hui_list_open(&q);
+  check(hs != 0 && hui_list_ready(hs), "large songs: list not ready");
+  check(hui_list_count(hs) == 5000, "large songs: count=%d expected 5000", hui_list_count(hs));
+  hui_row r0, rl;
+  memset(&r0, 0, sizeof r0);
+  memset(&rl, 0, sizeof rl);
+  check(hui_list_rows(hs, 0, 1, &r0) == 1 && hui_list_rows(hs, 4999, 1, &rl) == 1,
+        "large songs: rows 0/4999 unavailable");
+  logf("// large songs rows: first='%s' id=%u last='%s' id=%u\n", r0.title, (unsigned)r0.id, rl.title,
+       (unsigned)rl.id);
+  check(r0.id >= 1 && r0.id <= 5000 && rl.id >= 1 && rl.id <= 5000 && r0.id != rl.id,
+        "large songs: row ids not in 1..5000 (%u/%u)", (unsigned)r0.id, (unsigned)rl.id);
+  hui_list_close(hs);
+  memset(&q, 0, sizeof q);
+  q.kind = HUI_LIB_ALBUMS;
+  q.sort = HUI_SORT_NAME;
+  uint32_t ha = hui_list_open(&q);
+  check(ha != 0 && hui_list_ready(ha), "large albums: list not ready");
+  check(hui_list_count(ha) == 400, "large albums: count=%d expected 400", hui_list_count(ha));
+  hui_row a0;
+  memset(&a0, 0, sizeof a0);
+  check(hui_list_rows(ha, 0, 1, &a0) == 1, "large albums: row0 unavailable");
+  uint32_t top_art = a0.art;
+  logf("// large albums row0 '%s' id=%u art=%u\n", a0.title, (unsigned)a0.id, (unsigned)top_art);
+  hui_list_close(ha);
+
+  // 5000-song list: 0 cover art calls, rows render, scroll/rail jump keeps 0.
+  hui_fake_reset_stats();
+  halo_music_ui_screen_show(5);
+  settle();
+  Snap songs_top = take_snap();
+  check(halo_music_ui_screen_current() == 5, "large songs: cur=%d", halo_music_ui_screen_current());
+  int req_songs0 = (int)hui_fake_art_requests();
+  int rows_top = 0;
+  for (int i = 0; i < 6; i++) {
+    int bb = bright_count(songs_top, 16, 88 + i * 64 + 4, 340, 88 + (i + 1) * 64 - 4);
+    if (bb > 40) rows_top++;
+  }
+  logf("// large songs: art_requests=%d visible_bright_rows=%d/6\n", req_songs0, rows_top);
+  check(req_songs0 == 0, "large songs: %d cover art calls expected 0", req_songs0);
+  check(rows_top >= 5, "large songs: only %d/6 rows rendered", rows_top);
+  save_png(g_out + "/large_songs_top.png", songs_top.fb);
+  drag(180, 420, 180, 320, 10);
+  settle();
+  Snap songs_scroll = take_snap();
+  check(snap_diff(songs_scroll, songs_top) > 1000, "large songs: drag scroll did not move content");
+  check(hui_fake_art_requests() == 0, "large songs: art requests after scroll=%u",
+        (unsigned)hui_fake_art_requests());
+  tap(340, 470);  // letter rail jump to tail
+  settle();
+  Snap songs_tail = take_snap();
+  check(snap_diff(songs_tail, songs_top) > 1000, "large songs: rail jump did not move content");
+  int songs_tail_rows = 0;
+  for (int i = 0; i < 6; i++) {
+    int bb = bright_count(songs_tail, 16, 88 + i * 64 + 4, 340, 88 + (i + 1) * 64 - 4);
+    if (bb > 40) songs_tail_rows++;
+  }
+  check(songs_tail_rows >= 5, "large songs tail: only %d/6 rows rendered", songs_tail_rows);
+  check(hui_fake_art_requests() == 0, "large songs: art requests after rail=%u",
+        (unsigned)hui_fake_art_requests());
+  DamageRes dsl = damage_check();
+  check(dsl.shadow_diff == 0 && dsl.fb_diff == 0,
+        "large songs: damage mismatch shadow=%llu fb=%llu", (unsigned long long)dsl.shadow_diff,
+        (unsigned long long)dsl.fb_diff);
+
+  // 400 albums: evict the 10-slot UI thumbnail cache first so the initial top view
+  // really requests its visible covers (7 rows = 7 hui_art calls).
+  halo_music_ui_screen_show(3);
+  settle();
+  tap(340, 410);
+  settle();
+  tap(340, 250);
+  settle();
+  hui_fake_reset_stats();
+  halo_music_ui_screen_show(3);
+  settle();
+  Snap alb_top = take_snap();
+  int req_initial = (int)hui_fake_art_requests();
+  logf("// large albums top: art_requests=%d (expected 7 visible rows)\n", req_initial);
+  check(req_initial >= 6 && req_initial <= 8, "large albums: initial art requests=%d expected ~7", req_initial);
+  for (int i = 0; i < 6; i++) {
+    ArtBox b = art_bbox(alb_top, 4, 96 + i * 64, 66, 144 + i * 64);
+    check(b.px > 1200, "large albums: visible row %d cover missing (%llu art px)", i,
+          (unsigned long long)b.px);
+  }
+  save_png(g_out + "/large_albums_top.png", alb_top.fb);
+
+  // One-row slow drag: only the one new cover entering at the bottom is requested.
+  drag(180, 420, 180, 320, 12, true);
+  settle();
+  Snap alb_scroll = take_snap();
+  int req_scroll = (int)hui_fake_art_requests();
+  int d1 = req_scroll - req_initial;
+  logf("// large albums slow 1-row scroll: +%d requests (total %d)\n", d1, req_scroll);
+  check(d1 >= 1 && d1 <= 2, "large albums scroll: +%d art requests expected 1", d1);
+  check(snap_diff(alb_scroll, alb_top) > 1000, "large albums: slow scroll did not move content");
+  check(bright_count(alb_scroll, 16, 88, 340, 480) > 100, "large albums: blank after scroll");
+  DamageRes dal = damage_check();
+  check(dal.shadow_diff == 0 && dal.fb_diff == 0,
+        "large albums scroll: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)dal.shadow_diff, (unsigned long long)dal.fb_diff);
+  IdleRes aidle = idle_frames(30);
+  check(aidle.bands == 0 && aidle.presents == 0 && hui_fake_art_requests() == (uint32_t)req_scroll,
+        "large albums scroll: idle not clean/stats changed d=%u p=%u req=%u", aidle.dirty_frames,
+        aidle.presents, (unsigned)hui_fake_art_requests());
+
+  // Rail jump to the tail: only the 7 newly visible covers are requested.
+  tap(340, 470);
+  settle();
+  Snap alb_tail = take_snap();
+  int req_tail = (int)hui_fake_art_requests();
+  int d2 = req_tail - req_scroll;
+  logf("// large albums rail tail: +%d requests (total %d, 400 albums)\n", d2, req_tail);
+  check(d2 >= 6 && d2 <= 8, "large albums rail: +%d art requests expected 7", d2);
+  check(req_tail <= 18, "large albums: total art requests %d too high (rows left on screen)", req_tail);
+  check(snap_diff(alb_tail, alb_top) > 1000, "large albums: rail jump did not move content");
+  int tail_art = 0;
+  for (int i = 0; i < 6; i++) {
+    int y0 = 88 + i * 64 + 8;
+    if (y0 + 48 <= H) tail_art += ink_count(alb_tail, 8, y0, 62, y0 + 48);
+  }
+  check(tail_art > 5000, "large albums tail: covers missing after rail jump (%d ink px)", tail_art);
+  save_png(g_out + "/large_albums_tail.png", alb_tail.fb);
+  DamageRes dat = damage_check();
+  check(dat.shadow_diff == 0 && dat.fb_diff == 0,
+        "large albums tail: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)dat.shadow_diff, (unsigned long long)dat.fb_diff);
+
+  // Delayed list + cover on 400 albums after evicting top ids from the UI cache:
+  // Loading -> rows with placeholder -> HUI_EV_ART fills covers to the top reference.
+  tap(340, 200);
+  settle();
+  tap(340, 280);
+  settle();
+  hui_fake_set_delay_frames(12);
+  hui_track favtr;
+  int fav0 = (hui_get_track(1, &favtr) == HUI_OK) ? favtr.favorite : 0;
+  int frc = hui_set_favorite(1, fav0 ? 0 : 1);
+  check(frc == HUI_OK, "large albums delayed: set_favorite rc=%d", frc);
+  Snap load;
+  bool got_load = wait_scan_reopen_loading(load, 20);
+  check(got_load, "large albums delayed: never showed Loading after HUI_EV_LIBRARY");
+  if (got_load) {
+    check_text_line(load, 208, 248, true, inter_23, "Loading...", "large albums delayed loading");
+    save_png(g_out + "/large_cover_loading.png", load.fb);
+    for (int k = 1; k <= 12; k++) frame_once();
+    Snap ph = take_snap();
+    ArtBox ptile = art_bbox(ph, 4, 96, 66, 144);
+    int psurf = surface_px_region(ph, 4, 96, 66, 144);
+    logf("// large albums placeholder: tile art_px=%llu surface=%d pending=%d\n",
+         (unsigned long long)ptile.px, psurf, hui_art_pending(top_art, 64));
+    check(ptile.px < 900 && psurf > 1000, "large albums delayed: placeholder tile missing (art=%llu surf=%d)",
+          (unsigned long long)ptile.px, psurf);
+    check(hui_art_pending(top_art, 64) == 1, "large albums delayed: art not pending");
+    save_png(g_out + "/large_cover_placeholder.png", ph.fb);
+    for (int k = 1; k < 12; k++) frame_once();
+    Snap pre = take_snap();
+    check(art_bbox(pre, 4, 96, 66, 144).px < 900, "large albums delayed: cover arrived early");
+    frame_once();
+    Snap ready = take_snap();
+    ArtBox rtile = art_bbox(ready, 4, 96, 66, 144);
+    logf("// large albums cover ready: tile art_px=%llu pending=%d diff_vs_top=%llu\n",
+         (unsigned long long)rtile.px, hui_art_pending(top_art, 64),
+         (unsigned long long)snap_diff(ready, alb_top));
+    check(rtile.px > 1200, "large albums delayed: cover missing after HUI_EV_ART (%llu px)",
+          (unsigned long long)rtile.px);
+    check(hui_art_pending(top_art, 64) == 0, "large albums delayed: art still pending after event");
+    uint64_t rdiff = snap_diff(ready, alb_top);
+    check(rdiff == 0, "large albums delayed: filled screen differs from top reference (%llu px)",
+          (unsigned long long)rdiff);
+    save_png(g_out + "/large_cover_ready.png", ready.fb);
+    DamageRes dready = damage_check();
+    check(dready.shadow_diff == 0 && dready.fb_diff == 0,
+          "large albums delayed: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)dready.shadow_diff, (unsigned long long)dready.fb_diff);
+  }
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(0, 0);
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  hui_fake_reset_stats();
+}
+
+static void check_round5_aliases(void) {
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_large_library(0, 0);
+  static const struct {
+    const char *name;
+    int cur;
+  } alias[] = {
+      {"toast", 0},
+      {"settings_switch_off_confirm", 18},
+      {"confirm_power_off", 18},
+      {"settings_restart_confirm", 18},
+      {"confirm_reboot", 18},
+      {"loading_library", 5},
+      {"large_songs", 5},
+      {"scanning_library", 5},
+      {"scanning_empty", 5},
+  };
+  for (int i = 0; i < (int)(sizeof(alias) / sizeof(alias[0])); i++) {
+    int rc = halo_music_ui_test_state(alias[i].name);
+    int cur = halo_music_ui_screen_current();
+    check(rc == 0 && cur == alias[i].cur, "round5 alias %s: rc=%d cur=%d expected %d", alias[i].name, rc,
+          cur, alias[i].cur);
+  }
+  hui_scan_cancel();
+  hui_fake_set_scan_status(0, 0, 0, 0, "");
+  hui_fake_set_large_library(0, 0);
+  halo_music_ui_screen_show(0);
+  settle();
+}
+
+static void run_state_library_loading(void) {
+  hui_fake_set_delay_frames(0);
+  int src = halo_music_ui_test_state("library_loading");
+  check(src == 0, "test_state(library_loading) rc=%d", src);
+  settle();
+  int cur = halo_music_ui_screen_current();
+  check(cur == 5, "library_loading: cur=%d expected 5", cur);
+  Snap ref = take_snap();
+  g_states_rendered++;
+
+  // Delayed reopen on the settled screen (max delay 20): loading frame, then filled.
+  hui_fake_set_delay_frames(20);
+  hui_fake_set_large_library(0, 0);
+  frame_once();
+  Snap loading = take_snap();
+  std::string path = g_out + "/state_library_loading.png";
+  save_png(path, loading.fb);
+  EdgeInfo e = analyze_edges(loading, true);
+  check(e.nonblack > 500, "library_loading: blank/near-blank screen nonblack=%llu",
+        (unsigned long long)e.nonblack);
+  check(e.border_nonblack == 0, "library_loading: %llu non-background pixels in outer 2px border",
+        (unsigned long long)e.border_nonblack);
+  check(e.bright_px > 0 && e.bminx >= 10 && e.bmaxx <= 350, "library_loading: margins/bright failed");
+  check(e.title_px >= 30 && e.arrow_px >= 20, "library_loading: header missing title=%d arrow=%d",
+        e.title_px, e.arrow_px);
+  check(row_band_bright(loading) == 0, "library_loading: rows drawn while loading");
+  check_text_line(loading, 208, 248, true, inter_23, "Loading...", "state library_loading");
+  DamageRes d1 = damage_check();
+  check(d1.shadow_diff == 0 && d1.fb_diff == 0,
+        "library_loading: loading damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d1.shadow_diff, (unsigned long long)d1.fb_diff);
+  for (int k = 1; k < 20; k++) frame_once();
+  Snap pre = take_snap();
+  check(row_band_bright(pre) == 0, "library_loading: filled before due frame 20");
+  frame_once();
+  Snap filled = take_snap();
+  uint64_t diff = snap_diff(filled, ref);
+  check(diff == 0, "library_loading: filled screen differs from immediate reference (%llu px)",
+        (unsigned long long)diff);
+  save_png(g_out + "/state_library_loading_filled.png", filled.fb);
+  IdleRes idle = idle_frames(60);
+  g_idle_frames += 60;
+  g_idle_static_states++;
+  if (idle.dirty_frames) g_idle_static_dirty++;
+  check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0 && idle.display_presents == 0,
+        "library_loading: idle 60f not clean bands=%u dirty=%u presents=%u disp_presents=%u",
+        idle.bands, idle.dirty_frames, idle.presents, idle.display_presents);
+  DamageRes d2 = damage_check();
+  check(d2.shadow_diff == 0 && d2.fb_diff == 0,
+        "library_loading: post-idle damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d2.shadow_diff, (unsigned long long)d2.fb_diff);
+  logf("state %-20s cur=%2d nonblack=%6llu border=%llu bright=[%d..%d,%d..%d] arrow=%d title=%d "
+       "idle(d=%u p=%u) dmg=(%llu,%llu)/(%llu,%llu) png=%s\n",
+       "library_loading", cur, (unsigned long long)e.nonblack, (unsigned long long)e.border_nonblack,
+       e.bminx, e.bmaxx, e.bminy, e.bmaxy, e.arrow_px, e.title_px, idle.dirty_frames, idle.presents,
+       (unsigned long long)d1.shadow_diff, (unsigned long long)d1.fb_diff,
+       (unsigned long long)d2.shadow_diff, (unsigned long long)d2.fb_diff, path.c_str());
+  hui_fake_set_delay_frames(0);
+}
+
 static void check_hooks(void) {
   int n = halo_music_ui_screen_count();
   logf("screen_count=%d\n", n);
@@ -2459,17 +3603,35 @@ int main(int argc, char **argv) {
     run_state(label, base, i, i != 0, live);
   }
 
-  // Named test states (32 round-2 + 17 round-3 names/aliases).
-  for (int i = 0; i < 49; i++) {
-    int src = halo_music_ui_test_state(kStateNames[i]);
-    check(src == 0, "test_state(%s) rc=%d", kStateNames[i], src);
+  // Named test states (32 round-2 + 17 round-3 + 11 round-5 names/aliases).
+  for (int i = 0; i < kStateCount; i++) {
+    const char *nm = kStateNames[i];
+    if (strcmp(nm, "library_loading") == 0) {
+      run_state_library_loading();
+      continue;
+    }
+    bool cfg = false;
+    if (strcmp(nm, "empty_library") == 0) {
+      hui_fake_set_empty_library(1);
+      cfg = true;
+    } else if (strcmp(nm, "large_library") == 0 || strcmp(nm, "large_albums") == 0) {
+      hui_fake_set_large_library(400, 5000);
+      cfg = true;
+    } else if (strcmp(nm, "scanning") == 0) {
+      hui_fake_set_empty_library(1);
+      hui_fake_set_scan_status(1, 12, 3, 1, "/mnt/sd_0/Music");
+      cfg = true;
+    }
+    int src = halo_music_ui_test_state(nm);
+    check(src == 0, "test_state(%s) rc=%d", nm, src);
     char label[64], base[96];
-    snprintf(label, sizeof label, "state_%s", kStateNames[i]);
-    snprintf(base, sizeof base, "state_%s", kStateNames[i]);
+    snprintf(label, sizeof label, "state_%s", nm);
+    snprintf(base, sizeof base, "state_%s", nm);
     // disabled_dsd / queue_panel etc. use their aliases; now_playing variants are live if playing.
     bool live = kStateLive[i];
-    if (strcmp(kStateNames[i], "disabled_dsd") == 0) live = false;
+    if (strcmp(nm, "disabled_dsd") == 0) live = false;
     run_state(label, base, kStateCur[i], kStateCur[i] != 0, live);
+    if (cfg) fake_restore_defaults();
   }
 
   // Specific checks.
@@ -2490,6 +3652,13 @@ int main(int argc, char **argv) {
   check_diagnostics_round3();
   check_no_stale_damage_sequence();
   check_all_pairs();
+  check_round5_delayed_lists();
+  check_round5_delayed_np_and_covers();
+  check_round5_toast();
+  check_round5_settings();
+  check_round5_empty_scan();
+  check_round5_large();
+  check_round5_aliases();
 
   {
     FILE *mf = fopen((g_out + "/pngs.txt").c_str(), "wb");

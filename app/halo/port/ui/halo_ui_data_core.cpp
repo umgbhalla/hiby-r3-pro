@@ -32,11 +32,54 @@ struct OpenList {
   uint8_t ready;
 };
 
+struct PendingArt {
+  uint8_t used;
+  uint32_t art;
+  uint16_t px;
+};
+
 OpenList g_lists[8];
+PendingArt g_pending_art[64];
 int g_language;
 bool g_silent;
 int g_lyrics_count;
 uint32_t g_lyrics_track;
+uint8_t g_lyrics_loading;
+
+bool art_px_valid(int px) {
+  return px == 64 || px == 120 || px == 240 || px == 360;
+}
+
+int pending_art_find(uint32_t art, int px) {
+  for (int i = 0; i < 64; i++)
+    if (g_pending_art[i].used && g_pending_art[i].art == art && g_pending_art[i].px == (uint16_t)px)
+      return i;
+  return -1;
+}
+
+void pending_art_mark(uint32_t art, int px) {
+  if (!art || !art_px_valid(px) || pending_art_find(art, px) >= 0) return;
+  for (int i = 0; i < 64; i++) {
+    if (!g_pending_art[i].used) {
+      g_pending_art[i].used = 1;
+      g_pending_art[i].art = art;
+      g_pending_art[i].px = (uint16_t)px;
+      return;
+    }
+  }
+  // Table full: drop the first entry; it will be requested again by the UI.
+  g_pending_art[0].art = art;
+  g_pending_art[0].px = (uint16_t)px;
+}
+
+void pending_art_clear(uint32_t art, int px) {
+  for (int i = 0; i < 64; i++) {
+    if (!g_pending_art[i].used) continue;
+    if (g_pending_art[i].art != art) continue;
+    if (px > 0 && g_pending_art[i].px != (uint16_t)px) continue;
+    g_pending_art[i].used = 0;
+  }
+}
 
 void copy_str(char *dst, size_t cap, const char *src) {
   if (!cap) return;
@@ -199,9 +242,11 @@ extern "C" {
 
 void hui_init(void) {
   memset(g_lists, 0, sizeof(g_lists));
+  memset(g_pending_art, 0, sizeof(g_pending_art));
   g_language = 0;
   g_lyrics_count = 0;
   g_lyrics_track = 0;
+  g_lyrics_loading = 0;
   // Silent until the owner has approved sound on this unit: then /ui_data/sound_on exists. Silent
   // mode plays at real speed but opens no sound device and starts no service.
   pl_config c = {};
@@ -216,8 +261,10 @@ void hui_init(void) {
 
 void hui_shutdown(void) {
   memset(g_lists, 0, sizeof(g_lists));
+  memset(g_pending_art, 0, sizeof(g_pending_art));
   g_lyrics_count = 0;
   g_lyrics_track = 0;
+  g_lyrics_loading = 0;
   pl_shutdown();
 }
 
@@ -245,7 +292,12 @@ int hui_poll_event(hui_event *out) {
       l->count = pe.value >= 0 ? pe.value : 0;
     }
   } else if (pe.type == PL_EV_LYRICS) {
-    if (pe.id == g_lyrics_track) g_lyrics_count = pe.value >= 0 ? pe.value : 0;
+    if (pe.id == g_lyrics_track) {
+      g_lyrics_count = pe.value >= 0 ? pe.value : 0;
+      g_lyrics_loading = 0;
+    }
+  } else if (pe.type == PL_EV_ART) {
+    pending_art_clear(pe.id, pe.value);
   }
   memset(out, 0, sizeof(*out));
   out->type = (hui_event_type)pe.type;
@@ -360,6 +412,11 @@ uint32_t hui_list_open(const hui_query *q) {
   return h;
 }
 
+int hui_list_ready(uint32_t list) {
+  OpenList *l = find_list(list);
+  return (l && l->ready) ? 1 : 0;
+}
+
 int hui_list_count(uint32_t list) {
   OpenList *l = find_list(list);
   return (l && l->ready) ? l->count : 0;
@@ -389,17 +446,32 @@ void hui_list_close(uint32_t list) {
   if (list) pl_list_close(list);
 }
 
-const uint16_t *hui_art(uint32_t art, int px) { return pl_art(art, px); }
+const uint16_t *hui_art(uint32_t art, int px) {
+  const uint16_t *p = pl_art(art, px);
+  if (p) {
+    pending_art_clear(art, px);
+  } else {
+    pending_art_mark(art, px);
+  }
+  return p;
+}
+
+int hui_art_pending(uint32_t art, int px) {
+  if (!art || !art_px_valid(px)) return 0;
+  return pending_art_find(art, px) >= 0 ? 1 : 0;
+}
 
 int hui_lyrics_load(uint32_t track) {
   int rc = pl_lyrics_load(track);
   if (rc < 0) {
     g_lyrics_count = 0;
     g_lyrics_track = 0;
+    g_lyrics_loading = 0;
     return rc;
   }
   g_lyrics_count = 0;
   g_lyrics_track = track;
+  g_lyrics_loading = 1;
   return rc;
 }
 
@@ -411,6 +483,7 @@ int hui_lyrics_line(int i, int64_t *ms, char *text, size_t size) {
 }
 
 int hui_lyrics_count(void) { return g_lyrics_count; }
+int hui_lyrics_pending(void) { return g_lyrics_loading ? 1 : 0; }
 
 int hui_scan(int force) { return pl_scan(force); }
 int hui_scan_cancel(void) { return pl_scan_cancel(); }
@@ -684,6 +757,20 @@ void hui_get_diagnostics(hui_diagnostics *out) {
   // uptime/memory/CPU/fps/battery voltage are outside player_api.h: fill from
   // halo_diagnostics.h / halo-system when wiring the device UI.
 }
+
+// ---- fake provider test controls: no-ops in the core adapter --------------
+void hui_fake_set_delay_frames(int frames) { (void)frames; }
+int hui_fake_delay_frames(void) { return 0; }
+void hui_fake_set_large_library(int albums, int songs) { (void)albums; (void)songs; }
+void hui_fake_set_empty_library(int on) { (void)on; }
+void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,
+                              uint32_t failed, const char *folder) {
+  (void)running; (void)files; (void)tracks; (void)failed; (void)folder;
+}
+void hui_fake_reset_stats(void) {}
+uint32_t hui_fake_art_requests(void) { return 0; }
+void hui_fake_set_power_result(int rc) { (void)rc; }
+void hui_fake_set_art_unavailable(int on) { (void)on; }
 
 }  // extern "C"
 

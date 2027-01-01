@@ -88,6 +88,18 @@ static uint32_t g_services_last_ms = 0;
 static int g_brightness = 70;  // percent 0..100, derived from halo_system_brightness_get
 static float g_np_time = 0.0f;
 
+// Event toast: HUI_EV_PLAY_ERROR / HUI_EV_NOTICE shown at the bottom for 3 s. One visible
+// slot; newer events queue behind the current one so two never overlap.
+enum { TOAST_SHOW_MS = 3000, TOAST_Q_MAX = 4, TOAST_LEN = 96 };
+static char g_toast_active[TOAST_LEN];
+static uint32_t g_toast_until_ms = 0;
+static bool g_toast_showing = false;
+static char g_toast_queue[TOAST_Q_MAX][TOAST_LEN];
+static int g_toast_qn = 0;
+
+// Scan status polled once per tick (also used by Scanning.../progress and Rescan screen).
+static hui_scan_status g_scan;
+
 // Diagnostics round-3 live data (buttons snapshot + LED test state), polled while the
 // Diagnostics screen is on top.
 static HaloDiagKeys g_keys;
@@ -97,7 +109,7 @@ static bool g_diag_screen_was_active = false;
 // Now Playing lyrics panel cache. hui_lyrics_line copies one line at a time; we keep a
 // bounded copy (128 lines) so layout is a plain array walk and does not call into the
 // data provider for every line on every layout. Untimed lines keep ms = -1.
-enum { LYR_NONE = 0, LYR_LOADING, LYR_READY, LYR_NO_LYRICS, LYR_UNAVAILABLE };
+enum { LYR_NONE = 0, LYR_LOADING, LYR_READY, LYR_NO_LYRICS, LYR_UNAVAILABLE, LYR_WAIT_TRACK };
 enum { LYR_MAX = 128, LYR_LINE = 96 };
 static int g_lyrics_state = LYR_NONE;
 static uint32_t g_lyrics_track = 0;
@@ -149,6 +161,89 @@ static int char_section(char c) {
   if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
   if (c >= 'A' && c <= 'Z') return c - 'A';
   return 26;
+}
+
+// ---------------------------------------------------------------------------
+// Event toast state (single visible slot, bounded FIFO queue, 3 s each)
+// ---------------------------------------------------------------------------
+static void toast_reset(void) {
+  g_toast_active[0] = 0;
+  g_toast_until_ms = 0;
+  g_toast_showing = false;
+  g_toast_qn = 0;
+}
+
+static void toast_start(const char *text) {
+  copy_str(g_toast_active, sizeof(g_toast_active), text);
+  g_toast_until_ms = halo_ms() + (uint32_t)TOAST_SHOW_MS;
+  g_toast_showing = g_toast_active[0] != 0;
+}
+
+static void toast_tick(void);
+
+static void toast_push(const char *text) {
+  if (!text || !text[0]) return;
+  toast_tick();
+  uint32_t now = halo_ms();
+  if (g_toast_showing && (int32_t)(now - g_toast_until_ms) < 0) {
+    if (g_toast_qn >= TOAST_Q_MAX) {
+      memmove(g_toast_queue[0], g_toast_queue[1],
+              (size_t)(TOAST_Q_MAX - 1) * sizeof(g_toast_queue[0]));
+      g_toast_qn = TOAST_Q_MAX - 1;
+    }
+    copy_str(g_toast_queue[g_toast_qn], TOAST_LEN, text);
+    g_toast_qn++;
+    return;
+  }
+  toast_start(text);
+}
+
+static void toast_tick(void) {
+  uint32_t now = halo_ms();
+  if (!g_toast_showing || (int32_t)(now - g_toast_until_ms) < 0) return;
+  g_toast_showing = false;
+  if (g_toast_qn > 0) {
+    toast_start(g_toast_queue[0]);
+    if (g_toast_qn > 1)
+      memmove(g_toast_queue[0], g_toast_queue[1],
+              (size_t)(g_toast_qn - 1) * sizeof(g_toast_queue[0]));
+    g_toast_qn--;
+  }
+}
+
+static const char *hui_err_label(int rc) {
+  switch (rc) {
+    case HUI_ERR_ARG: return "Invalid request";
+    case HUI_ERR_NOMEM: return "Out of memory";
+    case HUI_ERR_IO: return "I/O error";
+    case HUI_ERR_CORRUPT: return "Damaged file";
+    case HUI_ERR_UNSUPP: return "Not supported";
+    case HUI_ERR_NOENT: return "Not found";
+    case HUI_ERR_BUSY: return "Busy";
+    case HUI_ERR_TIMEOUT: return "Timed out";
+    case HUI_ERR_CANCEL: return "Cancelled";
+    case HUI_ERR_NOSPC: return "Storage full";
+    case HUI_ERR_UNSAFE: return "Unsafe";
+    case HUI_ERR_STATE: return "Not ready";
+    default: return "Error";
+  }
+}
+
+static void toast_push_event(hui_event_type type, const char *text, int32_t value) {
+  char buf[TOAST_LEN];
+  if (text && text[0]) {
+    snprintf(buf, sizeof(buf), "%s", text);
+  } else if (type == HUI_EV_PLAY_ERROR) {
+    snprintf(buf, sizeof(buf), "Can't play this file (%d)", (int)value);
+  } else if (type == HUI_EV_NOTICE) {
+    if (value != 0)
+      snprintf(buf, sizeof(buf), "%s (%d)", hui_err_label((int)value), (int)value);
+    else
+      copy_str(buf, sizeof(buf), "Notice");
+  } else {
+    return;
+  }
+  toast_push(buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +499,8 @@ enum {
   SM_SEARCH,
 };
 
+enum { CONF_NONE = 0, CONF_POWER_OFF = 1, CONF_REBOOT = 2 };
+
 enum RowType {
   RT_LIB = 0,
   RT_LINK,
@@ -457,6 +554,8 @@ struct Slot {
   hui_query query;
   uint32_t handle = 0;
   bool list_open = false;
+  bool list_answered = false;  // HUI_EV_LIST arrived for the current handle
+  int list_error = 0;          // negative HUI_ERR_* from HUI_EV_LIST
   int count = 0;
   HaloList list;
   bool list_ready = false;
@@ -469,6 +568,13 @@ struct Slot {
   bool slider_drag = false;
   int slider_row = -1;
   bool brightness_dirty = false;
+
+  // Settings power confirm sheet (also keeps per-visit action error state).
+  int confirm_action = 0;  // CONF_*
+  int arm_confirm = 0;     // 1 confirm, 2 cancel/back
+  int confirm_err_rc = 0;
+  int power_err_rc = 0;
+  int reboot_err_rc = 0;
 
   // home pager
   HaloPager pager;
@@ -510,6 +616,11 @@ struct Slot {
   char time_l[16];
   char time_r[16];
   char time_target[16];
+  char empty_title[HUI_TEXT];
+  char empty_sub[HUI_TEXT];
+  char empty_detail[HUI_TEXT];
+  char toast_line1[TOAST_LEN];
+  char toast_line2[TOAST_LEN];
 };
 
 static Slot g_slots[5];
@@ -647,10 +758,12 @@ static HaloItem *add_image_c(Slot &s, const HaloImage *im, float cx, float cy, f
 // Data refresh helpers
 // ---------------------------------------------------------------------------
 static void refresh_current_track(void) {
-  if (g_track_id && hui_get_track(g_track_id, &g_tr) == HUI_OK)
+  if (g_track_id && hui_get_track(g_track_id, &g_tr) == HUI_OK) {
     g_has_track = true;
-  else
+  } else {
     g_has_track = false;
+    memset(&g_tr, 0, sizeof(g_tr));
+  }
 }
 
 static void refresh_playback(void) {
@@ -658,6 +771,12 @@ static void refresh_playback(void) {
   if (g_pb.track_id != g_track_id) {
     g_track_id = g_pb.track_id;
     g_np_time = 0.0f;
+    refresh_current_track();
+  } else if (!g_track_id) {
+    g_has_track = false;
+    memset(&g_tr, 0, sizeof(g_tr));
+  } else if (!g_has_track) {
+    // Track info can arrive later than the track id/playback event: keep retrying.
     refresh_current_track();
   }
 }
@@ -728,6 +847,8 @@ static const SetMenuDef kSetMenu[] = {
     {"About", "About", SM_ABOUT, 0},
     {"Diagnostics", "Diagnostics", SM_DIAG, 0},
     {"Reset settings", "Reset settings", -1, 0},
+    {"Switch off", "Switch off", -2, 0},
+    {"Restart", "Restart", -3, 0},
 };
 static const int SET_MENU_COUNT = (int)(sizeof(kSetMenu) / sizeof(kSetMenu[0]));
 static const int SETTINGS_ROW_COUNT = 2 + SET_MENU_COUNT;
@@ -793,8 +914,8 @@ static bool slider_row_info(Slot &s, int row, int *val, int *mn, int *mx, bool *
 static int page_row_count(Slot &s) {
   switch (s.mode) {
     case SM_LIBRARY:
-      if (!s.list_open || !s.handle) return 0;
-      return hui_list_count(s.handle) > 0 ? hui_list_count(s.handle) : 0;
+      if (!s.list_open || !s.handle || !s.list_answered || s.list_error < 0) return 0;
+      return s.count > 0 ? s.count : 0;
     case SM_QUEUE:
       return g_pb.count > 0 ? g_pb.count : 0;
     case SM_MENU_MUSIC:
@@ -860,7 +981,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
     case SM_QUEUE: {
       hui_row hr;
       if (!get_ui_row(s, row, &hr)) {
-        copy_str(title, HUI_TEXT, "Unavailable");
+        copy_str(title, HUI_TEXT, "Loading...");
         d.disabled = true;
         d.type = RT_INFO;
         return;
@@ -926,9 +1047,25 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
       if (idx < 0 || idx >= SET_MENU_COUNT) return;
       const SetMenuDef &m = kSetMenu[idx];
       copy_str(title, HUI_TEXT, m.label);
-      if (m.mode < 0) {  // reset action
+      if (m.mode < 0) {  // actions: reset, switch off, restart
         d.type = RT_ACTION;
-        copy_str(val, 32, "Reset");
+        if (m.mode == -1) {
+          copy_str(val, 32, "Reset");
+        } else if (m.mode == -2) {
+          if (s.power_err_rc != 0) {
+            d.disabled = true;
+            copy_str(val, 32, "Unavailable");
+          } else {
+            copy_str(val, 32, "Switch off");
+          }
+        } else {
+          if (s.reboot_err_rc != 0) {
+            d.disabled = true;
+            copy_str(val, 32, "Unavailable");
+          } else {
+            copy_str(val, 32, "Restart");
+          }
+        }
         return;
       }
       if (m.mode == SM_EQ) {
@@ -986,9 +1123,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
           setting_value_text(HUI_SET_WIFI_ON, tmp, sizeof(tmp));
           copy_str(val, 32, tmp);
         } else if (m.mode == SM_RESCAN) {
-          hui_scan_status sc;
-          hui_get_scan_status(&sc);
-          copy_str(val, 32, sc.running ? "Scanning" : "Idle");
+          copy_str(val, 32, g_scan.running ? "Scanning" : "Idle");
         }
         return;
       }
@@ -1465,8 +1600,7 @@ static void page_row_desc(Slot &s, int row, int slotrow, RowDesc &d) {
       return;
     }
     case SM_RESCAN: {
-      hui_scan_status sc;
-      hui_get_scan_status(&sc);
+      const hui_scan_status &sc = g_scan;
       d.type = RT_INFO;
       if (row == 0) {
         copy_str(title, HUI_TEXT, sc.running ? "Cancel scan" : "Start scan");
@@ -1728,6 +1862,7 @@ static const HaloScreen g_screens[5] = {
 };
 
 static void page_list_set_count(Slot &s, int n, bool preserve_scroll);
+static void add_toast(Slot &s, int idx);
 
 static void open_child(int idx, int kind, int mode, int arg, const char *title, const hui_query *q,
                        bool has_query, const char *search, int screen_id = -1);
@@ -1788,6 +1923,13 @@ static void slot_enter(Slot &s, int slot_index) {
   s.slider_row = -1;
   s.bt_n = s.wifi_n = 0;
   s.bt_scanning = false;
+  s.list_answered = false;
+  s.list_error = 0;
+  s.confirm_action = CONF_NONE;
+  s.arm_confirm = 0;
+  s.confirm_err_rc = 0;
+  s.power_err_rc = 0;
+  s.reboot_err_rc = 0;
   s.list_ready = false;
   if (s.kind == SK_HOME) {
     halo_pager_begin(s.pager, HOME_PAGES);
@@ -1815,8 +1957,10 @@ static void slot_enter(Slot &s, int slot_index) {
     s.query = s.pend_query;
     s.handle = hui_list_open(&s.query);
     s.list_open = s.handle != 0;
-    int n = s.list_open ? hui_list_count(s.handle) : 0;
-    page_list_set_count(s, n, false);
+    // Lists are answered asynchronously (HUI_EV_LIST); show Loading... until then.
+    s.list_answered = !s.list_open;
+    s.list_error = s.list_open ? 0 : HUI_ERR_NOMEM;
+    page_list_set_count(s, 0, false);
   } else if (s.mode == SM_SEARCH) {
     s.search[0] = 0;
     if (s.pend_has_search) copy_str(s.search, sizeof(s.search), s.pend_search);
@@ -2027,6 +2171,7 @@ static void home_layout(Slot &s, int idx, const HaloView &v) {
     float r = 3.2f + 1.3f * near;
     add_circle(s, x0 + i * gap, HOME_DOTS_Y, r, near > 0.5f ? COL_TEXT : COL_DIM, 1.0f);
   }
+  add_toast(s, idx);
   layout_commit(s, prev, v);
 }
 
@@ -2153,8 +2298,25 @@ static void page_activate_row(Slot &s, int idx, int row) {
       if (mi < 0 || mi >= SET_MENU_COUNT) return;
       const SetMenuDef &m = kSetMenu[mi];
       if (m.mode < 0) {
-        hui_settings_reset();
-        refresh_playback();
+        if (m.mode == -1) {
+          hui_settings_reset();
+          refresh_playback();
+          return;
+        }
+        if (m.mode == -2) {
+          if (s.power_err_rc != 0) return;
+          s.confirm_action = CONF_POWER_OFF;
+        } else {
+          if (s.reboot_err_rc != 0) return;
+          s.confirm_action = CONF_REBOOT;
+        }
+        s.arm_confirm = 0;
+        s.confirm_err_rc = 0;
+        s.rail_active = false;
+        s.slider_drag = false;
+        s.list.fling_v = 0.0f;
+        s.list.flinging = false;
+        s.list.back_on = false;
         return;
       }
       if (m.mode == SM_EQ) {
@@ -2292,12 +2454,11 @@ static void page_activate_row(Slot &s, int idx, int row) {
     }
     case SM_RESCAN: {
       if (row == 0) {
-        hui_scan_status sc;
-        hui_get_scan_status(&sc);
-        if (sc.running)
+        if (g_scan.running)
           hui_scan_cancel();
         else
           hui_scan(1);
+        hui_get_scan_status(&g_scan);
         return;
       }
       if (row == 1) {
@@ -2331,10 +2492,76 @@ static void page_activate_row(Slot &s, int idx, int row) {
   }
 }
 
+// Settings power confirm sheet geometry (modal card overlays the list).
+static const float CONF_X0 = 24.0f, CONF_X1 = 336.0f, CONF_Y0 = 136.0f, CONF_Y1 = 336.0f;
+static const float CONF_BTN_Y0 = 252.0f, CONF_BTN_Y1 = 308.0f;
+static const float CONF_CANCEL_X0 = 40.0f, CONF_CANCEL_X1 = 172.0f;
+static const float CONF_CONFIRM_X0 = 188.0f, CONF_CONFIRM_X1 = 320.0f;
+
+static bool conf_cancel_hit(float x, float y) {
+  return x >= CONF_CANCEL_X0 && x < CONF_CANCEL_X1 && y >= CONF_BTN_Y0 && y < CONF_BTN_Y1;
+}
+static bool conf_confirm_hit(float x, float y) {
+  return x >= CONF_CONFIRM_X0 && x < CONF_CONFIRM_X1 && y >= CONF_BTN_Y0 && y < CONF_BTN_Y1;
+}
+
+static void settings_confirm_update(Slot &s, int idx) {
+  (void)idx;
+  HaloFinger &f = halo_finger;
+  if (f.pressed && !f.owner) {
+    s.pressed_row = -1;
+    s.arm_back = false;
+    s.arm_status = false;
+    s.long_back_fired = false;
+    s.arm_confirm = 0;
+    if (f.y0 >= 32.0f && f.y0 < 88.0f && f.x0 < 56.0f)
+      s.arm_confirm = 2;  // back arrow cancels the sheet
+    else if (conf_cancel_hit(f.x0, f.y0))
+      s.arm_confirm = 2;
+    else if (conf_confirm_hit(f.x0, f.y0) && s.confirm_err_rc == 0)
+      s.arm_confirm = 1;
+  }
+  if (want_long_back(s)) {
+    s.confirm_action = CONF_NONE;
+    s.confirm_err_rc = 0;
+    s.arm_confirm = 0;
+    return;
+  }
+  if (f.released && f.tap && !f.owner) {
+    int a = s.arm_confirm;
+    if (a == 2) {
+      s.confirm_action = CONF_NONE;
+      s.confirm_err_rc = 0;
+      s.arm_confirm = 0;
+    } else if (a == 1) {
+      int rc = s.confirm_action == CONF_POWER_OFF ? hui_power_off() : hui_reboot();
+      if (rc == HUI_OK) {
+        s.confirm_action = CONF_NONE;
+        s.confirm_err_rc = 0;
+        s.arm_confirm = 0;
+      } else {
+        s.confirm_err_rc = rc < 0 ? rc : -1;
+        if (s.confirm_action == CONF_POWER_OFF)
+          s.power_err_rc = s.confirm_err_rc;
+        else
+          s.reboot_err_rc = s.confirm_err_rc;
+        s.arm_confirm = 0;
+      }
+    }
+  }
+  if (!f.down || f.dragging || f.owner) {
+    if (f.released || f.dragging || !f.down) s.arm_confirm = 0;
+  }
+}
+
 static void page_update(Slot &s, int idx, float dt) {
   HaloFinger &f = halo_finger;
   if (s.mode == SM_SEARCH) {
     search_update(s, idx, dt);
+    return;
+  }
+  if (s.mode == SM_MENU_SETTINGS && s.confirm_action != CONF_NONE) {
+    settings_confirm_update(s, idx);
     return;
   }
   // Refresh dynamic data sources before computing counts.
@@ -2462,6 +2689,125 @@ static void empty_message(int mode, const char **title, const char **sub) {
   }
 }
 
+static bool library_wide_query(const hui_query &q) {
+  if (q.search[0] || q.parent != 0) return false;
+  return q.kind == HUI_LIB_SONGS || q.kind == HUI_LIB_ALBUMS || q.kind == HUI_LIB_ARTISTS ||
+         q.kind == HUI_LIB_ALBUM_ARTISTS || q.kind == HUI_LIB_GENRES || q.kind == HUI_LIB_FOLDERS;
+}
+
+static void format_scan_progress(const hui_scan_status *sc, char *out, size_t n) {
+  if (sc->failed)
+    snprintf(out, n, "%u files, %u tracks, %u failed", (unsigned)sc->files, (unsigned)sc->tracks,
+             (unsigned)sc->failed);
+  else
+    snprintf(out, n, "%u files, %u tracks", (unsigned)sc->files, (unsigned)sc->tracks);
+}
+
+// Toast text wrap into at most two lines (the 64-char event text must not overflow).
+static void wrap_toast_text(const char *txt, const HaloFont &f, float maxw, char *l1, size_t n1,
+                            char *l2, size_t n2) {
+  if (n1) l1[0] = 0;
+  if (n2) l2[0] = 0;
+  if (!txt || !txt[0] || n1 < 2) return;
+  char tmp[TOAST_LEN];
+  size_t len = strlen(txt);
+  if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+  memcpy(tmp, txt, len);
+  tmp[len] = 0;
+  for (size_t i = 0; i < len; i++)
+    if ((unsigned char)tmp[i] < 0x20) tmp[i] = ' ';
+  if (len == 0) return;
+  if ((float)halo_text_width(f, tmp, 0) <= maxw) {
+    size_t c = len < n1 - 1 ? len : n1 - 1;
+    memcpy(l1, tmp, c);
+    l1[c] = 0;
+    return;
+  }
+  size_t maxfit = 0;
+  for (size_t i = 1; i <= len; i++) {
+    char save = tmp[i];
+    tmp[i] = 0;
+    int w = halo_text_width(f, tmp, 0);
+    tmp[i] = save;
+    if ((float)w <= maxw)
+      maxfit = i;
+  }
+  if (maxfit < 1) maxfit = 1;
+  size_t cut = maxfit;
+  for (size_t i = maxfit; i > 0; i--) {
+    if (tmp[i - 1] == ' ') {
+      cut = i - 1;
+      break;
+    }
+  }
+  if (cut < 1) cut = maxfit;
+  size_t c1 = cut;
+  while (c1 > 0 && tmp[c1 - 1] == ' ') c1--;
+  if (c1 > n1 - 1) c1 = n1 - 1;
+  memcpy(l1, tmp, c1);
+  l1[c1] = 0;
+  size_t p = cut;
+  while (p < len && tmp[p] == ' ') p++;
+  size_t rem = len - p;
+  if (n2 > 1) {
+    if (rem > n2 - 1) rem = n2 - 1;
+    memcpy(l2, tmp + p, rem);
+    l2[rem] = 0;
+  }
+}
+
+static void add_toast(Slot &s, int idx) {
+  if (idx != halo_nav_depth()) return;
+  if (!g_toast_showing) return;
+  if ((int32_t)(halo_ms() - g_toast_until_ms) >= 0) return;
+  wrap_toast_text(g_toast_active, inter_18, CONTENT_W - 36.0f, s.toast_line1,
+                  sizeof(s.toast_line1), s.toast_line2, sizeof(s.toast_line2));
+  if (!s.toast_line1[0]) return;
+  HaloItem *bg = add_rrect(s, 180.0f, 442.0f, CONTENT_W, 60.0f, 12.0f, COL_SURF, 1.0f);
+  const float fit = CONTENT_W - 32.0f;
+  if (s.toast_line2[0]) {
+    add_text_top(s, inter_18, s.toast_line1, 32.0f, 419.0f, 0, COL_TEXT, 1.0f, fit, bg);
+    add_text_top(s, inter_18, s.toast_line2, 32.0f, 441.0f, 0, COL_TEXT, 1.0f, fit, bg);
+  } else {
+    add_text_mid(s, inter_18, s.toast_line1, 32.0f, 442.0f, 0, COL_TEXT, 1.0f, fit, bg);
+  }
+}
+
+static void add_confirm_sheet(Slot &s) {
+  (void)s;
+  const bool power = s.confirm_action == CONF_POWER_OFF;
+  const bool failed = s.confirm_err_rc != 0;
+  const bool finger_active = halo_finger.down && !halo_finger.dragging && !halo_finger.owner;
+  const int arm = finger_active ? s.arm_confirm : 0;
+
+  add_rrect(s, (CONF_X0 + CONF_X1) * 0.5f, (CONF_Y0 + CONF_Y1) * 0.5f, CONF_X1 - CONF_X0,
+            CONF_Y1 - CONF_Y0, 12.0f, COL_SURF, 1.0f);
+  add_text_mid(s, inter_23_sb, power ? "Switch off?" : "Restart?", 180.0f, 166.0f, 1, COL_TEXT, 1.0f,
+               272.0f, nullptr);
+  add_text_mid(s, inter_18, power ? "The player will turn off" : "The player will restart", 180.0f, 202.0f,
+               1, COL_TEXT2, 1.0f, 272.0f, nullptr);
+  if (failed) {
+    char err[64];
+    snprintf(err, sizeof(err), "%s unavailable (%d)", power ? "Switch off" : "Restart",
+             (int)s.confirm_err_rc);
+    copy_str(s.empty_detail, sizeof(s.empty_detail), err);
+    add_text_mid(s, inter_18, s.empty_detail, 180.0f, 226.0f, 1, COL_TEXT2, 1.0f, 280.0f, nullptr);
+  }
+
+  const float cy = (CONF_BTN_Y0 + CONF_BTN_Y1) * 0.5f;
+  uint32_t cbg = arm == 2 ? 0x404040 : COL_PRESS;
+  HaloItem *cb = add_rrect(s, (CONF_CANCEL_X0 + CONF_CANCEL_X1) * 0.5f, cy,
+                           CONF_CANCEL_X1 - CONF_CANCEL_X0, CONF_BTN_Y1 - CONF_BTN_Y0, 12.0f, cbg, 1.0f);
+  add_text_mid(s, inter_23, "Cancel", (CONF_CANCEL_X0 + CONF_CANCEL_X1) * 0.5f, cy, 1, COL_TEXT, 1.0f,
+               116.0f, cb);
+
+  uint32_t dbg = failed ? COL_PRESS : (arm == 1 ? 0x2F6FA8 : COL_ACCENT);
+  HaloItem *db = add_rrect(s, (CONF_CONFIRM_X0 + CONF_CONFIRM_X1) * 0.5f, cy,
+                           CONF_CONFIRM_X1 - CONF_CONFIRM_X0, CONF_BTN_Y1 - CONF_BTN_Y0, 12.0f, dbg, 1.0f);
+  add_text_mid(s, inter_23, power ? "Switch off" : "Restart", (CONF_CONFIRM_X0 + CONF_CONFIRM_X1) * 0.5f,
+               cy, 1, failed ? COL_DIM : COL_TEXT, 1.0f, 116.0f, db);
+}
+
 static void page_layout(Slot &s, int idx, const HaloView &v) {
   if (s.mode == SM_SEARCH) {
     search_layout(s, idx, v);
@@ -2476,9 +2822,57 @@ static void page_layout(Slot &s, int idx, const HaloView &v) {
 
   if (s.count <= 0) {
     const char *t = "Nothing here", *sub = "";
-    empty_message(s.mode, &t, &sub);
-    add_text_mid(s, inter_23, t, 180.0f, 228.0f, 1, COL_TEXT2, 1.0f, CONTENT_W, nullptr);
-    if (sub[0]) add_text_mid(s, inter_18, sub, 180.0f, 262.0f, 1, COL_DIM, 1.0f, CONTENT_W, nullptr);
+    const char *detail = nullptr;
+    uint32_t tcol = COL_TEXT2;
+    s.empty_title[0] = s.empty_sub[0] = s.empty_detail[0] = 0;
+    if (s.mode == SM_LIBRARY) {
+      if (!s.list_open || !s.handle) {
+        copy_str(s.empty_title, HUI_TEXT, "Library unavailable");
+        copy_str(s.empty_sub, HUI_TEXT, "Could not open list");
+        t = s.empty_title;
+        sub = s.empty_sub;
+        tcol = COL_TEXT;
+      } else if (!s.list_answered) {
+        t = "Loading...";
+        sub = "Reading library";
+        tcol = COL_TEXT;
+      } else if (s.list_error < 0) {
+        copy_str(s.empty_title, HUI_TEXT, "Library unavailable");
+        snprintf(s.empty_sub, HUI_TEXT, "Error %d", (int)s.list_error);
+        t = s.empty_title;
+        sub = s.empty_sub;
+        tcol = COL_TEXT;
+      } else if (g_scan.running) {
+        t = "Scanning...";
+        format_scan_progress(&g_scan, s.empty_sub, HUI_TEXT);
+        sub = s.empty_sub;
+        if (g_scan.folder[0]) {
+          copy_str(s.empty_detail, HUI_TEXT, g_scan.folder);
+          detail = s.empty_detail;
+        }
+        tcol = COL_TEXT;
+      } else if (library_wide_query(s.query)) {
+        t = "Library is empty";
+        sub = "Insert a card or start a scan";
+        tcol = COL_TEXT;
+      } else {
+        empty_message(s.mode, &t, &sub);
+      }
+    } else if (s.mode == SM_QUEUE && g_pb.state == HUI_ENG_LOADING) {
+      t = "Loading...";
+      sub = "Preparing queue";
+      tcol = COL_TEXT;
+    } else {
+      empty_message(s.mode, &t, &sub);
+    }
+    if (detail && detail[0]) {
+      add_text_mid(s, inter_23, t, 180.0f, 204.0f, 1, tcol, 1.0f, CONTENT_W, nullptr);
+      add_text_mid(s, inter_18, sub, 180.0f, 240.0f, 1, COL_TEXT2, 1.0f, CONTENT_W, nullptr);
+      add_text_mid(s, inter_18, detail, 180.0f, 270.0f, 1, COL_DIM, 1.0f, CONTENT_W, nullptr);
+    } else {
+      add_text_mid(s, inter_23, t, 180.0f, 228.0f, 1, tcol, 1.0f, CONTENT_W, nullptr);
+      if (sub[0]) add_text_mid(s, inter_18, sub, 180.0f, 262.0f, 1, COL_DIM, 1.0f, CONTENT_W, nullptr);
+    }
   } else {
     int top = (int)lroundf(s.list.scroll);
     int first = (int)floorf((CONTENT_Y - (float)top) / ROW_H);
@@ -2515,6 +2909,8 @@ static void page_layout(Slot &s, int idx, const HaloView &v) {
     s.rail_buf[1] = 0;
     add_text_mid(s, inter_64, s.rail_buf, 180.0f, 258.0f, 1, COL_ACCENT, 1.0f, 0.0f, nullptr);
   }
+  if (s.mode == SM_MENU_SETTINGS && s.confirm_action != CONF_NONE) add_confirm_sheet(s);
+  add_toast(s, idx);
 
   layout_commit(s, prev, v);
 }
@@ -2637,6 +3033,7 @@ static void search_layout(Slot &s, int idx, const HaloView &v) {
 
   add_status_bar(s);
   add_header(s, "Search", true);
+  add_toast(s, idx);
   layout_commit(s, prev, v);
 }
 
@@ -2728,7 +3125,7 @@ static void lyrics_start_for_track(void) {
   g_lyrics_track = g_track_id;
   g_lyrics_count = 0;
   if (!g_has_track || !g_track_id) {
-    g_lyrics_state = LYR_NO_LYRICS;
+    g_lyrics_state = LYR_WAIT_TRACK;
     return;
   }
   if (!g_tr.has_lyrics) {
@@ -2806,7 +3203,11 @@ static void np_update(Slot &s, int idx, float dt) {
   (void)dt;
   HaloFinger &f = halo_finger;
   bool has = g_has_track;
-  if (s.np_lyrics && g_track_id != g_lyrics_track) lyrics_start_for_track();
+  if (s.np_lyrics &&
+      (g_track_id != g_lyrics_track ||
+       (g_lyrics_state == LYR_WAIT_TRACK && g_has_track && g_track_id &&
+        g_lyrics_track == g_track_id)))
+    lyrics_start_for_track();
   if (!has) {
     s.strip_open = false;
     s.np_lyrics = false;
@@ -2990,7 +3391,7 @@ static void np_update(Slot &s, int idx, float dt) {
   }
 }
 
-static void np_layout_queue(Slot &s, const HaloView &v) {
+static void np_layout_queue(Slot &s, const HaloView &v, int idx) {
   int prev = s.used;
   layout_begin(s);
   int start = g_pb.index >= 0 ? g_pb.index : 0;
@@ -3014,15 +3415,21 @@ static void np_layout_queue(Slot &s, const HaloView &v) {
     if (cur) add_mask_c(s, ic_play_24, 334.0f, ry + 32.0f, 14.0f, COL_ACCENT, 1.0f, bg);
     shown++;
   }
-  if (shown == 0)
-    add_text_mid(s, inter_23, "Queue is empty", 180.0f, 220.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
+  if (shown == 0) {
+    bool loading = g_pb.count > 0 || g_pb.state == HUI_ENG_LOADING;
+    add_text_mid(s, inter_23, loading ? "Loading..." : "Queue is empty", 180.0f, 220.0f, 1,
+                 loading ? COL_TEXT : COL_TEXT2, 1.0f, 300.0f, nullptr);
+    if (loading)
+      add_text_mid(s, inter_18, "Preparing queue", 180.0f, 252.0f, 1, COL_DIM, 1.0f, 300.0f, nullptr);
+  }
   add_rrect(s, 180.0f, CONTENT_Y * 0.5f, 360.0f, CONTENT_Y, 0.0f, COL_BG, 1.0f);
   add_status_bar(s, false);
   add_header(s, "Up Next", true);
+  add_toast(s, idx);
   layout_commit(s, prev, v);
 }
 
-static void np_layout_lyrics(Slot &s, const HaloView &v) {
+static void np_layout_lyrics(Slot &s, const HaloView &v, int idx) {
   int prev = s.used;
   layout_begin(s);
   add_status_bar(s, false);
@@ -3045,7 +3452,7 @@ static void np_layout_lyrics(Slot &s, const HaloView &v) {
       add_text_top(s, inter_18, g_lyrics_text[idx], 32.0f, top, 0, is_cur ? COL_ACCENT : COL_TEXT, 1.0f,
                    296.0f, nullptr);
     }
-  } else if (g_lyrics_state == LYR_LOADING) {
+  } else if (g_lyrics_state == LYR_LOADING || g_lyrics_state == LYR_WAIT_TRACK) {
     add_text_mid(s, inter_23, "Loading lyrics...", 180.0f, 240.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
   } else if (g_lyrics_state == LYR_NO_LYRICS) {
     add_text_mid(s, inter_23, "No lyrics for this track", 180.0f, 232.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
@@ -3053,6 +3460,7 @@ static void np_layout_lyrics(Slot &s, const HaloView &v) {
   } else {
     add_text_mid(s, inter_23, "Lyrics unavailable", 180.0f, 240.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
   }
+  add_toast(s, idx);
   layout_commit(s, prev, v);
 }
 
@@ -3107,11 +3515,11 @@ static void np_layout_sheet(Slot &s, bool finger_active) {
 static void np_layout(Slot &s, int idx, const HaloView &v) {
   (void)idx;
   if (s.queue_panel) {
-    np_layout_queue(s, v);
+    np_layout_queue(s, v, idx);
     return;
   }
   if (s.np_lyrics) {
-    np_layout_lyrics(s, v);
+    np_layout_lyrics(s, v, idx);
     return;
   }
   int prev = s.used;
@@ -3132,12 +3540,16 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
   }
 
   if (!has) {
-    add_text_mid(s, inter_23, "Nothing playing", 180.0f, 190.0f, 1, COL_TEXT2, 1.0f, 300.0f, nullptr);
-    add_text_mid(s, inter_18, "Tap play to start", 180.0f, 222.0f, 1, COL_DIM, 1.0f, 300.0f, nullptr);
+    bool loading = g_pb.state == HUI_ENG_LOADING || g_track_id != 0;
+    add_text_mid(s, inter_23, loading ? "Loading..." : "Nothing playing", 180.0f, 190.0f, 1,
+                 loading ? COL_TEXT : COL_TEXT2, 1.0f, 300.0f, nullptr);
+    add_text_mid(s, inter_18, loading ? "Opening track" : "Tap play to start", 180.0f, 222.0f, 1, COL_DIM,
+                 1.0f, 300.0f, nullptr);
     int arm = finger_active ? s.arm_btn : 0;
     if (arm == 2) add_circle(s, 180.0f, 280.0f, 40.0f, COL_PRESS, 1.0f);
     add_circle(s, 180.0f, 280.0f, 36.0f, COL_SURF, 1.0f);
     add_mask_c(s, ic_play_40, 180.0f, 280.0f, 0.0f, COL_ACCENT, 1.0f, nullptr);
+    add_toast(s, idx);
     layout_commit(s, prev, v);
     return;
   }
@@ -3222,6 +3634,7 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
   // title/artist, progress and transport visible and usable.
   if (s.strip_open) np_layout_sheet(s, finger_active);
 
+  add_toast(s, idx);
   layout_commit(s, prev, v);
 }
 
@@ -3263,16 +3676,57 @@ static void poll_diag(bool force, uint32_t interval_ms) {
   g_diag_primed = true;
 }
 
+static void handle_list_event(const hui_event &ev) {
+  if (!ev.id) return;
+  for (int i = 0; i < 5; i++) {
+    Slot &s = g_slots[i];
+    if (s.mode != SM_LIBRARY || !s.list_open || s.handle != ev.id) continue;
+    s.list_answered = true;
+    if (ev.value < 0) {
+      s.list_error = ev.value;
+      page_list_set_count(s, 0, true);
+    } else {
+      s.list_error = 0;
+      page_list_set_count(s, ev.value, true);
+    }
+  }
+}
+
+static void reopen_library_lists(void) {
+  int depth = halo_nav_depth();
+  if (depth < 0 || depth > 4) return;
+  for (int i = 0; i <= depth; i++) {
+    Slot &s = g_slots[i];
+    if (s.kind != SK_PAGE || s.mode != SM_LIBRARY) continue;
+    if (s.list_open && s.handle) hui_list_close(s.handle);
+    s.handle = hui_list_open(&s.query);
+    s.list_open = s.handle != 0;
+    s.list_answered = !s.list_open;
+    s.list_error = s.list_open ? 0 : HUI_ERR_NOMEM;
+    page_list_set_count(s, 0, true);
+  }
+}
+
 static void app_tick(float dt) {
   if (dt > 0.1f) dt = 0.1f;
   if (dt < 0.0f) dt = 0.0f;
 
   hui_tick((uint32_t)(dt * 1000.0f + 0.5f));
+  toast_tick();
+  hui_get_scan_status(&g_scan);
   hui_event ev;
   while (hui_poll_event(&ev)) {
     switch (ev.type) {
+      case HUI_EV_PLAY_ERROR:
+      case HUI_EV_NOTICE:
+        toast_push_event(ev.type, ev.text, ev.value);
+        break;
+      case HUI_EV_LIST:
+        handle_list_event(ev);
+        break;
       case HUI_EV_LIBRARY:
         refresh_current_track();
+        reopen_library_lists();
         break;
       case HUI_EV_ART:
         // Covers load in the background: draw again now that one is there.
@@ -3288,16 +3742,29 @@ static void app_tick(float dt) {
           }
         }
         break;
-      case HUI_EV_SERVICES:
+      case HUI_EV_SCAN:
+        hui_get_scan_status(&g_scan);
+        break;
       case HUI_EV_BT_LIST:
+        for (int i = 0; i < 5; i++)
+          if (g_slots[i].mode == SM_BT && g_caps.bt) refresh_bt(g_slots[i]);
+        refresh_services();
+        break;
       case HUI_EV_WIFI_LIST:
+        for (int i = 0; i < 5; i++)
+          if (g_slots[i].mode == SM_WIFI && g_caps.wifi) refresh_wifi(g_slots[i]);
+        refresh_services();
+        break;
+      case HUI_EV_SERVICES:
       case HUI_EV_SETTING:
       case HUI_EV_SLEEP_DUE:
         refresh_services();
         break;
+      case HUI_EV_TRACK:
+        refresh_current_track();
+        break;
       case HUI_EV_VOLUME:
       case HUI_EV_STATE:
-      case HUI_EV_TRACK:
       case HUI_EV_QUEUE:
       case HUI_EV_QUEUE_END:
         break;
@@ -3306,7 +3773,19 @@ static void app_tick(float dt) {
     }
   }
   if ((uint32_t)(halo_ms() - g_services_last_ms) >= 250u) refresh_services();
+  hui_get_scan_status(&g_scan);
   refresh_playback();
+  // Safety net for a list whose answer arrived without a visible event (ready already true).
+  for (int i = 0; i < 5; i++) {
+    Slot &s = g_slots[i];
+    if (s.kind != SK_PAGE || s.mode != SM_LIBRARY || !s.list_open || !s.handle || s.list_answered)
+      continue;
+    if (hui_list_ready(s.handle)) {
+      s.list_answered = true;
+      s.list_error = 0;
+      page_list_set_count(s, hui_list_count(s.handle), true);
+    }
+  }
 
   int depth = halo_nav_depth();
   bool diag_active = depth >= 0 && depth <= 4 && g_slots[depth].kind == SK_PAGE &&
@@ -3412,6 +3891,19 @@ static const char *const kScreenNames[SCR_COUNT] = {
     "Diagnostics",
 };
 
+// Test-hook helper: the fake can delay list answers 1..20 frames. Advance the data
+// provider's frame counter (hui_tick only) until the temporary list is ready so test
+// states open the intended child (not root) when delay is enabled.
+static bool hook_wait_list_ready(uint32_t h) {
+  hui_row r;
+  for (int i = 0; i < 25; i++) {
+    if (hui_list_ready(h)) return true;
+    if (hui_list_rows(h, 0, 1, &r) == 1) return true;  // rows usable before ready (core)
+    hui_tick(16);
+  }
+  return hui_list_ready(h) != 0;
+}
+
 static uint32_t first_row_id(hui_lib_kind kind, hui_lib_kind parent_kind, uint32_t parent) {
   hui_query q;
   memset(&q, 0, sizeof(q));
@@ -3423,7 +3915,7 @@ static uint32_t first_row_id(hui_lib_kind kind, hui_lib_kind parent_kind, uint32
   uint32_t id = 0;
   if (h) {
     hui_row r;
-    if (hui_list_rows(h, 0, 1, &r) == 1) id = r.id;
+    if (hook_wait_list_ready(h) && hui_list_rows(h, 0, 1, &r) == 1) id = r.id;
     hui_list_close(h);
   }
   return id;
@@ -3432,6 +3924,7 @@ static uint32_t first_row_id(hui_lib_kind kind, hui_lib_kind parent_kind, uint32
 static void reset_to_home(void) {
   if (halo_diag_led_status(&g_led) == 0 && g_led.active) halo_diag_led_restore();
   halo_diag_led_status(&g_led);
+  toast_reset();
   g_diag_screen_was_active = false;
   for (int i = 0; i < 5; i++) {
     close_slot_resources(g_slots[i]);
@@ -3691,6 +4184,7 @@ static bool ensure_track_with_lyrics(bool want_lyrics) {
   q.sort = HUI_SORT_NAME;
   uint32_t h = hui_list_open(&q);
   if (!h) return false;
+  hook_wait_list_ready(h);
   bool found = false;
   int n = hui_list_count(h);
   if (n > 128) n = 128;
@@ -3702,7 +4196,7 @@ static bool ensure_track_with_lyrics(bool want_lyrics) {
     if ((t.has_lyrics != 0) != want_lyrics) continue;
     hui_play_list(h, i, 0);
     refresh_playback();
-    found = g_has_track;
+    found = g_has_track || g_track_id != 0;
   }
   hui_list_close(h);
   return found;
@@ -3813,6 +4307,63 @@ extern "C" int halo_music_ui_test_state(const char *name) {
   if (strcmp(name, "folder") == 0) return halo_music_ui_screen_show(SCR_FOLDER);
   if (strcmp(name, "folder_songs") == 0) return halo_music_ui_screen_show(SCR_FOLDER_SONGS);
   if (strcmp(name, "playlist_songs") == 0) return halo_music_ui_screen_show(SCR_PLAYLIST_SONGS);
+  if (strcmp(name, "settings_end") == 0) {
+    int rc = halo_music_ui_screen_show(SCR_SETTINGS);
+    if (rc == 0) diag_scroll_bottom();
+    return rc;
+  }
+  if (strcmp(name, "settings_confirm_off") == 0 ||
+      strcmp(name, "settings_switch_off_confirm") == 0 || strcmp(name, "confirm_power_off") == 0) {
+    int rc = halo_music_ui_screen_show(SCR_SETTINGS);
+    if (rc == 0) {
+      diag_scroll_bottom();
+      Slot &p = g_slots[1];
+      p.confirm_action = CONF_POWER_OFF;
+      p.arm_confirm = 0;
+      p.confirm_err_rc = 0;
+    }
+    return rc;
+  }
+  if (strcmp(name, "settings_confirm_restart") == 0 ||
+      strcmp(name, "settings_restart_confirm") == 0 || strcmp(name, "confirm_reboot") == 0) {
+    int rc = halo_music_ui_screen_show(SCR_SETTINGS);
+    if (rc == 0) {
+      diag_scroll_bottom();
+      Slot &p = g_slots[1];
+      p.confirm_action = CONF_REBOOT;
+      p.arm_confirm = 0;
+      p.confirm_err_rc = 0;
+    }
+    return rc;
+  }
+  if (strcmp(name, "toast_notice") == 0 || strcmp(name, "toast") == 0) {
+    reset_to_home();
+    toast_push_event(HUI_EV_NOTICE, "Playlist exported", 0);
+    return 0;
+  }
+  if (strcmp(name, "toast_error") == 0) {
+    reset_to_home();
+    toast_push_event(HUI_EV_PLAY_ERROR, "", HUI_ERR_CORRUPT);
+    return 0;
+  }
+  if (strcmp(name, "toast_long") == 0) {
+    reset_to_home();
+    toast_push_event(HUI_EV_NOTICE,
+                     "The library scan finished and all 120 songs are ready to play now", 0);
+    return 0;
+  }
+  if (strcmp(name, "empty_library") == 0 || strcmp(name, "library_loading") == 0 ||
+      strcmp(name, "loading_library") == 0 || strcmp(name, "large_library") == 0 ||
+      strcmp(name, "large_songs") == 0)
+    return halo_music_ui_screen_show(SCR_SONGS);
+  if (strcmp(name, "large_albums") == 0) return halo_music_ui_screen_show(SCR_ALBUMS);
+  if (strcmp(name, "scanning") == 0 || strcmp(name, "scanning_library") == 0 ||
+      strcmp(name, "scanning_empty") == 0) {
+    int rc = halo_music_ui_screen_show(SCR_SONGS);
+    hui_scan(1);
+    hui_get_scan_status(&g_scan);
+    return rc;
+  }
   return -1;
 }
 
@@ -3837,6 +4388,8 @@ extern "C" void halo_music_ui_setup(void) {
   g_lyrics_state = LYR_NONE;
   g_lyrics_track = 0;
   g_lyrics_count = 0;
+  toast_reset();
+  memset(&g_scan, 0, sizeof(g_scan));
   halo_diag_led_status(&g_led);
 
   refresh_services();

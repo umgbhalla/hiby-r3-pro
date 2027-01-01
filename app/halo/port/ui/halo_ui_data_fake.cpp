@@ -13,6 +13,7 @@
 #include "halo_ui_data.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -87,17 +88,28 @@ const FakeTrack kTracks[] = {
 };
 const int kNTracks = (int)(sizeof(kTracks) / sizeof(kTracks[0]));
 
-const int kMaxArtists = 16;
-const int kMaxAlbums = 16;
-const int kMaxGenres = 16;
-const int kMaxFolders = 32;
+// Active track table: the 56 seeded tracks are copied here on build, and the
+// large-library generator fills up to kMaxTracks rows deterministically.
+struct TrackData {
+  char title[64];
+  char artist[48];
+  char album[48];
+  uint16_t seconds;
+};
+const int kMaxTracks = 5000;
+const int kMaxArtists = 128;
+const int kMaxAlbums = 400;
+const int kMaxGenres = 32;
+const int kMaxFolders = 512;
 const int kMaxPlaylists = 16;
 const int kMaxPlaylistTracks = 64;
-const int kMaxQueue = 128;
+const int kMaxQueue = kMaxTracks;
 const int kMaxRecent = 20;
-const int kMaxListRows = 128;
+const int kMaxListRows = kMaxTracks;
 const int kMaxLists = 8;
-const int kMaxEvents = 32;
+const int kMaxEvents = 128;
+const int kMaxPendingArt = 64;
+const int kMaxDelayFrames = 20;
 
 struct AlbumData {
   uint32_t id;
@@ -147,18 +159,38 @@ struct ListEntry {
 
 struct ListSlot {
   uint8_t used;
+  uint8_t ready;
+  uint32_t due_frame;
   hui_query q;
   int count;
   ListEntry entries[kMaxListRows];
 };
 
+struct PendingArt {
+  uint8_t used;
+  uint32_t art;
+  int px;
+  uint32_t due_frame;
+};
+
 // ---------------------------------------------------------------------------
 // Global fake state (all reset by hui_init)
 // ---------------------------------------------------------------------------
-int g_track_artist[kNTracks];
-int g_track_album[kNTracks];
-int g_track_genre[kNTracks];
-uint8_t g_fav[kNTracks];
+// Library configuration persists across hui_init so the hosttest can configure
+// once and reset UI state freely.  Defaults: 0 delay, seeded 56-track library.
+int g_delay_frames;
+int g_lib_mode;          // 0 seeded 56-track, 1 generated, 2 empty
+int g_gen_albums;
+int g_gen_songs;
+int g_power_result = HUI_ERR_UNSUPP;
+int g_art_unavailable;
+
+int g_nTracks;
+TrackData g_tracks[kMaxTracks];
+int g_track_artist[kMaxTracks];
+int g_track_album[kMaxTracks];
+int g_track_genre[kMaxTracks];
+uint8_t g_fav[kMaxTracks];
 
 AlbumData g_albums[kMaxAlbums];
 int g_nAlbums;
@@ -191,6 +223,7 @@ int g_sleep_acc_ms;
 
 hui_scan_status g_scan;
 int g_scan_acc_ms;
+uint8_t g_scan_hold;
 
 hui_event g_events[kMaxEvents];
 int g_ev_head, g_ev_tail, g_ev_count;
@@ -206,13 +239,37 @@ int64_t g_lyric_ms[kMaxLyrics];
 char g_lyric_text[kMaxLyrics][HUI_TEXT];
 int g_lyric_count;
 uint32_t g_lyric_track;
+uint8_t g_lyric_pending;
+uint32_t g_lyric_pending_track;
+int g_lyric_pending_ti;
+uint32_t g_lyric_pending_due;
 
-// Fake cover art: one deterministic RGB565 buffer per supported size.
-uint16_t g_art64[64 * 64];
-uint16_t g_art120[120 * 120];
-uint16_t g_art240[240 * 240];
-uint16_t g_art360[360 * 360];
-uint32_t g_art64_id, g_art120_id, g_art240_id, g_art360_id;
+// Delayed track info: after HUI_EV_TRACK the current track record is busy for
+// g_delay_frames ticks.  Playback track_id is set at once.
+uint8_t g_track_info_pending;
+uint32_t g_track_info_id;
+uint32_t g_track_info_due;
+
+// Fake cover art: small deterministic RGB565 cache per supported size, so
+// several visible thumbnails can be pending and then all become ready.
+const int kArt64Slots = 12;
+const int kArt120Slots = 2;
+const int kArt240Slots = 2;
+const int kArt360Slots = 1;
+uint16_t g_art64_buf[kArt64Slots][64 * 64];
+uint16_t g_art120_buf[kArt120Slots][120 * 120];
+uint16_t g_art240_buf[kArt240Slots][240 * 240];
+uint16_t g_art360_buf[kArt360Slots][360 * 360];
+uint32_t g_art64_id[kArt64Slots];
+uint32_t g_art120_id[kArt120Slots];
+uint32_t g_art240_id[kArt240Slots];
+uint32_t g_art360_id[kArt360Slots];
+int g_art64_hint, g_art120_hint, g_art240_hint, g_art360_hint;
+PendingArt g_pending_art[kMaxPendingArt];
+uint32_t g_art_requests;
+
+// Scratch ids for list/queue flattening (single UI thread, no large stacks).
+uint32_t g_tmp_ids[kMaxQueue];
 
 // ---------------------------------------------------------------------------
 // Settings catalogue
@@ -333,14 +390,14 @@ const hui_setting_def *def_ptr(uint8_t id) {
 }
 
 int track_index(uint32_t id) {
-  if (id == 0 || id > (uint32_t)kNTracks) return -1;
+  if (id == 0 || id > (uint32_t)g_nTracks) return -1;
   return (int)id - 1;
 }
 
 uint32_t track_id(int idx) { return (uint32_t)(idx + 1); }
 
 uint32_t track_art_id(int idx) {
-  if (idx < 0 || idx >= kNTracks) return 0;
+  if (idx < 0 || idx >= g_nTracks) return 0;
   int ai = g_track_album[idx];
   return ai >= 0 ? g_albums[ai].id : track_id(idx);
 }
@@ -423,6 +480,12 @@ int find_or_add_genre(const char *name) {
   return i;
 }
 
+const char *const kPlaylistNames[4] = {"Late Night", "Road Trip", "Focus", "Sunday Morning"};
+const char *const kPlaylistDescs[4] = {"Quiet songs for after hours", "Long drives, open windows",
+                                       "Steady beats, no words", "Slow start to the day"};
+const char *const kGenGenres[10] = {"Indie Pop", "Indie Folk", "Dream Pop", "Electronic", "Ambient",
+                                    "Indie Rock", "Jazz", "Classical", "Hip Hop", "Metal"};
+
 void init_playlists(void) {
   static const struct {
     const char *name;
@@ -438,23 +501,68 @@ void init_playlists(void) {
   memset(g_playlists, 0, sizeof(g_playlists));
   g_nPlaylists = 0;
   g_next_playlist_id = 5001;
+  if (g_lib_mode == 2 || g_nTracks <= 0) return;  // empty library: no playlists
   for (int p = 0; p < 4; p++) {
     PlaylistData &pl = g_playlists[g_nPlaylists++];
     memset(&pl, 0, sizeof(pl));
     pl.id = g_next_playlist_id++;
     pl.active = 1;
-    copy_str(pl.name, sizeof(pl.name), seed[p].name);
-    copy_str(pl.desc, sizeof(pl.desc), seed[p].desc);
-    pl.count = seed[p].count;
-    for (int i = 0; i < pl.count && i < kMaxPlaylistTracks; i++)
-      pl.tracks[i] = seed[p].tracks[i];
+    copy_str(pl.name, sizeof(pl.name), kPlaylistNames[p]);
+    copy_str(pl.desc, sizeof(pl.desc), kPlaylistDescs[p]);
+    if (g_lib_mode == 0) {
+      pl.count = seed[p].count;
+      for (int i = 0; i < pl.count && i < kMaxPlaylistTracks; i++)
+        pl.tracks[i] = seed[p].tracks[i];
+    } else {
+      int count = g_nTracks < 16 ? g_nTracks : 16;
+      pl.count = count;
+      int off = (p * 197) % g_nTracks;
+      for (int i = 0; i < count; i++) pl.tracks[i] = (uint16_t)((off + i) % g_nTracks);
+    }
   }
 }
 
-void build_library(void) {
+void build_folders_and_recent(void) {
+  // Folder tree: root "Music" (4001) -> one folder per album (4002..).
+  FolderData &root = g_folders[g_nFolders++];
+  memset(&root, 0, sizeof(root));
+  root.id = 4001;
+  copy_str(root.name, sizeof(root.name), "Music");
+  root.parent = -1;
+  root.album_index = -1;
+  root.count = g_nTracks;
+  uint32_t total_ms = 0;
+  for (int i = 0; i < g_nTracks; i++) total_ms += (uint32_t)g_tracks[i].seconds * 1000u;
+  root.duration_ms = total_ms;
+  for (int a = 0; a < g_nAlbums; a++) {
+    FolderData &f = g_folders[g_nFolders++];
+    memset(&f, 0, sizeof(f));
+    f.id = (uint32_t)(4002 + a);
+    copy_str(f.name, sizeof(f.name), g_albums[a].name);
+    f.parent = 0;
+    f.album_index = a;
+    f.count = g_albums[a].count;
+    f.duration_ms = g_albums[a].duration_ms;
+  }
+  if (g_lib_mode == 0) {
+    static const uint16_t recent_seed[] = {34, 19, 47, 3, 22, 8, 51, 29};
+    g_recent_n = (int)(sizeof(recent_seed) / sizeof(recent_seed[0]));
+    for (int i = 0; i < g_recent_n; i++) g_recent[i] = recent_seed[i];
+  } else {
+    g_recent_n = g_nTracks < 8 ? g_nTracks : 8;
+    for (int i = 0; i < g_recent_n; i++) g_recent[i] = g_nTracks - 1 - i;
+  }
+}
+
+void build_default_library(void) {
   g_nArtists = g_nAlbums = g_nGenres = g_nFolders = 0;
+  g_nTracks = kNTracks;
   for (int i = 0; i < kNTracks; i++) {
     const FakeTrack &t = kTracks[i];
+    copy_str(g_tracks[i].title, sizeof(g_tracks[i].title), t.title);
+    copy_str(g_tracks[i].artist, sizeof(g_tracks[i].artist), t.artist);
+    copy_str(g_tracks[i].album, sizeof(g_tracks[i].album), t.album);
+    g_tracks[i].seconds = t.seconds;
     g_track_artist[i] = find_or_add_artist(t.artist);
     g_track_album[i] = find_or_add_album(t.album, t.artist, genre_for_album(t.album));
     g_track_genre[i] = find_or_add_genre(genre_for_album(t.album));
@@ -472,33 +580,84 @@ void build_library(void) {
       g_genres[g_track_genre[i]].duration_ms += (uint32_t)t.seconds * 1000u;
     }
   }
-  // Folder tree: root "Music" (4001) -> one folder per album (4002..).
-  FolderData &root = g_folders[g_nFolders++];
-  root.id = 4001;
-  copy_str(root.name, sizeof(root.name), "Music");
-  root.parent = -1;
-  root.album_index = -1;
-  root.count = kNTracks;
-  uint32_t total_ms = 0;
-  for (int i = 0; i < kNTracks; i++) total_ms += (uint32_t)kTracks[i].seconds * 1000u;
-  root.duration_ms = total_ms;
-  for (int a = 0; a < g_nAlbums; a++) {
-    FolderData &f = g_folders[g_nFolders++];
-    f.id = (uint32_t)(4002 + a);
-    copy_str(f.name, sizeof(f.name), g_albums[a].name);
-    f.parent = 0;
-    f.album_index = a;
-    f.count = g_albums[a].count;
-    f.duration_ms = g_albums[a].duration_ms;
+  build_folders_and_recent();
+}
+
+void build_generated_library(int albums, int songs) {
+  if (albums < 1) albums = 1;
+  if (albums > kMaxAlbums) albums = kMaxAlbums;
+  if (songs < 0) songs = 0;
+  if (songs > kMaxTracks) songs = kMaxTracks;
+  g_nArtists = g_nAlbums = g_nGenres = g_nFolders = 0;
+  g_nTracks = songs;
+  if (songs <= 0) {
+    build_folders_and_recent();
+    return;
   }
-  static const uint16_t recent_seed[] = {34, 19, 47, 3, 22, 8, 51, 29};
-  g_recent_n = (int)(sizeof(recent_seed) / sizeof(recent_seed[0]));
-  for (int i = 0; i < g_recent_n; i++) g_recent[i] = recent_seed[i];
+  int a_eff = albums < songs ? albums : songs;
+  int n_artists = a_eff < 64 ? a_eff : 64;
+  int n_genres = a_eff < 10 ? a_eff : 10;
+  for (int g = 0; g < n_genres; g++) find_or_add_genre(kGenGenres[g]);
+  char name[64];
+  for (int a = 0; a < a_eff; a++) {
+    char an[64], ar[64];
+    snprintf(an, sizeof(an), "%c%02d Album %03d", (char)('A' + (a % 26)), (a / 26) % 100, a);
+    int ar_i = (int)((long long)a * n_artists / a_eff);
+    snprintf(ar, sizeof(ar), "%c%02d Artist %03d", (char)('A' + (ar_i % 26)), (ar_i / 26) % 100, ar_i);
+    find_or_add_album(an, ar, kGenGenres[a % n_genres]);
+    find_or_add_artist(ar);
+  }
+  for (int ti = 0; ti < songs; ti++) {
+    int a = (int)((long long)ti * a_eff / songs);
+    int ar_i = (int)((long long)a * n_artists / a_eff);
+    int g_i = a % n_genres;
+    int first = (int)((long long)a * songs / a_eff);
+    snprintf(name, sizeof(name), "%c%02d Song %04d", (char)('A' + (ti % 26)), (ti / 26) % 100, ti);
+    copy_str(g_tracks[ti].title, sizeof(g_tracks[ti].title), name);
+    copy_str(g_tracks[ti].artist, sizeof(g_tracks[ti].artist), g_artists[ar_i].name);
+    copy_str(g_tracks[ti].album, sizeof(g_tracks[ti].album), g_albums[a].name);
+    g_tracks[ti].seconds = (uint16_t)(150 + ((ti * 37) % 180));
+    g_track_artist[ti] = ar_i;
+    g_track_album[ti] = a;
+    g_track_genre[ti] = g_i;
+    g_fav[ti] = (ti % 11 == 0) ? 1 : 0;
+    (void)first;
+    g_artists[ar_i].count++;
+    g_artists[ar_i].duration_ms += (uint32_t)g_tracks[ti].seconds * 1000u;
+    g_albums[a].count++;
+    g_albums[a].duration_ms += (uint32_t)g_tracks[ti].seconds * 1000u;
+    g_genres[g_i].count++;
+    g_genres[g_i].duration_ms += (uint32_t)g_tracks[ti].seconds * 1000u;
+  }
+  build_folders_and_recent();
+}
+
+void build_library(void) {
+  if (g_lib_mode == 1)
+    build_generated_library(g_gen_albums, g_gen_songs);
+  else if (g_lib_mode == 2)
+    build_generated_library(1, 0);
+  else
+    build_default_library();
 }
 
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
+void drop_queued_events(hui_event_type type, uint32_t id, bool match_id) {
+  hui_event tmp[kMaxEvents];
+  int n = 0;
+  for (int i = 0; i < g_ev_count; i++) {
+    const hui_event &ev = g_events[(g_ev_head + i) % kMaxEvents];
+    if (ev.type == type && (!match_id || ev.id == id)) continue;
+    tmp[n++] = ev;
+  }
+  g_ev_head = 0;
+  g_ev_tail = n % kMaxEvents;
+  g_ev_count = n;
+  for (int i = 0; i < n; i++) g_events[i] = tmp[i];
+}
+
 void push_event(hui_event_type type, uint32_t id, int32_t value, const char *text) {
   if (g_ev_count >= kMaxEvents) {
     g_ev_head = (g_ev_head + 1) % kMaxEvents;
@@ -518,8 +677,8 @@ void push_event(hui_event_type type, uint32_t id, int32_t value, const char *tex
 // ---------------------------------------------------------------------------
 void row_for_track(int ti, hui_row *out) {
   memset(out, 0, sizeof(*out));
-  if (ti < 0 || ti >= kNTracks) return;
-  const FakeTrack &t = kTracks[ti];
+  if (ti < 0 || ti >= g_nTracks) return;
+  const TrackData &t = g_tracks[ti];
   out->id = track_id(ti);
   out->kind = HUI_LIB_SONGS;
   out->art = track_art_id(ti);
@@ -599,7 +758,7 @@ void row_for_entry(const ListEntry &e, hui_row *out) {
       uint32_t dur = 0;
       for (int i = 0; i < p.count; i++) {
         int ti = p.tracks[i];
-        if (ti >= 0 && ti < kNTracks) dur += (uint32_t)kTracks[ti].seconds * 1000u;
+        if (ti >= 0 && ti < g_nTracks) dur += (uint32_t)g_tracks[ti].seconds * 1000u;
       }
       out->duration_ms = dur;
       copy_str(out->title, sizeof(out->title), p.name);
@@ -612,17 +771,31 @@ void row_for_entry(const ListEntry &e, hui_row *out) {
   }
 }
 
-void row_title_of(const ListEntry &e, char *buf, size_t cap) {
-  hui_row r;
-  row_for_entry(e, &r);
-  copy_str(buf, cap, r.title);
+const char *entry_sort_title(const ListEntry &e) {
+  switch (e.kind) {
+    case HUI_LIB_SONGS:
+      return e.idx < g_nTracks ? g_tracks[e.idx].title : "";
+    case HUI_LIB_ALBUMS:
+      return e.idx < g_nAlbums ? g_albums[e.idx].name : "";
+    case HUI_LIB_ARTISTS:
+    case HUI_LIB_ALBUM_ARTISTS:
+      return e.idx < g_nArtists ? g_artists[e.idx].name : "";
+    case HUI_LIB_GENRES:
+      return e.idx < g_nGenres ? g_genres[e.idx].name : "";
+    case HUI_LIB_FOLDERS:
+      return e.idx < g_nFolders ? g_folders[e.idx].name : "";
+    case HUI_LIB_PLAYLISTS:
+      return e.idx < g_nPlaylists ? g_playlists[e.idx].name : "";
+    default:
+      return "";
+  }
 }
 
 bool entry_matches_search(const ListEntry &e, const char *needle) {
   if (!needle || !needle[0]) return true;
   if (e.kind == HUI_LIB_SONGS) {
-    if (e.idx >= kNTracks) return false;
-    const FakeTrack &t = kTracks[e.idx];
+    if (e.idx < 0 || e.idx >= g_nTracks) return false;
+    const TrackData &t = g_tracks[e.idx];
     return contains_ci(t.title, needle) || contains_ci(t.artist, needle) ||
            contains_ci(t.album, needle);
   }
@@ -635,35 +808,28 @@ bool entry_matches_search(const ListEntry &e, const char *needle) {
   return contains_ci(r.title, needle) || contains_ci(r.subtitle, needle);
 }
 
+bool g_sort_desc, g_sort_added, g_sort_added_desc;
+
+int cmp_entries(const void *pa, const void *pb) {
+  const ListEntry &a = *(const ListEntry *)pa;
+  const ListEntry &b = *(const ListEntry *)pb;
+  if (g_sort_added) {
+    if (a.idx == b.idx) return 0;
+    int c = (int)a.idx - (int)b.idx;
+    return g_sort_added_desc ? c : -c;
+  }
+  int c = strcmp(entry_sort_title(a), entry_sort_title(b));
+  if (c == 0) c = (int)a.idx - (int)b.idx;
+  return g_sort_desc ? -c : c;
+}
+
 // Sort a contiguous range of entries by title (or source order for added sorts).
 void sort_entries(ListEntry *e, int n, const hui_query &q) {
   if (n < 2) return;
-  bool desc = (q.sort == HUI_SORT_NAME_DOWN);
-  bool by_added = (q.sort == HUI_SORT_ADDED || q.sort == HUI_SORT_ADDED_DOWN);
-  bool added_desc = (q.sort == HUI_SORT_ADDED_DOWN);
-  for (int i = 1; i < n; i++) {
-    ListEntry key = e[i];
-    char kbuf[64];
-    row_title_of(key, kbuf, sizeof(kbuf));
-    int j = i - 1;
-    while (j >= 0) {
-      char jbuf[64];
-      row_title_of(e[j], jbuf, sizeof(jbuf));
-      bool greater;
-      if (by_added) {
-        bool key_gt = (int)key.idx > (int)e[j].idx;
-        greater = added_desc ? !key_gt && key.idx != e[j].idx : key_gt;
-      } else {
-        int cmp = strcmp(jbuf, kbuf);
-        if (cmp == 0) cmp = (int)e[j].idx - (int)key.idx;
-        greater = desc ? (cmp < 0) : (cmp > 0);
-      }
-      if (!greater) break;
-      e[j + 1] = e[j];
-      j--;
-    }
-    e[j + 1] = key;
-  }
+  g_sort_desc = (q.sort == HUI_SORT_NAME_DOWN);
+  g_sort_added = (q.sort == HUI_SORT_ADDED || q.sort == HUI_SORT_ADDED_DOWN);
+  g_sort_added_desc = (q.sort == HUI_SORT_ADDED_DOWN);
+  qsort(e, (size_t)n, sizeof(ListEntry), cmp_entries);
 }
 
 void add_entry(ListEntry *out, int *n, int max, uint8_t kind, int idx) {
@@ -674,7 +840,7 @@ void add_entry(ListEntry *out, int *n, int max, uint8_t kind, int idx) {
 }
 
 void add_tracks_matching(ListEntry *out, int *n, int max, int (*pred)(int, uint32_t), uint32_t arg) {
-  for (int i = 0; i < kNTracks; i++)
+  for (int i = 0; i < g_nTracks; i++)
     if (!pred || pred(i, arg)) add_entry(out, n, max, HUI_LIB_SONGS, i);
 }
 
@@ -686,7 +852,7 @@ void collect_folder_tracks(int fi, ListEntry *out, int *n, int max) {
   if (fi < 0 || fi >= g_nFolders) return;
   const FolderData &f = g_folders[fi];
   if (f.album_index >= 0) {
-    for (int i = 0; i < kNTracks; i++)
+    for (int i = 0; i < g_nTracks; i++)
       if (g_track_album[i] == f.album_index) add_entry(out, n, max, HUI_LIB_SONGS, i);
     return;
   }
@@ -714,7 +880,7 @@ int build_query(const hui_query &q, ListEntry *out, int max) {
           collect_folder_tracks(fi, out, &n, max);
         }
       } else {
-        for (int i = 0; i < kNTracks; i++) add_entry(out, &n, max, HUI_LIB_SONGS, i);
+        for (int i = 0; i < g_nTracks; i++) add_entry(out, &n, max, HUI_LIB_SONGS, i);
       }
       if (q.parent != 0 && (q.parent_kind == HUI_LIB_PLAYLISTS || q.parent_kind == HUI_LIB_FOLDERS)) {
         // preserve playlist/folder song order
@@ -734,10 +900,7 @@ int build_query(const hui_query &q, ListEntry *out, int max) {
             if (gi < 0 || strcmp(g_albums[a].genre, g_genres[gi].name) != 0) ok = false;
           }
           if (ai >= 0) {
-            int ta = -1;
-            for (int i = 0; i < kNTracks; i++)
-              if (g_track_album[i] == a) { ta = g_track_artist[i]; break; }
-            if (ta != ai) ok = false;
+            if (strcmp(g_albums[a].artist, g_artists[ai].name) != 0) ok = false;
           }
         }
         if (ok) add_entry(out, &n, max, HUI_LIB_ALBUMS, a);
@@ -770,7 +933,7 @@ int build_query(const hui_query &q, ListEntry *out, int max) {
         int song_start = n;
         if (g_folders[folder].album_index >= 0) {
           int album = g_folders[folder].album_index;
-          for (int i = 0; i < kNTracks; i++)
+          for (int i = 0; i < g_nTracks; i++)
             if (g_track_album[i] == album) add_entry(out, &n, max, HUI_LIB_SONGS, i);
         }
         sort_entries(out + song_start, n - song_start, q);
@@ -784,7 +947,7 @@ int build_query(const hui_query &q, ListEntry *out, int max) {
       break;
     }
     case HUI_LIB_FAVORITES: {
-      for (int i = 0; i < kNTracks; i++)
+      for (int i = 0; i < g_nTracks; i++)
         if (g_fav[i]) add_entry(out, &n, max, HUI_LIB_SONGS, i);
       sort_entries(out, n, q);
       break;
@@ -794,7 +957,7 @@ int build_query(const hui_query &q, ListEntry *out, int max) {
       break;  // newest first, order is meaningful
     }
     case HUI_LIB_RECENT_ADDED: {
-      for (int i = kNTracks - 1; i >= 0; i--) add_entry(out, &n, max, HUI_LIB_SONGS, i);
+      for (int i = g_nTracks - 1; i >= 0; i--) add_entry(out, &n, max, HUI_LIB_SONGS, i);
       break;  // newest first
     }
     default:
@@ -860,7 +1023,7 @@ int collect_tracks(hui_lib_kind kind, uint32_t id, uint32_t *ids, int max) {
     case HUI_LIB_ALBUMS: {
       int ai = album_index(id);
       if (ai >= 0)
-        for (int i = 0; i < kNTracks; i++)
+        for (int i = 0; i < g_nTracks; i++)
           if (g_track_album[i] == ai) add_id(track_id(i));
       break;
     }
@@ -868,24 +1031,27 @@ int collect_tracks(hui_lib_kind kind, uint32_t id, uint32_t *ids, int max) {
     case HUI_LIB_ALBUM_ARTISTS: {
       int ai = artist_index(id);
       if (ai >= 0)
-        for (int i = 0; i < kNTracks; i++)
+        for (int i = 0; i < g_nTracks; i++)
           if (g_track_artist[i] == ai) add_id(track_id(i));
       break;
     }
     case HUI_LIB_GENRES: {
       int gi = genre_index(id);
       if (gi >= 0)
-        for (int i = 0; i < kNTracks; i++)
+        for (int i = 0; i < g_nTracks; i++)
           if (g_track_genre[i] == gi) add_id(track_id(i));
       break;
     }
     case HUI_LIB_FOLDERS: {
       int fi = folder_index(id);
       if (fi >= 0) {
-        ListEntry tmp[kMaxListRows];
-        int tn = 0;
-        collect_folder_tracks(fi, tmp, &tn, kMaxListRows);
-        for (int i = 0; i < tn; i++) add_id(track_id(tmp[i].idx));
+        const FolderData &f = g_folders[fi];
+        if (f.album_index >= 0) {
+          for (int i = 0; i < g_nTracks; i++)
+            if (g_track_album[i] == f.album_index) add_id(track_id(i));
+        } else {
+          for (int i = 0; i < g_nTracks; i++) add_id(track_id(i));
+        }
       }
       break;
     }
@@ -896,7 +1062,7 @@ int collect_tracks(hui_lib_kind kind, uint32_t id, uint32_t *ids, int max) {
       break;
     }
     case HUI_LIB_FAVORITES: {
-      for (int i = 0; i < kNTracks; i++)
+      for (int i = 0; i < g_nTracks; i++)
         if (g_fav[i]) add_id(track_id(i));
       break;
     }
@@ -905,7 +1071,7 @@ int collect_tracks(hui_lib_kind kind, uint32_t id, uint32_t *ids, int max) {
       break;
     }
     case HUI_LIB_RECENT_ADDED: {
-      for (int i = kNTracks - 1; i >= 0; i--) add_id(track_id(i));
+      for (int i = g_nTracks - 1; i >= 0; i--) add_id(track_id(i));
       break;
     }
     default:
@@ -930,7 +1096,7 @@ int32_t current_duration_ms(void) {
   if (g_queue_index < 0 || g_queue_index >= g_queue_n) return -1;
   int ti = track_index(g_queue[g_queue_index]);
   if (ti < 0) return -1;
-  return (int32_t)kTracks[ti].seconds * 1000;
+  return (int32_t)g_tracks[ti].seconds * 1000;
 }
 
 void start_current_track(int qidx, bool queue_changed) {
@@ -939,6 +1105,14 @@ void start_current_track(int qidx, bool queue_changed) {
   g_pos_ms = 0;
   uint32_t id = (qidx >= 0 && qidx < g_queue_n) ? g_queue[qidx] : 0;
   if (id) update_recent(id);
+  if (id && g_delay_frames > 0) {
+    g_track_info_pending = 1;
+    g_track_info_id = id;
+    g_track_info_due = g_frame_count + (uint32_t)g_delay_frames;
+  } else {
+    g_track_info_pending = 0;
+    g_track_info_id = 0;
+  }
   push_event(HUI_EV_TRACK, id, qidx, "");
   push_event(HUI_EV_STATE, 0, (int32_t)g_state, "");
   if (queue_changed) push_event(HUI_EV_QUEUE, 0, g_queue_n, "");
@@ -989,6 +1163,15 @@ void init_settings(void) {
   g_sleep_acc_ms = 0;
 }
 
+void reset_art_cache(void) {
+  for (int i = 0; i < kArt64Slots; i++) g_art64_id[i] = 0;
+  for (int i = 0; i < kArt120Slots; i++) g_art120_id[i] = 0;
+  for (int i = 0; i < kArt240Slots; i++) g_art240_id[i] = 0;
+  for (int i = 0; i < kArt360Slots; i++) g_art360_id[i] = 0;
+  g_art64_hint = g_art120_hint = g_art240_hint = g_art360_hint = 0;
+  memset(g_pending_art, 0, sizeof(g_pending_art));
+}
+
 void reset_all(void) {
   build_library();
   init_playlists();
@@ -1003,6 +1186,7 @@ void reset_all(void) {
   g_scan.files = g_scan.tracks = g_scan.failed = 0;
   copy_str(g_scan.folder, sizeof(g_scan.folder), "");
   g_scan_acc_ms = 0;
+  g_scan_hold = 0;
   g_ev_head = g_ev_tail = g_ev_count = 0;
   g_uptime_ms = 0;
   g_frame_count = 0;
@@ -1010,7 +1194,11 @@ void reset_all(void) {
   g_clock_set = 0;
   g_lyric_count = 0;
   g_lyric_track = 0;
-  g_art64_id = g_art120_id = g_art240_id = g_art360_id = 0;
+  g_lyric_pending = 0;
+  g_track_info_pending = 0;
+  g_track_info_id = 0;
+  reset_art_cache();
+  g_art_requests = 0;
 }
 
 uint16_t rgb565(int r, int g, int b) {
@@ -1046,24 +1234,100 @@ void fill_art(uint16_t *buf, int px, uint32_t art) {
   }
 }
 
-const uint16_t *fake_art(uint32_t art, int px) {
-  if (!art) return nullptr;
+bool art_px_valid(int px) {
+  return px == 64 || px == 120 || px == 240 || px == 360;
+}
+
+uint16_t *art_cache_lookup(uint32_t art, int px, int *slot_out) {
+  uint16_t *buf = nullptr;
+  uint32_t *ids = nullptr;
+  int count = 0, hint = 0;
   switch (px) {
-    case 64:
-      if (g_art64_id != art) { fill_art(g_art64, 64, art); g_art64_id = art; }
-      return g_art64;
-    case 120:
-      if (g_art120_id != art) { fill_art(g_art120, 120, art); g_art120_id = art; }
-      return g_art120;
-    case 240:
-      if (g_art240_id != art) { fill_art(g_art240, 240, art); g_art240_id = art; }
-      return g_art240;
-    case 360:
-      if (g_art360_id != art) { fill_art(g_art360, 360, art); g_art360_id = art; }
-      return g_art360;
-    default:
-      return nullptr;
+    case 64:  buf = &g_art64_buf[0][0];  ids = g_art64_id;  count = kArt64Slots;  hint = g_art64_hint; break;
+    case 120: buf = &g_art120_buf[0][0]; ids = g_art120_id; count = kArt120Slots; hint = g_art120_hint; break;
+    case 240: buf = &g_art240_buf[0][0]; ids = g_art240_id; count = kArt240Slots; hint = g_art240_hint; break;
+    case 360: buf = &g_art360_buf[0][0]; ids = g_art360_id; count = kArt360Slots; hint = g_art360_hint; break;
+    default: return nullptr;
   }
+  for (int i = 0; i < count; i++)
+    if (ids[i] == art) { *slot_out = i; return buf; }
+  int slot = count == 1 ? 0 : (hint + 1) % count;
+  if (px == 64) g_art64_hint = slot;
+  else if (px == 120) g_art120_hint = slot;
+  else if (px == 240) g_art240_hint = slot;
+  else g_art360_hint = slot;
+  fill_art(buf + (size_t)slot * (size_t)px * (size_t)px, px, art);
+  ids[slot] = art;
+  *slot_out = slot;
+  return buf;
+}
+
+const uint16_t *art_cache_get(uint32_t art, int px) {
+  if (!art || !art_px_valid(px)) return nullptr;
+  uint16_t *buf = nullptr;
+  uint32_t *ids = nullptr;
+  int count = 0;
+  switch (px) {
+    case 64:  buf = &g_art64_buf[0][0];  ids = g_art64_id;  count = kArt64Slots;  break;
+    case 120: buf = &g_art120_buf[0][0]; ids = g_art120_id; count = kArt120Slots; break;
+    case 240: buf = &g_art240_buf[0][0]; ids = g_art240_id; count = kArt240Slots; break;
+    case 360: buf = &g_art360_buf[0][0]; ids = g_art360_id; count = kArt360Slots; break;
+    default: return nullptr;
+  }
+  for (int i = 0; i < count; i++)
+    if (ids[i] == art) return buf + (size_t)i * (size_t)px * (size_t)px;
+  return nullptr;
+}
+
+int pending_art_index(uint32_t art, int px) {
+  for (int i = 0; i < kMaxPendingArt; i++)
+    if (g_pending_art[i].used && g_pending_art[i].art == art && g_pending_art[i].px == px) return i;
+  return -1;
+}
+
+void schedule_art(uint32_t art, int px) {
+  int idx = pending_art_index(art, px);
+  if (idx >= 0) return;
+  for (int i = 0; i < kMaxPendingArt; i++) {
+    if (!g_pending_art[i].used) {
+      g_pending_art[i].used = 1;
+      g_pending_art[i].art = art;
+      g_pending_art[i].px = px;
+      g_pending_art[i].due_frame = g_frame_count + (uint32_t)g_delay_frames;
+      return;
+    }
+  }
+  // Pending table full: drop the oldest request to make room.
+  int oldest = 0;
+  for (int i = 1; i < kMaxPendingArt; i++)
+    if ((int32_t)(g_pending_art[i].due_frame - g_pending_art[oldest].due_frame) < 0) oldest = i;
+  g_pending_art[oldest].art = art;
+  g_pending_art[oldest].px = px;
+  g_pending_art[oldest].due_frame = g_frame_count + (uint32_t)g_delay_frames;
+}
+
+const uint16_t *fake_art(uint32_t art, int px) {
+  if (!art || !art_px_valid(px)) return nullptr;
+  g_art_requests++;
+  if (g_art_unavailable) return nullptr;
+  if (g_delay_frames <= 0) {
+    int slot = 0;
+    uint16_t *base = art_cache_lookup(art, px, &slot);
+    if (!base) return nullptr;
+    int count = px == 64 ? kArt64Slots : px == 120 ? kArt120Slots : px == 240 ? kArt240Slots : kArt360Slots;
+    (void)count;
+    // Recompute slot pointer directly.
+    switch (px) {
+      case 64:  return g_art64_buf[slot];
+      case 120: return g_art120_buf[slot];
+      case 240: return g_art240_buf[slot];
+      default:  return g_art360_buf[slot];
+    }
+  }
+  const uint16_t *cached = art_cache_get(art, px);
+  if (cached) return cached;
+  schedule_art(art, px);
+  return nullptr;
 }
 
 void build_lyrics(uint32_t track, int ti) {
@@ -1077,13 +1341,52 @@ void build_lyrics(uint32_t track, int ti) {
       "Turn the page, %s is over",
       "And the night keeps %s close",
   };
-  const FakeTrack &t = kTracks[ti];
+  const TrackData &t = g_tracks[ti];
   g_lyric_track = track;
   g_lyric_count = kMaxLyrics;
   for (int i = 0; i < kMaxLyrics; i++) {
     g_lyric_ms[i] = (int64_t)i * 12000;
     snprintf(g_lyric_text[i], sizeof(g_lyric_text[i]), kLines[i], t.title);
   }
+}
+
+bool frame_due(uint32_t due) { return (int32_t)(g_frame_count - due) >= 0; }
+
+void finalize_list_slot(int slot) {
+  ListSlot &s = g_lists[slot];
+  if (!s.used || s.ready) return;
+  s.count = build_query(s.q, s.entries, kMaxListRows);
+  s.ready = 1;
+  push_event(HUI_EV_LIST, (uint32_t)(slot + 1), s.count, "");
+}
+
+void process_due(void) {
+  for (int i = 0; i < kMaxLists; i++)
+    if (g_lists[i].used && !g_lists[i].ready && frame_due(g_lists[i].due_frame))
+      finalize_list_slot(i);
+
+  for (int i = 0; i < kMaxPendingArt; i++) {
+    PendingArt &p = g_pending_art[i];
+    if (!p.used || !frame_due(p.due_frame)) continue;
+    p.used = 0;
+    int slot = 0;
+    art_cache_lookup(p.art, p.px, &slot);
+    push_event(HUI_EV_ART, p.art, p.px, "");
+  }
+
+  if (g_lyric_pending && frame_due(g_lyric_pending_due)) {
+    g_lyric_pending = 0;
+    if (g_lyric_pending_ti >= 0 && g_lyric_pending_ti < g_nTracks) {
+      build_lyrics(g_lyric_pending_track, g_lyric_pending_ti);
+      push_event(HUI_EV_LYRICS, g_lyric_pending_track, g_lyric_count, "");
+    } else {
+      g_lyric_count = 0;
+      g_lyric_track = 0;
+      push_event(HUI_EV_LYRICS, g_lyric_pending_track, HUI_ERR_NOENT, "");
+    }
+  }
+
+  if (g_track_info_pending && frame_due(g_track_info_due)) g_track_info_pending = 0;
 }
 
 }  // namespace
@@ -1103,11 +1406,15 @@ void hui_shutdown(void) {
   g_pos_ms = 0;
   g_lyric_count = 0;
   g_lyric_track = 0;
+  g_lyric_pending = 0;
+  g_track_info_pending = 0;
+  reset_art_cache();
 }
 
 void hui_tick(uint32_t dt_ms) {
   g_uptime_ms += dt_ms;
   g_frame_count++;
+  process_due();
 
   if (g_state == HUI_ENG_PLAYING) {
     int64_t dur = current_duration_ms();
@@ -1146,20 +1453,21 @@ void hui_tick(uint32_t dt_ms) {
     }
   }
 
-  if (g_scan.running) {
+  if (g_scan.running && !g_scan_hold) {
     g_scan_acc_ms += (int)dt_ms;
+    uint32_t target = (uint32_t)g_nTracks + 4u;
     while (g_scan_acc_ms >= 100) {
       g_scan_acc_ms -= 100;
       g_scan.files += 16;
-      if (g_scan.files >= (uint32_t)(kNTracks + 4)) {
-        g_scan.files = (uint32_t)(kNTracks + 4);
-        g_scan.tracks = (uint32_t)kNTracks;
+      if (g_scan.files >= target) {
+        g_scan.files = target;
+        g_scan.tracks = (uint32_t)g_nTracks;
         g_scan.running = 0;
         push_event(HUI_EV_SCAN, 0, 0, "");
         push_event(HUI_EV_LIBRARY, 0, 0, "");
         break;
       }
-      g_scan.tracks = g_scan.files > (uint32_t)kNTracks ? (uint32_t)kNTracks : g_scan.files;
+      g_scan.tracks = g_scan.files > (uint32_t)g_nTracks ? (uint32_t)g_nTracks : g_scan.files;
       push_event(HUI_EV_SCAN, 0, 0, "");
     }
   }
@@ -1208,21 +1516,28 @@ int hui_get_track(uint32_t id, hui_track *out) {
   memset(out, 0, sizeof(*out));
   int ti = track_index(id);
   if (ti < 0) return HUI_ERR_NOENT;
-  const FakeTrack &t = kTracks[ti];
+  if (g_track_info_pending && g_track_info_id == id) {
+    if (!frame_due(g_track_info_due)) return HUI_ERR_BUSY;
+    g_track_info_pending = 0;
+  }
+  const TrackData &t = g_tracks[ti];
   out->id = id;
   int ai = g_track_artist[ti];
   int bi = g_track_album[ti];
+  int gi = g_track_genre[ti];
   out->artist_id = ai >= 0 ? g_artists[ai].id : 0;
   out->album_id = bi >= 0 ? g_albums[bi].id : 0;
   out->art = track_art_id(ti);
   copy_str(out->title, sizeof(out->title), t.title);
   copy_str(out->artist, sizeof(out->artist), t.artist);
   copy_str(out->album, sizeof(out->album), t.album);
-  copy_str(out->album_artist, sizeof(out->album_artist), t.artist);
-  copy_str(out->genre, sizeof(out->genre), genre_for_album(t.album));
+  copy_str(out->album_artist, sizeof(out->album_artist), bi >= 0 ? g_albums[bi].artist : t.artist);
+  copy_str(out->genre, sizeof(out->genre), gi >= 0 ? g_genres[gi].name : "");
   out->composer[0] = 0;
-  out->year = (uint16_t)(2015 + (ti % 9));
-  out->track_no = (uint16_t)((ti % 10) + 1);
+  out->year = g_lib_mode == 1 ? (uint16_t)(2010 + (bi >= 0 ? bi % 16 : 0))
+                              : (uint16_t)(2015 + (ti % 9));
+  out->track_no = g_lib_mode == 1 && bi >= 0 ? (uint16_t)(ti - (int)((long long)bi * g_nTracks / (g_nAlbums > 0 ? g_nAlbums : 1)) + 1)
+                                             : (uint16_t)((ti % 10) + 1);
   out->disc_no = 1;
   out->codec = HUI_CODEC_FLAC;
   out->bitrate = 902;
@@ -1249,9 +1564,10 @@ int hui_play(void) {
   }
   if (g_state == HUI_ENG_PLAYING) return HUI_OK;
   if (g_queue_n <= 0) {
-    uint32_t ids[kNTracks];
-    for (int i = 0; i < kNTracks; i++) ids[i] = track_id(i);
-    start_queue(ids, kNTracks, 0, 0);
+    if (g_nTracks <= 0) return HUI_ERR_NOENT;
+    int n = g_nTracks < kMaxQueue ? g_nTracks : kMaxQueue;
+    for (int i = 0; i < n; i++) g_tmp_ids[i] = track_id(i);
+    start_queue(g_tmp_ids, n, 0, 0);
     return HUI_OK;
   }
   if (g_queue_index < 0 || g_queue_index >= g_queue_n) g_queue_index = 0;
@@ -1351,8 +1667,11 @@ int hui_play_list(uint32_t list, int row, int shuffle) {
   if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return HUI_ERR_ARG;
   ListSlot &slot = g_lists[list - 1];
   if (row < 0 || row >= slot.count) return HUI_ERR_ARG;
+  if (!slot.ready) {
+    // Not ready yet: rows are unavailable (list_count is 0 until HUI_EV_LIST).
+  }
   const ListEntry entry = slot.entries[row];
-  uint32_t ids[kMaxQueue];
+  uint32_t *ids = g_tmp_ids;
   int n = 0;
   int start = 0;
   if (entry.kind == HUI_LIB_SONGS) {
@@ -1383,7 +1702,7 @@ int hui_play_list(uint32_t list, int row, int shuffle) {
 }
 
 int hui_play_item(hui_lib_kind kind, uint32_t id, int shuffle) {
-  uint32_t ids[kMaxQueue];
+  uint32_t *ids = g_tmp_ids;
   int n = collect_tracks(kind, id, ids, kMaxQueue);
   if (n <= 0) return HUI_ERR_NOENT;
   start_queue(ids, n, 0, shuffle);
@@ -1391,7 +1710,7 @@ int hui_play_item(hui_lib_kind kind, uint32_t id, int shuffle) {
 }
 
 int hui_enqueue(hui_lib_kind kind, uint32_t id, int where) {
-  uint32_t ids[kMaxQueue];
+  uint32_t *ids = g_tmp_ids;
   int n = collect_tracks(kind, id, ids, kMaxQueue);
   if (n <= 0) return HUI_ERR_NOENT;
   int at;
@@ -1489,22 +1808,32 @@ uint32_t hui_list_open(const hui_query *q) {
   s.used = 1;
   s.q = *q;
   s.q.search[sizeof(s.q.search) - 1] = 0;
-  s.count = build_query(s.q, s.entries, kMaxListRows);
   uint32_t handle = (uint32_t)(slot + 1);
-  push_event(HUI_EV_LIST, handle, s.count, "");
+  if (g_delay_frames <= 0) {
+    finalize_list_slot(slot);
+  } else {
+    s.ready = 0;
+    s.due_frame = g_frame_count + (uint32_t)g_delay_frames;
+  }
   return handle;
+}
+
+int hui_list_ready(uint32_t list) {
+  if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return 0;
+  return g_lists[list - 1].ready ? 1 : 0;
 }
 
 int hui_list_count(uint32_t list) {
   if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return 0;
-  return g_lists[list - 1].count;
+  const ListSlot &s = g_lists[list - 1];
+  return s.ready ? s.count : 0;
 }
 
 int hui_list_rows(uint32_t list, int first, int n, hui_row *out) {
   if (!out || n <= 0) return 0;
   if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return 0;
   const ListSlot &s = g_lists[list - 1];
-  if (first < 0) return 0;
+  if (!s.ready || first < 0) return 0;
   int copied = 0;
   for (int i = 0; i < n; i++) {
     int row = first + i;
@@ -1517,36 +1846,51 @@ int hui_list_rows(uint32_t list, int first, int n, hui_row *out) {
 int hui_list_letter(uint32_t list, uint8_t letter) {
   if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return -1;
   const ListSlot &s = g_lists[list - 1];
+  if (!s.ready) return -1;
   char c = (char)letter;
   if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
   uint8_t want = (c >= 'A' && c <= 'Z') ? (uint8_t)c : (uint8_t)'#';
   for (int i = 0; i < s.count; i++) {
-    hui_row r;
-    row_for_entry(s.entries[i], &r);
-    if (r.letter == want) return i;
+    if (letter_for(entry_sort_title(s.entries[i])) == want) return i;
   }
   return -1;
 }
 
 void hui_list_close(uint32_t list) {
   if (list == 0 || list > (uint32_t)kMaxLists) return;
+  drop_queued_events(HUI_EV_LIST, list, true);
   memset(&g_lists[list - 1], 0, sizeof(g_lists[list - 1]));
 }
 
 // ---- art ------------------------------------------------------------------
 const uint16_t *hui_art(uint32_t art, int px) { return fake_art(art, px); }
 
+int hui_art_pending(uint32_t art, int px) {
+  if (!art || !art_px_valid(px)) return 0;
+  return pending_art_index(art, px) >= 0 ? 1 : 0;
+}
+
 // ---- lyrics ---------------------------------------------------------------
 int hui_lyrics_load(uint32_t track) {
   int ti = track_index(track);
+  g_lyric_pending = 0;
   if (ti < 0) {
     g_lyric_count = 0;
     g_lyric_track = 0;
     push_event(HUI_EV_LYRICS, track, HUI_ERR_NOENT, "");
     return HUI_ERR_NOENT;
   }
-  build_lyrics(track, ti);
-  push_event(HUI_EV_LYRICS, track, g_lyric_count, "");
+  if (g_delay_frames <= 0) {
+    build_lyrics(track, ti);
+    push_event(HUI_EV_LYRICS, track, g_lyric_count, "");
+    return HUI_OK;
+  }
+  g_lyric_count = 0;
+  g_lyric_track = track;
+  g_lyric_pending = 1;
+  g_lyric_pending_track = track;
+  g_lyric_pending_ti = ti;
+  g_lyric_pending_due = g_frame_count + (uint32_t)g_delay_frames;
   return HUI_OK;
 }
 
@@ -1559,6 +1903,7 @@ int hui_lyrics_line(int i, int64_t *ms, char *text, size_t size) {
 }
 
 int hui_lyrics_count(void) { return g_lyric_count; }
+int hui_lyrics_pending(void) { return g_lyric_pending ? 1 : 0; }
 
 // ---- library changes ------------------------------------------------------
 int hui_scan(int force) {
@@ -1570,11 +1915,13 @@ int hui_scan(int force) {
   g_scan.failed = 0;
   copy_str(g_scan.folder, sizeof(g_scan.folder), "/Music");
   g_scan_acc_ms = 0;
+  g_scan_hold = 0;
   push_event(HUI_EV_SCAN, 0, 0, "");
   return HUI_OK;
 }
 
 int hui_scan_cancel(void) {
+  g_scan_hold = 0;
   if (g_scan.running) {
     g_scan.running = 0;
     push_event(HUI_EV_SCAN, 0, 0, "");
@@ -1635,7 +1982,7 @@ int hui_playlist_delete(uint32_t playlist) {
 int hui_playlist_add(uint32_t playlist, hui_lib_kind kind, uint32_t id) {
   int pi = playlist_index(playlist);
   if (pi < 0) return HUI_ERR_NOENT;
-  uint32_t ids[kMaxQueue];
+  uint32_t *ids = g_tmp_ids;
   int n = collect_tracks(kind, id, ids, kMaxQueue);
   if (n <= 0) return HUI_ERR_NOENT;
   PlaylistData &p = g_playlists[pi];
@@ -1842,13 +2189,112 @@ int hui_sleep_timer(int minutes) {
   return HUI_OK;
 }
 
-int hui_power_off(void) { return HUI_ERR_UNSUPP; }
-int hui_reboot(void) { return HUI_ERR_UNSUPP; }
+int hui_power_off(void) { return g_power_result; }
+int hui_reboot(void) { return g_power_result; }
 
 int hui_set_clock(int64_t unix_seconds) {
   g_clock_unix = unix_seconds;
   g_clock_set = 1;
   return HUI_OK;
+}
+
+// ---- fake provider test controls ------------------------------------------
+void hui_fake_set_delay_frames(int frames) {
+  if (frames < 0) frames = 0;
+  if (frames > kMaxDelayFrames) frames = kMaxDelayFrames;
+  g_delay_frames = frames;
+}
+
+int hui_fake_delay_frames(void) { return g_delay_frames; }
+
+void hui_fake_reset_stats(void) { g_art_requests = 0; }
+
+uint32_t hui_fake_art_requests(void) { return g_art_requests; }
+
+void hui_fake_set_power_result(int rc) { g_power_result = rc; }
+
+void hui_fake_set_art_unavailable(int on) {
+  g_art_unavailable = on ? 1 : 0;
+  if (g_art_unavailable) {
+    memset(g_pending_art, 0, sizeof(g_pending_art));
+    for (int i = 0; i < kArt64Slots; i++) g_art64_id[i] = 0;
+    for (int i = 0; i < kArt120Slots; i++) g_art120_id[i] = 0;
+    for (int i = 0; i < kArt240Slots; i++) g_art240_id[i] = 0;
+    for (int i = 0; i < kArt360Slots; i++) g_art360_id[i] = 0;
+  }
+}
+
+void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,
+                              uint32_t failed, const char *folder) {
+  g_scan.running = running ? 1 : 0;
+  g_scan.files = files;
+  g_scan.tracks = tracks;
+  g_scan.failed = failed;
+  copy_str(g_scan.folder, sizeof(g_scan.folder), folder ? folder : "");
+  g_scan_acc_ms = 0;
+  g_scan_hold = running ? 1 : 0;
+  push_event(HUI_EV_SCAN, 0, 0, "");
+}
+
+void hui_fake_set_large_library(int albums, int songs) {
+  if (albums <= 0 && songs <= 0) {
+    g_lib_mode = 0;
+    g_gen_albums = 0;
+    g_gen_songs = 0;
+  } else if (songs <= 0) {
+    g_lib_mode = 2;
+    g_gen_albums = 0;
+    g_gen_songs = 0;
+  } else {
+    if (albums < 1) albums = 1;
+    if (albums > kMaxAlbums) albums = kMaxAlbums;
+    if (songs > kMaxTracks) songs = kMaxTracks;
+    g_lib_mode = 1;
+    g_gen_albums = albums;
+    g_gen_songs = songs;
+  }
+  build_library();
+  init_playlists();
+  drop_queued_events(HUI_EV_LIST, 0, false);
+  memset(g_lists, 0, sizeof(g_lists));
+  g_queue_n = 0;
+  g_queue_index = -1;
+  g_state = HUI_ENG_STOPPED;
+  g_pos_ms = 0;
+  g_lyric_count = 0;
+  g_lyric_track = 0;
+  g_lyric_pending = 0;
+  g_track_info_pending = 0;
+  g_track_info_id = 0;
+  reset_art_cache();
+  push_event(HUI_EV_LIBRARY, 0, 0, "");
+}
+
+void hui_fake_set_empty_library(int on) {
+  if (on) {
+    g_lib_mode = 2;
+    g_gen_albums = 0;
+    g_gen_songs = 0;
+  } else {
+    g_lib_mode = 0;
+    g_gen_albums = 0;
+    g_gen_songs = 0;
+  }
+  build_library();
+  init_playlists();
+  drop_queued_events(HUI_EV_LIST, 0, false);
+  memset(g_lists, 0, sizeof(g_lists));
+  g_queue_n = 0;
+  g_queue_index = -1;
+  g_state = HUI_ENG_STOPPED;
+  g_pos_ms = 0;
+  g_lyric_count = 0;
+  g_lyric_track = 0;
+  g_lyric_pending = 0;
+  g_track_info_pending = 0;
+  g_track_info_id = 0;
+  reset_art_cache();
+  push_event(HUI_EV_LIBRARY, 0, 0, "");
 }
 
 void hui_get_storage(hui_storage_info *out) {

@@ -407,23 +407,27 @@ int  hui_queue_clear(void);                    /* pl_queue_clear */
 
 /* ---- lists; up to 8 open; close when done; maps pl_list_* ------------- */
 uint32_t hui_list_open(const hui_query *q);    /* pl_list_open */
-int  hui_list_count(uint32_t list);            /* PL_EV_LIST value */
+int  hui_list_ready(uint32_t list);            /* 1: count/rows/letter valid */
+int  hui_list_count(uint32_t list);            /* PL_EV_LIST value (0 until ready) */
 int  hui_list_rows(uint32_t list, int first, int n, hui_row *out); /* pl_list_rows */
 int  hui_list_letter(uint32_t list, uint8_t letter); /* pl_list_letter */
 void hui_list_close(uint32_t list);            /* pl_list_close */
 
 /* ---- cover art (px one of 64,120,240,360; NULL while absent).  Core pointer
- * stays valid until the next pl_poll; fake pointer until the next hui_art call
+ * stays valid until the next pl_poll; fake pointer until a later hui_art call
  * for the same px. ---------------------------------------------------------- */
 const uint16_t *hui_art(uint32_t art, int px); /* pl_art */
+int  hui_art_pending(uint32_t art, int px);     /* 1: load in flight, event follows */
 
 /* ---- lyrics for now playing ---------------------------------------------- */
-/* load starts loading; HUI_EV_LYRICS follows (the fake provider emits it at
- * once).  line copies line i (0..count-1); ms may be NULL; text is always
- * NUL-terminated.  count is the line count of the last loaded song. */
+/* load starts loading; HUI_EV_LYRICS follows (immediately in the default fake,
+ * after hui_fake_set_delay_frames() frames when delayed).  line copies line
+ * i (0..count-1); ms may be NULL; text is always NUL-terminated.  count is the
+ * line count of the last loaded song (0 until HUI_EV_LYRICS). */
 int  hui_lyrics_load(uint32_t track);            /* pl_lyrics_load */
 int  hui_lyrics_line(int i, int64_t *ms, char *text, size_t size); /* pl_lyrics_line */
 int  hui_lyrics_count(void);                     /* PL_EV_LYRICS value */
+int  hui_lyrics_pending(void);                   /* 1: load in flight */
 
 /* ---- library changes ----------------------------------------------------- */
 int  hui_scan(int force);                      /* pl_scan */
@@ -471,6 +475,36 @@ int  hui_set_clock(int64_t unix_seconds);      /* pl_set_clock */
 void hui_get_storage(hui_storage_info *out);
 void hui_get_about(hui_about_info *out);
 void hui_get_diagnostics(hui_diagnostics *out);
+
+/* ---- fake provider test controls -----------------------------------------
+ * No-ops in the core adapter (getters return 0, stats return 0).  The fake
+ * starts immediate/back-compatible (delay 0, seeded 56-track library); the
+ * configuration persists across hui_init() so a test can configure once. */
+/* Delay answers by 1..20 frames (clamped; 0 = immediate).  hui_tick advances
+ * one frame.  Affects list answers (handle returned, count/rows/letter empty
+ * and no HUI_EV_LIST until due), cover art (NULL, then pixels + HUI_EV_ART),
+ * lyrics (count 0, then HUI_EV_LYRICS), and playback track info (track_id and
+ * HUI_EV_TRACK immediate, hui_get_track returns HUI_ERR_BUSY with a zeroed
+ * struct until due). */
+void hui_fake_set_delay_frames(int frames);
+int  hui_fake_delay_frames(void);
+/* Generated library: albums 1..400, songs 0..5000 (songs 0 = empty library).
+ * (0, 0) restores the default 56-track fake.  Rebuilds immediately and
+ * clears open lists/queue.  IDs: tracks 1..songs, albums 1001+, artists
+ * 2001+, genres 3001+, folders 4001+, playlists 5001+. */
+void hui_fake_set_large_library(int albums, int songs);
+void hui_fake_set_empty_library(int on);
+/* Fixed scan status/progress; running=1 holds it until changed or cancelled. */
+void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,
+                              uint32_t failed, const char *folder);
+/* Request statistics (for large-library cover-bounds checks). */
+void hui_fake_reset_stats(void);
+uint32_t hui_fake_art_requests(void);
+/* Error injection: return value of hui_power_off()/hui_reboot() (default
+ * HUI_ERR_UNSUPP); hui_fake_set_art_unavailable(1) makes hui_art() return NULL
+ * without scheduling HUI_EV_ART. */
+void hui_fake_set_power_result(int rc);
+void hui_fake_set_art_unavailable(int on);
 
 #ifdef __cplusplus
 }

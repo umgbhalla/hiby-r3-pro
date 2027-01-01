@@ -13,9 +13,15 @@
 //   draw():   halo_music_ui_draw();
 //   loop():   halo_music_ui_loop();
 //
-// tick() calls halo_finger_update(), advances hui_tick(), drains hui events, polls
-// halo_diagnostics, runs the UI state and then halo_nav_update(dt); draw() calls
-// halo_nav_draw(). All damage comes from HaloItem commit, so an idle screen is clean.
+// tick() calls halo_finger_update(), advances hui_tick(), drains hui events (including
+// HUI_EV_PLAY_ERROR/HUI_EV_NOTICE as a single 3 s bottom toast, HUI_EV_LIST for async
+// list answers, HUI_EV_LYRICS, HUI_EV_TRACK/STATE playback events, HUI_EV_LIBRARY and
+// HUI_EV_SCAN), polls halo_diagnostics, runs the UI state and then halo_nav_update(dt);
+// draw() calls halo_nav_draw(). All damage comes from HaloItem commit, so an idle
+// screen is clean. Lists show Loading... until HUI_EV_LIST arrives; an empty list with
+// a scan running shows Scanning... with progress; a finished empty library shows
+// Library is empty. Settings ends with Switch off / Restart rows (confirm sheet;
+// hui_power_off()/hui_reboot() are called only on Confirm, errors show Unavailable).
 #pragma once
 
 #include <stdint.h>
@@ -65,12 +71,23 @@ int         halo_music_ui_screen_current(void);   // catalogue index of top scre
 //   "now_playing_queue", "queue_panel", "queue",
 //   "diagnostics", "diagnostics_lower", "diagnostics_buttons", "diagnostics_led",
 //   "diagnostics_sd", "diagnostics_buttons_led_sd", "diagnostics_led_active",
-//   "settings", "search", "search_keyboard", "search_results", "rescan_running",
+//   "settings", "settings_end",
+//   "settings_confirm_off" (aliases "settings_switch_off_confirm", "confirm_power_off"),
+//   "settings_confirm_restart" (aliases "settings_restart_confirm", "confirm_reboot"),
+//   "toast_notice", "toast_error", "toast_long" (3 s bottom toast; auto-dismisses),
+//   "search", "search_keyboard", "search_results", "rescan_running",
+//   "empty_library", "library_loading", "large_library" (Songs; configure the fake
+//       library/delay first with hui_fake_*), "large_albums" (Albums),
+//   "scanning", "scanning_library" (Songs + hui_scan(1)),
 //   "eq", "eq_center", "eq_bands", "eq_curve", "album_covers",
 //   "disabled_bt", "disabled_wifi", "disabled_usb", "disabled_dsd",
 //   "storage", "about", "bluetooth", "wifi", "usb_mode", "dsd_mode",
 //   "language", "sleep_timer", "folder", "folder_songs", "playlist_songs".
 // Returns 0 on success, negative for an unknown name.
+// Settings confirm sheet geometry: card x 24..336 y 136..336; Cancel x 40..172 and
+// Confirm x 188..320, y 252..308. Confirm sheet states do not
+// call hui_power_off()/hui_reboot(); a Confirm tap calls them and shows Unavailable on
+// a negative error. Toast panel: x 16..344, y 412..472, text 18 px wrapped to 2 lines.
 // Diagnostics states use the live halo_diag_* providers (no fake values): host tests set
 // HaloDiagPaths fixtures before calling them; "diagnostics_led_active" starts the LED test
 // which the UI restores when leaving the Diagnostics screen.

@@ -502,3 +502,287 @@ Both only emit the pre-existing vendor `HALO_INLINE` warning.
   `eq_center`, `eq_curve_top`, `eq_curve_negative`, `diag_round3_bottom`,
   `diag_round3_buttons`, `diag_round3_led_active`, `diag_round3_led_state`,
   `diag_sd_absent`, `diag_sd_unmounted`).
+
+---
+
+# Round 5 update (halo-hosttest-round5) - delayed answers, toast, Settings power, empty/scan, large library
+
+Owner: `halo-hosttest-round5` (round 5, claude #591). Date: 2027-01-02. This section
+supersedes the counts above. Files owned/written: `app/halo/port/hosttest/hosttest.cpp` and
+`app/halo/port/reports/halo-hosttest.md` only. Static/host only: no adb, no device, no
+emulator, no flashing, no git commit/push; no UI/data/core/build files modified. No new
+unit tests for state logic (#509); all additions are render/integration/geometry checks.
+
+## R5.1 What changed in the harness
+
+- Named-state table extended 49 -> 60 (existing 49 kept, 11 round-5 names added):
+  `settings_end`, `settings_confirm_off`, `settings_confirm_restart`, `toast_notice`,
+  `toast_error`, `toast_long`, `empty_library`, `library_loading`, `large_library`,
+  `large_albums`, `scanning`. All aliases are checked separately:
+  `toast`, `settings_switch_off_confirm`, `confirm_power_off`, `settings_restart_confirm`,
+  `confirm_reboot`, `loading_library`, `large_songs`, `scanning_library`, `scanning_empty`.
+- New round-5 states that need data configuration are configured with the `halo-data-round5`
+  fake controls before the state hook and restored to defaults afterwards (`empty_library`:
+  0 songs; `large_library`/`large_albums`: 400 albums/5000 songs; `scanning`: 0 songs + held
+  scan status 12 files / 3 tracks / 1 failed / `/mnt/sd_0/Music`). `library_loading` uses a
+  custom flow: open Songs settled with delay 0, then rebuild (HUI_EV_LIBRARY) with delay 20
+  so the loading frame is captured on a settled screen, then filled at frame 20.
+- Delayed answers use `hui_fake_set_delay_frames()` and the real frame loop (`frame_once()`),
+  deterministic per frame, never wall-clock sleeps.
+- Toast states are treated as live (3 s auto-dismiss); `library_loading` does a custom
+  loading -> filled check with 60 idle frames on the filled state so idle accounting stays
+  exact.
+- All existing 38 catalogue screens, 49 old states, covers/EQ/sheet/lyrics/diag/geometry/
+  damage/all-pairs/idle checks remain unchanged and passing.
+
+## R5.2 Exact commands and output (final tree)
+
+### Host harness build (local, nice -n 10)
+
+```text
+$ nice -n 10 env HIBY_HOSTTEST_WORK=/private/var/folders/w4/_pd1qs2x6z96c1rzpc6y8gz80000gn/T/opencode/halo-hosttest-r5 \
+    ./app/halo/port/hosttest/build.sh
+  patch 0001..0004 applied (.../stage/host)
+  .../halo_draw.cpp:612: warning: 'HALO_INLINE' macro redefined (pre-existing vendor warning)
+build.sh: compiled 14 sources for host
+build.sh: compile-only: .../halo-hosttest-r5/build/host/obj
+build.sh: linked .../halo-hosttest-r5/halo-hosttest
+rc=0
+```
+
+No warnings from `hosttest/hosttest.cpp`.
+
+### Harness run (38 screens + 60 states + round-5 checks)
+
+```text
+$ nice -n 10 .../halo-hosttest-r5/halo-hosttest .../halo-hosttest-r5/out
+setup rc=0
+screen_count=38
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+// round5 logs:
+// toast notice event toast: present=1 bbox x=16..343 y=412..471 surface_px=17762 bright=1519
+// toast notice event visible frames=180
+// toast error fallback toast: present=1 bbox x=16..343 y=412..471 surface_px=18530 bright=854
+// toast queue first toast: present=1 bbox x=16..343 y=412..471 surface_px=18677 bright=724
+// toast queue first->second change_at=178 overlapped=0
+// toast queue second toast: present=1 bbox x=16..343 y=412..471 surface_px=17762 bright=1519
+// toast queue second visible frames=180
+// toast long toast: present=1 bbox x=16..343 y=412..471 surface_px=16583 bright=2510
+// settings_end rows: switch_off bright=1004 restart bright=765
+// settings confirm off card x=24..335 y=136..335 px=45677
+// settings confirm off: accent_px=6376 cancel_bg=6657 card_bright=9249
+// settings off error: card_px=44430 accent=0 errline=6720 diff=10195
+// settings off error row: switch_off bright=0 ink=1431 restart bright=765
+// settings restart error: accent=0 errline=6720 card_px=44765
+// scanning progress update diff=1569
+// scanning auto done diff vs empty=0
+// large songs rows: first='A00 Song 0000' id=1 last='Z99 Song 2599' id=2600
+// large albums row0 'A00 Album 000' id=1001 art=1001
+// large songs: art_requests=0 visible_bright_rows=6/6
+// large albums top: art_requests=7 (expected 7 visible rows)
+// large albums slow 1-row scroll: +1 requests (total 8)
+// large albums rail tail: +7 requests (total 15, 400 albums)
+// large albums placeholder: tile art_px=344 surface=1940 pending=1
+// large albums cover ready: tile art_px=2292 pending=0 diff_vs_top=0
+// delay np {1,2,5,12,20} placeholder: art_px=1816 surface_px=38092 bbox=80..279,90..289
+// delayed Home status title: load=0 ready=656 base=570
+// delay lyrics {1,2,5,12,20}: lines=8 accent_line=2
+// art unavailable NP: art_px=1816 surface_px=38092
+// delayed queue screen: bright rows px=7732
+UI-FINDING: sheet-open first tap on transport (180,438) closes the sheet but does not toggle
+play/pause (state stayed 3); progress bar is directly draggable, transport needs a second tap
+states_rendered=98 pngs=168
+damage: checks=1749 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=5880 static_states=75 static_dirty=0 live_states=23 live_dirty=16 live_presents=47
+frames=50130 checks=2498 fails=0
+rc=0
+```
+
+No `failures:` block.
+
+### PNG validation
+
+```text
+$ python3 <inline IHDR decoder over .../halo-hosttest-r5/out/*.png>
+pngs=168 bad=0
+```
+
+All 168 files decode as 360x480 8-bit RGB PNGs (98 state captures + 70 extra/fixture/
+round-5 captures), all listed in `out/pngs.txt` (168 lines). Temp output only, not committed.
+
+### Required full builds (Hyperion via third_party/remote/run, nice -n 10)
+
+```text
+$ nice -n 10 third_party/remote/run nice -n 10 env \
+    HIBY_BUILD_DIR=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r5-default \
+    sh app/halo/port/build.sh all
+  patch 0001..0004 applied
+  .../halo_draw.cpp:612: warning: 'HALO_INLINE' macro redefined (pre-existing vendor warning)
+build.sh: compiled 14 sources for host
+build.sh: linked .../hibybuild-hosttest-r5-default/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+  ... same pre-existing HALO_INLINE warning
+build.sh: compiled 14 sources for mips
+build.sh: linked .../hibybuild-hosttest-r5-default/mips/hibyui
+rc=0
+
+$ nice -n 10 third_party/remote/run nice -n 10 env HIBY_CORE=1 \
+    CORE_OUT=/private/tmp/claude-501/s/856056528683/scratchpad/claude/corewf/claude-hyp \
+    HIBY_BUILD_DIR=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r5-core \
+    sh app/halo/port/build.sh all
+  patch 0001..0004 applied
+  ... same pre-existing HALO_INLINE warning
+build.sh: compiled 13 sources for host
+build.sh: linked .../hibybuild-hosttest-r5-core/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+  ... same pre-existing HALO_INLINE warning
+build.sh: compiled 13 sources for mips
+build.sh: linked .../hibybuild-hosttest-r5-core/mips/hibyui
+rc=0
+```
+
+Both builds used only the pre-existing vendor `HALO_INLINE` warning. The `HIBY_CORE=1`
+build links the core adapter against the existing working `claude-hyp` core library; the
+harness itself still runs the fake provider (the fake controls are compile-safe no-ops in
+the core adapter, so the delayed/large/empty tests are fake-provider integration checks).
+
+## R5.3 Round-5 check results
+
+### Delayed answers 1..20 frames
+
+- **All 13 list screens** (`Artists`, `Albums`, `Album Artists`, `Songs`, `Genres`, `Folders`,
+  `Folder`, `Folder Songs`, `Playlists`, `Playlist Songs`, `Favourites`, `Recently Played`,
+  `Search Results`): HUI_EV_LIBRARY reopen with delay 12 shows the `Loading...` title (no
+  rows, width matches `Loading...` not `No songs`), stays loading on frames 1..11, and fills
+  on frame 12. Filled screen is pixel-identical to the immediate-answer reference
+  (`diff=0`) for every screen; damage full-redraw mismatch 0. Loading/filled PNG pairs saved
+  as `delay_list_<name>_loading.png` / `_filled.png` (26 files). `Albums`/`Playlists` covers
+  come from the existing 10-slot UI cache when already viewed; the delayed placeholder ->
+  `HUI_EV_ART` path is checked separately below with new/evicted art ids.
+- **Full deterministic range 1..20 on Songs**: for every N in 1..20, `Loading...` on the
+  reopen frame, no rows on frames 1..N-1, rows exactly on frame N, filled list pixel-identical
+  to the immediate reference (`diff=0`). PNG samples `delay_range_songs_01_*` and
+  `delay_range_songs_20_*`.
+- **Track info + Now Playing cover delays {1,2,5,12,20}**: `hui_get_track(new_id)` returns
+  `HUI_ERR_BUSY` with zeroed struct for frames < N, `HUI_OK` on frame N; NP shows `Loading...`
+  / `Opening track` before N; from frame N through 2N-1 the 200x200 cover area is the
+  placeholder (`surface_px=38092`, `art_px=1816` note mark, `hui_art_pending(art,240)==1`);
+  on frame 2N `HUI_EV_ART` redraws the full rounded cover (`art_px>10000`, 200x200), pending
+  0, damage 0. PNGs `delay_np_loading`, `delay_np_placeholder`, `delay_np_cover_ready`.
+- **Home status bar late track info** (delay 12): old title is cleared while `HUI_EV_TRACK`
+  track info is busy (`0` ink px), remains empty through frame 11, and the new title appears
+  on frame 12 (`656` ink px; old title was 570). PNGs `delay_home_trackinfo_loading/ready`.
+- **Queue screen under delay 12**: rows come from the immediate queue and render normally
+  (`7732` bright px in content), damage 0, no stuck `Loading...`. PNG `delay_queue_ready`.
+- **Lyrics delays {1,2,5,12,20}**: activation frame shows 8-line lyrics panel with
+  `Loading lyrics...` text width match and 0 accent lyric lines; after exactly N frames the
+  8 lines (pitch 32) fill with current line accent index 2; pixel-identical to the immediate
+  reference (`diff=0`); damage 0. PNGs `delay_lyrics_loading/ready`.
+- **Art unavailable fallback**: with `hui_fake_set_art_unavailable(1)` on a new art id, Now
+  Playing keeps the placeholder tile (`surface_px=38092`, `art_px=1816`), 30 idle frames have
+  0 dirty bands/presents; restoring art produces the cover and damage 0.
+- **No stuck `No songs` / missed redraw**: every loading-text width check includes a guard
+  that the title is wider than `No songs` + 20 px; every filled snapshot matches the
+  immediate reference pixel-for-pixel; every fill/art event has a 0/0 damage check.
+
+### Event toast (`PLAY_ERROR` / `NOTICE`)
+
+- **Event path `HUI_EV_NOTICE`** via `hui_playlist_export(5001)`: one bottom panel bbox
+  x=16..343 y=412..471 (surface 17,762 px, bright text 1,519 px), no changed pixels outside
+  the bottom band, visible for 180 frames (~3 s at 60 Hz), then auto-dismisses and restores
+  Home pixel-identically; damage 0.
+- **Empty-text `HUI_EV_PLAY_ERROR` fallback** via named state `toast_error` (calls the same
+  `toast_push_event(HUI_EV_PLAY_ERROR, "", HUI_ERR_CORRUPT)` helper): panel renders the
+  fallback text `Can't play this file (-4)` (ink left x~33, width 190 vs expected 193), auto-
+  dismisses and restores Home. (The fake provider has no public API to inject a raw
+  `HUI_EV_PLAY_ERROR` event into its queue; this is the UI test-hook mirror of that path.)
+- **Queue behavior / never two at once**: `toast_notice` ("Playlist exported") active; a
+  second event (`hui_playlist_export`) is queued behind it; the visible toast is unchanged
+  until frame 178, then the second message replaces it (no overlap, still one panel), stays
+  180 frames, then restores Home. Long notice wraps inside x~32..328, y412..471 without
+  clipping. Named states `toast_notice`, `toast_error`, `toast_long` are also rendered in the
+  state table (`state_toast_*.png`).
+
+### Settings end: Switch off / Restart + confirm sheet
+
+- `settings_end` renders `Switch off` (row 22, y=352..415) and `Restart` (row 23,
+  y=416..479) with bright text (1,004 / 765 px) and the existing rows unchanged.
+- Confirm sheet `settings_confirm_off`: card surface bbox x=24..335 y=136..335 (45,677 px),
+  Confirm accent 6,376 px, Cancel press surface 6,657 px, card text 9,249 bright px. The
+  `settings_confirm_restart` named state renders the same card geometry/size.
+- With default `HUI_ERR_UNSUPP`: Cancel closes the sheet locally with no API call and returns
+  pixel-identically to `settings_end`; outside tap `(180,400)` leaves the sheet pixel-
+  identical (no action); back arrow cancels back to `settings_end` pixel-identically.
+- With `hui_fake_set_power_result(HUI_OK)`: Confirm on Switch off closes the sheet and
+  returns to `settings_end` (base diff 0); Restart row opens its sheet and Confirm also closes
+  to base diff 0.
+- With `HUI_ERR_UNSUPP` / `HUI_ERR_IO`: Confirm keeps the sheet open, removes the Confirm
+  accent (0 px), shows the error line (6,720 ink px) and re-draws (>10k px changed); Cancel
+  closes and marks only that row dim `Unavailable` (bright 0, ink 1,431 px; other row remains
+  bright); tapping the unavailable row does not reopen the sheet; leaving and re-entering
+  Settings resets the error state (pixel-identical to base). PNGs
+  `settings_confirm_restart.png`, `settings_error_switch_off.png`,
+  `settings_error_restart.png`.
+
+### Empty library and scanning
+
+- Empty library (0 songs, Songs screen): title `Library is empty` and sub
+  `Insert a card or start a scan` match expected widths/centres; no bright content above the
+  title; title width is > `No songs` width + 20 px; damage 0. PNG `empty_library.png`.
+- Empty library with delayed reopen (delay 12): `Loading...` on the reopen frame, still
+  loading at frame 11, `Library is empty` exactly at frame 12, pixel-identical to empty
+  reference; damage 0. PNG `empty_library_loading.png`.
+- Held scan status (0 songs, running=1, 12 files / 3 tracks / 1 failed / `/mnt/sd_0/Music`):
+  `Scanning...` title, progress and folder lines match expected widths/centres; no rows or
+  surface box above; live update to `120 files, 40 tracks` changes 1,569 px; damage 0.
+  Completion clears back to `Library is empty` pixel-identically. PNGs
+  `scanning_held_progress.png`, `scanning_held_progress2.png`.
+- Auto scan on empty library with delay 5: `Scanning...` on the first frame, then scan
+  completion + `HUI_EV_LIBRARY` reopen settles to `Library is empty` (empty ref diff 0),
+  damage 0. PNG `scanning_auto_start.png`.
+
+### Large library (5000 songs / 400 albums)
+
+- Data API: Songs count 5000, row0 `A00 Song 0000` id 1, row4999 `Z99 Song 2599` id 2600;
+  Albums count 400, row0 `A00 Album 000` id 1001 art 1001.
+- 5000-song Songs screen: 6/6 visible row bands have bright text; `hui_fake_art_requests()`
+  is 0 on top, 0 after drag scroll, 0 after letter-rail jump to tail; damage 0. PNG
+  `large_songs_top.png`.
+- 400-album Albums screen (after evicting the 10-slot UI thumbnail cache so the top view
+  really asks the provider): initial visible-only cover requests = **7**; slow one-row drag =
+  **+1** (total 8); letter-rail jump to tail = **+7** (total 15, not 400; rows that left the
+  screen are not requested); 6 visible cover tiles render; 30 idle frames clean with stats
+  unchanged; damage 0. PNGs `large_albums_top.png`, `large_albums_tail.png`.
+- Delayed covers after evicting top ids (delay 12, HUI_EV_LIBRARY reopen): `Loading...` ->
+  rows with placeholder tile (`art_px=344`, `surface=1940`, `hui_art_pending(top_art,64)==1`)
+  -> after `HUI_EV_ART` full cover (`art_px=2292`, pending 0), pixel-identical to the top
+  reference (`diff_vs_top=0`), damage 0. PNGs `large_cover_loading.png`,
+  `large_cover_placeholder.png`, `large_cover_ready.png`.
+
+### Regression results
+
+- 38 catalogue screens + 60 named states rendered (`states_rendered=98`), all outer-border,
+  margin, header/arrow/title and non-blank checks pass; 168 PNGs valid 360x480.
+- Damage full-redraw comparisons: **1,749 checks, 0 shadow / 0 fb mismatches**; all 1,406
+  ordered screen pairs: 0/0 mismatches.
+- Idle: 75/75 static states 0 dirty bands / 0 presents over 60 frames; 23 live states update
+  only from known live sources (playing progress/time, diagnostics poll, rescan, toasts),
+  16 dirty states / 47 presents. `library_loading` idle check runs on its filled state.
+- Existing round-3 UI finding (sheet-open first transport tap only closes the sheet) is
+  still observed and logged exactly as before; Search keyboard margin fix stays fixed. No
+  new round-5 UI bugs were found.
+
+## R5.4 Limits / not run
+
+- Static host-only; no device, adb, emulator, flashing, audio or panel measurement.
+- `HIBY_CORE=1` was compile/link verified only (host + static MIPS); the harness runs the
+  fake provider, where `hui_fake_*` controls are real. Core adapter no-ops them.
+- `HUI_EV_PLAY_ERROR` raw event injection is not exposed by the fake provider; the event
+  shape is covered by the UI named state `toast_error` calling the same helper, while
+  `HUI_EV_NOTICE` is exercised through `hui_playlist_export()`'s queued event.
+- The UI's 10-slot 64 px art cache intentionally serves previously viewed covers without a
+  provider call; delayed placeholder/`HUI_EV_ART` behavior was therefore checked with new
+  art ids (new albums/tracks and evicted cache). This is expected UI caching, not a missing
+  event.
+- PNGs are in the temp output directory only (not committed). Full log:
+  `.../halo-hosttest-r5/out/run.log`, manifest `.../out/pngs.txt`.
