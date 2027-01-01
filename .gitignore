@@ -27,3 +27,5 @@
 # Ghidra project database (large binary; decompiled .c kept in re/decomp)
 /re/ghidra-proj/
 /third_party/lvgl/
+/app/halo/vendor/
+/app/halo/halo_web_ref.cpp

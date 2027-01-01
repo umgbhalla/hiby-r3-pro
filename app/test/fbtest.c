@@ -34,7 +34,7 @@ static double now_s(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
 
 static void restore(void){
   /* never SET_SLEEP; leave unblanked; just drop our mapping. Player is SIGSTOP'd by the shell wrapper. */
-  if (mapped){ munmap((void*)fbbase[0], FRAME*2); mapped=0; }
+  if (mapped){ munmap((void*)fbbase[0], 1384448); mapped=0; }
   if (fd>=0){ close(fd); fd=-1; }
 }
 static void onsig(int s){ (void)s; restore(); _exit(0); }
@@ -100,7 +100,7 @@ int main(int argc,char**argv){
   }
   void*m=mmap(NULL, fx.smem_len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
   if(m==MAP_FAILED){ perror("mmap"); close(fd); return 5; }
-  fbbase[0]=(uint32_t*)m; fbbase[1]=(uint32_t*)((char*)m+FRAME); mapped=1;
+  fbbase[0]=(uint32_t*)m; fbbase[1]=(uint32_t*)((char*)m+fx.smem_len/2); mapped=1; /* 692224, not FRAME */
   shadow=malloc(FRAME); if(!shadow){ restore(); return 6; }
 
   struct sigaction sa; memset(&sa,0,sizeof sa); sa.sa_handler=onsig;

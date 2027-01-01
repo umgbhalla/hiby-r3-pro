@@ -1,29 +1,40 @@
-# MEASURED — display, on device (fbtest, 2027-01-01)
+# MEASURED: display, on device (2027-01-01)
 
-Measured with `app/test/fbtest.c` (static mipsel, run from /tmp with the stock player SIGSTOP'd, triple-guaranteed restore; device never left asleep). Raw: device `/tmp/fbtest.json`. These REPLACE the "60 fps plausible" estimate in `docs/research/display.md` / the display design — they are measured, not inferred.
+Measured with the FPS test in `app/test/rdbg.c` (send SIGUSR2, or start with `--bench`), running as the installed app.
+This replaces the first version of this file, whose numbers (40 fps ceiling, 11 fps full screen, "uncached fb, 8 MB/s", "TE does not free-run") were wrong. See "What was wrong" below.
 
 ## Numbers
-| metric | value | meaning |
-|---|---|---|
-| fb geometry | 360x480, 32bpp, stride 1440, smem 1384448 | confirmed (2 buffers of 691200) |
-| **fps_dma_ceiling** | **~40.6** | present loop with NO copy (pure GET_EMPTY_BUF/START_DMA). The panel's hard refresh ceiling. |
-| **fps_partial** | **~40.5** | small (40x40) damage rect per frame — keeps up with the DMA ceiling |
-| **fps_fullscreen** | **~11.2** | full 360x480 redraw every frame |
-| copy_full (present latency, full) | ~86 ms | dominated by the uncached fb memcpy of 691200 B => ~8 MB/s |
-| present latency, partial | ~25 ms | ~= 1/40; the blocking GET wait, copy negligible |
-| te_active_hz | ~30-40 | slcd_vsync (IRQ 123, "GPIO B slcd_vsync") fires once per DMA |
-| **te_idle_hz** | **~0.2** | **TE does NOT free-run**; no vsync when nothing is presented |
-| get_index_hist | {0: all, 1: 0} | always index 0 — single-in-flight; panel takes one DMA at a time |
-| present_fails | 0 | GET/START never failed with player stopped |
+| What | Value |
+|---|---|
+| Panel refresh (slcd_vsync interrupts) | 59.3 Hz in the test, 61 Hz over a 3 s count; runs all the time while the panel is on |
+| Transfer of one frame, refresh edge to lcdc interrupt | 8.73 ms average, 8.44 to 9.24 |
+| Sending only, one frame in flight | 59.2 fps |
+| Full-screen framebuffer write, musl memcpy | 58.1 ms |
+| Full-screen framebuffer write, 8-word grouped stores | 8.6 ms |
+| Full-screen copy in normal RAM | 4.5 ms |
+| Buffer 0 / buffer 1 offset | 0 / 692224 (smem_len / 2, page aligned), NOT 691200 |
 
-## Design consequences (hard)
-1. **Target 40 fps, not 60.** The SLCD->panel DMA caps ~40 Hz; no amount of buffering beats it (the panel accepts one full transfer at a time).
-2. **Never full-frame redraw in an animation loop** — 11 fps. LVGL MUST run in partial/damage mode; flush only dirty rectangles. Typical UI (lists, now-playing, small widgets) reaches the 40 Hz ceiling.
-3. **The enemy is fb write bandwidth (~8 MB/s, uncached).** Minimise bytes copied per frame = minimise damage area. A full 691 KB copy is 86 ms; a 40x40 rect is negligible. Full-screen transitions (slide/fade) will run ~11 fps — do them briefly, in strips, or avoid.
-4. Double-buffering (using index 1) only hides copy latency behind DMA; it does not raise the 40 Hz ceiling. Worth it only if per-frame copy approaches the 25 ms DMA period.
-5. TE is event-driven per DMA, so a UI that presents nothing costs nothing (panel holds its own GRAM) — idle draw cost is zero. Good for battery.
+## Frame rate against area (every pixel in the area redrawn, full width)
+| Area | fps before | fps now | draw | framebuffer write now |
+|---|---|---|---|---|
+| 6% | 59.8 | 59.9 | 0.17 ms | 0.80 ms |
+| 12% | 30.1 | 59.9 | 0.35 ms | 1.41 ms |
+| 25% | 30.0 | 59.9 | 0.71 ms | 2.86 ms |
+| 50% | 20.0 | 59.2 | 1.42 ms | 5.83 ms |
+| 71% | 15.0 | 59.3 | 2.03 ms | 8.47 ms |
 
-## Still open
-- Is ~40 Hz the SLCD bus clock limit or a kernel pacing choice? (Could a faster SLCD clock or RGB565 fb — half the bytes — raise it? fb is XRGB8888; panel link is RGB565 per research, kernel converts.)
-- Copy cost under concurrent audio+DSP load (fbtest alone can't play audio; the M3 player measures the loaded case).
-- Touch protocol/rate/mapping — fbtest's input + touch-mark modes not yet exercised (next fbtest run).
+"Before" = musl memcpy and no overlap between copy and transfer. "Draw" is a plain row copy, so real UI drawing costs more. Not measured with audio decoding running.
+
+## Rules for any code that presents
+1. Map smem_len bytes. Buffer 1 is at smem_len / 2. With 691200 every buffer-1 frame shows shifted by 256 pixels: that was the visible flicker.
+2. Write the framebuffer in whole 32-byte groups (8 loads, then 8 stores). Do not use memcpy on it.
+3. Copy the next frame while the previous one is being sent, but call START_DMA only after that transfer has finished (lcdc interrupt count). The kernel queue is not a FIFO.
+4. Keep owed damage per buffer: GET_EMPTY_BUF returns the lowest free buffer, not the other one.
+5. One composited present per frame.
+6. One program owns the screen. If another one may have drawn (after SIGCONT), treat both buffers as unknown and redraw everything.
+7. Never die between GET_EMPTY_BUF and START_DMA: that buffer is lost until reboot.
+
+## What was wrong in the first version
+- The full-screen cost was musl memcpy, not the memory itself.
+- The 40 fps figure is reproduced by a queue model in which one of the two buffers had been leaked by an earlier killed program. That explanation is a model result, not observed.
+- The refresh counter matched the first "lcd" line in /proc/interrupts, which counts finished transfers, not refreshes.

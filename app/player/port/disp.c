@@ -56,9 +56,10 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 }
 void disp_init(void){
   fd=open("/dev/fb0",O_RDWR); if(fd<0){ LV_LOG_ERROR("fb0 open"); exit(2);}  
-  void*m=mmap(NULL,FRAME*2,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+  struct fb_fix_screeninfo fx; if(ioctl(fd,FBIOGET_FSCREENINFO,&fx)||fx.smem_len/2<FRAME){ LV_LOG_ERROR("finfo"); exit(4);}
+  void*m=mmap(NULL,fx.smem_len,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
   if(m==MAP_FAILED){ LV_LOG_ERROR("mmap"); exit(3);}  
-  fbbase[0]=(uint32_t*)m; fbbase[1]=(uint32_t*)((char*)m+FRAME);
+  fbbase[0]=(uint32_t*)m; fbbase[1]=(uint32_t*)((char*)m+fx.smem_len/2); /* 692224, not FRAME: else buffer 1 shows shifted 256 px */
   shadow=malloc(FRAME); memset(shadow,0xee,FRAME);
   struct sigaction al; memset(&al,0,sizeof al); al.sa_handler=onalarm; sigaction(SIGALRM,&al,NULL);
   struct sigaction u1; memset(&u1,0,sizeof u1); u1.sa_handler=dump_usr1; sigaction(SIGUSR1,&u1,NULL);
