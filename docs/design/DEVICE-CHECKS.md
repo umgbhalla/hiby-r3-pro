@@ -1,6 +1,6 @@
 # Checks still needed on the real player
 
-Date: 2027-01-01. Owner: core-contract. Collected from the 50 reports in `docs/re/` and from the choices in [CORE-SPEC.md](CORE-SPEC.md). Only the agent or person who holds the device runs these. **None of them has been run by the author.** Expected results come from reading the kernel and the stock programs, so a different result is a finding, not a mistake by you.
+Date: 2027-01-01. Owner: core-contract. Collected from the 50 reports in `docs/re/` and from the choices in [CORE-SPEC.md](CORE-SPEC.md). Only the agent or person who holds the device runs these. **None of them has been run by the author;** checks that were run since carry a "Result" line. Expected results come from reading the kernel and the stock programs, so a different result is a finding, not a mistake by you.
 
 Worst possible harm comes first: ears, then the player itself, then wrong sound, then missing features.
 
@@ -63,6 +63,8 @@ Expected if the kernel is right: `REG[f]=c8`, `REG[10]=b4` while playing. Expect
 - "Rewritten" is wrong: **stop. No analog sound until this is understood.**
 - The values may come from the kernel's copy of the registers, not from the chip **(inferred)**. S4 confirms with a meter.
 
+**Result, measured 2027-01-02, jacks empty, digital silence:** the volume survives a start. Once at 4 s, ten starts at 44100 (read after 0.15 s and 1 s), one each at 96000 and 192000: always c8 and b4, register 7 = 0. Stopped: fe, fe, 1. These are register reads through the kernel; the analog level is still unmeasured. Keep the full start sequence until S4.
+
 **S2. Volume after a port change** (k07, verify-a)
 
 ~~~sh
@@ -71,6 +73,8 @@ q '. /tmp/h.sh; port 2; vol 200 200; for p in 3 2 2 3 2; do port $p; echo port $
 
 Expected on the ES9218P: a register table that starts quiet (ff, ff, mute bit set), and not c8. The table is written past the kernel's copy, so an old value may be shown. 0, 0 means the ES9219 behaviour: loudest and unmuted.
 
+**Result, measured 2027-01-02:** ff, ff and register 7 = 1 after each of the five changes (3, 2, 2, 3, 2), so quiet and muted. With port 5 all three read 0 because the DAC has no power; the mixer then shows 0 too, so never take over a volume from it.
+
 **S3. Which DAC** (k08, k27)
 
 ~~~sh
@@ -78,6 +82,8 @@ q 'find /sys/devices/platform -name dac_choice -exec cat {} \;; dmesg | grep "DA
 ~~~
 
 Expected: `0`, then `DAC is es9218` once per port change, then seven controls with `Output Port Switch` 0 to 6. `1` or `es9219`: update the mixer code before going on.
+
+**Result, measured 2027-01-02:** `dac_choice` 0 and seven controls as expected, so ES9218. The "DAC is" line was not in the kernel log any more.
 
 **S4. First sound: channel order and steps** (p36, k07) — **SOUND**
 
