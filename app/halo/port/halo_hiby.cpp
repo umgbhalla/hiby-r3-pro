@@ -397,13 +397,11 @@ int halo_hiby_frame_at(int64_t now_us) {
   // Input per-frame timers (stationary repeats, hold timers) use the same wall clock.
   halo_input_frame_tick((uint64_t)now_us);
 
-  // System tick first: it consumes input wake flags (touch/BOOT/PWR), advances idle
-  // dim/off/standby timers, restores the display on wake, and sets halo_woke().
+  // Activity first, so that a touch in the last frame before the timeout keeps the screen on.
+  // It counts only while the screen is lit: a key release, a resting finger or a volume press
+  // must not light a dark screen. Waking is halo_system_tick's job, from the input wake flags.
   const int prev_power = halo_system_power_state();
-  const uint8_t woke_bits = halo_system_tick(0);
-  if (woke_bits) g_stats.wake_frames++;
-  // Activity resets the system idle timers (dim/off/standby). If the display was not
-  // active before this frame, the gesture that woke it must not also act as a press.
+  const bool was_dark = prev_power >= HALO_SYSTEM_OFF;
   bool activity = false;
   {
     static HaloInputStats last_is;
@@ -419,11 +417,20 @@ int halo_hiby_frame_at(int64_t now_us) {
     }
     last_is = is;
   }
-  if (activity || woke_bits) halo_system_activity();
-  const bool woke_from_off = (prev_power != HALO_SYSTEM_ACTIVE);
-  g_wake_frame = (woke_bits != 0) || (activity && woke_from_off);
-  // Touch wake: swallow until release. (halo_system_tick also does this for wake flags.)
-  if ((woke_bits & HALO_WAKE_TOUCH) || (activity && woke_from_off)) hu_swallow_touch();
+  if (activity && !was_dark) halo_system_activity();
+  // The tick consumes input wake flags (touch/PWR), advances the dim/off/standby timers,
+  // restores the display on wake, and sets halo_woke().
+  const uint8_t woke_bits = halo_system_tick(0);
+  if (woke_bits) {
+    g_stats.wake_frames++;
+    halo_system_activity();
+  }
+  const bool woke_from_dim = activity && prev_power == HALO_SYSTEM_DIMMED;
+  g_wake_frame = woke_bits != 0 || woke_from_dim;
+  // Power click: screen off. The press that woke the screen is never reported as a click.
+  if (halo_pwr_event() & HALO_PWR_CLICK) halo_system_screen_off();
+  // The touch that woke the screen, and any touch while it is dark, is not a press.
+  if (g_wake_frame || halo_system_power_state() >= HALO_SYSTEM_OFF) hu_swallow_touch();
 
   const int ticks = (int)tick_quantize(now_us);
   const float dt = ticks / 60.0f;
@@ -449,11 +456,12 @@ int halo_hiby_frame_at(int64_t now_us) {
   // Render damaged bands into the scratch band and hand each span to the display shadow.
   const int bands = render_bands();
 
-  // One present per dirty frame, never on a clean frame (unless a wake invalidate is pending).
   const bool on = halo_display_is_on();
   bool presented = false;
+  // The call itself is made every frame: it returns at once when nothing is owed, and it is what
+  // retries a failed frame, puts the light back on after a wake and repairs the screen after SIGCONT.
+  if (on) hiby_display_present();
   if (on && (bands > 0 || need_present)) {
-    hiby_display_present();
     need_present = false;
     presented = true;
     g_stats.presents++;

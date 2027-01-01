@@ -194,23 +194,14 @@ int  halo_input_poll(int timeout_ms);
 void halo_input_frame_tick(uint64_t now_us);
 
 /* Sleep/wake. The sleep owner calls halo_input_set_asleep(true) when pretend-sleep starts and
- * halo_input_set_asleep(false) when it wakes. While asleep, only NEW events latch wake bits:
+ * halo_input_set_asleep(false) when it wakes. While asleep, only NEW events latch a wake reason:
  *   new touch down   -> HALO_WAKE_TOUCH (core calls hu_swallow_touch())
- *   Previous/BOOT down -> HALO_WAKE_BOOT, and that press's click/long are suppressed until
- *                         release (core need not clear anything)
- *   Power down        -> HALO_WAKE_PWR (the power press itself is still delivered as click/long)
- * halo_input_take_wake() returns the pending HALO_WAKE_* bits and clears them; call it in
- * wake_check() every frame (ignore when not asleep). */
+ *   Power down       -> HALO_WAKE_PWR, and that press is not reported as a click
+ * Every other key, Previous included, is delivered as usual and does not wake.
+ * halo_input_take_wake() returns the pending reason (0: none) and clears it. HALO_WAKE_* are
+ * plain values (TOUCH 1, PWR 5), not bits: compare with ==. Power wins over touch. */
 void    halo_input_set_asleep(int asleep);
 uint8_t halo_input_take_wake(void);
-
-/* Halo input ABI consumed by wake_check():
- *   uint8_t woke = 0;
- *   uint8_t w = halo_input_take_wake();
- *   if (slept) { if (w & HALO_WAKE_TOUCH) { woke=HALO_WAKE_TOUCH; hu_swallow_touch(); }
- *                else if (w & HALO_WAKE_BOOT) woke=HALO_WAKE_BOOT;
- *                else if (w & HALO_WAKE_PWR) woke=HALO_WAKE_PWR; ... }
- * A waking BOOT press is already suppressed inside halo_input.cpp. */
 
 /* ---------------------------------------------------------------------------
  * Discovery info / diagnostics.

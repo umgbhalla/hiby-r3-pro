@@ -21,6 +21,8 @@ static uint32_t HI[256], LO[256];                                     /* 565 -> 
 static uint32_t *fb[2];
 static int fd = -1, irqfd = -1, dirty, asleep, light_due, level = 120, inflight;
 static long eof_seen;
+static volatile sig_atomic_t resumed;   /* SIGCONT: another program may have drawn, lit the panel or lost a buffer */
+static void on_cont(int s) { (void)s; resumed = 1; }
 static HibyDisplayStats st;
 
 static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -47,7 +49,7 @@ static void wait_eof(void) {
   if (!inflight) return;
   const double t = now_ms();
   while (eof_count() == eof_seen) {
-    if (now_ms() - t > 100) { st.eof_timeouts++; break; }
+    if (now_ms() - t > 700) { st.eof_timeouts++; break; }   /* longer than the kernel's own 500 ms wait for the panel */
     usleep(200);
   }
   inflight = 0;
@@ -80,6 +82,7 @@ int hiby_display_init(void) {
   /* A program that died between GET and START leaves its buffer lost, which caps everything at about 41 fps.
    * One START before our first GET gives it back (tested with displaytest --lose, then --start). */
   int z = 0; eof_seen = eof_count(); inflight = eof_seen >= 0; ioctl(fd, START_DMA, &z);
+  struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_cont; sa.sa_flags = SA_RESTART; sigaction(SIGCONT, &sa, 0);
   hiby_display_invalidate();
   return 0;
 }
@@ -124,6 +127,12 @@ static void put8(volatile uint32_t *d, const uint16_t *s, int n) {
 
 void hiby_display_present(void) {
   if (asleep) return;
+  if (resumed && fd >= 0) {
+    resumed = 0;
+    int z = 0; ioctl(fd, START_DMA, &z); usleep(40000);         /* as in init: gives a lost buffer back */
+    eof_seen = eof_count(); inflight = 0;
+    hiby_display_invalidate(); light_due = 1;
+  }
   if (dirty && fd >= 0) {
     sigset_t all, old;
     sigfillset(&all); sigprocmask(SIG_BLOCK, &all, &old);       /* dying between GET and START would lose the buffer */

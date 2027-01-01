@@ -636,15 +636,22 @@ static uint8_t g_woke = 0;
 static bool g_sleep_on_usb = false;
 static int g_stay_awake = 0;
 static bool g_input_asleep = false;
+static bool g_key_off = false;  // turned off with the power key: only that key wakes it
 
 static uint32_t anim_us_now(void) { return (uint32_t)halo_us(); }
+
+// hiby_display.c alone writes the real backlight: after a wake it holds the light back until the
+// new picture is on the panel. Only a test's stand-in file is written here.
+static void bl_fixture(int level) {
+  if (strcmp(g_path_bl, HALO_BACKLIGHT_PATH) != 0) write_int_file(g_path_bl, level);
+}
 
 // Writes the level immediately to the backlight (active/dimmed screen). Also keeps the
 // claude-owned display backend's remembered level in sync so sleep/wake restores it.
 static void hw_backlight_now(int level) {
   level = clamp_level(level);
   hiby_display_backlight(level);
-  write_int_file(g_path_bl, level);
+  bl_fixture(level);
 }
 
 // Turn the display off: hiby_display_sleep(1) writes 0 to sysfs and holds presents;
@@ -652,7 +659,7 @@ static void hw_backlight_now(int level) {
 static void hw_display_off(void) {
   hiby_display_sleep(1);
   hiby_display_backlight(0);
-  write_int_file(g_path_bl, 0);
+  bl_fixture(0);
   g_disp_on = false;
 }
 
@@ -680,13 +687,14 @@ static void enter_off(uint32_t now) {
   g_state = HALO_SYSTEM_OFF;
   g_off_since_ms = now;
   if (g_disp_on) hw_display_off();
-  else write_int_file(g_path_bl, 0);
+  else bl_fixture(0);
 }
 
 static void wake_from_idle(uint32_t now) {
   int prev = g_state;
   g_last_activity_ms = now;
   g_off_since_ms = 0;
+  g_key_off = false;
   if (prev >= HALO_SYSTEM_OFF || !g_disp_on) {
     g_state = HALO_SYSTEM_ACTIVE;
     hw_display_on();
@@ -761,6 +769,12 @@ int halo_system_activity(void) {
   return prev;
 }
 
+void halo_system_screen_off(void) {
+  enter_off((uint32_t)halo_system_monotonic_ms());
+  g_key_off = true;
+  set_input_asleep(true);  // at once: drops wake flags from before, and the next press counts as a wake
+}
+
 uint8_t halo_system_tick(uint32_t now_ms) {
   uint32_t now = now_ms ? now_ms : (uint32_t)halo_system_monotonic_ms();
   g_woke = 0;
@@ -783,6 +797,7 @@ uint8_t halo_system_tick(uint32_t now_ms) {
 
   // Input wakes (touch/boot/pwr) and Halo pretend-sleep timer.
   uint8_t inw = halo_input_take_wake();
+  if (g_key_off && inw != HALO_WAKE_PWR) inw = 0;  // HALO_WAKE_* are values, not bits
   bool was_asleep = g_slept || g_state >= HALO_SYSTEM_OFF || !g_disp_on;
   if (was_asleep) {
     if (inw) {
@@ -790,7 +805,7 @@ uint8_t halo_system_tick(uint32_t now_ms) {
       g_slept = false;
       g_wake_at_us = 0;
       if (!g_disp_on || g_state >= HALO_SYSTEM_OFF) wake_from_idle(now);
-      if (inw & HALO_WAKE_TOUCH) hu_swallow_touch();
+      if (inw == HALO_WAKE_TOUCH) hu_swallow_touch();
     } else if (g_slept && g_wake_at_us &&
                (int32_t)(anim_us_now() - g_wake_at_us) >= 0) {
       g_woke = HALO_WAKE_TIMER;

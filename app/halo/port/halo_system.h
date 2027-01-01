@@ -112,6 +112,8 @@ uint8_t halo_system_tick(uint32_t now_ms);
 /* Touch/key/user activity: wakes dimmed/off/standby display and resets idle timers.
  * Returns the previous HALO_SYSTEM_* state. */
 int  halo_system_activity(void);
+/* Power key: screen off now. Until the power key is pressed again, touch does not wake it. */
+void halo_system_screen_off(void);
 
 /* ---- persistent prefs (HPRF binary, atomic temp+fsync+rename) ------------- */
 bool halo_prefs_get(const char *key, void *out, size_t maxlen, size_t *outlen);

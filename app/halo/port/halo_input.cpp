@@ -285,7 +285,7 @@ static void touch_begin_frame_locked(void) {
   if (!g_touch.down) {
     g_touch.down = true;
     if (g_asleep) {
-      g_wake_pending |= HALO_WAKE_TOUCH;
+      if (!g_wake_pending) g_wake_pending = HALO_WAKE_TOUCH; /* a value, not a bit: Power wins */
       g_stats.wake_events++;
     }
   }
@@ -406,26 +406,20 @@ static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
     k.long_sent = false;
     k.suppress = false; /* fresh press */
     g_key_held = (uint8_t)(g_key_held | k.bit);
-    bool waking_suppressed = false;
     if (k.code == KEY_POWER) {
-      /* Power is the suspend wake source (k14: GPIO63/KEY_POWER wakeup=1). Its press
-       * still arrives as HALO_PWR_CLICK/LONG like the board's PWR key. */
+      /* Power is the suspend wake source (k14: GPIO63/KEY_POWER wakeup=1). The press that
+       * wakes is not a click: a click turns the screen off. */
       if (g_asleep) {
-        g_wake_pending |= HALO_WAKE_PWR;
+        g_wake_pending = HALO_WAKE_PWR;
         g_stats.wake_events++;
+        k.suppress = true;
       }
     } else if (k.code == KEY_PREVIOUSSONG) {
       /* Previous is also Halo BOOT. Click fires on press; long at HALO_BOOT_LONG_MS. */
-      if (g_asleep) {
-        g_wake_pending |= HALO_WAKE_BOOT;
-        g_stats.wake_events++;
-        k.suppress = true; /* waking press is not a click, long press or media prev */
-        waking_suppressed = true;
-      } else {
-        g_boot_click_pending = true;
-      }
+      /* With the screen off it is a media key like Play and Next: it acts and does not wake. */
+      if (!g_asleep) g_boot_click_pending = true;
     }
-    if (!waking_suppressed) g_key_edges = (uint8_t)(g_key_edges | k.bit);
+    g_key_edges = (uint8_t)(g_key_edges | k.bit);
   } else {
     g_key_held = (uint8_t)(g_key_held & (uint8_t)~k.bit);
     /* A hold that reached its long threshold between timer ticks still counts as long. */
