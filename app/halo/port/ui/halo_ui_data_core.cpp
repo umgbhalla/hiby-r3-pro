@@ -20,6 +20,8 @@
 #include "player_api.h"
 
 #include <stdio.h>
+#include <fcntl.h>
+#include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -237,6 +239,30 @@ int sleep_choice_for_minutes(int minutes) {
 }
 
 }  // namespace
+
+// Switch off or restart. /tmp/poweroff tells app/test/ui_data_player.sh to start nothing more when this
+// program ends. Silent mode runs no services, so there init is asked directly; its SIGTERM ends us the usual way.
+static int power_down(bool restart) {
+#if defined(__mips__)
+  int rc = HUI_OK;
+  close(open("/tmp/poweroff", O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+  if (!g_silent) {
+    rc = restart ? pl_reboot() : pl_power_off();
+  } else {
+    char path[24];
+    snprintf(path, sizeof path, "/sbin/%s", restart ? "reboot" : "poweroff");
+    char *argv[] = {path, nullptr};
+    extern char **environ;
+    pid_t pid;
+    sync();
+    if (posix_spawn(&pid, path, nullptr, nullptr, argv, environ) != 0) rc = HUI_ERR_IO;
+  }
+  if (rc < 0) unlink("/tmp/poweroff");
+  return rc;
+#else
+  return restart ? pl_reboot() : pl_power_off();
+#endif
+}
 
 extern "C" {
 
@@ -709,8 +735,8 @@ int hui_wifi_forget(const char *ssid) { return pl_wifi_forget(ssid); }
 int hui_set_usb_mode(hui_usb_mode mode) { return pl_usb_mode((svc_usb_mode)mode); }
 int hui_card_eject(int card) { return pl_card_eject(card); }
 int hui_sleep_timer(int minutes) { return pl_sleep_timer(minutes); }
-int hui_power_off(void) { return pl_power_off(); }
-int hui_reboot(void) { return pl_reboot(); }
+int hui_power_off(void) { return power_down(false); }
+int hui_reboot(void) { return power_down(true); }
 int hui_set_clock(int64_t unix_seconds) { return pl_set_clock(unix_seconds); }
 
 void hui_get_storage(hui_storage_info *out) {
