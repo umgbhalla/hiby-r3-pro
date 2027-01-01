@@ -1,0 +1,22 @@
+UI2 art: where it comes from and under which licence
+====================================================
+
+Pictures. All artwork made by make_art.py, parts.py, glyphs.py and mock_covers.py is our own work, drawn
+by formula. No Apple picture, font, icon or screen capture is in this folder or is read by these programs.
+The names, songs and covers in the mockups are invented.
+
+Shipped on the player
+  Inter            SIL Open Font License 1.1    https://github.com/rsms/inter
+                   Cut from the variable font by cut_fonts.py. The licence text is in
+                   ../fonts/LICENSE-Inter.txt and must travel with the fonts.
+
+Used only to build, nothing of them is shipped
+  numpy 2.3.5      BSD 3-Clause
+  Pillow 12.0.0    MIT-CMU (an MIT variant; the owner should confirm it is fine, it is not on the short list)
+  resvg-py 0.2.6   MIT; resvg itself Apache-2.0 or MIT
+  fonttools 4.60.1 MIT
+
+Bluetooth. The rune is a trademark of Bluetooth SIG, Inc. It is drawn by us and used only to mark Bluetooth
+functions: the status sign and the Home icon that opens the Bluetooth page.
+
+Licences were read from the projects' own pages or metadata. No lawyer checked them.
