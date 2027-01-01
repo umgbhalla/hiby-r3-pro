@@ -1,0 +1,433 @@
+// ui2_widgets.h — UI2 theme, text styles and widget helpers for the HiBy R3 Pro
+// port (360 x 480 RGB565, Halo band drawing). Round 8 step 1 (claude #711).
+//
+// Owner: ui2-widgets. This file only draws through ui2_draw.h / Halo and the
+// packed art/font lookups from ui2_art2.h (ui2_pic) and ui2_fonts.h (ui2_font).
+// Call ui2_art2_init() once at startup before drawing (owner: ui2-art-fonts).
+//
+// All coordinates are whole pixels; all text baselines follow UI2-SPEC.md v2
+// section 1/2 (top of line = baseline - font.ascent). Draw helpers write only
+// inside Halo's current band (`hb`), so they work for full redraws and for
+// damaged-region redraws alike: each helper derives every pixel from its own
+// arguments and the premade pictures, never from the framebuffer.
+//
+// Colours are 0xRRGGBB; blending done by these helpers uses the DRAW-BUDGET
+// section 6.1 blend: alpha rounded to 5 bits (0..32), ONE multiply for the
+// destination and premultiplied source channels. No live blur, no live scale,
+// no live veil over a page: a dialog draws a caller-provided darkened kept page
+// (or assumes the caller already drew it), never dims the live screen.
+#pragma once
+
+#include <stdint.h>
+#include "ui2_draw.h"
+
+// ---------------------------------------------------------------------------
+// Screen grid and theme constants (UI2-SPEC.md v2 section 3)
+// ---------------------------------------------------------------------------
+#define UI2_W 360
+#define UI2_H 480
+#define UI2_BAR_H 32
+#define UI2_BAR_TOUCH_H 44     // top bar draws 32 high, listens for 44
+#define UI2_ROW_H 64
+#define UI2_CARD_GAP 11
+#define UI2_CARD_X 4
+#define UI2_CARD_W 352
+#define UI2_CARD_VIS_X0 8
+#define UI2_CARD_VIS_X1 351
+#define UI2_CONTENT_Y UI2_BAR_TOUCH_H
+
+#define UI2_BAR_BACK_X 8
+#define UI2_BAR_TITLE_X 12
+#define UI2_BAR_TITLE_X_BACK 28
+#define UI2_BAR_TIME_X 180
+#define UI2_BAR_TEXT_BASELINE 22
+#define UI2_BAR_ICON_Y 8
+#define UI2_BAR_SIGN_X0 304
+#define UI2_BAR_SIGN_STEP 18
+#define UI2_BAR_BATTERY_X 324
+
+#define UI2_COL_BLACK 0x000000u
+#define UI2_COL_WHITE 0xFFFFFFu
+#define UI2_COL_BLUE 0x2466BEu
+#define UI2_COL_DIVIDER 0xD6D8DBu
+#define UI2_COL_TRACK_SCROLL 0x8A9098u
+#define UI2_COL_QUEUE_LINE 0x0B0C0Du
+#define UI2_COL_ALBUM_LINE 0xB9BDC2u
+#define UI2_COL_PAGE_STRIPES_BG 0xC4CCD5u
+
+// Touch rectangle (inclusive-hit: x..x+w-1, y..y+h-1).
+struct Ui2TouchRect {
+  int x = 0, y = 0, w = 0, h = 0;
+};
+static inline bool ui2_touch_hit(const Ui2TouchRect &r, int x, int y) {
+  return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+// ---------------------------------------------------------------------------
+// Fill helpers (5-bit alpha, screen/band clipped)
+// ---------------------------------------------------------------------------
+// Inclusive rectangle fill with opacity alpha 0..255. alpha==255 uses ui2_fill
+// (opaque word fast path); otherwise DRAW-BUDGET 6.1 blend.
+void ui2_fill_alpha(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha = 255);
+
+// ---------------------------------------------------------------------------
+// Picture wrappers, 9-slice (middle repeated in 4 px steps), tiles, crops
+// ---------------------------------------------------------------------------
+// 9-slice insets of a picture, from the UI2 art manifest. Returns false if the
+// picture is unknown or not a 9-slice.
+struct Ui2Insets {
+  int16_t l = 0, r = 0, t = 0, b = 0;
+};
+bool ui2_nine_insets(const char *name, Ui2Insets *out);
+// 9-slice draw: corners 1:1, middle strips repeat the source middle columns /
+// rows periodically (every 4 px of the source pattern, never stretched from a
+// single column). Unknown/whole pictures fall back to a plain draw at (x,y).
+void ui2_nine_pic(const Ui2Pic &pic, const Ui2Insets &in, int x, int y, int w, int h, int alpha = 255);
+void ui2_nine(const char *name, int x, int y, int w, int h);
+void ui2_nine_a(const char *name, int x, int y, int w, int h, int alpha);
+
+// Draw a strip picture repeated across (repeat="x" strips in the manifest:
+// bar_light/bar_dark/bar_shadow/row_white/row_selected/row_dark/page_stripes/
+// page_cloth/page_empty/sheet_row/strip_tool). Pattern starts at (x,y).
+bool ui2_tile_pic(const char *name, int x, int y, int w, int h);
+bool ui2_pic_draw_name(const char *name, int x, int y);
+bool ui2_pic_draw_name_a(const char *name, int x, int y, int alpha);
+// Home icon / any icon pressed state: same picture times 0.76 = tint black,
+// amount 61 of 256 (UI2-SPEC.md v2 section 3). Label stays unchanged.
+bool ui2_icon_pressed(const char *name, int x, int y, bool pressed);
+
+// Crop/cut-out draw: source rectangle (sx,sy,w,h) of a picture drawn at
+// (dx,dy). Used for np_back in the queue and charge_full on the charging page.
+void ui2_crop_draw_pic(const Ui2Pic &pic, int sx, int sy, int w, int h, int dx, int dy, int alpha = 255);
+bool ui2_crop_draw(const char *name, int sx, int sy, int w, int h, int dx, int dy, int alpha = 255);
+
+// ---------------------------------------------------------------------------
+// Text styles (UI2-SPEC.md v2 section 2)
+// ---------------------------------------------------------------------------
+enum Ui2TextStyle {
+  UI2_TS_BAR = 0,     // Bold 17 000000, no shadow
+  UI2_TS_BAR_DARK,    // Bold 17 FFFFFF, black 80% below
+  UI2_TS_LABEL,       // Bold 17 FFFFFF, black 100% below
+  UI2_TS_ROW,         // Bold 20 000000
+  UI2_TS_ROW_SEL,     // Bold 20 FFFFFF, black 45% above
+  UI2_TS_ROW_BLUE,    // Bold 20 2466BE
+  UI2_TS_ROW_DARK,    // Bold 20 FFFFFF, black 70% below
+  UI2_TS_ROW_OFF,     // Bold 20 80858C
+  UI2_TS_SUB,         // Regular 17 62666C
+  UI2_TS_DUR,         // Regular 17 62666C, equal-width digits
+  UI2_TS_SUB_SEL,     // Regular 17 FFFFFF, black 35% above
+  UI2_TS_SUB_DARK,    // Regular 17 B4B9C0, black 70% below
+  UI2_TS_DUR_DARK,    // Regular 17 B4B9C0, black 70% below, equal-width digits
+  UI2_TS_HEAD,        // Bold 14 3E495B, white 75% below
+  UI2_TS_NOTE,        // Regular 15 3E495B, white 75% below
+  UI2_TS_BUTTON,      // Bold 17 FFFFFF, black 70% above
+  UI2_TS_BUTTON_DARK, // Bold 17 23272C, white 70% below
+  UI2_TS_KEY,         // Bold 20 20242A, white 80% below
+  UI2_TS_SWITCH_ON,   // Bold 14 FFFFFF, black 45% above
+  UI2_TS_SWITCH_OFF,  // Bold 14 595E65
+  UI2_TS_DIALOG,      // Bold 17 FFFFFF, black 70% above
+  UI2_TS_DIALOG_S,    // Regular 15 FFFFFF, black 70% above
+  UI2_TS_NP_TITLE,    // Bold 20 FFFFFF, black 80% below
+  UI2_TS_NP_SUB,      // Regular 17 E2E5EA, black 80% below
+  UI2_TS_NP_TIME,     // Bold 14 FFFFFF, black 80% below, equal-width digits
+  UI2_TS_LYRIC,       // Bold 20 9EA3AA, black 80% below
+  UI2_TS_LYRIC_ON,    // Bold 20 FFFFFF, black 90% below
+  UI2_TS_EMPTY,       // Bold 20 56647A
+  UI2_TS_EMPTY_S,     // Regular 15 56637A
+  UI2_TS_SCALE,       // Bold 14 B4B9C0, black 80% below (equalizer scale)
+  UI2_TS_TILE,        // Bold 64 FFFFFF, black 80% below
+  UI2_TS_HUGE,        // Bold 40 FFFFFF, black 90% below
+  UI2_TS_CLOCK,       // Regular 76 FFFFFF, black 70% below
+  UI2_TS_COUNT
+};
+#define UI2_TS_TINY UI2_TS_SCALE  // old name in the step-1 brief
+
+// Metadata of a style; never null. Strings 'font' are ui2_font() names.
+struct Ui2TextSpec {
+  const char *font;
+  uint32_t rgb;
+  int8_t shadow_dy;        // +1 below, -1 above, 0 none
+  uint32_t shadow_rgb;     // black or white
+  uint8_t shadow_alpha;    // 0..255
+  uint8_t tabular;         // equal-width digit cells
+};
+const Ui2TextSpec *ui2_text_spec(Ui2TextStyle st);
+
+// Draw styled text. (x, baseline) is the baseline reference; align 0 left,
+// 1 centre, 2 right. max_w > 0 cuts with three dots (ellipsis) to max_w.
+// Returns the drawn width in pixels (0 on null string/font).
+int ui2_text_style(Ui2TextStyle st, const char *s, int x, int baseline, int align = 0, int max_w = 0);
+// Same with global opacity 0..1 applied to text and shadow.
+int ui2_text_style_a(Ui2TextStyle st, const char *s, int x, int baseline, int align = 0, int max_w = 0,
+                     float alpha = 1.0f);
+// Long list titles: clip to max_w and fade out over the last 18 px instead of
+// cutting with dots (UI2-SPEC.md v2 sections 1/2). Returns visible width.
+int ui2_text_fade(Ui2TextStyle st, const char *s, int x, int baseline, int align = 0, int max_w = 0);
+int ui2_text_style_width(Ui2TextStyle st, const char *s);
+int ui2_text_style_line_height(Ui2TextStyle st);
+
+// ---------------------------------------------------------------------------
+// Bars (silver/light and dark, 360 x 32, shadow)
+// ---------------------------------------------------------------------------
+// Battery bucket from UI2-SPEC.md v2 section 3: unknown 0, 1-14 -> 10, 15-29 ->
+// 20, 30-49 -> 40, 50-69 -> 60, 70-89 -> 80, 90+ -> 100. The picture names are
+// battery_light_<n> / battery_dark_<n>.
+int ui2_battery_bucket(int pct);
+// Hysteresis tracker: the shown bucket changes only after the level stayed 2 %
+// past a border (caller keeps one Ui2BatteryTracker per bar).
+struct Ui2BatteryTracker {
+  int bucket = 0;
+};
+void ui2_battery_tracker_reset(Ui2BatteryTracker *t, int pct = 0);
+int ui2_battery_tracker_update(Ui2BatteryTracker *t, int pct);
+// Draws battery picture at (x,y): dark=false uses battery_light_*, dark=true
+// uses battery_dark_*. pct < 0 draws nothing.
+void ui2_battery_draw(int x, int y, bool dark, int pct);
+void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket);
+
+enum Ui2BarMode { UI2_BAR_LIGHT = 0, UI2_BAR_DARK = 1 };
+
+struct Ui2BarSpec {
+  int mode = UI2_BAR_LIGHT;
+  // Title: style bar (light) / bar_dark (dark) at x 28 with back sign, 12
+  // without, baseline 22. If title is null, `time` is drawn centred at 180,22
+  // style bar_dark (dark bar, Home uses draw_fill=false and no back sign).
+  const char *title = nullptr;
+  const char *time = nullptr;
+  bool draw_fill = true;     // false on Home: bar lies on the wallpaper
+  bool show_back = false;    // bar_back_* at 8,8
+  bool show_play = false;    // stat_play_* while music plays
+  bool show_bt = false;      // stat_bluetooth_* while on
+  bool show_charge = false;  // stat_bolt_* while charging
+  bool show_battery = true;
+  int battery_pct = 100;     // -1 hides; known bucket drawn at 324,8
+};
+// Signs sit at x 304, 286, 268 (y 8), order from the right: bolt, play, bluetooth;
+// a missing sign leaves no gap. Battery at 324,8.
+void ui2_bar_draw(const Ui2BarSpec &s);
+// bar_shadow strip (8x6 repeated across 360 px) at (0, y), default y=32.
+void ui2_bar_shadow(int y = UI2_BAR_H);
+
+// Bar touch geometry. The bar belongs to the finger's start and listens for
+// 44 px (UI2-SPEC.md v2 section 4). `reach` is normally 44. Back zone is
+// 0..79; play zone is 280..359; the remaining title zone is 80..279 (or
+// 0..279 without back) and 0..359 without play.
+struct Ui2BarRects {
+  Ui2TouchRect back, title, play;
+};
+Ui2BarRects ui2_bar_touch_rects(bool has_back, bool has_play, int reach = UI2_BAR_TOUCH_H);
+
+// ---------------------------------------------------------------------------
+// Rows, cards, page backgrounds
+// ---------------------------------------------------------------------------
+// White row (360 x 64) at y. With a letter strip the grey line ends at x 331
+// (row_white tiled 0..331, white 332..359).
+void ui2_row_white(int y, bool strip = false);
+// Pressed/selected row row_selected at y; fade 0..1 cross-fades from row_white
+// to row_selected (300 ms quad out fade; caller turns the text black at once
+// when fading back). fade>=1 draws row_selected only.
+void ui2_row_selected(int y, float fade = 1.0f, bool strip = false);
+// row_arrow / row_arrow_sel (16 x 20)
+void ui2_row_arrow(int x, int y, bool selected = false);
+
+// Generic list row: background + 1 or 2 lines + arrow + optional playing mark.
+// One line baseline y+39; two lines y+27 and y+50 (UI2-SPEC.md v2).
+struct Ui2RowSpec {
+  int y = 0;
+  const char *title = nullptr;
+  const char *sub = nullptr;
+  int title_x = 16;
+  int max_w = 0;             // 0 -> 360 - title_x - 16
+  int title_style = -1;      // -1 auto: row or row_sel when selected
+  int sub_style = -1;        // -1 auto: sub or sub_sel when selected
+  bool arrow = false;
+  int arrow_x = 334;
+  bool selected = false;
+  float sel_fade = 1.0f;
+  bool strip = false;
+  bool bg = true;
+  const char *playing = nullptr;  // e.g. "mark_playing"; drawn at (playing_x, y+20)
+  int playing_x = 304;
+};
+void ui2_row_draw(const Ui2RowSpec &r);
+
+// White card (card_white, 9-slice) at (4, y-4), 352 wide, rows*64+8 high.
+void ui2_card_draw(int y, int rows);
+void ui2_card_rect(int x, int y, int w, int h);
+// Pressed/selected card (card_selected, 9-slice) covering a group of rows.
+void ui2_card_selected(int y, int rows, float fade = 1.0f);
+void ui2_card_selected_rect(int x, int y, int w, int h, float fade = 1.0f);
+// 1 px separator D6D8DB between rows in a card: x 9..350, at row_y + 63.
+void ui2_card_line(int row_y);
+void ui2_separator(int x0, int x1, int y, uint32_t rgb = UI2_COL_DIVIDER);
+
+// Page backgrounds (tiled strips) from y for h rows, default y=32 h=448.
+void ui2_page_stripes(int y = UI2_BAR_H, int h = 448);
+void ui2_page_cloth(int y = UI2_BAR_H, int h = 448);
+void ui2_page_empty(int y = UI2_BAR_H, int h = 448);
+
+// ---------------------------------------------------------------------------
+// Buttons, field, keys, switches
+// ---------------------------------------------------------------------------
+enum Ui2ButtonKind {
+  UI2_BTN_SLATE = 0,
+  UI2_BTN_RED,
+  UI2_BTN_NAVY,
+  UI2_BTN_BLACK,
+  UI2_BTN_SMALL,
+  UI2_BTN_COUNT
+};
+// "btn_slate" ... ; pressed selects the _down picture. Only the five kinds
+// shipped in UI2-SPEC.md v2 section 6 exist in ui2_art2 (btn_blue/green/grey/
+// light were left out of the shipped set by ui2-art-fonts).
+const char *ui2_button_sprite(Ui2ButtonKind kind, bool pressed = false);
+// Fixed button: height 48 (btn_small 42), last 2 px light lip. Target 9-slice
+// (18,18,h,0). Label style auto: button, but button_dark for SMALL;
+// baseline y + (h-2)/2 + 6, centred, max width w-12.
+// h <= 0 selects the kind's default height.
+void ui2_button_draw(Ui2ButtonKind kind, int x, int y, int w, const char *label, bool pressed = false, int h = 0,
+                     int label_style = -1);
+// Tool strip buttons: tool_slate / tool_blue / tool_red, height 40.
+enum Ui2ToolKind { UI2_TOOL_SLATE = 0, UI2_TOOL_BLUE, UI2_TOOL_RED };
+const char *ui2_tool_sprite(Ui2ToolKind kind, bool pressed = false);
+void ui2_tool_button_draw(Ui2ToolKind kind, int x, int y, int w, const char *label, bool pressed = false, int h = 40,
+                          int label_style = -1);
+
+// Search field and keyboard keys (same style; UI2-SPEC.md v2 search table).
+void ui2_field_draw(int x, int y, int w, int h);
+enum Ui2KeyKind { UI2_KEY_PAPER = 0, UI2_KEY_SLATE };
+const char *ui2_key_sprite(Ui2KeyKind kind, bool pressed = false);
+void ui2_key_draw(Ui2KeyKind kind, int x, int y, int w, int h = 46, bool pressed = false);
+
+// Switch: 62 x 36 picture (switch_on/switch_off) at (x,y), optional ON/OFF
+// label: ON centred at x+20, OFF at x+41, baseline y+22.
+#define UI2_SWITCH_W 62
+#define UI2_SWITCH_H 36
+void ui2_switch_draw(int x, int y, bool on, bool with_label = true);
+
+// ---------------------------------------------------------------------------
+// Sliders (horizontal) and vertical EQ bands
+// ---------------------------------------------------------------------------
+// A horizontal slider is a track rect, optional knob (0/38/26 px), groove and
+// fill picture names. The knob's middle is the value. A touch anywhere in the
+// slider area grabs the knob and moves it by finger delta: it NEVER jumps to
+// the finger (volume safety). value is clamped 0..1; the max-volume cap
+// (`volume_max`) is applied by the caller before/after.
+struct Ui2Slider {
+  int x = 56, y = 99, w = 248, h = 12;
+  int knob_w = 38;           // 0 = no knob
+  int knob_dy = -12;         // knob top = y + knob_dy
+  int margin = 15;           // centre travel inset from both track ends
+  const char *track = "track_light";
+  const char *fill = "track_fill";
+  int fill_extra = 4;        // fill runs to centre + fill_extra px
+  bool round_center = false; // np volume rounds centre; page/scrubber truncate (matches mock)
+};
+Ui2Slider ui2_slider_page();    // screen brightness: 56,99 248x12, knob 38
+Ui2Slider ui2_slider_volume();  // Now Playing volume: 48,452 264x12, knob 38
+Ui2Slider ui2_slider_scrub();   // controls scrubber: 66,117 228x12, knob_small 26
+struct Ui2SliderGeom {
+  int center_x = 0;  // knob middle = value position
+  int knob_x = 0, knob_y = 0;
+  int fill_w = 0;    // filled groove width
+};
+Ui2SliderGeom ui2_slider_geom(const Ui2Slider &s, float value);
+void ui2_slider_draw(const Ui2Slider &s, float value);
+struct Ui2SliderDrag {
+  int active = 0;
+  int start_x = 0;
+  float start_value = 0.0f;
+};
+void ui2_slider_drag_begin(Ui2SliderDrag *d, int finger_x, float value);
+float ui2_slider_drag_move(const Ui2SliderDrag *d, const Ui2Slider &s, int finger_x);
+static inline void ui2_slider_drag_end(Ui2SliderDrag *d) { d->active = 0; }
+
+// Equalizer: 10 bands, pitch 31, first centre x=56; +12 dB at y=146, 0 dB at
+// 258, -12 dB at 370 (112 px for 12 dB; 1 dB = 9.333 px). Groove vtrack_dark
+// at (cx-6, 138, 12x240); fill from 0 dB to the knob when |db| > 1; knob_small
+// 26x26 at (cx-13, y-12). Band indices 0..9.
+#define UI2_EQ_BANDS 10
+#define UI2_EQ_PITCH 31
+#define UI2_EQ_X0 56
+#define UI2_EQ_TOP 146
+#define UI2_EQ_MID 258
+#define UI2_EQ_BOTTOM 370
+struct Ui2EqBandGeom {
+  int cx = 0, y = 0;                 // knob centre
+  int track_x = 0, track_y = 138, track_w = 12, track_h = 240;
+  int knob_x = 0, knob_y = 0, knob_w = 26, knob_h = 26;
+  int fill_x = 0, fill_y = 0, fill_w = 12, fill_h = 0;
+  bool has_fill = false;
+};
+int ui2_eq_db_to_y(float db);
+float ui2_eq_y_to_db(int y);
+Ui2EqBandGeom ui2_eq_band_geom(int index, float db);
+void ui2_eq_band_draw(int index, float db);
+// Well + scale grid lines/labels (+12,+6,0,-6,-12) inside the equalizer page.
+void ui2_eq_grid_draw();
+
+// ---------------------------------------------------------------------------
+// Dialog, kept page, toast, volume panel, letter strip
+// ---------------------------------------------------------------------------
+// Kept page (caller-owned buffer/picture). ui2_kept_page_draw draws a premade
+// full-screen kept page picture at (x,y). ui2_dim_page_buf darkens an RGB565
+// page buffer in place by factor 0.395 (dialog dim copy) with the 4x4 Bayer
+// pattern put on after the darkening; call it ONCE when making the kept copy,
+// never live over the screen.
+void ui2_kept_page_draw(const Ui2Pic *page, int x = 0, int y = 0, int alpha = 255);
+void ui2_dim_page_buf(uint16_t *fb, int stride_px, int x0, int y0, int w, int h, float factor = 0.395f);
+
+enum Ui2DialogBtnKind { UI2_DIALOG_BTN_NAVY = 0, UI2_DIALOG_BTN_RED, UI2_DIALOG_BTN_BLACK, UI2_DIALOG_BTN_SLATE };
+struct Ui2DialogButton {
+  const char *label = nullptr;
+  int kind = UI2_DIALOG_BTN_NAVY;
+};
+struct Ui2DialogSpec {
+  int x = 22, y = 141, w = 316, h = 200;
+  const char *title = nullptr;
+  const char *line1 = nullptr;
+  const char *line2 = nullptr;
+  Ui2DialogButton buttons[2];
+  int nbuttons = 0;          // 1 or 2
+  int fade = 255;            // 0..255 fade for box/words/buttons (dim page at 255)
+};
+// Draw requested darkened kept page (if non-null) at 0,0, then the dialog 9-slice
+// and its contents. Title baseline y+64 (style dialog), lines y+89/y+108 (style
+// dialog_s), buttons at y+h-72 height 48, label baseline y+h-43.
+void ui2_dialog_draw(const Ui2DialogSpec &d, const Ui2Pic *dim_kept_page = nullptr);
+// Hit rectangle of button i (0 or 1): visual button plus 6 px vertical / edge
+// margin; two buttons split 38..180 and 180..322, single button 38..322.
+Ui2TouchRect ui2_dialog_button_touch(const Ui2DialogSpec &d, int i);
+
+// Toast: solid 9-slice picture (48 px face + 16 px soft shadow margin). The
+// tick and words are centred together. Default picture top y=388.
+struct Ui2ToastSpec {
+  const char *text = nullptr;
+  int y = 388;               // top of 80 px picture box (face top = y + 16)
+  bool show_check = true;
+  int alpha = 255;           // fade out 0..255
+};
+void ui2_toast_draw(const Ui2ToastSpec &t);
+Ui2TouchRect ui2_toast_touch(const Ui2ToastSpec &t);
+
+// Volume panel (shown outside Now Playing): solid 196x196 panel at 82,142,
+// speaker 92x92 at 134,172, groove 107,284 146x12, fill 20..146 px wide.
+void ui2_volume_draw(float volume);  // volume 0..1
+Ui2TouchRect ui2_volume_touch();     // 98,158 164x164
+
+// Letter index strip: index_strip at 336,32 (24x448); touch 328,32 32x448;
+// row = floor((clamp(y,32,479)-32) * rows / 448). Letter tile: index_tile
+// (148x148) at 106,182, letter style tile centred at 180,279.
+void ui2_index_strip_draw();
+Ui2TouchRect ui2_index_touch_rect();
+int ui2_index_row_from_y(int y, int rows);
+int ui2_index_y_from_row(int row, int rows);
+void ui2_index_tile_draw(const char *letter, bool visible = true);
+// Thin scroll indicator while a list moves: 4 px wide at x=353, 60+ high,
+// 8A9098 at 60 %; caller hides it after 0.6 s.
+void ui2_scroll_thumb_draw(int y, int h);
+
+// Cover shadows (9-slice frames; the cover itself is drawn by the caller with
+// ui2_pic_draw using its premade cover picture, stored at exact size).
+void ui2_cover_shadow_light_draw(int x, int y, int size);
+void ui2_cover_shadow_draw(int x, int y, int size);

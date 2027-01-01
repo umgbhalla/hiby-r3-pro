@@ -1,0 +1,1141 @@
+// ui2_widgets.cpp — UI2 theme, text styles and widget helpers (round 8 step 1).
+// Draws through ui2_draw.h / Halo and the packed art/font lookups. See ui2_widgets.h.
+#include "ui2_widgets.h"
+
+#include "ui2_art2.h"
+#include "ui2_fonts.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------
+// Small helpers: art lookup, clip, colour, DRAW-BUDGET 6.1 5-bit alpha blend
+// ---------------------------------------------------------------------------
+static inline int imin(int a, int b) { return a < b ? a : b; }
+static inline int imax(int a, int b) { return a > b ? a : b; }
+static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static inline float fclamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static const Ui2Pic *widget_pic(const char *name) {
+  if (!name || !*name) return nullptr;
+  static bool inited = false;
+  if (!inited) {
+    ui2_art2_init();
+    inited = true;
+  }
+  const Ui2Pic *p = ui2_pic(name);
+  if (!p || ui2_pic_empty(*p)) return nullptr;
+  return p;
+}
+
+static inline int band_x0() { return imax(hb.x0, 0); }
+static inline int band_x1() { return imin(hb.x1, HALO_W - 1); }
+static inline int band_y0() { return imax(hb.y, 0); }
+static inline int band_y1() { return imin(hb.y + hb.rows - 1, HALO_H - 1); }
+
+// DRAW-BUDGET.md section 6.1: spread packs R/B in the low half and G in the
+// high half with gaps so fields cannot carry into each other.
+#define UI2_SPREAD_M 0x07E0F81Fu
+static inline uint32_t spread565(uint32_t c) { return (c | (c << 16)) & UI2_SPREAD_M; }
+static inline int alpha_to_5(int a255) {
+  int a = (a255 * 32 + 127) / 255;
+  return a < 0 ? 0 : a > 32 ? 32 : a;
+}
+// dst := dst*(32-a)/32 + floor(src*a/32), one multiply for dst, 5-bit alpha.
+static inline uint16_t blend565(uint16_t dst, uint16_t src, int a255) {
+  const int a = alpha_to_5(a255);
+  if (a <= 0) return dst;
+  if (a >= 32) return src;
+  const uint32_t sp = ((spread565(src) * (uint32_t)a) >> 5) & UI2_SPREAD_M;
+  const uint32_t t = ((spread565(dst) * (uint32_t)(32 - a) + 0x02008010u) >> 5) & UI2_SPREAD_M;
+  return (uint16_t)(((t | (t >> 16)) + (sp | (sp >> 16))) & 0xFFFFu);
+}
+
+void ui2_fill_alpha(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha) {
+  if (alpha <= 0 || x1 < x0 || y1 < y0) return;
+  if (alpha >= 255) {
+    ui2_fill(x0, y0, x1, y1, rgb);
+    return;
+  }
+  const int cx0 = imax(x0, band_x0()), cx1 = imin(x1, band_x1());
+  const int cy0 = imax(y0, band_y0()), cy1 = imin(y1, band_y1());
+  if (cx0 > cx1 || cy0 > cy1) return;
+  const uint16_t c = ui2_rgb565(rgb);
+  for (int y = cy0; y <= cy1; y++) {
+    uint16_t *row = halo_row(y);
+    for (int x = cx0; x <= cx1; x++) row[x] = blend565(row[x], c, alpha);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel decode of a Ui2Pic row into local arrays
+// ---------------------------------------------------------------------------
+#define UI2_SRC_W_MAX 512
+static bool decode_pic_row(const Ui2Pic &p, int sr, uint16_t *sc, uint8_t *sa) {
+  if (p.w <= 0 || p.h <= 0 || p.w > UI2_SRC_W_MAX) return false;
+  if (sr < 0 || sr >= p.h) return false;
+  for (int x = 0; x < p.w; x++) {
+    sc[x] = 0;
+    sa[x] = 0;
+  }
+  const int ri0 = (int)p.row_off[sr], ri1 = (int)p.row_off[sr + 1];
+  for (int ri = ri0; ri < ri1; ri++) {
+    const Ui2Run &ru = p.runs[ri];
+    const int x0 = ru.x, x1 = ru.x + ru.len;
+    for (int x = x0; x < x1 && x < p.w; x++) {
+      const int k = x - x0;
+      sc[x] = p.px[ru.px + k];
+      sa[x] = ru.a == UI2_A_OPAQUE ? 255 : (p.alpha ? p.alpha[ru.a + k] : 255);
+    }
+  }
+  return true;
+}
+
+// Write dest pixel with alpha ga (0..255) already combined with picture alpha.
+static inline void put_pixel(uint16_t *d, uint16_t c, int a) {
+  if (a <= 0) return;
+  if (a >= 255) *d = c;
+  else *d = blend565(*d, c, a);
+}
+
+// Draw source region (sx0,sy0,w,h) at (dx,dy), clipped to [clip_x0..clip_x1] x
+// [clip_y0..clip_y1] (already intersected with screen/band by caller).
+static void draw_pic_region(const Ui2Pic &p, int sx0, int sy0, int w, int h, int dx, int dy, int clip_x0, int clip_y0,
+                            int clip_x1, int clip_y1, int alpha) {
+  if (w <= 0 || h <= 0 || alpha <= 0 || p.w > UI2_SRC_W_MAX) return;
+  const int cx0 = imax(clip_x0, band_x0()), cx1 = imin(clip_x1, band_x1());
+  const int cy0 = imax(clip_y0, band_y0()), cy1 = imin(clip_y1, band_y1());
+  if (cx0 > cx1 || cy0 > cy1) return;
+  uint16_t sc[UI2_SRC_W_MAX];
+  uint8_t sa[UI2_SRC_W_MAX];
+  for (int iy = imax(0, cy0 - dy); iy <= imin(h - 1, cy1 - dy); iy++) {
+    const int sr = sy0 + iy;
+    if (sr < 0 || sr >= p.h) continue;
+    if (!decode_pic_row(p, sr, sc, sa)) continue;
+    uint16_t *drow = halo_row(dy + iy);
+    const int ix0 = imax(0, cx0 - dx), ix1 = imin(w - 1, cx1 - dx);
+    for (int ix = ix0; ix <= ix1; ix++) {
+      const int sx = sx0 + ix;
+      if (sx < 0 || sx >= p.w) continue;
+      const int pa = sa[sx];
+      if (pa <= 0) continue;
+      const int A = alpha >= 255 ? pa : (pa * alpha + 127) / 255;
+      put_pixel(drow + dx + ix, sc[sx], A);
+    }
+  }
+}
+
+void ui2_crop_draw_pic(const Ui2Pic &p, int sx, int sy, int w, int h, int dx, int dy, int alpha) {
+  if (w <= 0 || h <= 0) return;
+  const int cx0 = imax(dx, band_x0()), cx1 = imin(dx + w - 1, band_x1());
+  const int cy0 = imax(dy, band_y0()), cy1 = imin(dy + h - 1, band_y1());
+  if (cx0 > cx1 || cy0 > cy1) return;
+  draw_pic_region(p, sx, sy, w, h, dx, dy, cx0, cy0, cx1, cy1, iclamp(alpha, 0, 255));
+}
+
+bool ui2_crop_draw(const char *name, int sx, int sy, int w, int h, int dx, int dy, int alpha) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return false;
+  ui2_crop_draw_pic(*p, sx, sy, w, h, dx, dy, alpha);
+  return true;
+}
+
+bool ui2_pic_draw_name(const char *name, int x, int y) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return false;
+  ui2_pic_draw(*p, x, y);
+  return true;
+}
+
+bool ui2_pic_draw_name_a(const char *name, int x, int y, int alpha) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return false;
+  if (alpha >= 255) ui2_pic_draw(*p, x, y);
+  else if (alpha > 0) ui2_pic_draw_alpha(*p, x, y, alpha);
+  return true;
+}
+
+bool ui2_icon_pressed(const char *name, int x, int y, bool pressed) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return false;
+  // UI2-SPEC.md v2 section 3: pressed = same picture x 0.76 = tint black,
+  // amount 61 of 256 (NOT ui2_draw's 51).
+  if (pressed) ui2_pic_draw_tint(*p, x, y, 0x000000u, 61, 255);
+  else ui2_pic_draw(*p, x, y);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 9-slice insets and repetition in steps of the source middle pattern (4 px)
+// ---------------------------------------------------------------------------
+static const struct {
+  const char *name;
+  int16_t l, r, t, b;
+} kNine[] = {
+    {"card_white", 18, 18, 18, 18},       {"card_selected", 18, 18, 34, 34},
+    {"card_dark", 22, 22, 40, 36},        {"dialog", 158, 158, 80, 56},
+    {"field", 20, 20, 21, 21},            {"cover_shadow", 30, 30, 34, 34},
+    {"cover_shadow_light", 20, 20, 22, 22}, {"well", 18, 18, 24, 24},
+    {"vtrack_dark", 12, 0, 10, 10},       {"vtrack_fill", 12, 0, 10, 10},
+    {"track_dark", 10, 10, 12, 0},        {"track_light", 10, 10, 12, 0},
+    {"track_fill", 10, 10, 12, 0},        {"track_fill_white", 10, 10, 12, 0},
+    {"toast", 38, 38, 80, 0},             {"meter", 10, 10, 16, 0},
+    {"meter_fill", 10, 10, 16, 0},        {"btn_slate", 18, 18, 48, 0},
+    {"btn_blue", 18, 18, 48, 0},          {"btn_red", 18, 18, 48, 0},
+    {"btn_navy", 18, 18, 48, 0},          {"btn_black", 18, 18, 48, 0},
+    {"btn_green", 18, 18, 48, 0},         {"btn_grey", 18, 18, 48, 0},
+    {"btn_light", 18, 18, 48, 0},         {"btn_small", 18, 18, 42, 0},
+    {"tool_slate", 18, 18, 40, 0},        {"tool_blue", 18, 18, 40, 0},
+    {"tool_red", 18, 18, 40, 0},          {"key_paper", 16, 16, 46, 0},
+    {"key_slate", 16, 16, 46, 0},
+};
+
+static bool nine_insets_for(const char *name, Ui2Insets *out) {
+  if (!name || !out) return false;
+  char base[64];
+  size_t n = strlen(name);
+  if (n >= 5 && strcmp(name + n - 5, "_down") == 0 && n - 5 < sizeof base) {
+    memcpy(base, name, n - 5);
+    base[n - 5] = 0;
+    name = base;
+  }
+  for (size_t i = 0; i < sizeof kNine / sizeof kNine[0]; i++) {
+    if (strcmp(kNine[i].name, name) == 0) {
+      out->l = kNine[i].l;
+      out->r = kNine[i].r;
+      out->t = kNine[i].t;
+      out->b = kNine[i].b;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ui2_nine_insets(const char *name, Ui2Insets *out) { return nine_insets_for(name, out); }
+
+// Emit dest columns [dx0,dx1] (inclusive) mapped to source columns starting
+// at sx0, advancing by 1 and wrapping every `period` columns when period > 0.
+static void nine_emit(uint16_t *drow, int dx0, int dx1, int sx0, int period, int cx0, int cx1, const uint16_t *sc,
+                      const uint8_t *sa, int ga) {
+  const int a = imax(dx0, cx0), b = imin(dx1, cx1);
+  if (a > b || b < cx0 || a > cx1) return;
+  int sx;
+  if (period > 0) {
+    sx = sx0 + ((a - dx0) % period);
+  } else {
+    sx = sx0 + (a - dx0);
+  }
+  if (ga >= 255) {
+    for (int dx = a; dx <= b; dx++) {
+      const int pa = sa[sx];
+      if (pa >= 255) drow[dx] = sc[sx];
+      else if (pa > 0) drow[dx] = blend565(drow[dx], sc[sx], pa);
+      sx++;
+      if (period > 0 && sx >= sx0 + period) sx = sx0;
+    }
+  } else {
+    for (int dx = a; dx <= b; dx++) {
+      const int pa = sa[sx];
+      if (pa > 0) put_pixel(drow + dx, sc[sx], (pa * ga + 127) / 255);
+      sx++;
+      if (period > 0 && sx >= sx0 + period) sx = sx0;
+    }
+  }
+}
+
+void ui2_nine_pic(const Ui2Pic &p, const Ui2Insets &in, int x, int y, int w, int h, int alpha) {
+  if (ui2_pic_empty(p) || w <= 0 || h <= 0 || alpha <= 0) return;
+  if (p.w > UI2_SRC_W_MAX) return;
+  const int ga = iclamp(alpha, 0, 255);
+  int l = imax(0, in.l), r = imax(0, in.r), t = imax(0, in.t), b = imax(0, in.b);
+  if (l + r > p.w) r = imax(0, p.w - l);
+  if (t + b > p.h) b = imax(0, p.h - t);
+  const int cx0 = imax(x, band_x0()), cx1 = imin(x + w - 1, band_x1());
+  const int cy0 = imax(y, band_y0()), cy1 = imin(y + h - 1, band_y1());
+  if (cx0 > cx1 || cy0 > cy1) return;
+  const int lt = imin(l, w), rt = imin(r, w - lt);
+  const int tt = imin(t, h), bt = imin(b, h - tt);
+  const int mw = p.w - l - r, mh = p.h - t - b;
+  const int mw_eff = mw > 0 ? mw : 0;
+  const int mid_sx = mw > 0 ? l : (l < p.w ? l : p.w - 1);
+  const int left_dx1 = x + lt - 1;
+  const int mid_dx0 = x + lt, mid_dx1 = x + w - rt - 1;
+  const int right_dx0 = x + w - rt;
+  uint16_t sc[UI2_SRC_W_MAX];
+  uint8_t sa[UI2_SRC_W_MAX];
+  for (int dy = cy0; dy <= cy1; dy++) {
+    const int ty = dy - y;
+    int sr;
+    if (ty < tt) sr = ty;
+    else if (ty >= h - bt) sr = p.h - bt + (ty - (h - bt));
+    else if (mh > 0) sr = t + ((ty - tt) % mh);
+    else sr = t < p.h ? t : p.h - 1;
+    if (sr < 0) sr = 0;
+    if (sr >= p.h) sr = p.h - 1;
+    if (!decode_pic_row(p, sr, sc, sa)) continue;
+    uint16_t *drow = halo_row(dy);
+    if (lt > 0) nine_emit(drow, x, left_dx1, 0, 0, cx0, cx1, sc, sa, ga);
+    if (mid_dx0 <= mid_dx1 && rt >= 0) {
+      if (mw_eff > 0) nine_emit(drow, mid_dx0, mid_dx1, l, mw_eff, cx0, cx1, sc, sa, ga);
+      else nine_emit(drow, mid_dx0, mid_dx1, mid_sx, 1, cx0, cx1, sc, sa, ga);
+    }
+    if (rt > 0) nine_emit(drow, right_dx0, x + w - 1, p.w - rt, 0, cx0, cx1, sc, sa, ga);
+  }
+}
+
+void ui2_nine(const char *name, int x, int y, int w, int h) { ui2_nine_a(name, x, y, w, h, 255); }
+
+void ui2_nine_a(const char *name, int x, int y, int w, int h, int alpha) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return;
+  Ui2Insets in;
+  if (nine_insets_for(name, &in)) {
+    ui2_nine_pic(*p, in, x, y, w, h, alpha);
+  } else if (alpha >= 255) {
+    ui2_pic_draw(*p, x, y);
+  } else {
+    ui2_pic_draw_alpha(*p, x, y, iclamp(alpha, 0, 255));
+  }
+}
+
+bool ui2_tile_pic(const char *name, int x, int y, int w, int h) {
+  const Ui2Pic *p = widget_pic(name);
+  if (!p) return false;
+  if (w <= 0 || h <= 0) return true;
+  const int cx0 = imax(x, band_x0()), cx1 = imin(x + w - 1, band_x1());
+  const int cy0 = imax(y, band_y0()), cy1 = imin(y + h - 1, band_y1());
+  if (cx0 > cx1 || cy0 > cy1) return true;
+  const int pw = p->w, ph = p->h;
+  for (int oy = 0; oy < h; oy += ph) {
+    for (int ox = 0; ox < w; ox += pw) {
+      const int tx = x + ox, ty = y + oy;
+      const int tw = imin(pw, w - ox), th = imin(ph, h - oy);
+      const int rx0 = imax(tx, cx0), rx1 = imin(tx + tw - 1, cx1);
+      const int ry0 = imax(ty, cy0), ry1 = imin(ty + th - 1, cy1);
+      if (rx0 > rx1 || ry0 > ry1) continue;
+      draw_pic_region(*p, 0, 0, tw, th, tx, ty, rx0, ry0, rx1, ry1, 255);
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Text styles
+// ---------------------------------------------------------------------------
+static const Ui2TextSpec kStyles[UI2_TS_COUNT] = {
+    /* BAR */        {"bold17", 0x000000u, 0, 0x000000u, 0, 0},
+    /* BAR_DARK */   {"bold17", 0xFFFFFFu, 1, 0x000000u, 204, 0},
+    /* LABEL */      {"bold17", 0xFFFFFFu, 1, 0x000000u, 255, 0},
+    /* ROW */        {"bold20", 0x000000u, 0, 0x000000u, 0, 0},
+    /* ROW_SEL */    {"bold20", 0xFFFFFFu, -1, 0x000000u, 115, 0},
+    /* ROW_BLUE */   {"bold20", 0x2466BEu, 0, 0x000000u, 0, 0},
+    /* ROW_DARK */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 179, 0},
+    /* ROW_OFF */    {"bold20", 0x80858Cu, 0, 0x000000u, 0, 0},
+    /* SUB */        {"reg17", 0x62666Cu, 0, 0x000000u, 0, 0},
+    /* DUR */        {"reg17", 0x62666Cu, 0, 0x000000u, 0, 1},
+    /* SUB_SEL */    {"reg17", 0xFFFFFFu, -1, 0x000000u, 89, 0},
+    /* SUB_DARK */   {"reg17", 0xB4B9C0u, 1, 0x000000u, 179, 0},
+    /* DUR_DARK */   {"reg17", 0xB4B9C0u, 1, 0x000000u, 179, 1},
+    /* HEAD */       {"bold14", 0x3E495Bu, 1, 0xFFFFFFu, 191, 0},
+    /* NOTE */       {"reg15", 0x3E495Bu, 1, 0xFFFFFFu, 191, 0},
+    /* BUTTON */     {"bold17", 0xFFFFFFu, -1, 0x000000u, 179, 0},
+    /* BUTTON_DARK*/ {"bold17", 0x23272Cu, 1, 0xFFFFFFu, 179, 0},
+    /* KEY */        {"bold20", 0x20242Au, 1, 0xFFFFFFu, 204, 0},
+    /* SWITCH_ON */  {"bold14", 0xFFFFFFu, -1, 0x000000u, 115, 0},
+    /* SWITCH_OFF */ {"bold14", 0x595E65u, 0, 0x000000u, 0, 0},
+    /* DIALOG */     {"bold17", 0xFFFFFFu, -1, 0x000000u, 179, 0},
+    /* DIALOG_S */   {"reg15", 0xFFFFFFu, -1, 0x000000u, 179, 0},
+    /* NP_TITLE */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 204, 0},
+    /* NP_SUB */     {"reg17", 0xE2E5EAu, 1, 0x000000u, 204, 0},
+    /* NP_TIME */    {"bold14", 0xFFFFFFu, 1, 0x000000u, 204, 1},
+    /* LYRIC */      {"bold20", 0x9EA3AAu, 1, 0x000000u, 204, 0},
+    /* LYRIC_ON */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 230, 0},
+    /* EMPTY */      {"bold20", 0x56647Au, 0, 0x000000u, 0, 0},
+    /* EMPTY_S */    {"reg15", 0x56637Au, 0, 0x000000u, 0, 0},
+    /* SCALE */      {"bold14", 0xB4B9C0u, 1, 0x000000u, 204, 0},
+    /* TILE */       {"bold64", 0xFFFFFFu, 1, 0x000000u, 204, 0},
+    /* HUGE */       {"bold40", 0xFFFFFFu, 1, 0x000000u, 230, 0},
+    /* CLOCK */      {"reg76", 0xFFFFFFu, 1, 0x000000u, 179, 0},
+};
+
+const Ui2TextSpec *ui2_text_spec(Ui2TextStyle st) {
+  if (st < 0 || st >= UI2_TS_COUNT) st = UI2_TS_ROW;
+  return &kStyles[st];
+}
+
+static int digit_cell(const HaloFont &f) {
+  int cell = 0;
+  for (uint32_t d = 0; d < 10; d++) {
+    const HaloMask *g = halo_glyph(f, '0' + d);
+    if (g && g->adv > cell) cell = g->adv;
+  }
+  return cell;
+}
+
+struct TextSlot {
+  const HaloMask *g;
+  int cell_w;
+  int inset;
+};
+
+static int layout_slots(const HaloFont &f, const char *s, bool tabular, TextSlot *slots, int maxn, int *cell_out) {
+  const int cell = tabular ? digit_cell(f) : 0;
+  if (cell_out) *cell_out = cell;
+  int n = 0;
+  const char *p = s;
+  while (p && *p && n < maxn) {
+    const uint32_t cp = halo_utf8_next(p);
+    const HaloMask *g = halo_glyph(f, cp);
+    if (!g) continue;
+    slots[n].g = g;
+    const bool digit = tabular && cell > 0 && cp >= '0' && cp <= '9';
+    slots[n].cell_w = digit ? cell : g->adv;
+    slots[n].inset = digit ? (cell - g->adv) / 2 : 0;
+    n++;
+  }
+  return n;
+}
+
+static int style_width_raw(const HaloFont &f, const char *s, bool tabular) {
+  if (!s) return 0;
+  if (!tabular) return halo_text_width(f, s, 0);
+  TextSlot slots[64];
+  int cell;
+  const int n = layout_slots(f, s, true, slots, 64, &cell);
+  int w = 0;
+  for (int i = 0; i < n; i++) w += slots[i].cell_w;
+  return w;
+}
+
+int ui2_text_style_width(Ui2TextStyle st, const char *s) {
+  if (!s) return 0;
+  const Ui2TextSpec &sp = kStyles[st];
+  const HaloFont *f = ui2_font(sp.font);
+  if (!f) return 0;
+  return style_width_raw(*f, s, sp.tabular != 0);
+}
+
+int ui2_text_style_line_height(Ui2TextStyle st) {
+  const Ui2TextSpec &sp = kStyles[st];
+  const HaloFont *f = ui2_font(sp.font);
+  return f ? f->line : 0;
+}
+
+// Halo's ellipsis metrics (halo_draw.cpp ell_r/ell_w), for the tabular path.
+static inline float ell_radius(const HaloFont &f) { return fmaxf(1.2f, f.size * 0.06f); }
+static inline int ell_width(const HaloFont &f) {
+  const float r = ell_radius(f);
+  return (int)(r * 2 * 3 + r * 2.2f * 2 + f.size * 0.08f + 0.5f);
+}
+
+struct TextCut {
+  TextSlot slots[64];
+  int n = 0;
+  bool cut = false;
+  int width = 0;  // total including ellipsis width when cut
+  int cell = 0;
+};
+
+static void layout_tabular_cut(const HaloFont &f, const char *s, int max_w, TextCut &o) {
+  o.n = layout_slots(f, s, true, o.slots, 64, &o.cell);
+  int w = 0;
+  for (int i = 0; i < o.n; i++) w += o.slots[i].cell_w;
+  o.cut = false;
+  o.width = w;
+  if (max_w > 0 && w > max_w) {
+    o.cut = true;
+    const int ew = ell_width(f);
+    while (o.n > 0 && w + ew > max_w) w -= o.slots[--o.n].cell_w;
+    while (o.n > 0 && o.slots[o.n - 1].g->w <= 1 && o.slots[o.n - 1].g->h <= 1) w -= o.slots[--o.n].cell_w;
+    o.width = w + ew;
+  }
+}
+
+// Layout of non-cut text (used by the 18 px fade path).
+static void layout_fade(const HaloFont &f, const char *s, bool tabular, TextSlot *slots, int &n) {
+  n = layout_slots(f, s, tabular, slots, 64, nullptr);
+}
+
+static void draw_slots_mask(const HaloFont &f, const TextSlot *slots, int n, bool cut, int X, int top, uint32_t rgb,
+                            float alpha) {
+  if (alpha <= 0) return;
+  int pen = 0;
+  for (int i = 0; i < n; i++) {
+    const HaloMask &g = *slots[i].g;
+    halo_mask(g, (float)(X + pen + slots[i].inset + g.ox), (float)(top + g.oy), rgb, alpha);
+    pen += slots[i].cell_w;
+  }
+  if (cut) {
+    const float r = ell_radius(f), step = r * 4.2f;
+    const float bx = (float)X + (float)pen + f.size * 0.08f + r;
+    const float by = (float)top + f.ascent - r;
+    for (int i = 0; i < 3; i++) halo_circle(bx + i * step, by, r, rgb, alpha);
+  }
+}
+
+static int aligned_start(int x, int align, int width) {
+  float fx = (float)x;
+  if (align == 1) fx -= width * 0.5f;
+  else if (align == 2) fx -= (float)width;
+  return (int)floorf(fx + 0.5f);
+}
+
+static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int baseline, int align, int max_w,
+                                float alpha, bool fade) {
+  if (!s || alpha <= 0) return 0;
+  const Ui2TextSpec &sp = kStyles[st];
+  const HaloFont *fp = ui2_font(sp.font);
+  if (!fp) return 0;
+  const HaloFont &f = *fp;
+  const int top = baseline - f.ascent;
+  const bool has_shadow = sp.shadow_dy != 0 && sp.shadow_alpha > 0;
+  const float sh_a = (sp.shadow_alpha / 255.0f) * alpha;
+
+  if (fade) {
+    TextSlot slots[64];
+    int n = 0;
+    layout_fade(f, s, sp.tabular != 0, slots, n);
+    int total = 0;
+    for (int i = 0; i < n; i++) total += slots[i].cell_w;
+    int vis = total;
+    const bool cut = max_w > 0 && total > max_w;
+    if (cut) vis = max_w;
+    if (vis <= 0) return 0;
+    int fx0;
+    if (align == 1) fx0 = (int)floorf((float)x - vis * 0.5f + 0.5f);
+    else if (align == 2) fx0 = x - vis;
+    else fx0 = x;
+    const int fx1 = fx0 + vis - 1;  // inclusive
+    // clip to band/screen
+    const int cx0 = imax(imax(fx0, band_x0()), 0);
+    const int cx1 = imin(imin(fx1, band_x1()), HALO_W - 1);
+    if (cx0 > cx1) return vis;
+    for (int pass = 0; pass < 2; pass++) {
+      const bool is_shadow = (pass == 0 && has_shadow);
+      if (pass == 0 && !has_shadow) continue;
+      const uint32_t col = is_shadow ? sp.shadow_rgb : sp.rgb;
+      const float a_pass = is_shadow ? sh_a : alpha;
+      if (a_pass <= 0) continue;
+      const int dy = is_shadow ? sp.shadow_dy : 0;
+      const uint16_t c565 = ui2_rgb565(col);
+      int pen = 0;
+      for (int i = 0; i < n; i++) {
+        const HaloMask &g = *slots[i].g;
+        const int gx = fx0 + pen + slots[i].inset + g.ox;
+        const int gy = top + dy + g.oy;
+        pen += slots[i].cell_w;
+        const int stride = (g.w + 1) / 2;
+        const int ya = imax(gy, band_y0()), yb = imin(gy + g.h - 1, band_y1());
+        if (ya > yb) continue;
+        const int ga = imax(gx, cx0), gb = imin(gx + g.w - 1, cx1);
+        if (ga > gb) continue;
+        for (int yy = ya; yy <= yb; yy++) {
+          const uint8_t *bits = g.bits + (yy - gy) * stride;
+          uint16_t *drow = halo_row(yy);
+          for (int xx = ga; xx <= gb; xx++) {
+            const int bi = xx - gx;
+            const uint8_t byte = bits[bi >> 1];
+            const int v = (bi & 1) ? (byte & 15) : (byte >> 4);
+            if (!v) continue;
+            float factor = 1.0f;
+            if (cut) {
+              const float dist = (float)(fx1 - xx + 1);  // px from right edge
+              factor = fclamp(dist / 18.0f, 0.0f, 1.0f);
+            }
+            const int A = (int)lroundf((v / 15.0f) * a_pass * factor * 255.0f);
+            if (A > 0) put_pixel(drow + xx, c565, A);
+          }
+        }
+      }
+    }
+    return vis;
+  }
+
+  if (sp.tabular) {
+    TextCut tc;
+    layout_tabular_cut(f, s, max_w, tc);
+    if (tc.width <= 0) return 0;
+    const int X = aligned_start(x, align, tc.width);
+    if (has_shadow) draw_slots_mask(f, tc.slots, tc.n, tc.cut, X, top + sp.shadow_dy, sp.shadow_rgb, sh_a);
+    draw_slots_mask(f, tc.slots, tc.n, tc.cut, X, top, sp.rgb, alpha);
+    return tc.width;
+  }
+
+  if (has_shadow)
+    halo_text(f, s, (float)x, (float)(top + sp.shadow_dy), sp.shadow_rgb, sh_a, align, 1.0f, 0, -1, (float)max_w);
+  halo_text(f, s, (float)x, (float)top, sp.rgb, alpha, align, 1.0f, 0, -1, (float)max_w);
+  if (max_w > 0) {
+    const int fw = halo_text_fit_width(f, s, 0, (float)max_w);
+    return fw;
+  }
+  return halo_text_width(f, s, 0);
+}
+
+int ui2_text_style(Ui2TextStyle st, const char *s, int x, int baseline, int align, int max_w) {
+  return draw_text_style_impl(st, s, x, baseline, align, max_w, 1.0f, false);
+}
+
+int ui2_text_style_a(Ui2TextStyle st, const char *s, int x, int baseline, int align, int max_w, float alpha) {
+  return draw_text_style_impl(st, s, x, baseline, align, max_w, fclamp(alpha, 0.0f, 1.0f), false);
+}
+
+int ui2_text_fade(Ui2TextStyle st, const char *s, int x, int baseline, int align, int max_w) {
+  return draw_text_style_impl(st, s, x, baseline, align, max_w, 1.0f, true);
+}
+
+// ---------------------------------------------------------------------------
+// Bars, battery
+// ---------------------------------------------------------------------------
+int ui2_battery_bucket(int pct) {
+  if (pct <= 0) return 0;
+  if (pct <= 14) return 10;
+  if (pct <= 29) return 20;
+  if (pct <= 49) return 40;
+  if (pct <= 69) return 60;
+  if (pct <= 89) return 80;
+  return 100;
+}
+
+void ui2_battery_tracker_reset(Ui2BatteryTracker *t, int pct) {
+  if (t) t->bucket = ui2_battery_bucket(pct);
+}
+
+// Borders between buckets, indexed by the upper bucket's entry:
+// 0 | 1..14(10) | 15..29(20) | 30..49(40) | 50..69(60) | 70..89(80) | 90+(100)
+static int bucket_bounds(int bucket) {
+  switch (bucket) {
+    case 10: return 1;
+    case 20: return 15;
+    case 40: return 30;
+    case 60: return 50;
+    case 80: return 70;
+    case 100: return 90;
+    default: return 0;
+  }
+}
+
+int ui2_battery_tracker_update(Ui2BatteryTracker *t, int pct) {
+  if (!t) return ui2_battery_bucket(pct);
+  const int target = ui2_battery_bucket(pct);
+  if (target == t->bucket) return t->bucket;
+  if (target > t->bucket) {
+    if (pct >= bucket_bounds(target) + 2) t->bucket = target;
+  } else {
+    if (pct <= bucket_bounds(t->bucket) - 2) t->bucket = target;
+  }
+  return t->bucket;
+}
+
+void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket) {
+  char name[32];
+  switch (bucket) {
+    case 10: case 20: case 40: case 60: case 80: case 100: break;
+    default: bucket = 0; break;
+  }
+  snprintf(name, sizeof name, "battery_%s_%d", dark ? "dark" : "light", bucket);
+  ui2_pic_draw_name(name, x, y);
+}
+
+void ui2_battery_draw(int x, int y, bool dark, int pct) {
+  if (pct < 0) return;
+  ui2_battery_draw_bucket(x, y, dark, ui2_battery_bucket(pct));
+}
+
+void ui2_bar_draw(const Ui2BarSpec &s) {
+  const bool dark = s.mode == UI2_BAR_DARK;
+  const char *sfx = dark ? "dark" : "light";
+  if (s.draw_fill) ui2_tile_pic(dark ? "bar_dark" : "bar_light", 0, 0, UI2_W, UI2_BAR_H);
+  int x = UI2_BAR_SIGN_X0;
+  char nm[32];
+  if (s.show_charge) {
+    snprintf(nm, sizeof nm, "stat_bolt_%s", sfx);
+    ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
+    x -= UI2_BAR_SIGN_STEP;
+  }
+  if (s.show_play) {
+    snprintf(nm, sizeof nm, "stat_play_%s", sfx);
+    ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
+    x -= UI2_BAR_SIGN_STEP;
+  }
+  if (s.show_bt) {
+    snprintf(nm, sizeof nm, "stat_bluetooth_%s", sfx);
+    ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
+    x -= UI2_BAR_SIGN_STEP;
+  }
+  if (s.show_battery && s.battery_pct >= 0)
+    ui2_battery_draw(UI2_BAR_BATTERY_X, UI2_BAR_ICON_Y, dark, s.battery_pct);
+  if (s.show_back) {
+    snprintf(nm, sizeof nm, "bar_back_%s", sfx);
+    ui2_pic_draw_name(nm, UI2_BAR_BACK_X, UI2_BAR_ICON_Y);
+  }
+  if (s.title) {
+    const int tx = s.show_back ? UI2_BAR_TITLE_X_BACK : UI2_BAR_TITLE_X;
+    const int maxw = imax(0, x + 10 - tx);
+    ui2_text_style(dark ? UI2_TS_BAR_DARK : UI2_TS_BAR, s.title, tx, UI2_BAR_TEXT_BASELINE, 0, maxw);
+  } else if (s.time) {
+    ui2_text_style(UI2_TS_BAR_DARK, s.time, UI2_BAR_TIME_X, UI2_BAR_TEXT_BASELINE, 1, 0);
+  }
+}
+
+void ui2_bar_shadow(int y) { ui2_tile_pic("bar_shadow", 0, y, UI2_W, 6); }
+
+Ui2BarRects ui2_bar_touch_rects(bool has_back, bool has_play, int reach) {
+  Ui2BarRects r;
+  const int x0 = has_back ? 80 : 0;
+  const int x1 = has_play ? 280 : UI2_W;
+  if (has_back) r.back = {0, 0, 80, reach};
+  r.title = {x0, 0, imax(0, x1 - x0), reach};
+  if (has_play) r.play = {280, 0, 80, reach};
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Rows, cards, backgrounds
+// ---------------------------------------------------------------------------
+void ui2_row_white(int y, bool strip) {
+  if (strip) {
+    ui2_tile_pic("row_white", 0, y, 332, UI2_ROW_H);
+    ui2_fill(332, y, UI2_W - 1, y + UI2_ROW_H - 1, UI2_COL_WHITE);
+  } else {
+    ui2_tile_pic("row_white", 0, y, UI2_W, UI2_ROW_H);
+  }
+}
+
+void ui2_row_selected(int y, float fade, bool strip) {
+  const float f = fclamp(fade, 0.0f, 1.0f);
+  if (f <= 0.0f) {
+    ui2_row_white(y, strip);
+    return;
+  }
+  const int w = strip ? 332 : UI2_W;
+  const Ui2Pic *p = widget_pic("row_selected");
+  if (!p) return;
+  if (f < 1.0f) {
+    ui2_row_white(y, strip);
+    const int ga = (int)lroundf(f * 255.0f);
+    const int cx0 = imax(0, band_x0()), cx1 = imin(w - 1, band_x1());
+    const int cy0 = imax(y, band_y0()), cy1 = imin(y + UI2_ROW_H - 1, band_y1());
+    if (cx0 <= cx1 && cy0 <= cy1) {
+      for (int oy = 0; oy < UI2_ROW_H; oy += p->h) {
+        for (int ox = 0; ox < w; ox += p->w) {
+          const int tx = ox, ty = y + oy;
+          const int tw = imin(p->w, w - ox), th = imin(p->h, UI2_ROW_H - oy);
+          const int rx0 = imax(tx, cx0), rx1 = imin(tx + tw - 1, cx1);
+          const int ry0 = imax(ty, cy0), ry1 = imin(ty + th - 1, cy1);
+          if (rx0 <= rx1 && ry0 <= ry1) draw_pic_region(*p, 0, 0, tw, th, tx, ty, rx0, ry0, rx1, ry1, ga);
+        }
+      }
+    }
+  } else {
+    ui2_tile_pic("row_selected", 0, y, w, UI2_ROW_H);
+  }
+  if (strip) ui2_fill(332, y, UI2_W - 1, y + UI2_ROW_H - 1, UI2_COL_WHITE);
+}
+
+void ui2_row_arrow(int x, int y, bool selected) {
+  ui2_pic_draw_name(selected ? "row_arrow_sel" : "row_arrow", x, y);
+}
+
+void ui2_row_draw(const Ui2RowSpec &r) {
+  if (r.bg) {
+    if (r.selected) ui2_row_selected(r.y, r.sel_fade, r.strip);
+    else ui2_row_white(r.y, r.strip);
+  }
+  const int maxw = r.max_w > 0 ? r.max_w : UI2_W - r.title_x - 16;
+  const Ui2TextStyle ts = (Ui2TextStyle)(r.title_style >= 0 ? r.title_style
+                                                              : (r.selected ? UI2_TS_ROW_SEL : UI2_TS_ROW));
+  const Ui2TextStyle ss = (Ui2TextStyle)(r.sub_style >= 0 ? r.sub_style
+                                                            : (r.selected ? UI2_TS_SUB_SEL : UI2_TS_SUB));
+  if (r.title) ui2_text_style(ts, r.title, r.title_x, r.y + (r.sub ? 27 : 39), 0, maxw);
+  if (r.sub) ui2_text_style(ss, r.sub, r.title_x, r.y + 50, 0, maxw);
+  if (r.arrow) ui2_row_arrow(r.arrow_x, r.y + 22, r.selected);
+  if (r.playing) ui2_pic_draw_name(r.playing, r.playing_x, r.y + 20);
+}
+
+void ui2_card_rect(int x, int y, int w, int h) { ui2_nine("card_white", x, y, w, h); }
+
+void ui2_card_draw(int y, int rows) {
+  if (rows <= 0) return;
+  ui2_card_rect(UI2_CARD_X, y - 4, UI2_CARD_W, rows * UI2_ROW_H + 8);
+}
+
+void ui2_card_selected_rect(int x, int y, int w, int h, float fade) {
+  const float f = fclamp(fade, 0.0f, 1.0f);
+  if (f <= 0.0f) return;
+  if (f < 1.0f) ui2_card_rect(x, y, w, h);
+  ui2_nine_a("card_selected", x, y, w, h, (int)lroundf(f * 255.0f));
+}
+
+void ui2_card_selected(int y, int rows, float fade) {
+  if (rows <= 0) return;
+  ui2_card_selected_rect(UI2_CARD_X, y - 4, UI2_CARD_W, rows * UI2_ROW_H + 8, fade);
+}
+
+void ui2_separator(int x0, int x1, int y, uint32_t rgb) { ui2_fill(x0, y, x1, y, rgb); }
+
+void ui2_card_line(int row_y) { ui2_separator(9, 350, row_y + UI2_ROW_H - 1, UI2_COL_DIVIDER); }
+
+void ui2_page_stripes(int y, int h) { ui2_tile_pic("page_stripes", 0, y, UI2_W, h); }
+void ui2_page_cloth(int y, int h) { ui2_tile_pic("page_cloth", 0, y, UI2_W, h); }
+void ui2_page_empty(int y, int h) { ui2_tile_pic("page_empty", 0, y, UI2_W, h); }
+
+// ---------------------------------------------------------------------------
+// Buttons, field, keys, switch
+// ---------------------------------------------------------------------------
+const char *ui2_button_sprite(Ui2ButtonKind kind, bool pressed) {
+  switch (kind) {
+    case UI2_BTN_SLATE: return pressed ? "btn_slate_down" : "btn_slate";
+    case UI2_BTN_RED: return pressed ? "btn_red_down" : "btn_red";
+    case UI2_BTN_NAVY: return pressed ? "btn_navy_down" : "btn_navy";
+    case UI2_BTN_BLACK: return pressed ? "btn_black_down" : "btn_black";
+    case UI2_BTN_SMALL: return pressed ? "btn_small_down" : "btn_small";
+    default: return "btn_slate";
+  }
+}
+
+void ui2_button_draw(Ui2ButtonKind kind, int x, int y, int w, const char *label, bool pressed, int h,
+                     int label_style) {
+  const bool small = (kind == UI2_BTN_SMALL);
+  if (h <= 0) h = small ? 42 : 48;
+  ui2_nine(ui2_button_sprite(kind, pressed), x, y, w, h);
+  if (!label) return;
+  const Ui2TextStyle st =
+      (Ui2TextStyle)(label_style >= 0 ? label_style : (kind == UI2_BTN_SMALL ? UI2_TS_BUTTON_DARK : UI2_TS_BUTTON));
+  const int baseline = y + (h - 2) / 2 + 6;
+  ui2_text_style(st, label, x + w / 2, baseline, 1, imax(0, w - 12));
+}
+
+const char *ui2_tool_sprite(Ui2ToolKind kind, bool pressed) {
+  switch (kind) {
+    case UI2_TOOL_BLUE: return pressed ? "tool_blue_down" : "tool_blue";
+    case UI2_TOOL_RED: return pressed ? "tool_red_down" : "tool_red";
+    default: return pressed ? "tool_slate_down" : "tool_slate";
+  }
+}
+
+void ui2_tool_button_draw(Ui2ToolKind kind, int x, int y, int w, const char *label, bool pressed, int h,
+                          int label_style) {
+  if (h <= 0) h = 40;
+  ui2_nine(ui2_tool_sprite(kind, pressed), x, y, w, h);
+  if (!label) return;
+  const Ui2TextStyle st = (Ui2TextStyle)(label_style >= 0 ? label_style : UI2_TS_BUTTON);
+  const int baseline = y + (h - 2) / 2 + 6;
+  ui2_text_style(st, label, x + w / 2, baseline, 1, imax(0, w - 12));
+}
+
+void ui2_field_draw(int x, int y, int w, int h) { ui2_nine("field", x, y, w, h); }
+
+const char *ui2_key_sprite(Ui2KeyKind kind, bool pressed) {
+  if (kind == UI2_KEY_SLATE) return pressed ? "key_slate_down" : "key_slate";
+  return pressed ? "key_paper_down" : "key_paper";
+}
+
+void ui2_key_draw(Ui2KeyKind kind, int x, int y, int w, int h, bool pressed) {
+  ui2_nine(ui2_key_sprite(kind, pressed), x, y, w, h);
+}
+
+void ui2_switch_draw(int x, int y, bool on, bool with_label) {
+  ui2_pic_draw_name(on ? "switch_on" : "switch_off", x, y);
+  if (!with_label) return;
+  if (on) ui2_text_style(UI2_TS_SWITCH_ON, "ON", x + 20, y + 22, 1, 40);
+  else ui2_text_style(UI2_TS_SWITCH_OFF, "OFF", x + 41, y + 22, 1, 40);
+}
+
+// ---------------------------------------------------------------------------
+// Sliders
+// ---------------------------------------------------------------------------
+Ui2Slider ui2_slider_page() {
+  Ui2Slider s;
+  s.x = 56; s.y = 99; s.w = 248; s.h = 12;
+  s.knob_w = 38; s.knob_dy = -12; s.margin = 15;
+  s.track = "track_light"; s.fill = "track_fill"; s.fill_extra = 4;
+  return s;
+}
+
+Ui2Slider ui2_slider_volume() {
+  Ui2Slider s;
+  s.x = 48; s.y = 452; s.w = 264; s.h = 12;
+  s.knob_w = 38; s.knob_dy = -12; s.margin = 15;
+  s.track = "track_dark"; s.fill = "track_fill_white"; s.fill_extra = 4;
+  s.round_center = true;
+  return s;
+}
+
+Ui2Slider ui2_slider_scrub() {
+  Ui2Slider s;
+  s.x = 66; s.y = 117; s.w = 228; s.h = 12;
+  s.knob_w = 26; s.knob_dy = -7; s.margin = 0;
+  s.track = "track_dark"; s.fill = "track_fill"; s.fill_extra = 4;
+  return s;
+}
+
+Ui2SliderGeom ui2_slider_geom(const Ui2Slider &s, float value) {
+  const float v = fclamp(value, 0.0f, 1.0f);
+  const int travel = imax(0, s.w - 2 * s.margin);
+  Ui2SliderGeom g;
+  const float fd = (float)travel * v;
+  g.center_x = s.x + s.margin + (s.round_center ? (int)lroundf(fd) : (int)floorf(fd));
+  g.knob_x = g.center_x - s.knob_w / 2;
+  g.knob_y = s.y + s.knob_dy;
+  g.fill_w = iclamp(g.center_x - s.x + s.fill_extra, 0, s.w);
+  return g;
+}
+
+void ui2_slider_draw(const Ui2Slider &s, float value) {
+  const Ui2SliderGeom g = ui2_slider_geom(s, value);
+  if (s.track) ui2_nine(s.track, s.x, s.y, s.w, s.h);
+  if (s.fill && g.fill_w > 0) ui2_nine(s.fill, s.x, s.y, g.fill_w, s.h);
+  if (s.knob_w > 0) {
+    const char *kn = s.knob_w >= 38 ? "knob" : "knob_small";
+    ui2_pic_draw_name(kn, g.knob_x, g.knob_y);
+  }
+}
+
+void ui2_slider_drag_begin(Ui2SliderDrag *d, int finger_x, float value) {
+  if (!d) return;
+  d->active = 1;
+  d->start_x = finger_x;
+  d->start_value = fclamp(value, 0.0f, 1.0f);
+}
+
+float ui2_slider_drag_move(const Ui2SliderDrag *d, const Ui2Slider &s, int finger_x) {
+  if (!d || !d->active) return 0.0f;
+  const int travel = imax(1, s.w - 2 * s.margin);
+  const float v = d->start_value + (float)(finger_x - d->start_x) / (float)travel;
+  return fclamp(v, 0.0f, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Equalizer
+// ---------------------------------------------------------------------------
+int ui2_eq_db_to_y(float db) {
+  const float d = fclamp(db, -12.0f, 12.0f);
+  return (int)lroundf((float)UI2_EQ_MID - d * (112.0f / 12.0f));
+}
+
+float ui2_eq_y_to_db(int y) {
+  const float d = ((float)UI2_EQ_MID - (float)y) * 12.0f / 112.0f;
+  return fclamp(d, -12.0f, 12.0f);
+}
+
+Ui2EqBandGeom ui2_eq_band_geom(int index, float db) {
+  Ui2EqBandGeom g;
+  g.cx = UI2_EQ_X0 + UI2_EQ_PITCH * iclamp(index, 0, UI2_EQ_BANDS - 1);
+  g.y = ui2_eq_db_to_y(db);
+  g.track_x = g.cx - 6;
+  g.track_y = UI2_EQ_TOP - 8;
+  g.track_w = 12;
+  g.track_h = 240;
+  g.knob_x = g.cx - 13;
+  g.knob_y = g.y - 12;
+  g.knob_w = 26;
+  g.knob_h = 26;
+  g.fill_x = g.cx - 6;
+  g.fill_w = 12;
+  g.has_fill = fabsf(db) > 1.0f;
+  if (g.has_fill) {
+    const int a = imin(g.y, UI2_EQ_MID), b = imax(g.y, UI2_EQ_MID);
+    g.fill_y = a - 3;
+    g.fill_h = imax(b - a + 6, 20);
+  }
+  return g;
+}
+
+void ui2_eq_band_draw(int index, float db) {
+  const Ui2EqBandGeom g = ui2_eq_band_geom(index, db);
+  ui2_nine("vtrack_dark", g.track_x, g.track_y, g.track_w, g.track_h);
+  if (g.has_fill) ui2_nine("vtrack_fill", g.fill_x, g.fill_y, g.fill_w, g.fill_h);
+  ui2_pic_draw_name("knob_small", g.knob_x, g.knob_y);
+}
+
+void ui2_eq_grid_draw() {
+  ui2_nine("well", 6, 116, 348, 292);
+  static const int dbs[5] = {12, 6, 0, -6, -12};
+  for (int i = 0; i < 5; i++) {
+    const int y = ui2_eq_db_to_y((float)dbs[i]);
+    ui2_fill_alpha(42, y, 347, y, 0xFFFFFFu, dbs[i] == 0 ? 56 : 23);
+    // UI2-SPEC.md v2 equalizer table: words only at +12, 0, -12.
+    if (dbs[i] == 12) ui2_text_style(UI2_TS_SCALE, "+12", 38, y + 5, 2, 30);
+    else if (dbs[i] == 0) ui2_text_style(UI2_TS_SCALE, "0", 38, y + 5, 2, 30);
+    else if (dbs[i] == -12) ui2_text_style(UI2_TS_SCALE, "-12", 38, y + 5, 2, 30);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dialog, kept page, toast, volume panel, letter strip
+// ---------------------------------------------------------------------------
+void ui2_kept_page_draw(const Ui2Pic *page, int x, int y, int alpha) {
+  if (!page || ui2_pic_empty(*page)) return;
+  if (alpha >= 255) ui2_pic_draw(*page, x, y);
+  else if (alpha > 0) ui2_pic_draw_alpha(*page, x, y, alpha);
+}
+
+void ui2_dim_page_buf(uint16_t *fb, int stride_px, int x0, int y0, int w, int h, float factor) {
+  if (!fb || w <= 0 || h <= 0) return;
+  static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  for (int j = 0; j < h; j++) {
+    const int y = y0 + j;
+    if (y < 0 || y >= HALO_H) continue;
+    uint16_t *row = fb + (size_t)j * (size_t)stride_px;
+    for (int i = 0; i < w; i++) {
+      const int x = x0 + i;
+      if (x < 0 || x >= HALO_W) continue;
+      const uint16_t v = HALO_PX(row[i]);
+      const int r5 = (v >> 11) & 31, g6 = (v >> 5) & 63, b5 = v & 31;
+      const int r8 = (r5 << 3) | (r5 >> 2);
+      const int g8 = (g6 << 2) | (g6 >> 4);
+      const int b8 = (b5 << 3) | (b5 >> 2);
+      const float t = ((float)BAYER[y & 3][x & 3] + 0.5f) / 16.0f;
+      int r = (int)floorf((r8 / 255.0f) * factor * 31.0f + t);
+      int g = (int)floorf((g8 / 255.0f) * factor * 63.0f + t);
+      int b = (int)floorf((b8 / 255.0f) * factor * 31.0f + t);
+      r = iclamp(r, 0, 31);
+      g = iclamp(g, 0, 63);
+      b = iclamp(b, 0, 31);
+      row[i] = HALO_PX((uint16_t)((r << 11) | (g << 5) | b));
+    }
+  }
+}
+
+static Ui2ButtonKind dialog_btn_kind(int kind) {
+  switch (kind) {
+    case UI2_DIALOG_BTN_RED: return UI2_BTN_RED;
+    case UI2_DIALOG_BTN_BLACK: return UI2_BTN_BLACK;
+    case UI2_DIALOG_BTN_SLATE: return UI2_BTN_SLATE;
+    default: return UI2_BTN_NAVY;
+  }
+}
+
+void ui2_dialog_draw(const Ui2DialogSpec &d, const Ui2Pic *dim_kept_page) {
+  if (dim_kept_page) ui2_pic_draw(*dim_kept_page, 0, 0);
+  const int ga = iclamp(d.fade, 0, 255);
+  if (ga <= 0) return;
+  const float a = ga / 255.0f;
+  ui2_nine_a("dialog", d.x, d.y, d.w, d.h, ga);
+  const int cx = d.x + d.w / 2;
+  if (d.title) ui2_text_style_a(UI2_TS_DIALOG, d.title, cx, d.y + 64, 1, imax(0, d.w - 60), a);
+  if (d.line1) ui2_text_style_a(UI2_TS_DIALOG_S, d.line1, cx, d.y + 89, 1, imax(0, d.w - 60), a);
+  if (d.line2) ui2_text_style_a(UI2_TS_DIALOG_S, d.line2, cx, d.y + 108, 1, imax(0, d.w - 60), a);
+  const int n = iclamp(d.nbuttons, 0, 2);
+  const int by = d.y + d.h - 72;
+  const int bh = 48;
+  for (int i = 0; i < n; i++) {
+    int bx, bw;
+    if (n == 1) {
+      bx = d.x + 24;
+      bw = d.w - 48;
+    } else {
+      bw = (d.w - 48 - 8) / 2;
+      bx = d.x + 24 + i * (bw + 8);
+    }
+    const Ui2ButtonKind bk = dialog_btn_kind(d.buttons[i].kind);
+    if (ga >= 255) {
+      ui2_button_draw(bk, bx, by, bw, d.buttons[i].label, false, bh, -1);
+    } else {
+      ui2_nine_a(ui2_button_sprite(bk, false), bx, by, bw, bh, ga);
+      if (d.buttons[i].label)
+        ui2_text_style_a(UI2_TS_BUTTON, d.buttons[i].label, bx + bw / 2, by + (bh - 2) / 2 + 6, 1, imax(0, bw - 12), a);
+    }
+  }
+}
+
+Ui2TouchRect ui2_dialog_button_touch(const Ui2DialogSpec &d, int i) {
+  Ui2TouchRect r;
+  const int n = iclamp(d.nbuttons, 0, 2);
+  if (i < 0 || i >= n) return r;
+  const int by = d.y + d.h - 72;
+  r.y = by - 6;
+  r.h = 60;
+  if (n == 1) {
+    r.x = d.x + 16;
+    r.w = d.w - 32;
+  } else {
+    const int half = (d.w - 32) / 2;
+    r.x = d.x + 16 + i * half;
+    r.w = half;
+  }
+  return r;
+}
+
+// Layout geometry shared by draw and touch.
+static void toast_layout(const Ui2ToastSpec &t, int &face_x, int &face_y, int &face_w, int &start_x, int &text_x,
+                         int &max_w) {
+  const int tw = t.text ? ui2_text_style_width(UI2_TS_BUTTON, t.text) : 0;
+  const int check_w = t.show_check ? 32 : 0;
+  const int gap = t.show_check ? 8 : 0;
+  const int content_w = check_w + gap + tw;
+  face_w = iclamp(content_w + 36, 216, 344);
+  face_x = (UI2_W - face_w) / 2;
+  face_y = t.y + 16;
+  const int inner = face_w - 36;
+  start_x = (content_w <= inner) ? (face_x + (face_w - content_w) / 2) : (face_x + 18);
+  text_x = start_x + check_w + gap;
+  max_w = imax(0, face_x + face_w - 18 - text_x);
+}
+
+void ui2_toast_draw(const Ui2ToastSpec &t) {
+  int face_x, face_y, face_w, start_x, text_x, max_w;
+  toast_layout(t, face_x, face_y, face_w, start_x, text_x, max_w);
+  const int ga = iclamp(t.alpha, 0, 255);
+  if (ga <= 0) return;
+  ui2_nine_a("toast", face_x - 16, t.y, face_w + 32, 80, ga);
+  if (t.show_check) ui2_pic_draw_name_a("toast_check", start_x, face_y + 8, ga);
+  if (t.text && *t.text)
+    ui2_text_style_a(UI2_TS_BUTTON, t.text, text_x, face_y + 30, 0, max_w, ga / 255.0f);
+}
+
+Ui2TouchRect ui2_toast_touch(const Ui2ToastSpec &t) {
+  int face_x, face_y, face_w, start_x, text_x, max_w;
+  toast_layout(t, face_x, face_y, face_w, start_x, text_x, max_w);
+  (void)start_x;
+  (void)text_x;
+  (void)max_w;
+  return {face_x, face_y, face_w, 48};
+}
+
+void ui2_volume_draw(float volume) {
+  const float v = fclamp(volume, 0.0f, 1.0f);
+  ui2_pic_draw_name("volume_panel", 82, 142);
+  const char *spk = v <= 0.0f ? "big_speaker_mute"
+                              : v < 0.25f ? "big_speaker_0"
+                              : v < 0.50f ? "big_speaker_1"
+                              : v < 0.75f ? "big_speaker_2"
+                                          : "big_speaker_3";
+  ui2_pic_draw_name(spk, 134, 172);
+  ui2_nine("track_dark", 107, 284, 146, 12);
+  const int fw = iclamp((int)lroundf(20.0f + 126.0f * v), 20, 146);
+  ui2_nine("track_fill_white", 107, 284, fw, 12);
+}
+
+Ui2TouchRect ui2_volume_touch() { return {98, 158, 164, 164}; }
+
+void ui2_index_strip_draw() { ui2_pic_draw_name("index_strip", 336, UI2_BAR_H); }
+Ui2TouchRect ui2_index_touch_rect() { return {328, UI2_BAR_H, 32, 448}; }
+
+int ui2_index_row_from_y(int y, int rows) {
+  if (rows <= 0) return 0;
+  const int yy = iclamp(y, UI2_BAR_H, UI2_BAR_H + 447);
+  const int row = ((yy - UI2_BAR_H) * rows) / 448;
+  return iclamp(row, 0, rows - 1);
+}
+
+int ui2_index_y_from_row(int row, int rows) {
+  if (rows <= 0) return UI2_BAR_H;
+  const int r = iclamp(row, 0, rows - 1);
+  return UI2_BAR_H + (r * 448) / rows;
+}
+
+void ui2_index_tile_draw(const char *letter, bool visible) {
+  if (!visible) return;
+  ui2_pic_draw_name("index_tile", 106, 182);
+  if (letter && *letter) ui2_text_style(UI2_TS_TILE, letter, 180, 279, 1, 348);
+}
+
+void ui2_scroll_thumb_draw(int y, int h) {
+  if (h <= 0) return;
+  ui2_fill_alpha(353, y, 356, y + h - 1, UI2_COL_TRACK_SCROLL, 153);
+}
+
+void ui2_cover_shadow_light_draw(int x, int y, int size) { ui2_nine("cover_shadow_light", x, y, size, size); }
+void ui2_cover_shadow_draw(int x, int y, int size) { ui2_nine("cover_shadow", x, y, size, size); }
