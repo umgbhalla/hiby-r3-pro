@@ -93,6 +93,39 @@ int         halo_music_ui_screen_current(void);   // catalogue index of top scre
 // which the UI restores when leaving the Diagnostics screen.
 int         halo_music_ui_test_state(const char *name);
 
+// Live motion inspection hooks for per-frame host motion tests (not drawn; harmless in
+// production). Values are read from the current UI state between ticks/frames.
+//   pager_offset: home pager continuous offset in pages (0..HOME_PAGES-1, rubber beyond ends)
+//   pager_page:   home pager integer target page
+//   pager_dragging: 1 while the finger owns the home pager gesture
+//   pager_x(page): x shift in px used by home layout for that page (whole-pixel draw value)
+//   list_scroll/fling_v/flinging/owned: top page slot's continuous list scroll px, fling
+//     velocity px/s, 1 while flinging or settling at an edge, 1 while the finger owns it
+//   scrub_ms/scrubbing/progress_x: Now Playing scrub target ms, 1 while scrubbing, and the
+//     progress fill end / knob x in screen px (scrub target while scrubbing)
+//   volume_frac/volume_x/volume_dragging: Now Playing sheet volume knob fraction 0..1,
+//     its x in screen px, 1 while dragging (continuous following the finger)
+//   sheet_amount/confirm_amount: cover sheet / Settings confirm sheet shown amount 0..1
+//   slider_frac/slider_row: active Settings/EQ slider drag finger fraction, row (-1 none)
+float halo_music_ui_test_pager_offset(void);
+int   halo_music_ui_test_pager_page(void);
+int   halo_music_ui_test_pager_dragging(void);
+float halo_music_ui_test_pager_x(int page);
+float halo_music_ui_test_list_scroll(void);
+float halo_music_ui_test_list_fling_v(void);
+int   halo_music_ui_test_list_flinging(void);
+int   halo_music_ui_test_list_owned(void);
+float halo_music_ui_test_scrub_ms(void);
+int   halo_music_ui_test_scrubbing(void);
+float halo_music_ui_test_progress_x(void);
+float halo_music_ui_test_volume_frac(void);
+float halo_music_ui_test_volume_x(void);
+int   halo_music_ui_test_volume_dragging(void);
+float halo_music_ui_test_sheet_amount(void);
+float halo_music_ui_test_confirm_amount(void);
+float halo_music_ui_test_slider_frac(void);
+int   halo_music_ui_test_slider_row(void);
+
 #ifdef __cplusplus
 }
 #endif

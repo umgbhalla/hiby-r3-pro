@@ -119,6 +119,69 @@ static char g_lyrics_text[LYR_MAX][LYR_LINE];
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+// Effective volume ceiling fraction from the Max volume setting (0..100; default 70 in
+// the fake provider). Sliders stop there so the knob never shows a volume the engine
+// clamped away.
+static float max_volume_frac(void) {
+  int32_t mv = hui_setting_get(HUI_SET_VOLUME_MAX);
+  if (mv == HUI_VALUE_INVALID || mv < 0 || mv > 100) return 1.0f;
+  return (float)mv / 100.0f;
+}
+
+static uint32_t lerp_rgb(uint32_t a, uint32_t b, float t) {
+  t = clampf(t, 0.0f, 1.0f);
+  const int ar = (int)((a >> 16) & 255u), ag = (int)((a >> 8) & 255u), ab = (int)(a & 255u);
+  const int br = (int)((b >> 16) & 255u), bg = (int)((b >> 8) & 255u), bb = (int)(b & 255u);
+  const int r = (int)lroundf((float)ar + ((float)br - (float)ar) * t);
+  const int g = (int)lroundf((float)ag + ((float)bg - (float)ag) * t);
+  const int bl = (int)lroundf((float)ab + ((float)bb - (float)ab) * t);
+  return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
+// Time-based overlay transition (Halo animations depend on elapsed time, never frame count).
+static void anim_step(float &v, bool shown, float dt, float seconds) {
+  const float target = shown ? 1.0f : 0.0f;
+  if (v == target) return;
+  const float step = seconds > 0.0f ? (dt > 0.0f ? dt : 0.0f) / seconds : 1.0f;
+  if (v < target) {
+    v += step;
+    if (v > target) v = target;
+  } else {
+    v -= step;
+    if (v < target) v = target;
+  }
+}
+
+static float anim_ease(float t) {
+  t = clampf(t, 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+// Pager settle spring, same numbers as vendored Halo (HALO_M3_PAGER = 0.1405 s, damping 1).
+static const HaloSpringK &pager_spring_k(void) {
+  static HaloSpringK k;
+  static bool ready = false;
+  if (!ready) {
+    k = halo_spring(0.1405f, 1.0f);
+    ready = true;
+  }
+  return k;
+}
+
+// Inverse of halo_rubber: how far the finger must travel to show r px beyond an edge.
+static float rubber_inv(float r) {
+  const float a = fminf(fabsf(r) / (float)HALO_W, 0.95f);
+  const float d = (1.0f / (1.0f - a) - 1.0f) * (float)HALO_W / 0.55f;
+  return r < 0.0f ? -d : d;
+}
+
+// Halo's item hash quantises positions/sizes to 1/16 px. Quantising the same values
+// here keeps the drawn value in step with the hash, so a tiny residual never leaves
+// stale edge pixels (damage stays equal to a fresh redraw).
+static float q16(float v) { return lroundf(v * 16.0f) / 16.0f; }
+
+
+
 static void copy_str(char *dst, size_t n, const char *src) {
   if (!n) return;
   snprintf(dst, n, "%s", src ? src : "");
@@ -567,6 +630,7 @@ struct Slot {
   bool long_back_fired = false;
   bool slider_drag = false;
   int slider_row = -1;
+  float slider_frac = 0.0f;  // continuous finger fraction while a slider row is dragged
   bool brightness_dirty = false;
 
   // Settings power confirm sheet (also keeps per-visit action error state).
@@ -575,9 +639,14 @@ struct Slot {
   int confirm_err_rc = 0;
   int power_err_rc = 0;
   int reboot_err_rc = 0;
+  float confirm_anim = 0.0f;  // 0 closed .. 1 shown
 
   // home pager
   HaloPager pager;
+  float pager_grab_off = 0.0f;  // pager offset when the finger grabbed it (settle re-grab continuity)
+  float pager_grab_x = 0.0f;    // finger x when the drag started
+  bool pager_regrab = false;    // touch began while the pager was still settling
+  bool pager_frozen = false;    // touch interrupted a settle spring (resume on release if no drag)
 
   // search keyboard
   char search[32];
@@ -600,9 +669,12 @@ struct Slot {
   bool arm_queue = false;    // Now Playing header queue button pressed
   bool strip_open = false;   // cover-tap control sheet/overlay (nano 7 style)
   uint32_t strip_until = 0;
+  float strip_anim = 0.0f;   // 0 closed .. 1 shown (slide + settle)
   bool queue_panel = false;
   bool np_lyrics = false;    // lyrics panel open over the cover/title area
   bool np_vol_drag = false;  // dragging the sheet volume slider
+  float np_vol_frac = 0.0f;  // continuous volume knob fraction while dragging
+  float np_vol_show = -1.0f; // displayed volume knob fraction (follows finger, settles to volume)
   int arm_sheet = 0;         // sheet pressed control: 1..4 buttons, 6 volume, 7 outside/close
 
   HaloItem items[SLOT_MAX_ITEMS];
@@ -1706,8 +1778,7 @@ static void close_slot_resources(Slot &s) {
 // ---------------------------------------------------------------------------
 // Row builder (generic 64 px rows, or 18 px note rows)
 // ---------------------------------------------------------------------------
-static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool pressed, bool rail_shown) {
-  (void)slotrow;
+static void build_row_items(Slot &s, const RowDesc &d, int ry, int row, bool pressed, bool rail_shown) {
   if (d.type == RT_NOTE) {
     add_text_mid(s, inter_18, d.title, MARGIN, ry + 32.0f, 0, COL_DIM, 1.0f, CONTENT_W, nullptr);
     return;
@@ -1722,6 +1793,11 @@ static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool
   if (d.type == RT_SLIDER) {
     int span = d.slider_max - d.slider_min;
     float frac = span > 0 ? clampf((float)(d.slider_val - d.slider_min) / (float)span, 0.0f, 1.0f) : 0.0f;
+    // While the finger drags this row, the knob follows the finger continuously; the
+    // value text/action still snaps to the setting's step. On release it snaps back
+    // to the stored value (at most half a step).
+    const bool dragging_here = s.slider_drag && s.slider_row == row;
+    if (dragging_here) frac = clampf(s.slider_frac, 0.0f, 1.0f);
     add_text_top(s, inter_23, d.title, MARGIN, ry + 5.0f, 0, d.disabled ? COL_DIM : COL_TEXT, 1.0f, 240.0f,
                  bg);
     if (d.value && d.value[0])
@@ -1732,8 +1808,8 @@ static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool
       // EQ bands (-120..120): 0 dB sits at the track centre; fill grows left or right
       // from that centre, with a centre tick visible above/below the knob.
       float zero_frac = clampf((float)(0 - d.slider_min) / (float)span, 0.0f, 1.0f);
-      float cx0 = MARGIN + zero_frac * CONTENT_W;
-      float xpos = MARGIN + frac * CONTENT_W;
+      float cx0 = q16(MARGIN + zero_frac * CONTENT_W);
+      float xpos = q16(MARGIN + frac * CONTENT_W);
       add_rrect(s, cx0, by, 2.0f, 24.0f, 1.0f, COL_DIM, 1.0f);
       float fx0 = fminf(cx0, xpos), fx1 = fmaxf(cx0, xpos);
       float fw = fx1 - fx0;
@@ -1741,7 +1817,7 @@ static void build_row_items(Slot &s, const RowDesc &d, int ry, int slotrow, bool
         add_rrect(s, (fx0 + fx1) * 0.5f, by, fw, 8.0f, 4.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
       add_circle(s, xpos, by, 9.0f, d.disabled ? COL_DIM : COL_TEXT, 1.0f);
     } else {
-      float fill = floorf(frac * CONTENT_W + 0.5f);
+      float fill = dragging_here ? q16(frac * CONTENT_W) : floorf(frac * CONTENT_W + 0.5f);
       if (fill >= 8.0f)
         add_rrect(s, MARGIN + fill * 0.5f, by, fill, 8.0f, 4.0f, d.disabled ? COL_DIM : COL_ACCENT, 1.0f);
       add_circle(s, MARGIN + fill, by, 9.0f, d.disabled ? COL_DIM : COL_TEXT, 1.0f);
@@ -1891,16 +1967,35 @@ static void page_list_init_raw(Slot &s, int n) {
 }
 
 static void page_list_set_count(Slot &s, int n, bool preserve_scroll) {
-  float old_scroll = s.list.scroll;
-  bool had = s.list_ready;
+  const float old_scroll = s.list.scroll;
+  const bool had = s.list_ready;
+  const bool finger_owned = halo_finger.down && halo_finger.owner == &s.list;
   s.count = n;
   page_list_init_raw(s, n < 1 ? 1 : n);
   if (preserve_scroll && had) {
     int rows = n < 1 ? 1 : n;
     float min_scroll = (rows * ROW_H > (HALO_H - CONTENT_Y)) ? (float)HALO_H - rows * ROW_H : CONTENT_Y;
-    s.list.scroll = clampf(old_scroll, min_scroll, CONTENT_Y);
-    s.list.fling_v = 0.0f;
-    s.list.flinging = false;
+    float scroll = clampf(old_scroll, min_scroll, CONTENT_Y);
+    s.list.scroll = scroll;
+    s.list.last = scroll;
+    if (finger_owned) {
+      // Re-init must not jump a list the finger still holds: start the drag from the
+      // kept scroll, with the inverse rubber coordinate when still beyond an edge.
+      if (scroll > CONTENT_Y)
+        s.list.g_start = CONTENT_Y + rubber_inv(scroll - CONTENT_Y);
+      else if (scroll < min_scroll)
+        s.list.g_start = min_scroll + rubber_inv(scroll - min_scroll);
+      else
+        s.list.g_start = scroll;
+      s.list.g_ref = halo_finger.y;
+      s.list.back_on = false;
+      s.list.flinging = false;
+      s.list.fling_v = 0.0f;
+    } else {
+      s.list.fling_v = 0.0f;
+      s.list.flinging = false;
+      s.list.back_on = false;
+    }
   }
 }
 
@@ -1921,6 +2016,7 @@ static void slot_enter(Slot &s, int slot_index) {
   s.rail_char = 'A';
   s.slider_drag = false;
   s.slider_row = -1;
+  s.slider_frac = 0.0f;
   s.bt_n = s.wifi_n = 0;
   s.bt_scanning = false;
   s.list_answered = false;
@@ -1930,9 +2026,15 @@ static void slot_enter(Slot &s, int slot_index) {
   s.confirm_err_rc = 0;
   s.power_err_rc = 0;
   s.reboot_err_rc = 0;
+  s.confirm_anim = 0.0f;
   s.list_ready = false;
   if (s.kind == SK_HOME) {
     halo_pager_begin(s.pager, HOME_PAGES);
+    s.pager.drag = false;
+    s.pager_grab_off = 0.0f;
+    s.pager_grab_x = 0.0f;
+    s.pager_regrab = false;
+    s.pager_frozen = false;
     for (int i = 0; i < 8; i++) s.pager.dots[i].alpha = 0.0f;
     s.pager.page = 0;
     return;
@@ -1946,9 +2048,12 @@ static void slot_enter(Slot &s, int slot_index) {
     s.arm_queue = false;
     s.strip_open = false;
     s.strip_until = 0;
+    s.strip_anim = 0.0f;
     s.queue_panel = false;
     s.np_lyrics = false;
     s.np_vol_drag = false;
+    s.np_vol_frac = 0.0f;
+    s.np_vol_show = -1.0f;
     s.arm_sheet = 0;
     return;
   }
@@ -2103,9 +2208,69 @@ static void home_activate(int icon, int idx) {
   }
 }
 
+// Home pager motion (UI-owned so re-grabbing while it settles continues from the
+// current offset instead of jumping back to the integer page). Same physics as
+// vendored HaloPager: 1:1 finger, rubber beyond the ends, 0.33 page / 0.6 page/s
+// release thresholds, critical 0.1405 s settle spring.
+static void home_pager_update(Slot &s, float dt) {
+  HaloPager &p = s.pager;
+  HaloFinger &f = halo_finger;
+  if (f.pressed && !p.drag) {
+    // A touch interrupts motion at once: freeze a settling page at its current offset
+    // during touch slop, and remember it was a re-grab so drag start stays continuous.
+    const bool settling = fabsf(p.off.x - (float)p.page) > 0.0001f ||
+                          fabsf(p.off.target - (float)p.page) > 0.0001f || fabsf(p.off.v) > 0.0001f;
+    s.pager_regrab = settling;
+    if (settling) {
+      p.off.target = p.off.x;
+      p.off.v = 0.0f;
+      s.pager_frozen = true;
+    }
+  }
+  if (f.down && f.dragging && f.horiz && f.edge != HALO_EDGE_TOP && f.edge != HALO_EDGE_BOTTOM &&
+      halo_finger_claim(&p)) {
+    if (!p.drag) {
+      p.drag = true;
+      s.pager_frozen = false;
+      const bool settling = fabsf(p.off.x - (float)p.page) > 0.0001f ||
+                            fabsf(p.off.target - (float)p.page) > 0.0001f || fabsf(p.off.v) > 0.0001f;
+      s.pager_grab_off = p.off.x;
+      // From rest the page follows the whole touch-down travel (as HaloPager did);
+      // when catching a settling page/screen, start from where it is now (no jump).
+      s.pager_grab_x = (settling || s.pager_regrab) ? f.x : f.x0;
+    }
+    float o = s.pager_grab_off - (f.x - s.pager_grab_x) / (float)HALO_W;
+    if (o < 0.0f)
+      o = -0.25f * (1.0f - 1.0f / (1.0f - o * 2.0f));
+    if (o > (float)(p.count - 1))
+      o = (float)(p.count - 1) +
+          0.25f * (1.0f - 1.0f / (1.0f + (o - (float)(p.count - 1)) * 2.0f));
+    p.off.x = o;
+    p.off.target = o;
+    p.off.v = -f.vx / (float)HALO_W;
+  } else if (p.drag) {
+    p.drag = false;
+    s.pager_frozen = false;
+    const float moved = p.off.x - (float)p.page;
+    const float v = p.off.v;
+    int to = p.page;
+    if (v > 0.6f || (moved > 0.33f && v > -0.6f))
+      to++;
+    else if (v < -0.6f || (moved < -0.33f && v < 0.6f))
+      to--;
+    halo_pager_go(p, to);
+  } else if (s.pager_frozen && !f.down) {
+    // Touched a settling page and lifted without a drag: resume to the page target.
+    p.off.target = (float)p.page;
+    p.off.v = 0.0f;
+    s.pager_frozen = false;
+  }
+  if (!p.drag) halo_spring_run(p.off, pager_spring_k(), dt);
+}
+
 static void home_update(Slot &s, int idx, float dt) {
   HaloFinger &f = halo_finger;
-  halo_pager_update(s.pager, dt, true);
+  home_pager_update(s, dt);
   if (f.pressed && !f.owner) {
     s.arm_back = false;
     s.arm_status = false;
@@ -2165,8 +2330,8 @@ static void home_layout(Slot &s, int idx, const HaloView &v) {
   const float x0 = 180.0f - (HOME_PAGES - 1) * gap * 0.5f;
   for (int i = 0; i < HOME_PAGES; i++) {
     float near = clampf(1.0f - fabsf(s.pager.off.x - (float)i), 0.0f, 1.0f);
-    float r = 3.2f + 1.3f * near;
-    add_circle(s, x0 + i * gap, HOME_DOTS_Y, r, near > 0.5f ? COL_TEXT : COL_DIM, 1.0f);
+    float r = q16(3.2f + 1.3f * near);
+    add_circle(s, x0 + i * gap, HOME_DOTS_Y, r, lerp_rgb(COL_DIM, COL_TEXT, near), 1.0f);
   }
   add_toast(s, idx);
   layout_commit(s, prev, v);
@@ -2211,6 +2376,8 @@ static void page_slider_from_x(Slot &s, int row, float x) {
   if (!slider_row_info(s, row, &v, &mn, &mx, &dis, &id)) return;
   if (dis || id == -3) return;
   float frac = clampf((x - MARGIN) / CONTENT_W, 0.0f, 1.0f);
+  if (id == -2) frac = fminf(frac, max_volume_frac());
+  s.slider_frac = frac;
   float raw = (float)mn + frac * (float)(mx - mn);
   int step = 1;
   const hui_setting_def *def = id >= 0 ? hui_get_setting_def((uint8_t)id) : nullptr;
@@ -2557,9 +2724,10 @@ static void page_update(Slot &s, int idx, float dt) {
     search_update(s, idx, dt);
     return;
   }
-  if (s.mode == SM_MENU_SETTINGS && s.confirm_action != CONF_NONE) {
-    settings_confirm_update(s, idx);
-    return;
+  if (s.mode == SM_MENU_SETTINGS && (s.confirm_action != CONF_NONE || s.confirm_anim > 0.0f)) {
+    if (s.confirm_action != CONF_NONE) settings_confirm_update(s, idx);
+    anim_step(s.confirm_anim, s.confirm_action != CONF_NONE, dt, 0.18f);
+    if (s.confirm_action != CONF_NONE || s.confirm_anim > 0.0f) return;
   }
   // Refresh dynamic data sources before computing counts.
   if (s.mode == SM_BT && g_caps.bt) {
@@ -2628,6 +2796,7 @@ static void page_update(Slot &s, int idx, float dt) {
       }
       s.slider_drag = false;
       s.slider_row = -1;
+      s.slider_frac = 0.0f;
     }
   }
 
@@ -2663,8 +2832,8 @@ static void add_scrollbar(Slot &s) {
   float progress = halo_list_progress(s.list);
   float visible = halo_list_visible(s.list);
   float track_y0 = 92.0f, track_h = 376.0f;
-  float thumb_h = fmaxf(24.0f, track_h * clampf(visible, 0.05f, 1.0f));
-  float thumb_y = track_y0 + (track_h - thumb_h) * clampf(progress, 0.0f, 1.0f) + thumb_h * 0.5f;
+  float thumb_h = q16(fmaxf(24.0f, track_h * clampf(visible, 0.05f, 1.0f)));
+  float thumb_y = q16(track_y0 + (track_h - thumb_h) * clampf(progress, 0.0f, 1.0f) + thumb_h * 0.5f);
   add_rrect(s, 356.0f, track_y0 + track_h * 0.5f, 3.0f, track_h, 1.5f, COL_PRESS, 1.0f);
   add_rrect(s, 356.0f, thumb_y, 3.0f, thumb_h, 1.5f, COL_DIM, 1.0f);
 }
@@ -2771,27 +2940,27 @@ static void add_toast(Slot &s, int idx) {
 }
 
 static void add_confirm_sheet(Slot &s) {
-  (void)s;
   const bool power = s.confirm_action == CONF_POWER_OFF;
   const bool failed = s.confirm_err_rc != 0;
   const bool finger_active = halo_finger.down && !halo_finger.dragging && !halo_finger.owner;
   const int arm = finger_active ? s.arm_confirm : 0;
+  const float dy = q16((1.0f - anim_ease(s.confirm_anim)) * 24.0f);
 
-  add_rrect(s, (CONF_X0 + CONF_X1) * 0.5f, (CONF_Y0 + CONF_Y1) * 0.5f, CONF_X1 - CONF_X0,
+  add_rrect(s, (CONF_X0 + CONF_X1) * 0.5f, (CONF_Y0 + CONF_Y1) * 0.5f + dy, CONF_X1 - CONF_X0,
             CONF_Y1 - CONF_Y0, 12.0f, COL_SURF, 1.0f);
-  add_text_mid(s, inter_23_sb, power ? "Switch off?" : "Restart?", 180.0f, 166.0f, 1, COL_TEXT, 1.0f,
+  add_text_mid(s, inter_23_sb, power ? "Switch off?" : "Restart?", 180.0f, 166.0f + dy, 1, COL_TEXT, 1.0f,
                272.0f, nullptr);
-  add_text_mid(s, inter_18, power ? "The player will turn off" : "The player will restart", 180.0f, 202.0f,
-               1, COL_TEXT2, 1.0f, 272.0f, nullptr);
+  add_text_mid(s, inter_18, power ? "The player will turn off" : "The player will restart", 180.0f,
+               202.0f + dy, 1, COL_TEXT2, 1.0f, 272.0f, nullptr);
   if (failed) {
     char err[64];
     snprintf(err, sizeof(err), "%s unavailable (%d)", power ? "Switch off" : "Restart",
              (int)s.confirm_err_rc);
     copy_str(s.empty_detail, sizeof(s.empty_detail), err);
-    add_text_mid(s, inter_18, s.empty_detail, 180.0f, 226.0f, 1, COL_TEXT2, 1.0f, 280.0f, nullptr);
+    add_text_mid(s, inter_18, s.empty_detail, 180.0f, 226.0f + dy, 1, COL_TEXT2, 1.0f, 280.0f, nullptr);
   }
 
-  const float cy = (CONF_BTN_Y0 + CONF_BTN_Y1) * 0.5f;
+  const float cy = (CONF_BTN_Y0 + CONF_BTN_Y1) * 0.5f + dy;
   uint32_t cbg = arm == 2 ? 0x404040 : COL_PRESS;
   HaloItem *cb = add_rrect(s, (CONF_CANCEL_X0 + CONF_CANCEL_X1) * 0.5f, cy,
                            CONF_CANCEL_X1 - CONF_CANCEL_X0, CONF_BTN_Y1 - CONF_BTN_Y0, 12.0f, cbg, 1.0f);
@@ -2884,7 +3053,7 @@ static void page_layout(Slot &s, int idx, const HaloView &v) {
       RowDesc d;
       page_row_desc(s, i, slotrow, d);
       bool pressed = finger_active && s.pressed_row == i;
-      build_row_items(s, d, ry, slotrow, pressed, rail_shown);
+      build_row_items(s, d, ry, i, pressed, rail_shown);
       slotrow++;
     }
   }
@@ -2906,7 +3075,8 @@ static void page_layout(Slot &s, int idx, const HaloView &v) {
     s.rail_buf[1] = 0;
     add_text_mid(s, inter_64, s.rail_buf, 180.0f, 258.0f, 1, COL_ACCENT, 1.0f, 0.0f, nullptr);
   }
-  if (s.mode == SM_MENU_SETTINGS && s.confirm_action != CONF_NONE) add_confirm_sheet(s);
+  if (s.mode == SM_MENU_SETTINGS && (s.confirm_action != CONF_NONE || s.confirm_anim > 0.0f))
+    add_confirm_sheet(s);
   add_toast(s, idx);
 
   layout_commit(s, prev, v);
@@ -3092,6 +3262,8 @@ static bool np_vol_hit(float x, float y) {
 static void np_vol_from_x(Slot &s, float x) {
   if (g_pb.volume_fixed) return;
   float frac = clampf((x - NP_VOL_X0) / (NP_VOL_X1 - NP_VOL_X0), 0.0f, 1.0f);
+  frac = fminf(frac, max_volume_frac());
+  s.np_vol_frac = frac;
   int pct = (int)lroundf(frac * 100.0f);
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
@@ -3174,6 +3346,7 @@ static void np_sheet_button(Slot &s, int b) {
     }
     case 4: {  // lyrics panel
       s.strip_open = false;
+      s.strip_anim = 0.0f;
       s.np_lyrics = true;
       s.np_vol_drag = false;
       s.arm_sheet = 0;
@@ -3207,9 +3380,11 @@ static void np_update(Slot &s, int idx, float dt) {
     lyrics_start_for_track();
   if (!has) {
     s.strip_open = false;
+    s.strip_anim = 0.0f;
     s.np_lyrics = false;
     s.queue_panel = false;
     s.np_vol_drag = false;
+    s.np_vol_show = -1.0f;
   }
   if (s.strip_open && !s.np_vol_drag && !f.down && (int32_t)(halo_ms() - s.strip_until) >= 0)
     s.strip_open = false;
@@ -3288,14 +3463,19 @@ static void np_update(Slot &s, int idx, float dt) {
   if (s.np_scrub) {
     float dur = g_pb.duration_ms > 0 ? (float)g_pb.duration_ms : (float)g_tr.duration_ms;
     if (f.down && has) {
-      if (f.y - f.y0 > 40.0f) s.np_scrub_fine = true;
+      const float coarse = clampf((f.x - MARGIN) / CONTENT_W, 0.0f, 1.0f);
+      if (!s.np_scrub_fine && f.y - f.y0 > 40.0f) {
+        s.np_scrub_fine = true;
+        // Anchor fine mode at the current coarse target so entering it never jumps.
+        s.np_scrub_base = (dur > 0.0f ? coarse * dur : 0.0f) -
+                          ((f.x - f.x0) / CONTENT_W) * 0.25f * dur;
+      }
       if (s.np_scrub_fine) {
         float base = s.np_scrub_base / (dur > 0 ? dur : 1.0f);
         float frac = clampf(base + ((f.x - f.x0) / CONTENT_W) * 0.25f, 0.0f, 1.0f);
         s.np_scrub_ms = frac * dur;
       } else {
-        float frac = clampf((f.x - MARGIN) / CONTENT_W, 0.0f, 1.0f);
-        s.np_scrub_ms = frac * dur;
+        s.np_scrub_ms = coarse * dur;
       }
       s.np_scrub_ms = clampf(s.np_scrub_ms, 0.0f, dur);
     } else {
@@ -3315,6 +3495,22 @@ static void np_update(Slot &s, int idx, float dt) {
       s.np_vol_drag = false;
     }
   }
+  if (has) {
+    if (s.np_vol_drag) {
+      s.np_vol_show = clampf(s.np_vol_frac, 0.0f, 1.0f);
+    } else {
+      const float target = clampf((float)g_pb.volume / 100.0f, 0.0f, 1.0f);
+      if (s.np_vol_show < 0.0f) {
+        s.np_vol_show = target;
+      } else {
+        const float step = dt > 0.0f ? dt / 0.08f : 1.0f;
+        if (fabsf(s.np_vol_show - target) <= step)
+          s.np_vol_show = target;
+        else
+          s.np_vol_show += target > s.np_vol_show ? step : -step;
+      }
+    }
+  }
 
   if (f.released && f.tap && !f.owner) {
     if (s.arm_back) {
@@ -3322,6 +3518,7 @@ static void np_update(Slot &s, int idx, float dt) {
     } else if (s.arm_queue) {
       s.queue_panel = true;
       s.strip_open = false;
+      s.strip_anim = 0.0f;
       s.np_lyrics = false;
       s.np_vol_drag = false;
       s.arm_sheet = 0;
@@ -3386,6 +3583,7 @@ static void np_update(Slot &s, int idx, float dt) {
       s.arm_sheet = 0;
     }
   }
+  anim_step(s.strip_anim, s.strip_open, dt, 0.18f);
 }
 
 static void np_layout_queue(Slot &s, const HaloView &v, int idx) {
@@ -3463,50 +3661,55 @@ static void np_layout_lyrics(Slot &s, const HaloView &v, int idx) {
 
 static void np_layout_sheet(Slot &s, bool finger_active) {
   int arm_sheet = finger_active ? s.arm_sheet : 0;
-  add_rrect(s, (SHEET_X0 + SHEET_X1) * 0.5f, (SHEET_Y0 + SHEET_Y1) * 0.5f, SHEET_X1 - SHEET_X0,
-            SHEET_Y1 - SHEET_Y0, 12.0f, COL_SURF, 1.0f);
+  const float dy = q16((1.0f - anim_ease(s.strip_anim)) * 24.0f);
+  add_rrect(s, (SHEET_X0 + SHEET_X1) * 0.5f, (SHEET_Y0 + SHEET_Y1) * 0.5f + dy,
+            SHEET_X1 - SHEET_X0, SHEET_Y1 - SHEET_Y0, 12.0f, COL_SURF, 1.0f);
 
   static const char *const labels[4] = {"Shuffle", "Repeat", "Heart", "Lyrics"};
   const HaloMask *icons[4] = {&ic_shuffle, &ic_repeat, &ic_heart, &ic_list};
   for (int i = 0; i < 4; i++) {
     float cx = SHEET_BTN_CX[i];
-    if (arm_sheet == i + 1) add_circle(s, cx, SHEET_BTN_CY, 26.0f, COL_PRESS, 1.0f);
+    if (arm_sheet == i + 1) add_circle(s, cx, SHEET_BTN_CY + dy, 26.0f, COL_PRESS, 1.0f);
     uint32_t col = COL_TEXT;
     if (i == 0) col = g_pb.shuffle ? COL_ACCENT : COL_TEXT;
     if (i == 1) col = g_pb.repeat != HUI_REPEAT_OFF ? COL_ACCENT : COL_TEXT;
     if (i == 2) col = g_tr.favorite ? COL_ACCENT : COL_TEXT;
     if (i == 3) col = g_has_track && g_tr.has_lyrics ? COL_TEXT : COL_DIM;
-    add_mask_c(s, *icons[i], cx, SHEET_BTN_CY, 30.0f, col, 1.0f, nullptr);
+    add_mask_c(s, *icons[i], cx, SHEET_BTN_CY + dy, 30.0f, col, 1.0f, nullptr);
     if (i == 1 && g_pb.repeat == HUI_REPEAT_ONE)
-      add_text_mid(s, inter_18, "1", cx + 19.0f, SHEET_BTN_CY + 8.0f, 1, COL_ACCENT, 1.0f, 20.0f, nullptr);
-    add_text_mid(s, inter_18, labels[i], cx, SHEET_LABEL_CY, 1, COL_TEXT2, 1.0f, 72.0f, nullptr);
+      add_text_mid(s, inter_18, "1", cx + 19.0f, SHEET_BTN_CY + 8.0f + dy, 1, COL_ACCENT, 1.0f, 20.0f, nullptr);
+    add_text_mid(s, inter_18, labels[i], cx, SHEET_LABEL_CY + dy, 1, COL_TEXT2, 1.0f, 72.0f, nullptr);
   }
-  add_rrect(s, 180.0f, SHEET_DIV_Y, 296.0f, 1.0f, 0.0f, COL_PRESS, 1.0f);
+  add_rrect(s, 180.0f, SHEET_DIV_Y + dy, 296.0f, 1.0f, 0.0f, COL_PRESS, 1.0f);
 
   bool vfixed = g_pb.volume_fixed != 0;
-  add_text_top(s, inter_18, "Volume", 32.0f, NP_VOL_LABEL_TOP, 0, vfixed ? COL_DIM : COL_TEXT2, 1.0f, 120.0f,
+  add_text_top(s, inter_18, "Volume", 32.0f, NP_VOL_LABEL_TOP + dy, 0, vfixed ? COL_DIM : COL_TEXT2, 1.0f, 120.0f,
                nullptr);
   if (vfixed) {
     copy_str(s.row_val[0], 32, "Fixed");
   } else {
     snprintf(s.row_val[0], 32, "%d%%", (int)g_pb.volume);
   }
-  add_text_top(s, inter_18, s.row_val[0], 328.0f, NP_VOL_LABEL_TOP, 2, vfixed ? COL_DIM : COL_TEXT, 1.0f, 100.0f,
-               nullptr);
+  add_text_top(s, inter_18, s.row_val[0], 328.0f, NP_VOL_LABEL_TOP + dy, 2, vfixed ? COL_DIM : COL_TEXT, 1.0f,
+               100.0f, nullptr);
 
   uint32_t vol_col = vfixed ? COL_DIM : COL_TEXT2;
   const HaloMask *vicon = (g_pb.volume == 0 || vfixed) ? &ic_volume_off
                           : (g_pb.volume < 50)          ? &ic_volume_low
                                                         : &ic_volume;
-  add_mask_c(s, *vicon, 36.0f, NP_VOL_CY, 30.0f, vol_col, 1.0f, nullptr);
+  add_mask_c(s, *vicon, 36.0f, NP_VOL_CY + dy, 30.0f, vol_col, 1.0f, nullptr);
 
-  float frac = clampf((float)g_pb.volume / 100.0f, 0.0f, 1.0f);
-  float xpos = NP_VOL_X0 + frac * (NP_VOL_X1 - NP_VOL_X0);
-  add_rrect(s, (NP_VOL_X0 + NP_VOL_X1) * 0.5f, NP_VOL_CY, NP_VOL_X1 - NP_VOL_X0, 8.0f, 4.0f, COL_PRESS, 1.0f);
+  float frac = s.np_vol_show >= 0.0f ? clampf(s.np_vol_show, 0.0f, 1.0f)
+                                     : clampf((float)g_pb.volume / 100.0f, 0.0f, 1.0f);
+  if (s.np_vol_drag && !vfixed) frac = clampf(s.np_vol_frac, 0.0f, 1.0f);
+  float xpos = q16(NP_VOL_X0 + frac * (NP_VOL_X1 - NP_VOL_X0));
+  add_rrect(s, (NP_VOL_X0 + NP_VOL_X1) * 0.5f, NP_VOL_CY + dy, NP_VOL_X1 - NP_VOL_X0, 8.0f, 4.0f, COL_PRESS,
+            1.0f);
   float fill = xpos - NP_VOL_X0;
   if (fill >= 8.0f)
-    add_rrect(s, NP_VOL_X0 + fill * 0.5f, NP_VOL_CY, fill, 8.0f, 4.0f, vfixed ? COL_DIM : COL_ACCENT, 1.0f);
-  add_circle(s, xpos, NP_VOL_CY, 9.0f, vfixed ? COL_DIM : COL_TEXT, 1.0f);
+    add_rrect(s, NP_VOL_X0 + fill * 0.5f, NP_VOL_CY + dy, fill, 8.0f, 4.0f, vfixed ? COL_DIM : COL_ACCENT,
+              1.0f);
+  add_circle(s, xpos, NP_VOL_CY + dy, 9.0f, vfixed ? COL_DIM : COL_TEXT, 1.0f);
 }
 
 static void np_layout(Slot &s, int idx, const HaloView &v) {
@@ -3601,7 +3804,7 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
 
   // Progress bar y 362..370, hit band y 350..390.
   float frac = dur > 0 ? clampf(pos / dur, 0.0f, 1.0f) : 0.0f;
-  float fill = floorf(frac * CONTENT_W + 0.5f);
+  float fill = s.np_scrub ? q16(frac * CONTENT_W) : floorf(frac * CONTENT_W + 0.5f);
   add_rrect(s, 180.0f, 366.0f, CONTENT_W, 8.0f, 4.0f, COL_PRESS, 1.0f);
   if (fill >= 8.0f) add_rrect(s, MARGIN + fill * 0.5f, 366.0f, fill, 8.0f, 4.0f, COL_ACCENT, 1.0f);
   if (s.np_scrub) add_circle(s, MARGIN + fill, 366.0f, 10.0f, COL_TEXT, 1.0f);
@@ -3629,7 +3832,7 @@ static void np_layout(Slot &s, int idx, const HaloView &v) {
   // Cover-tap control sheet (nano 7 style): shuffle, repeat, heart, lyrics and
   // volume slider, over the cover only (ends above the title row), leaving the
   // title/artist, progress and transport visible and usable.
-  if (s.strip_open) np_layout_sheet(s, finger_active);
+  if (s.strip_open || s.strip_anim > 0.0f) np_layout_sheet(s, finger_active);
 
   add_toast(s, idx);
   layout_commit(s, prev, v);
@@ -3940,6 +4143,11 @@ static void reset_to_home(void) {
   h.pressed_row = -1;
   h.arm_back = h.arm_status = h.long_back_fired = false;
   halo_pager_begin(h.pager, HOME_PAGES);
+  h.pager.drag = false;
+  h.pager_grab_off = 0.0f;
+  h.pager_grab_x = 0.0f;
+  h.pager_regrab = false;
+  h.pager_frozen = false;
   for (int i = 0; i < 8; i++) h.pager.dots[i].alpha = 0.0f;
   halo_nav_begin(g_screens[0]);
   halo_nav_bottom_back(false);
@@ -4233,6 +4441,7 @@ extern "C" int halo_music_ui_test_state(const char *name) {
       strcmp(name, "now_playing_cover_tap") == 0 || strcmp(name, "cover_tap") == 0) {
     halo_music_ui_screen_show(SCR_NOW_PLAYING);
     g_slots[1].strip_open = true;
+    g_slots[1].strip_anim = 1.0f;
     g_slots[1].strip_until = halo_ms() + 400000u;
     g_slots[1].np_lyrics = false;
     return 0;
@@ -4316,6 +4525,7 @@ extern "C" int halo_music_ui_test_state(const char *name) {
       diag_scroll_bottom();
       Slot &p = g_slots[1];
       p.confirm_action = CONF_POWER_OFF;
+      p.confirm_anim = 1.0f;
       p.arm_confirm = 0;
       p.confirm_err_rc = 0;
     }
@@ -4328,6 +4538,7 @@ extern "C" int halo_music_ui_test_state(const char *name) {
       diag_scroll_bottom();
       Slot &p = g_slots[1];
       p.confirm_action = CONF_REBOOT;
+      p.confirm_anim = 1.0f;
       p.arm_confirm = 0;
       p.confirm_err_rc = 0;
     }
@@ -4367,6 +4578,113 @@ extern "C" int halo_music_ui_test_state(const char *name) {
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Live motion inspection hooks (host tests; no drawing, no state changes)
+// ---------------------------------------------------------------------------
+static Slot *test_top_slot(void) {
+  int depth = halo_nav_depth();
+  if (depth < 0 || depth > 4) return nullptr;
+  return &g_slots[depth];
+}
+
+static float test_np_duration(void) {
+  return g_pb.duration_ms > 0 ? (float)g_pb.duration_ms : (float)g_tr.duration_ms;
+}
+
+static float test_np_progress_frac(void) {
+  Slot *s = test_top_slot();
+  if (!s || s->kind != SK_NOW) return 0.0f;
+  float dur = test_np_duration();
+  if (dur <= 0.0f) return 0.0f;
+  float pos = s->np_scrub ? s->np_scrub_ms : (float)g_pb.position_ms;
+  return clampf(pos / dur, 0.0f, 1.0f);
+}
+
+extern "C" float halo_music_ui_test_pager_offset(void) { return g_slots[0].pager.off.x; }
+extern "C" int halo_music_ui_test_pager_page(void) { return g_slots[0].pager.page; }
+extern "C" int halo_music_ui_test_pager_dragging(void) { return g_slots[0].pager.drag ? 1 : 0; }
+
+extern "C" float halo_music_ui_test_pager_x(int page) {
+  if (page < 0 || page >= g_slots[0].pager.count) return 0.0f;
+  return floorf(halo_pager_x(g_slots[0].pager, page) + 0.5f);
+}
+
+extern "C" float halo_music_ui_test_list_scroll(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_PAGE) ? s->list.scroll : 0.0f;
+}
+
+extern "C" float halo_music_ui_test_list_fling_v(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_PAGE) ? s->list.fling_v : 0.0f;
+}
+
+extern "C" int halo_music_ui_test_list_flinging(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_PAGE && (s->list.flinging || s->list.back_on)) ? 1 : 0;
+}
+
+extern "C" int halo_music_ui_test_list_owned(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_PAGE && halo_finger.owner == &s->list) ? 1 : 0;
+}
+
+extern "C" float halo_music_ui_test_scrub_ms(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_NOW && s->np_scrub) ? s->np_scrub_ms : 0.0f;
+}
+
+extern "C" int halo_music_ui_test_scrubbing(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_NOW && s->np_scrub) ? 1 : 0;
+}
+
+extern "C" float halo_music_ui_test_progress_x(void) {
+  Slot *s = test_top_slot();
+  float frac = test_np_progress_frac();
+  float fill = (s && s->kind == SK_NOW && s->np_scrub) ? q16(frac * CONTENT_W)
+                                                        : floorf(frac * CONTENT_W + 0.5f);
+  return MARGIN + fill;
+}
+
+extern "C" float halo_music_ui_test_volume_frac(void) {
+  Slot *s = test_top_slot();
+  if (s && s->kind == SK_NOW && s->np_vol_drag && !g_pb.volume_fixed)
+    return clampf(s->np_vol_frac, 0.0f, 1.0f);
+  if (s && s->kind == SK_NOW && s->np_vol_show >= 0.0f)
+    return clampf(s->np_vol_show, 0.0f, 1.0f);
+  return clampf((float)g_pb.volume / 100.0f, 0.0f, 1.0f);
+}
+
+extern "C" float halo_music_ui_test_volume_x(void) {
+  return q16(NP_VOL_X0 + halo_music_ui_test_volume_frac() * (NP_VOL_X1 - NP_VOL_X0));
+}
+
+extern "C" int halo_music_ui_test_volume_dragging(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_NOW && s->np_vol_drag) ? 1 : 0;
+}
+
+extern "C" float halo_music_ui_test_sheet_amount(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_NOW) ? s->strip_anim : 0.0f;
+}
+
+extern "C" float halo_music_ui_test_confirm_amount(void) {
+  Slot *s = test_top_slot();
+  return (s && s->kind == SK_PAGE && s->mode == SM_MENU_SETTINGS) ? s->confirm_anim : 0.0f;
+}
+
+extern "C" float halo_music_ui_test_slider_frac(void) {
+  Slot *s = test_top_slot();
+  return (s && s->slider_drag) ? s->slider_frac : -1.0f;
+}
+
+extern "C" int halo_music_ui_test_slider_row(void) {
+  Slot *s = test_top_slot();
+  return (s && s->slider_drag) ? s->slider_row : -1;
+}
+
 extern "C" void halo_music_ui_setup(void) {
   hui_init();
   memset(&g_pb, 0, sizeof(g_pb));
@@ -4407,6 +4725,11 @@ extern "C" void halo_music_ui_setup(void) {
   h.pend_kind = SK_HOME;
   h.screen_id = SCR_HOME;
   halo_pager_begin(h.pager, HOME_PAGES);
+  h.pager.drag = false;
+  h.pager_grab_off = 0.0f;
+  h.pager_grab_x = 0.0f;
+  h.pager_regrab = false;
+  h.pager_frozen = false;
   for (int i = 0; i < 8; i++) h.pager.dots[i].alpha = 0.0f;
 
   halo_nav_begin(g_screens[0]);

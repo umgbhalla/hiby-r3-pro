@@ -33,6 +33,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -3538,6 +3539,1817 @@ static void run_state_library_loading(void) {
   hui_fake_set_delay_frames(0);
 }
 
+// ===========================================================================
+// ROUND 6: 100 Hz finger motion tests, every-frame analysis and draw cost
+// ===========================================================================
+struct MotionEvent {
+  uint64_t t_us;
+  int kind;  // 0 down, 1 up
+  int x, y;
+};
+struct MotionScript {
+  uint64_t t0 = 0;
+  std::vector<MotionEvent> ev;
+  size_t idx = 0;
+};
+struct MotionFrame {
+  uint64_t t_us = 0;
+  uint32_t changed = 0, band_px = 0, spans = 0;
+  int bands = 0;
+  float fx = 0, fy = 0, vx = 0, vy = 0;
+  bool down = false, dragging = false, pressed = false, released = false, tap = false;
+  bool drag_start = false, horiz = false, owner = false;
+};
+struct MotionCost {
+  std::string name;
+  std::vector<uint32_t> changed, band;
+  int frames = 0;
+  uint32_t max_changed = 0, med_changed = 0, max_band = 0, med_band = 0;
+};
+static std::vector<uint16_t> g_mprev_fb;
+static HaloHibyStats g_mprev_st;
+static MotionCost *g_cur_cost = nullptr;
+static std::vector<MotionCost> g_costs;
+static int g_motion_frames = 0;
+
+static void motion_reset_baseline(void) {
+  const uint16_t *fb = hiby_display_host_fb();
+  g_mprev_fb.assign(fb, fb + W * H);
+  halo_hiby_get_stats(&g_mprev_st);
+}
+
+static void motion_cost_begin(const char *name) {
+  g_costs.push_back(MotionCost());
+  g_cur_cost = &g_costs.back();
+  g_cur_cost->name = name;
+}
+static void motion_cost_end(void) { g_cur_cost = nullptr; }
+
+static MotionFrame motion_frame(MotionScript &sc) {
+  const uint64_t now = g_now_us;
+  halo_input_set_now_us(now);
+  while (sc.idx < sc.ev.size() && sc.ev[sc.idx].t_us <= now) {
+    const MotionEvent &e = sc.ev[sc.idx++];
+    if (e.kind == 0)
+      halo_input_inject_touch_logical(1, e.x, e.y, e.t_us);
+    else
+      halo_input_inject_touch_logical(0, e.x, e.y, e.t_us);
+  }
+  MotionFrame m;
+  m.t_us = now;
+  m.bands = frame_once();  // advances g_now_us by one 1/60 s frame
+  const uint16_t *fb = hiby_display_host_fb();
+  uint32_t ch = 0;
+  for (int i = 0; i < W * H; i++) {
+    if (fb[i] != g_mprev_fb[i]) {
+      g_mprev_fb[i] = fb[i];
+      ch++;
+    }
+  }
+  HaloHibyStats st;
+  halo_hiby_get_stats(&st);
+  m.changed = ch;
+  m.band_px = st.pixels - g_mprev_st.pixels;
+  m.spans = st.spans - g_mprev_st.spans;
+  g_mprev_st = st;
+  HaloFinger &f = halo_finger;
+  m.fx = f.x;
+  m.fy = f.y;
+  m.vx = f.vx;
+  m.vy = f.vy;
+  m.down = f.down;
+  m.dragging = f.dragging;
+  m.pressed = f.pressed;
+  m.released = f.released;
+  m.tap = f.tap;
+  m.drag_start = f.drag_start;
+  m.horiz = f.horiz;
+  m.owner = f.owner != nullptr;
+  if (g_cur_cost) {
+    g_cur_cost->frames++;
+    if (ch > 0 || m.band_px > 0) {
+      g_cur_cost->changed.push_back(ch);
+      g_cur_cost->band.push_back(m.band_px);
+    }
+  }
+  g_motion_frames++;
+  return m;
+}
+
+static void motion_add(MotionScript &sc, double ms, int kind, int x, int y) {
+  MotionEvent e;
+  e.t_us = sc.t0 + (uint64_t)llround(ms * 1000.0);
+  e.kind = kind;
+  e.x = x;
+  e.y = y;
+  sc.ev.push_back(e);
+}
+
+// 100 Hz reports along a straight line, then optional stationary hold reports, then up.
+// start_ms is relative to sc.t0. Returns the absolute up time if release, else last report time.
+static uint64_t motion_add_drag(MotionScript &sc, double start_ms, int x0, int y0, int x1, int y1,
+                                double speed_px_s, double hold_ms, bool release = true) {
+  const double dx = (double)(x1 - x0), dy = (double)(y1 - y0);
+  const double dist = sqrt(dx * dx + dy * dy);
+  const double dur = (speed_px_s > 0 && dist > 0) ? dist / speed_px_s : 0.0;
+  int n = dur > 0 ? (int)llround(dur / 0.01) : 0;
+  if (dur > 0 && n < 1) n = 1;
+  for (int i = 0; i <= n; i++) {
+    const double u = n > 0 ? (double)i / (double)n : 0.0;
+    const int x = (int)llround(x0 + (x1 - x0) * u);
+    const int y = (int)llround(y0 + (y1 - y0) * u);
+    motion_add(sc, start_ms + i * 10.0, 0, x, y);
+  }
+  double t_last = start_ms + n * 10.0;
+  const int hn = (int)floor(hold_ms / 10.0 + 1e-9);
+  for (int i = 1; i <= hn; i++) motion_add(sc, t_last + i * 10.0, 0, x1, y1);
+  t_last += hn * 10.0;
+  if (release) {
+    motion_add(sc, t_last + 10.0, 1, x1, y1);
+    return sc.t0 + (uint64_t)llround((t_last + 10.0) * 1000.0);
+  }
+  return sc.t0 + (uint64_t)llround(t_last * 1000.0);
+}
+
+// --- Home page reference trackers (black-box from rendered frames) ---------
+struct HomeIconTracker {
+  const char *tag = "";
+  int page = 0, row = 0, col = 0;
+  int cx = 0, cy = 0, y_probe = 0;
+  uint16_t palette[8] = {};
+  int npal = 0;
+  int ref_start = 0, ref_len = 0;
+  bool ready = false;
+};
+
+static uint16_t g_rest_home[3][W * H];
+static std::vector<std::pair<int16_t, int16_t>> g_title_px[3];
+static HomeIconTracker g_home_trk[4];
+
+static bool tracker_color_in(const HomeIconTracker &t, uint16_t c) {
+  if (!c) return false;
+  for (int i = 0; i < t.npal; i++)
+    if (t.palette[i] == c) return true;
+  return false;
+}
+
+static bool home_tracker_measure(const HomeIconTracker &t, const uint16_t *fb, int *dx_out) {
+  if (!t.ready) return false;
+  const int y = t.y_probe;
+  int x = 0;
+  while (x < W) {
+    if (!tracker_color_in(t, fb[y * W + x])) {
+      x++;
+      continue;
+    }
+    const int s = x;
+    while (x < W && tracker_color_in(t, fb[y * W + x])) x++;
+    const int len = x - s;
+    if (len == t.ref_len) {
+      *dx_out = s - t.ref_start;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void home_trackers_init(void) {
+  memset(g_rest_home, 0, sizeof g_rest_home);
+  for (int p = 0; p < 3; p++) {
+    halo_music_ui_test_state(p == 0 ? "home" : p == 1 ? "home_page1" : "home_page2");
+    settle();
+    Snap s = take_snap();
+    memcpy(g_rest_home[p], s.fb.data(), sizeof g_rest_home[p]);
+    g_title_px[p].clear();
+    for (int y = 40; y <= 84; y++)
+      for (int x = 0; x < W; x++)
+        if (bright(g_rest_home[p][y * W + x])) g_title_px[p].push_back({(int16_t)x, (int16_t)y});
+  }
+  // Four full-visible trackers covering slides 0<->1 and 1<->2 plus rubber at both ends.
+  // (page,row,col) = visible icon whose dither palette row is clear of glyph/label.
+  const int cfg[4][3] = {{0, 1, 1}, {1, 1, 0}, {1, 2, 1}, {2, 1, 0}};
+  const char *tags[4] = {"p0R", "p1L", "p1R", "p2L"};
+  static const float row_cy[3] = {136.0f, 256.0f, 376.0f};
+  static const float col_cx[2] = {98.0f, 262.0f};
+  for (int i = 0; i < 4; i++) {
+    HomeIconTracker &t = g_home_trk[i];
+    t.tag = tags[i];
+    t.page = cfg[i][0];
+    t.row = cfg[i][1];
+    t.col = cfg[i][2];
+    t.cx = (int)col_cx[t.col];
+    t.cy = (int)row_cy[t.row];
+    t.y_probe = t.cy + 30;
+    const uint16_t *ref = g_rest_home[t.page];
+    // collect the 4 dither colors in the interior of the circle at the probe row
+    for (int x = t.cx - 20; x <= t.cx + 20; x++) {
+      uint16_t c = ref[t.y_probe * W + x];
+      if (!c || c == col_text() || c == col_text2()) continue;
+      bool have = false;
+      for (int k = 0; k < t.npal; k++)
+        if (t.palette[k] == c) have = true;
+      if (!have && t.npal < 8) t.palette[t.npal++] = c;
+    }
+    int x = 0;
+    t.ready = false;
+    while (x < W) {
+      if (!tracker_color_in(t, ref[t.y_probe * W + x])) {
+        x++;
+        continue;
+      }
+      const int s = x;
+      while (x < W && tracker_color_in(t, ref[t.y_probe * W + x])) x++;
+      if (s <= t.cx && x - 1 >= t.cx) {
+        t.ref_start = s;
+        t.ref_len = x - s;
+        t.ready = t.ref_len >= 60;
+        break;
+      }
+    }
+    logf("// motion home tracker %s page=%d row=%d col=%d palette=%d ref_start=%d ref_len=%d ready=%d\n",
+         t.tag, t.page, t.row, t.col, t.npal, t.ref_start, t.ref_len, (int)t.ready);
+    check(t.ready, "motion home tracker %s failed to find reference icon (palette=%d len=%d)", t.tag,
+          t.npal, t.ref_len);
+  }
+}
+
+struct TitleJudge {
+  int matched[3] = {0, 0, 0};
+  int visible[3] = {0, 0, 0};
+  int unexpected = 0;
+};
+static uint8_t g_title_mask[45 * W];
+
+// dx[p] = integer horizontal offset of page p content relative to its rest position.
+static TitleJudge home_title_judge(const uint16_t *fb, const int dx[3], double off) {
+  TitleJudge r;
+  memset(g_title_mask, 0, sizeof g_title_mask);
+  for (int p = 0; p < 3; p++) {
+    const bool visible = fabs((double)p - off) < 0.999;
+    if (!visible) continue;
+    for (auto &pt : g_title_px[p]) {
+      const int nx = (int)pt.first + dx[p];
+      const int y = (int)pt.second;
+      if (nx < 0 || nx >= W) continue;
+      g_title_mask[(y - 40) * W + nx] = 1;
+      r.visible[p]++;
+      if (bright(fb[y * W + nx])) r.matched[p]++;
+    }
+  }
+  for (int y = 40; y <= 84; y++)
+    for (int x = 0; x < W; x++) {
+      if (!bright(fb[y * W + x])) continue;
+      if (!g_title_mask[(y - 40) * W + x]) r.unexpected++;
+    }
+  return r;
+}
+
+static double pager_expected_off(int P, const HaloFinger &f) {
+  double o = (double)P - (double)(f.x - f.x0) / (double)W;
+  if (o < 0.0) o = -0.25 * (1.0 - 1.0 / (1.0 - o * 2.0));
+  if (o > 2.0) o = 2.0 + 0.25 * (1.0 - 1.0 / (1.0 + (o - 2.0) * 2.0));
+  return o;
+}
+
+static int count_region_diff(const uint16_t *a, const uint16_t *b, int y0, int y1) {
+  int n = 0;
+  for (int y = y0; y < y1; y++)
+    for (int x = 0; x < W; x++)
+      if (a[y * W + x] != b[y * W + x]) n++;
+  return n;
+}
+
+struct HomeScenarioResult {
+  double max_pos_err = 0.0;
+  double max_step = 0.0;
+  double max_post_step = 0.0;
+  double max_err_at = 0.0;
+  int frames = 0, active_frames = 0, slop_frames = 0;
+  int missing_pos = 0, nonmono = 0, zero_motion = 0, step_excess = 0;
+  int title_bad = 0, title_unexpected = 0;
+  int hold_drift = 0;
+  int title_pages_seen = 0;
+  int both_title_frames = 0;
+  int both_icon_frames = 0;
+  double mid_off = 99.0;
+  bool mid_both_icons = false;
+  int target = -1;
+  double final_off = 0.0;
+  int final_diff = 0;
+};
+
+static void run_home_scenario(const char *name, int start_page, int x0, int y0, int x1, int y1,
+                              double speed, double hold_ms, bool need_both_icons_mid,
+                              bool need_both_titles) {
+  halo_music_ui_test_state(start_page == 0 ? "home" : start_page == 1 ? "home_page1" : "home_page2");
+  settle();
+  motion_reset_baseline();
+  MotionScript sc;
+  sc.t0 = g_now_us;
+  sc.idx = 0;
+  motion_add_drag(sc, 0.0, x0, y0, x1, y1, speed, hold_ms, true);
+
+  HomeScenarioResult R;
+  motion_cost_begin(name);
+  const int P = start_page;
+  bool prev_drag = false, have_target = false, release_seen = false;
+  int release_dir = 0;
+  double prev_fx = 0, prev_pos = 0, post_prev_pos = 0;
+  double last_drag_off = (double)P, last_drag_vx = 0;
+  double prev_hold_fx = 0;
+  int quiet = 0;
+  int title_seen_mask = 0;
+  double mid_diff = 99.0;
+
+  for (int fi = 0; fi < 700; fi++) {
+    MotionFrame m = motion_frame(sc);
+    R.frames++;
+    const uint16_t *fb = hiby_display_host_fb();
+
+    int trk_dx[4] = {0};
+    bool trk_ok[4];
+    for (int i = 0; i < 4; i++) trk_ok[i] = home_tracker_measure(g_home_trk[i], fb, &trk_dx[i]);
+    int anchor_page = -1, anchor_dx = 0;
+    bool have_meas = false;
+    for (int i = 0; i < 4; i++) {
+      if (!trk_ok[i]) continue;
+      // dx[q] = dx[p] + (q - p) * W. Check all valid trackers agree.
+      if (!have_meas) {
+        have_meas = true;
+        anchor_page = g_home_trk[i].page;
+        anchor_dx = trk_dx[i];
+      } else {
+        int pred = anchor_dx + (g_home_trk[i].page - anchor_page) * W;
+        if (abs(pred - trk_dx[i]) > 2) R.nonmono++;  // trackers disagree: pages not rigidly sliding
+      }
+    }
+    double off_meas = (double)P;
+    double pos = 0.0;
+    int dx_all[3] = {0, 0, 0};
+    if (have_meas) {
+      off_meas = (double)anchor_page - (double)anchor_dx / (double)W;
+      for (int q = 0; q < 3; q++) dx_all[q] = anchor_dx + (q - anchor_page) * W;
+      pos = (double)(P - off_meas) * (double)W;
+    }
+
+    // Title geometry matches the shifted page titles (or is reported as a swap/fixed title).
+    if (have_meas) {
+      TitleJudge tj = home_title_judge(fb, dx_all, off_meas);
+      for (int p = 0; p < 3; p++) {
+        if (tj.visible[p] >= 8) {
+          title_seen_mask |= (1 << p);
+          if (tj.matched[p] < tj.visible[p] - 2) R.title_bad++;
+        }
+      }
+      if (tj.unexpected > 4) {
+        R.title_bad++;
+        R.title_unexpected += tj.unexpected;
+      }
+      int seen_pages = 0;
+      for (int p = 0; p < 3; p++)
+        if (tj.matched[p] > 4) seen_pages++;
+      if (seen_pages >= 2) R.both_title_frames++;
+      // both pages visible mid-slide (both icon trackers are full icons on screen)
+      if (m.down && m.dragging) {
+        double dmid = fabs(off_meas - 0.5);
+        if (dmid < mid_diff) {
+          mid_diff = dmid;
+          R.mid_off = off_meas;
+          bool b0 = false, b1 = false;
+          for (int i = 0; i < 4; i++)
+            if (trk_ok[i]) {
+              if (g_home_trk[i].page == 0) b0 = true;
+              if (g_home_trk[i].page == 1) b1 = true;
+            }
+          R.mid_both_icons = b0 && b1;
+        }
+        if (trk_ok[0] && trk_ok[1]) R.both_icon_frames++;
+      }
+    }
+
+
+    const bool drag_frame = m.down && m.dragging && !m.released;
+    if (drag_frame) {
+      if (!prev_drag) {
+        prev_drag = true;
+        prev_fx = m.fx;
+        prev_pos = pos;
+        prev_hold_fx = m.fx;
+      } else {
+        // active drag continuation
+      }
+      R.active_frames++;
+      if (!have_meas) {
+        R.missing_pos++;
+      } else {
+        double off_exp = pager_expected_off(P, halo_finger);
+        double exp_pos = (double)(P - off_exp) * (double)W;
+        double err = fabs(pos - exp_pos);
+        if (err > R.max_pos_err) {
+          R.max_pos_err = err;
+          R.max_err_at = off_exp;
+        }
+        // per-frame motion checks (skip the touch-slop start frame)
+        if (R.active_frames > 1) {
+          double fdelta = m.fx - prev_fx;
+          double pdelta = pos - prev_pos;
+          if (fabs(fdelta) >= 1.0) {
+            if (fabs(pdelta) < 1.0) R.zero_motion++;
+            if (pdelta * fdelta < -0.5) R.nonmono++;
+            if (fabs(pdelta) > fabs(fdelta) + 1.5) R.step_excess++;
+          } else if (fabs(fdelta) < 0.2 && fabs(pdelta) > 1.0) {
+            R.hold_drift++;
+          }
+          if (fabs(pdelta) > R.max_step) R.max_step = fabs(pdelta);
+        }
+        prev_fx = m.fx;
+        prev_pos = pos;
+      }
+      last_drag_off = pager_expected_off(P, halo_finger);
+      last_drag_vx = halo_finger.vx;
+    } else if (prev_drag && m.released) {
+      // release frame: Pager picks the target from off.x and off.v of the last drag frame
+      prev_drag = false;
+      release_seen = true;
+      double v = -(double)last_drag_vx / (double)W;
+      double moved = last_drag_off - (double)P;
+      int to = P;
+      if (v > 0.6 || (moved > 0.33 && v > -0.6)) to = P + 1;
+      else if (v < -0.6 || (moved < -0.33 && v < 0.6)) to = P - 1;
+      if (to < 0) to = 0;
+      if (to > 2) to = 2;
+      R.target = to;
+      have_target = true;
+      double target_pos = (double)(P - to) * (double)W;
+      release_dir = (target_pos >= prev_pos) ? 1 : -1;
+      post_prev_pos = prev_pos;
+      if (have_meas) {
+        double pdelta = pos - post_prev_pos;
+        if (fabs(pos - target_pos) > 2.0 && pdelta * release_dir < -0.5) R.nonmono++;
+        if ((pos - target_pos) * release_dir > 1.5) R.nonmono++;  // overshoot past target
+        if (fabs(pdelta) > R.max_post_step) R.max_post_step = fabs(pdelta);
+        post_prev_pos = pos;
+      } else {
+        R.missing_pos++;
+      }
+    } else if (have_target && release_seen && !m.down) {
+      if (!have_meas) {
+        R.missing_pos++;
+      } else {
+        double target_pos = (double)(P - R.target) * (double)W;
+        double pdelta = pos - post_prev_pos;
+        if (fabs(pos - target_pos) > 2.0 && pdelta * release_dir < -0.5) R.nonmono++;
+        if ((pos - target_pos) * release_dir > 1.5) R.nonmono++;  // overshoot past target
+        if (fabs(pdelta) > R.max_post_step) R.max_post_step = fabs(pdelta);
+        post_prev_pos = pos;
+        // no jump >65 px/frame on the critical snap (max theoretical ~49 px/frame for 0.5 page)
+        if (fabs(pdelta) > 65.0) R.step_excess++;
+      }
+    } else if (m.down && !m.dragging) {
+      R.slop_frames++;
+    }
+
+    if (release_seen && sc.idx >= sc.ev.size() && m.bands == 0 && m.changed == 0)
+      quiet++;
+    else
+      quiet = 0;
+    if (release_seen && sc.idx >= sc.ev.size() && quiet >= 6 && fi > 8) break;
+  }
+  motion_cost_end();
+
+  R.final_off = R.target;
+  if (have_target) {
+    const uint16_t *fb = hiby_display_host_fb();
+    R.final_diff = count_region_diff(fb, g_rest_home[R.target], 36, H);
+  }
+  R.title_pages_seen = (title_seen_mask & 1 ? 1 : 0) + (title_seen_mask & 2 ? 1 : 0) +
+                       (title_seen_mask & 4 ? 1 : 0);
+
+  char lbl[64];
+  snprintf(lbl, sizeof lbl, "motion %s", name);
+  check(R.max_pos_err <= 1.5, "%s: content-vs-finger max err %.2f px (expected <=1.5 px)", lbl, R.max_pos_err);
+  check(R.missing_pos == 0, "%s: %d frames had no measurable page content", lbl, R.missing_pos);
+  check(R.nonmono == 0, "%s: %d direction reversals / tracker disagreements / overshoots", lbl, R.nonmono);
+  check(R.zero_motion == 0, "%s: %d frames without content motion while finger moved", lbl, R.zero_motion);
+  check(R.step_excess == 0, "%s: %d frame steps larger than finger speed allows", lbl, R.step_excess);
+  check(R.hold_drift == 0, "%s: %d hold frames with content drift >1 px", lbl, R.hold_drift);
+  check(R.title_bad == 0, "%s: title band mismatch frames=%d unexpected_px=%d", lbl, R.title_bad,
+        R.title_unexpected);
+  check(R.final_diff == 0, "%s: final rest page %d differs from reference in %d px", lbl, R.target,
+        R.final_diff);
+  if (need_both_icons_mid) {
+    check(R.both_icon_frames > 0 && R.mid_both_icons && fabs(R.mid_off - 0.5) <= 0.05,
+          "%s: both pages not visible halfway (frames=%d mid_off=%.3f icons=%d)", lbl,
+          R.both_icon_frames, R.mid_off, (int)R.mid_both_icons);
+  }
+  if (need_both_titles) {
+    check(R.both_title_frames > 0 && R.title_pages_seen >= 2,
+          "%s: both page titles never visible together/at all (frames=%d pages=%d)", lbl,
+          R.both_title_frames, R.title_pages_seen);
+  }
+  logf("// motion %s frames=%d active=%d slop=%d target=%d max_err=%.2fpx max_step=%.1f max_post=%.1f "
+       "both_icon_frames=%d mid_off=%.3f mid_both=%d both_title_frames=%d title_pages=%d final_diff=%d\n",
+       name, R.frames, R.active_frames, R.slop_frames, R.target, R.max_pos_err, R.max_step,
+       R.max_post_step, R.both_icon_frames, R.mid_off, (int)R.mid_both_icons, R.both_title_frames,
+       R.title_pages_seen, R.final_diff);
+
+  DamageRes d = damage_check();
+  check(d.shadow_diff == 0 && d.fb_diff == 0, "motion %s: settled damage mismatch shadow=%llu fb=%llu",
+        name, (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+}
+
+static void check_motion_home(void) {
+  home_trackers_init();
+  logf("// motion home slow/flick/release/rubber (100 Hz reports, every 60 Hz frame)\n");
+  run_home_scenario("home_slow_0to1", 0, 320, 200, 120, 200, 240.0, 90.0, true, true);
+  run_home_scenario("home_slow_1to0", 1, 40, 200, 240, 200, 240.0, 90.0, true, true);
+  run_home_scenario("home_flick_0to1", 0, 320, 200, 140, 200, 1500.0, 0.0, false, false);
+  run_home_scenario("home_flick_1to0", 1, 40, 200, 220, 200, 1500.0, 0.0, false, false);
+  run_home_scenario("home_release20_0", 0, 320, 200, 248, 200, 200.0, 90.0, false, false);
+  run_home_scenario("home_release20_1", 1, 40, 200, 112, 200, 200.0, 90.0, false, false);
+  run_home_scenario("home_release50_0", 0, 320, 200, 140, 200, 300.0, 90.0, true, true);
+  run_home_scenario("home_release50_1", 1, 40, 200, 220, 200, 300.0, 90.0, true, true);
+  run_home_scenario("home_rubber_first", 0, 100, 200, 210, 200, 600.0, 90.0, false, false);
+  run_home_scenario("home_rubber_last", 2, 260, 200, 150, 200, 600.0, 90.0, false, false);
+  // Re-grab a page while its settle spring is still moving: position must stay continuous.
+  {
+    halo_music_ui_test_state("home");
+    settle();
+    motion_reset_baseline();
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    uint64_t up1 = motion_add_drag(sc, 0.0, 320, 200, 140, 200, 300.0, 90.0, true);  // 50% release -> settles 0->1
+    double t_after = ((double)up1 - (double)sc.t0) / 1000.0;
+    // New touch-down ~50 ms after the up event (about 30 ms after the release frame, mid-spring),
+    // then immediate fast drag left so drag_start happens while the spring is still far from target.
+    double s2 = t_after + 50.0;
+    motion_add(sc, s2, 0, 200, 200);
+    motion_add(sc, s2 + 10.0, 0, 185, 200);
+    motion_add(sc, s2 + 20.0, 0, 170, 200);
+    motion_add(sc, s2 + 30.0, 0, 155, 200);
+    motion_add(sc, s2 + 40.0, 0, 140, 200);
+    for (int i = 5; i <= 12; i++) motion_add(sc, s2 + i * 10.0, 0, 140, 200);
+    motion_add(sc, s2 + 130.0, 1, 140, 200);
+    motion_cost_begin("home_regrab");
+    int frames = 0, releases = 0, release_seen = false, quiet = 0;
+    bool drag_started = false, have_dragstart = false, release_seen2 = false;
+    double prev_pos = 0, dragstart_pos = 0, dragstart_fx = 0;
+    double max_err = 0, max_dragstart_jump = 0, max_frame_jump = 0, max_follow_err = 0;
+    double prev_off = 0;
+    int missing = 0;
+    for (int fi = 0; fi < 240; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      bool have_meas = false;
+      double off_meas = 0.0;
+      for (int i = 0; i < 4; i++) {
+        int dx = 0;
+        if (home_tracker_measure(g_home_trk[i], fb, &dx)) {
+          have_meas = true;
+          off_meas = (double)g_home_trk[i].page - (double)dx / 360.0;
+          break;
+        }
+      }
+      double pos = (0.0 - off_meas) * 360.0;  // content x of page 0
+      // compare rendered page icons against the live pager offset hook
+      if (have_meas) {
+        double off_hook = (double)halo_music_ui_test_pager_offset();
+        double err = fabs(off_meas - off_hook) * 360.0;
+        if (err > max_err) max_err = err;
+        if (fi > 0) {
+          double dj = fabs(pos - prev_pos);
+          if (dj > max_frame_jump) max_frame_jump = dj;
+        }
+      } else {
+        missing++;
+      }
+      if (m.released) {
+        releases++;
+        if (releases == 1) release_seen = true;
+        if (releases == 2) release_seen2 = true;
+        drag_started = false;
+      }
+      if (m.drag_start) {
+        if (have_meas) {
+          // Continuous re-grab: on the drag-start frame position must not jump (private pager
+          // starts from current off.x; old in-place/page-snap pager jumps to integer page).
+          // Ignore the first drag (from rest): touch slop catch-up is allowed there.
+          if (releases >= 1) {
+            double dj = fabs(pos - prev_pos);
+            if (dj > max_dragstart_jump) max_dragstart_jump = dj;
+          }
+          dragstart_pos = pos;
+          dragstart_fx = m.fx;
+          have_dragstart = true;
+        } else {
+          missing++;
+        }
+        drag_started = true;
+      }
+      if (m.down && m.dragging && have_dragstart && releases == 1) {
+        if (have_meas) {
+          double exp_pos = dragstart_pos + ((double)m.fx - dragstart_fx);
+          double e = fabs(pos - exp_pos);
+          if (e > max_follow_err) max_follow_err = e;
+        } else {
+          missing++;
+        }
+      }
+      if (have_meas) prev_pos = pos;
+      if (have_meas) prev_off = off_meas;
+      (void)prev_off;
+      if (release_seen2 && sc.idx >= sc.ev.size() && m.bands == 0 && m.changed == 0)
+        quiet++;
+      else
+        quiet = 0;
+      if (release_seen2 && sc.idx >= sc.ev.size() && quiet >= 6 && fi > 20) break;
+    }
+    motion_cost_end();
+    char lblr[64];
+    snprintf(lblr, sizeof lblr, "motion home_regrab");
+    check(missing == 0, "%s: %d frames had no measurable page content", lblr, missing);
+    check(release_seen && release_seen2, "%s: expected two releases (saw %d)", lblr, releases);
+    check(max_dragstart_jump <= 3.0, "%s: page jumped %.1f px on drag-start while settling (expected <=3 px)",
+          lblr, max_dragstart_jump);
+    check(max_err <= 1.5, "%s: rendered content vs pager offset max err %.2f px", lblr, max_err);
+    check(max_follow_err <= 1.5, "%s: re-grab followed new finger with err %.2f px", lblr, max_follow_err);
+    logf("// motion home_regrab frames=%d releases=%d dragstart_jump=%.1fpx max_frame_jump=%.1fpx "
+         "pixel_err=%.2fpx follow_err=%.2fpx\n",
+         frames, releases, max_dragstart_jump, max_frame_jump, max_err, max_follow_err);
+    DamageRes dr = damage_check();
+    check(dr.shadow_diff == 0 && dr.fb_diff == 0, "motion home_regrab: settled damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)dr.shadow_diff, (unsigned long long)dr.fb_diff);
+  }
+}
+
+// --- List motion tracker ----------------------------------------------------
+struct ListTracker {
+  static const int Y0 = 88;
+  static const int N = H - Y0;
+  uint32_t prev[N] = {};
+  bool have = false;
+  static uint32_t hash_row(const uint16_t *fb, int y) {
+    uint32_t h = 2166136261u;
+    for (int x = 16; x < 316; x++) {
+      h ^= fb[y * W + x];
+      h *= 16777619u;
+    }
+    return h;
+  }
+  void init(const uint16_t *fb) {
+    for (int i = 0; i < N; i++) prev[i] = hash_row(fb, Y0 + i);
+    have = true;
+  }
+  // returns content shift vs previous frame (positive down), -999 if no confident match
+  int step(const uint16_t *fb, int max_step, int ex_y0, int ex_y1, int *cost_out) {
+    if (!have) return -999;
+    uint32_t cur[N];
+    for (int i = 0; i < N; i++) cur[i] = hash_row(fb, Y0 + i);
+    int best = 0, bestcost = 1 << 30;
+    for (int d = -max_step; d <= max_step; d++) {
+      int cost = 0;
+      for (int i = 0; i < N; i++) {
+        int j = i - d;
+        if (j < 0 || j >= N) continue;
+        int cy = Y0 + i, py = Y0 + j;
+        if (ex_y0 >= 0 && cy >= ex_y0 && cy <= ex_y1) continue;
+        if (ex_y0 >= 0 && py >= ex_y0 && py <= ex_y1) continue;
+        if (cur[i] != prev[j]) cost++;
+      }
+      if (cost < bestcost || (cost == bestcost && abs(d) < abs(best))) {
+        bestcost = cost;
+        best = d;
+      }
+    }
+    for (int i = 0; i < N; i++) prev[i] = cur[i];
+    if (cost_out) *cost_out = bestcost;
+    return best;
+  }
+};
+
+struct ListRes {
+  int frames = 0, active = 0;
+  int touch_jump = 0, dragstart_jump = 0, track_bad = 0, hook_bad = 0;
+  int zero_motion = 0, nonmono = 0, step_excess = 0, hold_drift = 0;
+  int post_move = 0;
+  double max_err = 0.0, max_fling_err = 0.0;
+  int final_scroll_ok = 1;
+};
+
+static void run_list_scenario(const char *name, MotionScript &sc, int expected_releases) {
+  halo_music_ui_screen_show(5);  // Songs (56 rows)
+  settle();
+  // Event timestamps were generated relative to the old t0; re-anchor to the current frame clock.
+  {
+    uint64_t new_t0 = g_now_us;
+    int64_t shift = (int64_t)new_t0 - (int64_t)sc.t0;
+    for (auto &e : sc.ev) e.t_us = (uint64_t)((int64_t)e.t_us + shift);
+    sc.t0 = new_t0;
+    sc.idx = 0;
+  }
+  const float scroll0 = halo_music_ui_test_list_scroll();
+  motion_reset_baseline();
+  const uint16_t *fbi = hiby_display_host_fb();
+  ListTracker tr;
+  tr.init(fbi);
+  ListRes R;
+  motion_cost_begin(name);
+  double total_shift = 0.0, anchor_shift = 0.0, anchor_fy = 0.0, prev_fy = 0.0;
+  bool prev_drag = false, have_prev_drag = false, drag_started = false;
+  int releases = 0;
+  bool fling_active = false;
+  double fling_base = 0.0, fling_sim = 0.0, fling_v = 0.0;
+  double touch_y = 0.0;
+  int quiet = 0;
+  const double dt = 1.0 / 60.0;
+  for (int fi = 0; fi < 800; fi++) {
+    MotionFrame m = motion_frame(sc);
+    R.frames++;
+    const uint16_t *fb = hiby_display_host_fb();
+
+    if (m.pressed) {
+      touch_y = m.fy;
+      int cost = 0;
+      int dy = tr.step(fb, 4, (int)touch_y - 72, (int)touch_y + 72, &cost);
+      if (dy != 0 || cost != 0) R.touch_jump++;
+      fling_active = false;
+      drag_started = false;
+      have_prev_drag = false;
+      continue;
+    }
+    if (!drag_started && m.down && !m.dragging) {
+      // slop/hold frames before drag start: content must stay put (highlight row excluded)
+      int cost = 0;
+      int dy = tr.step(fb, 4, (int)touch_y - 72, (int)touch_y + 72, &cost);
+      if (dy != 0 || cost != 0) R.touch_jump++;
+      continue;
+    }
+    if (m.drag_start) {
+      int cost = 0;
+      int dy = tr.step(fb, 4, (int)touch_y - 72, (int)touch_y + 72, &cost);
+      if (dy != 0 || cost != 0) R.dragstart_jump++;
+      tr.init(fb);
+      drag_started = true;
+      prev_drag = true;
+      have_prev_drag = false;
+      anchor_shift = total_shift;
+      anchor_fy = m.fy;
+      prev_fy = m.fy;
+      continue;
+    }
+    if (m.down && m.dragging && drag_started) {
+      R.active++;
+      int cost = 0;
+      int dy = tr.step(fb, 45, -1, -1, &cost);
+      if (cost != 0 || dy == -999) R.track_bad++;
+      total_shift += dy;
+      double exp = anchor_shift + ((double)m.fy - anchor_fy);
+      double err = fabs(total_shift - exp);
+      if (err > R.max_err) R.max_err = err;
+      if (have_prev_drag) {
+        double fdelta = (double)m.fy - prev_fy;
+        if (fabs(fdelta) >= 1.0) {
+          if (fabs((double)dy) < 1.0) R.zero_motion++;
+          if ((double)dy * fdelta < -0.5) R.nonmono++;
+          if (fabs((double)dy) > fabs(fdelta) + 1.5) R.step_excess++;
+        } else if (fabs(fdelta) < 0.2 && fabs((double)dy) > 1.0) {
+          R.hold_drift++;
+        }
+      }
+      prev_fy = m.fy;
+      have_prev_drag = true;
+      double hook_shift = (double)lroundf(halo_music_ui_test_list_scroll()) - (double)lroundf(scroll0);
+      if (fabs(total_shift - hook_shift) > 1.0) R.hook_bad++;
+      prev_drag = true;
+      continue;
+    }
+    if (prev_drag && m.released) {
+      R.active++;
+      int cost = 0;
+      int dy = tr.step(fb, 60, -1, -1, &cost);
+      if (cost != 0 || dy == -999) R.track_bad++;
+      releases++;
+      fling_base = total_shift;
+      total_shift += dy;
+      fling_sim = 0.0;
+      fling_v = m.vy;
+      fling_active = true;
+      // release frame integrates v*dt once and decays
+      double prev_sim = fling_sim;
+      fling_sim += fling_v * dt;
+      fling_v *= exp(-dt * 3.2);
+      if (fabs(fling_v) < 8.0) fling_v = 0.0;
+      double exp_step = fling_sim - prev_sim;
+      double ferr = fabs((total_shift - fling_base) - fling_sim);
+      if (ferr > R.max_fling_err) R.max_fling_err = ferr;
+      if (fabs(exp_step) >= 1.0 && fabs((double)dy) < 1.0) R.zero_motion++;
+      if (fabs(exp_step) > 0.5 && (double)dy * exp_step < -0.5) R.nonmono++;
+      if (fabs((double)dy) > fabs(exp_step) + 1.5) R.step_excess++;
+      double hook_shift = (double)lroundf(halo_music_ui_test_list_scroll()) - (double)lroundf(scroll0);
+      if (fabs(total_shift - hook_shift) > 1.0) R.hook_bad++;
+      prev_drag = false;
+      drag_started = false;
+      have_prev_drag = false;
+      continue;
+    }
+    if (releases > 0 && !m.down) {
+      int cost = 0;
+      int dy = tr.step(fb, 60, -1, -1, &cost);
+      if (cost != 0 || dy == -999) R.track_bad++;
+      if (fling_active) {
+        double prev_sim = fling_sim;
+        fling_sim += fling_v * dt;
+        fling_v *= exp(-dt * 3.2);
+        if (fabs(fling_v) < 8.0) fling_v = 0.0;
+        double exp_step = fling_sim - prev_sim;
+        total_shift += dy;
+        double ferr = fabs((total_shift - fling_base) - fling_sim);
+        if (ferr > R.max_fling_err) R.max_fling_err = ferr;
+        if (fabs(exp_step) >= 1.0 && fabs((double)dy) < 1.0) R.zero_motion++;
+        if (fabs(exp_step) > 0.5 && (double)dy * exp_step < -0.5) R.nonmono++;
+        if (fabs((double)dy) > fabs(exp_step) + 1.5) R.step_excess++;
+        if (fabs(fling_v) < 0.01 && fabs(exp_step) < 0.25) fling_active = false;
+        double hook_shift = (double)lroundf(halo_music_ui_test_list_scroll()) - (double)lroundf(scroll0);
+        if (fabs(total_shift - hook_shift) > 1.0) R.hook_bad++;
+      } else {
+        total_shift += dy;
+        if (dy != 0) R.post_move++;
+        double hook_shift = (double)lroundf(halo_music_ui_test_list_scroll()) - (double)lroundf(scroll0);
+        if (fabs(total_shift - hook_shift) > 1.0) R.hook_bad++;
+      }
+    }
+    if (releases >= expected_releases && sc.idx >= sc.ev.size() && m.bands == 0 && m.changed == 0)
+      quiet++;
+    else
+      quiet = 0;
+    if (releases >= expected_releases && sc.idx >= sc.ev.size() && quiet >= 6 && fi > 10) break;
+  }
+  motion_cost_end();
+  if (halo_music_ui_test_list_flinging()) R.final_scroll_ok = 0;
+  char lbl[64];
+  snprintf(lbl, sizeof lbl, "motion %s", name);
+  check(R.touch_jump == 0, "%s: %d touch-down frames moved the list", lbl, R.touch_jump);
+  check(R.dragstart_jump == 0, "%s: %d drag-start frames moved the list", lbl, R.dragstart_jump);
+  check(R.track_bad == 0, "%s: %d frames with unexpected list pixel-hash cost", lbl, R.track_bad);
+  check(R.hook_bad == 0, "%s: %d frames where drawn shift differs from list.scroll", lbl, R.hook_bad);
+  check(R.max_err <= 1.5, "%s: content-vs-finger max err %.2f px (expected <=1.5)", lbl, R.max_err);
+  check(R.max_fling_err <= 2.5, "%s: fling trajectory max err %.2f px (expected <=2.5)", lbl, R.max_fling_err);
+  check(R.zero_motion == 0, "%s: %d frames without content motion while moving", lbl, R.zero_motion);
+  check(R.nonmono == 0, "%s: %d direction reversals", lbl, R.nonmono);
+  check(R.step_excess == 0, "%s: %d steps larger than velocity allows", lbl, R.step_excess);
+  check(R.hold_drift == 0, "%s: %d hold frames with drift", lbl, R.hold_drift);
+  check(R.post_move == 0, "%s: %d frames moved after settling", lbl, R.post_move);
+  check(R.final_scroll_ok, "%s: list still flinging at end", lbl);
+  logf("// motion %s frames=%d active=%d max_err=%.2fpx max_fling_err=%.2fpx zero=%d nonmono=%d "
+       "step_excess=%d track_bad=%d hook_bad=%d touch_jump=%d dragstart_jump=%d post_move=%d\n",
+       name, R.frames, R.active, R.max_err, R.max_fling_err, R.zero_motion, R.nonmono, R.step_excess,
+       R.track_bad, R.hook_bad, R.touch_jump, R.dragstart_jump, R.post_move);
+  DamageRes d = damage_check();
+  check(d.shadow_diff == 0 && d.fb_diff == 0, "motion %s: settled damage mismatch shadow=%llu fb=%llu", name,
+        (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+}
+
+static void check_motion_list(void) {
+  logf("// motion list drag/fling/regrab (100 Hz reports, every 60 Hz frame)\n");
+  {
+    MotionScript s;
+    s.t0 = g_now_us;
+    motion_add_drag(s, 0.0, 180, 420, 180, 220, 300.0, 90.0, true);
+    run_list_scenario("list_drag", s, 1);
+  }
+  {
+    MotionScript s;
+    s.t0 = g_now_us;
+    motion_add_drag(s, 0.0, 180, 420, 180, 240, 1500.0, 0.0, true);
+    run_list_scenario("list_fling", s, 1);
+  }
+  {
+    MotionScript s;
+    s.t0 = g_now_us;
+    uint64_t up1 = motion_add_drag(s, 0.0, 180, 420, 180, 240, 1500.0, 0.0, true);
+    double t_after = ((double)up1 - (double)s.t0) / 1000.0;
+    double start2 = t_after + 180.0;  // touch during the fling
+    motion_add(s, start2, 0, 180, 300);
+    for (int i = 1; i <= 6; i++) motion_add(s, start2 + i * 10.0, 0, 180, 300);
+    double d2 = start2 + 70.0;
+    for (int i = 1; i <= 20; i++) motion_add(s, d2 + i * 10.0, 0, 180, 300 - i * 5);
+    double t2 = d2 + 200.0;
+    for (int i = 1; i <= 8; i++) motion_add(s, t2 + i * 10.0, 0, 180, 200);
+    motion_add(s, t2 + 90.0, 1, 180, 200);
+    run_list_scenario("list_regrab", s, 2);
+  }
+}
+
+// --- halo_nav push/pop / edge-back ------------------------------------------
+static HaloEase g_nav_ease;
+static uint16_t g_nav_child_rest[W * H];
+static int g_nav_child_minx = 0;
+static double g_nav_red_ref_cx = 0.0;
+
+static bool nav_red_measure(const uint16_t *fb, double *cx, int *count) {
+  double sx = 0.0;
+  int n = 0;
+  for (int y = 94; y <= 180; y++)
+    for (int x = 0; x <= 156; x++) {
+      uint16_t c = fb[y * W + x];
+      int r = r8of(c), g = g8of(c), b = b8of(c);
+      if (r >= 8 && r > g * 1.6 && r > b * 1.3) {
+        sx += x;
+        n++;
+      }
+    }
+  if (n < 60) return false;
+  *cx = sx / (double)n;
+  *count = n;
+  return true;
+}
+
+static bool nav_upper_measure(const uint16_t *fb, double alpha, int *minx, int *ink) {
+  int th = (int)(alpha * 110.0);
+  if (th < 2) th = 2;
+  int mn = W, n = 0;
+  for (int y = 90; y <= 470; y++)
+    for (int x = 0; x < W; x++)
+      if (maxch(fb[y * W + x]) >= th) {
+        n++;
+        if (x < mn) mn = x;
+      }
+  if (n < 20) return false;
+  *minx = mn;
+  *ink = n;
+  return true;
+}
+
+struct NavCheck {
+  int frames = 0, frames_with_damage = 0, missing_motion = 0;
+  int missing_upper = 0, missing_lower = 0, bad_upper = 0, bad_lower = 0;
+  int nonmono = 0, step_excess = 0;
+  double max_upper_err = 0.0, max_lower_err = 0.0;
+  int final_diff = 0;
+  double unobserved_active_frames = 0;
+};
+
+static void nav_assert(const char *name, NavCheck &R, bool expect_damage_every_frame) {
+  char lbl[64];
+  snprintf(lbl, sizeof lbl, "motion %s", name);
+  check(R.bad_upper == 0, "%s: %d frames where upper screen x mismatched expected", lbl, R.bad_upper);
+  check(R.bad_lower == 0, "%s: %d frames where lower home x mismatched expected", lbl, R.bad_lower);
+  check(R.nonmono == 0, "%s: %d direction reversals", lbl, R.nonmono);
+  check(R.step_excess == 0, "%s: %d steps larger than motion allows", lbl, R.step_excess);
+  check(R.final_diff == 0, "%s: final rest differs from reference in %d px", lbl, R.final_diff);
+  if (expect_damage_every_frame)
+    check(R.missing_motion == 0, "%s: %d transition frames without damage/motion", lbl, R.missing_motion);
+  logf("// motion %s frames=%d damage_frames=%d missing_motion=%d max_upper_err=%.2f max_lower_err=%.2f "
+       "missing_upper=%d missing_lower=%d bad_upper=%d bad_lower=%d nonmono=%d step_excess=%d final_diff=%d\n",
+       name, R.frames, R.frames_with_damage, R.missing_motion, R.max_upper_err, R.max_lower_err,
+       R.missing_upper, R.missing_lower, R.bad_upper, R.bad_lower, R.nonmono, R.step_excess, R.final_diff);
+}
+
+static void check_motion_nav(void) {
+  logf("// motion nav push/pop/edge-back\n");
+  halo_ease_make(g_nav_ease, 0.2f, 0.0f, 0.0f, 1.0f);
+  // Home rest reference (page 0) already captured by home_trackers_init.
+  {
+    double cx;
+    int cnt = 0;
+    if (nav_red_measure(g_rest_home[0], &cx, &cnt)) {
+      g_nav_red_ref_cx = cx;
+      logf("// motion nav red icon ref cx=%.2f count=%d\n", cx, cnt);
+    } else {
+      check(false, "motion nav: cannot locate red home icon in rest reference");
+    }
+  }
+  // Child rest snapshot (Music Menu, screen 1).
+  halo_music_ui_screen_show(1);
+  settle();
+  {
+    Snap s = take_snap();
+    memcpy(g_nav_child_rest, s.fb.data(), sizeof g_nav_child_rest);
+    int ink = 0;
+    if (!nav_upper_measure(g_nav_child_rest, 1.0, &g_nav_child_minx, &ink))
+      check(false, "motion nav: cannot calibrate child left ink");
+    logf("// motion nav child rest minx=%d ink=%d\n", g_nav_child_minx, ink);
+  }
+
+  // --- Push (open) via screen_show(1): Material shared-axis X, 0.30 s ---------
+  {
+    halo_music_ui_test_state("home");
+    settle();
+    motion_reset_baseline();
+    motion_cost_begin("nav_push");
+    halo_music_ui_screen_show(1);
+    NavCheck R;
+    MotionScript empty;
+    empty.t0 = g_now_us;
+    const double dt = 1.0 / 60.0;
+    double prev_up_meas = 0, prev_lo_meas = 0;
+    for (int k = 1; k <= 24; k++) {
+      MotionFrame m = motion_frame(empty);
+      R.frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      double ax_t = k * dt / 0.30;
+      if (ax_t >= 1.0) {
+        R.final_diff = count_region_diff(fb, g_nav_child_rest, 36, H);
+        break;
+      }
+      float e = halo_ease(g_nav_ease, (float)ax_t);
+      float a = e / 0.35f;
+      if (a > 1) a = 1;
+      float b = (e - 0.35f) / 0.65f;
+      if (b < 0) b = 0;
+      if (b > 1) b = 1;
+      int exp_lo = -(int)floorf(30.0f * a + 0.5f);
+      int exp_up = (int)floorf(30.0f * (1.0f - b) + 0.5f);
+      if (m.changed > 0 || m.bands > 0) R.frames_with_damage++;
+      else R.missing_motion++;
+      bool have_up = false, have_lo = false;
+      int mup = 0, mlow = 0;
+      if (a < 0.985f) {
+        double cx;
+        int cnt;
+        if (nav_red_measure(fb, &cx, &cnt)) {
+          have_lo = true;
+          mlow = (int)lroundf(cx - g_nav_red_ref_cx);
+          double err = fabs((double)mlow - (double)exp_lo);
+          if (err > R.max_lower_err) R.max_lower_err = err;
+          if (err > 2.5) R.bad_lower++;
+          if (k > 1 && mlow > (int)lroundf(prev_lo_meas) + 1) R.nonmono++;
+          if (k > 1 && abs(mlow - (int)lroundf(prev_lo_meas)) > 22) R.step_excess++;
+          prev_lo_meas = mlow;
+        } else {
+          R.missing_lower++;
+        }
+      }
+      if (b > 0.03f) {
+        int mn, ink;
+        if (nav_upper_measure(fb, b, &mn, &ink)) {
+          have_up = true;
+          mup = mn - g_nav_child_minx;
+          double err = fabs((double)mup - (double)exp_up);
+          if (err > R.max_upper_err) R.max_upper_err = err;
+          if (err > 3.0) R.bad_upper++;
+          if (k > 1 && have_up && prev_up_meas > 0 && mup > (int)lroundf(prev_up_meas) + 1) R.nonmono++;
+          prev_up_meas = mup;
+        } else {
+          R.missing_upper++;
+        }
+      }
+      (void)have_up;
+      (void)have_lo;
+    }
+    motion_cost_end();
+    nav_assert("nav_push", R, true);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "motion nav_push: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+
+  // --- Pop via back command: 0.26 s Material shared-axis X --------------------
+  {
+    halo_music_ui_screen_show(1);
+    settle();
+    motion_reset_baseline();
+    motion_cost_begin("nav_pop");
+    halo_hiby_command("back");
+    NavCheck R;
+    MotionScript empty;
+    empty.t0 = g_now_us;
+    const double dt = 1.0 / 60.0;
+    double prev_up_meas = 0, prev_lo_meas = -30;
+    int prev_up = 0, prev_lo = -30, prev_au = 128, prev_al = 0;
+    bool have_prev_vis = false;
+    for (int k = 0; k <= 24; k++) {
+      MotionFrame m = motion_frame(empty);
+      R.frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      double ax_t = (k == 0) ? 0.0 : k * dt / 0.26;
+      if (k > 0 && ax_t >= 1.0) {
+        R.final_diff = count_region_diff(fb, g_rest_home[0], 36, H);
+        break;
+      }
+      float e = (ax_t <= 0) ? 0.0f : halo_ease(g_nav_ease, (float)ax_t);
+      float a = e / 0.35f;
+      if (a > 1) a = 1;
+      float b = (e - 0.35f) / 0.65f;
+      if (b < 0) b = 0;
+      if (b > 1) b = 1;
+      int exp_up = (int)floorf(30.0f * a + 0.5f);
+      int exp_lo = -(int)floorf(30.0f * (1.0f - b) + 0.5f);
+      int au = (int)((1.0f - a) * 128.0f + 0.5f), al = (int)(b * 128.0f + 0.5f);
+      bool vis_changed = exp_up != prev_up || exp_lo != prev_lo || abs(au - prev_au) >= 2 ||
+                         abs(al - prev_al) >= 2;
+      if (m.changed > 0 || m.bands > 0) {
+        R.frames_with_damage++;
+      } else if (k > 0 && have_prev_vis && vis_changed) {
+        R.missing_motion++;
+        logf("DBG navpop missing k=%d ax=%.3f e=%.4f up=%d a=%.3f lo=%d b=%.3f\n", k, ax_t, e, exp_up,
+             a, exp_lo, b);
+      }
+      prev_up = exp_up;
+      prev_lo = exp_lo;
+      prev_au = au;
+      prev_al = al;
+      have_prev_vis = true;
+      if (a < 0.985f) {
+        int mn, ink;
+        if (nav_upper_measure(fb, 1.0 - a, &mn, &ink)) {
+          int mup = mn - g_nav_child_minx;
+          double err = fabs((double)mup - (double)exp_up);
+          if (err > R.max_upper_err) R.max_upper_err = err;
+          if (err > 3.0) R.bad_upper++;
+          if (k > 0 && mup < (int)lroundf(prev_up_meas) - 1) R.nonmono++;
+          if (k > 1 && abs(mup - (int)lroundf(prev_up_meas)) > 22) R.step_excess++;
+          prev_up_meas = mup;
+        } else {
+          R.missing_upper++;
+        }
+      }
+      if (b > 0.03f) {
+        double cx;
+        int cnt;
+        if (nav_red_measure(fb, &cx, &cnt)) {
+          int mlow = (int)lroundf(cx - g_nav_red_ref_cx);
+          double err = fabs((double)mlow - (double)exp_lo);
+          if (err > R.max_lower_err) R.max_lower_err = err;
+          if (err > 2.5) R.bad_lower++;
+          if (k > 0 && mlow < (int)lroundf(prev_lo_meas) - 1) R.nonmono++;
+          prev_lo_meas = mlow;
+        } else {
+          R.missing_lower++;
+        }
+      }
+    }
+    motion_cost_end();
+    nav_assert("nav_pop", R, true);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "motion nav_pop: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+
+  // --- Edge-back finger drag (100 Hz): push/pop driven by finger --------------
+  {
+    halo_music_ui_screen_show(1);
+    settle();
+    motion_reset_baseline();
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 20, 60, 170, 60, 500.0, 90.0, true);
+    motion_cost_begin("nav_back_drag");
+    NavCheck R;
+    const double dt = 1.0 / 60.0;
+    bool drag_started = false;
+    int prev_up_meas = 0, prev_lo_meas = -30;
+    bool release_seen = false;
+    int close_frame = 0;
+    double e0 = 150.0 / 280.0;
+    int quiet = 0;
+    long long prev_drag_sig = -1, prev_rel_sig = -1;
+    int prev_rel_lo = 0, prev_rel_al = 0;
+    bool have_prev_rel = false;
+    for (int fi = 0; fi < 120; fi++) {
+      MotionFrame m = motion_frame(sc);
+      R.frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      if (m.drag_start) {
+        // trigger frame: nav enters V_BACK, content still at rest
+        drag_started = true;
+        prev_up_meas = 0;
+        prev_drag_sig = -1;
+        prev_rel_sig = -1;
+        have_prev_rel = false;
+        continue;
+      }
+      if (!drag_started) continue;
+      if (m.down && m.dragging) {
+        double p = ((double)m.fx - (double)halo_finger.x0) / 280.0;
+        if (p < 0) p = 0;
+        if (p > 1) p = 1;
+        float a = (float)(p / 0.35);
+        if (a > 1) a = 1;
+        float b = (float)((p - 0.35) / 0.65);
+        if (b < 0) b = 0;
+        if (b > 1) b = 1;
+        int exp_up = (int)floorf(30.0f * a + 0.5f);
+        int exp_lo = -(int)floorf(30.0f * (1.0f - b) + 0.5f);
+        long long sig = (long long)exp_up * 1000000 + (long long)(exp_lo + 100) * 1000 +
+                        (long long)(a * 512.0f + 0.5f) * 10 + (long long)(b * 512.0f + 0.5f);
+        if (m.changed > 0 || m.bands > 0) R.frames_with_damage++;
+        else if (prev_drag_sig >= 0 && sig != prev_drag_sig) {
+          R.missing_motion++;
+          logf("DBG navdrag missing fi=%d p=%.3f up=%d lo=%d a=%.3f b=%.3f\n", fi, p, exp_up, exp_lo, a, b);
+        }
+        prev_drag_sig = sig;
+        if (a < 0.985f) {
+          int mn, ink;
+          if (nav_upper_measure(fb, 1.0 - a, &mn, &ink)) {
+            int mup = mn - g_nav_child_minx;
+            double err = fabs((double)mup - (double)exp_up);
+            if (err > R.max_upper_err) R.max_upper_err = err;
+            if (err > 3.0) R.bad_upper++;
+            if (mup < prev_up_meas) R.nonmono++;
+            if (prev_up_meas > 0 && mup - prev_up_meas > 8) R.step_excess++;
+            prev_up_meas = mup;
+          } else {
+            R.missing_upper++;
+          }
+        }
+        if (b > 0.12f) {
+          double cx;
+          int cnt;
+          if (nav_red_measure(fb, &cx, &cnt)) {
+            int mlow = (int)lroundf(cx - g_nav_red_ref_cx);
+            double err = fabs((double)mlow - (double)exp_lo);
+            if (err > R.max_lower_err) R.max_lower_err = err;
+            if (err > 3.0) R.bad_lower++;
+            if (mlow < prev_lo_meas - 1) R.nonmono++;
+            prev_lo_meas = mlow;
+          } else {
+            R.missing_lower++;
+          }
+        }
+        continue;
+      }
+      if (m.released && !release_seen) {
+        release_seen = true;
+        close_frame = 0;
+      }
+      if (release_seen && !m.down) {
+        close_frame++;
+        double ax_t = close_frame * dt / (0.26 * fmax(1.0 - e0, 0.1));
+        if (ax_t >= 1.0) {
+          R.final_diff = count_region_diff(fb, g_rest_home[0], 36, H);
+          if (m.changed > 0 || m.bands > 0) R.frames_with_damage++;
+          break;
+        }
+        float e = (float)(e0 + (1.0 - e0) * halo_ease(g_nav_ease, (float)ax_t));
+        float a = e / 0.35f;
+        if (a > 1) a = 1;
+        float b = (e - 0.35f) / 0.65f;
+        if (b < 0) b = 0;
+        if (b > 1) b = 1;
+        int exp_lo = -(int)floorf(30.0f * (1.0f - b) + 0.5f);
+        int al = (int)(b * 128.0f + 0.5f);
+        bool vis_changed = exp_lo != prev_rel_lo || abs(al - prev_rel_al) >= 2;
+        (void)prev_rel_sig;
+        if (m.changed > 0 || m.bands > 0) R.frames_with_damage++;
+        else if (have_prev_rel && vis_changed) {
+          R.missing_motion++;
+          logf("DBG navrel missing cf=%d ax=%.3f e=%.4f lo=%d b=%.3f\n", close_frame, ax_t, e, exp_lo, b);
+        }
+        prev_rel_lo = exp_lo;
+        prev_rel_al = al;
+        have_prev_rel = true;
+        if (b > 0.12f) {
+          double cx;
+          int cnt;
+          if (nav_red_measure(fb, &cx, &cnt)) {
+            int mlow = (int)lroundf(cx - g_nav_red_ref_cx);
+            double err = fabs((double)mlow - (double)exp_lo);
+            if (err > R.max_lower_err) R.max_lower_err = err;
+            if (err > 3.0) R.bad_lower++;
+            if (mlow < prev_lo_meas - 1) R.nonmono++;
+            prev_lo_meas = mlow;
+          } else {
+            R.missing_lower++;
+          }
+        }
+      }
+      if (sc.idx >= sc.ev.size() && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      (void)quiet;
+    }
+    motion_cost_end();
+    nav_assert("nav_back_drag", R, true);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "motion nav_back_drag: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+}
+
+static float q16f(float v) { return lroundf(v * 16.0f) / 16.0f; }
+static float ease_smooth(float t) {
+  if (t <= 0.0f) return 0.0f;
+  if (t >= 1.0f) return 1.0f;
+  return t * t * (3.0f - 2.0f * t);
+}
+
+static bool white_row_span(const uint16_t *fb, int y, int x0, int x1, int *cx, int *minx, int *maxx) {
+  int a = -1, b = -1, n = 0;
+  const uint16_t wt = col_text();
+  for (int x = x0; x <= x1; x++)
+    if (fb[y * W + x] == wt) {
+      if (a < 0) a = x;
+      b = x;
+      n++;
+    }
+  if (n < 4) return false;
+  if (cx) *cx = (a + b) / 2;
+  if (minx) *minx = a;
+  if (maxx) *maxx = b;
+  return true;
+}
+
+static bool white_blob_center(const uint16_t *fb, int x0, int x1, int y0, int y1, int *cx, int *cy,
+                              int *count) {
+  const uint16_t wt = col_text();
+  double sx = 0, sy = 0;
+  int n = 0;
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++)
+      if (fb[y * W + x] == wt) {
+        sx += x;
+        sy += y;
+        n++;
+      }
+  if (n < 8) return false;
+  if (cx) *cx = (int)lround(sx / n);
+  if (cy) *cy = (int)lround(sy / n);
+  if (count) *count = n;
+  return true;
+}
+
+static int count_color_box(const uint16_t *fb, int x0, int y0, int x1, int y1, uint16_t c) {
+  int n = 0;
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++)
+      if (fb[y * W + x] == c) n++;
+  return n;
+}
+
+static void check_motion_sheet(void) {
+  logf("// motion cover sheet open/controls/volume\n");
+  hui_setting_set(HUI_SET_VOLUME_MAX, 100);  // full-range volume motion path (default cap 70 checked separately)
+  halo_music_ui_test_state("now_playing_paused");
+  settle();
+  hui_set_volume(20);
+  settle();
+  motion_reset_baseline();
+
+  // --- Sheet open animation (180 ms, 24 px slide + ease) -----------------------
+  {
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 180, 190, 180, 190, 0.0, 40.0, true);  // tap cover
+    motion_cost_begin("sheet_open");
+    int frames = 0, anim_frames = 0, zero_motion = 0, nonmono = 0, bad_top = 0, bad_knob = 0;
+    int missing_knob = 0;
+    double max_top_err = 0, max_knob_err = 0;
+    double prev_top = 1e9, prev_anim = 0;
+    bool active = false, release_seen = false;
+    int quiet = 0;
+    for (int fi = 0; fi < 120; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      double anim = (double)halo_music_ui_test_sheet_amount();
+      if (anim > 0.0) active = true;
+      if (m.released) release_seen = true;
+      if (active) {
+        anim_frames++;
+        float exp_dy = q16f((1.0f - ease_smooth((float)anim)) * 24.0f);
+        double exp_top = 88.0 + exp_dy;
+        int topy = -1;
+        for (int y = 60; y < 340; y++) {
+          if (fb[y * W + 180] == col_surf()) {
+            topy = y;
+            break;
+          }
+        }
+        if (topy < 0) {
+          bad_top++;
+        } else {
+          double err = fabs((double)topy - exp_top);
+          if (err > max_top_err) max_top_err = err;
+          if (err > 2.5) bad_top++;
+          if ((double)topy > prev_top + 0.5) nonmono++;
+          prev_top = topy;
+        }
+        // knob (volume 20 -> x~120) slides with the same dy
+        int kcx, kcy, kc = 0;
+        if (white_blob_center(fb, 100, 140, 230, 300, &kcx, &kcy, &kc)) {
+          double kerr = fabs((double)kcy - (258.0 + exp_dy));
+          if (kerr > max_knob_err) max_knob_err = kerr;
+          if (kerr > 2.5) bad_knob++;
+        } else {
+          missing_knob++;
+        }
+        if (anim > prev_anim + 1e-6 && (m.changed == 0 && m.bands == 0)) zero_motion++;
+        if (anim < prev_anim - 1e-6) nonmono++;
+        prev_anim = anim;
+      }
+      if (release_seen && active && anim >= 0.9999 && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && active && anim >= 0.9999 && quiet >= 4) break;
+    }
+    motion_cost_end();
+    check(active && anim_frames >= 6, "motion sheet_open: sheet did not animate (frames=%d)", anim_frames);
+    check(bad_top == 0, "motion sheet_open: panel top mismatched expected slide (%d frames, max_err=%.2f)",
+          bad_top, max_top_err);
+    check(bad_knob == 0 && missing_knob == 0,
+          "motion sheet_open: knob did not move with sheet (bad=%d missing=%d max_err=%.2f)", bad_knob,
+          missing_knob, max_knob_err);
+    check(nonmono == 0, "motion sheet_open: %d frames reversed direction", nonmono);
+    check(zero_motion == 0, "motion sheet_open: %d animating frames without motion", zero_motion);
+    logf("// motion sheet_open frames=%d anim_frames=%d max_top_err=%.2f max_knob_err=%.2f bad_top=%d bad_knob=%d\n",
+         frames, anim_frames, max_top_err, max_knob_err, bad_top, bad_knob);
+  }
+  DamageRes d0 = damage_check();
+  check(d0.shadow_diff == 0 && d0.fb_diff == 0, "motion sheet_open: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d0.shadow_diff, (unsigned long long)d0.fb_diff);
+
+  // --- Sheet control press feedback + toggle ----------------------------------
+  hui_playback pb0, pb1;
+  hui_get_playback(&pb0);
+  int press_before = count_color_box(hiby_display_host_fb(), 57 - 26, 132 - 26, 57 + 26, 132 + 26, col_press());
+  motion_reset_baseline();
+  {
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 57, 132, 57, 132, 0.0, 60.0, true);
+    motion_cost_begin("sheet_control");
+    int frames = 0, press_max = 0, bad = 0;
+    bool down_seen = false, release_seen = false;
+    int quiet = 0;
+    for (int fi = 0; fi < 80; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      if (m.pressed) down_seen = true;
+      if (m.down) {
+        int p = count_color_box(fb, 57 - 26, 132 - 26, 57 + 26, 132 + 26, col_press());
+        if (p > press_max) press_max = p;
+        if (p < press_before + 300) bad++;
+      }
+      if (m.released) release_seen = true;
+      if (release_seen && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && quiet >= 4) break;
+    }
+    motion_cost_end();
+    hui_get_playback(&pb1);
+    if (!down_seen) bad++;
+    check(pb1.shuffle != pb0.shuffle, "motion sheet_control: shuffle did not toggle (%d -> %d)",
+          (int)pb0.shuffle, (int)pb1.shuffle);
+    check(press_max >= press_before + 300, "motion sheet_control: press highlight missing (%d -> %d)",
+          press_before, press_max);
+    check(bad == 0, "motion sheet_control: %d press frames lacked feedback", bad);
+    logf("// motion sheet_control frames=%d press_px=%d->%d shuffle=%d->%d\n", frames, press_before,
+         press_max, (int)pb0.shuffle, (int)pb1.shuffle);
+  }
+  DamageRes d1 = damage_check();
+  check(d1.shadow_diff == 0 && d1.fb_diff == 0, "motion sheet_control: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d1.shadow_diff, (unsigned long long)d1.fb_diff);
+
+  // --- Sheet volume slider drag (continuous knob; 1:1 with finger) ------------
+  motion_reset_baseline();
+  {
+    int start_knob = 0;
+    bool have_start = white_row_span(hiby_display_host_fb(), 258, 16, 344, &start_knob, nullptr, nullptr);
+    check(have_start && abs(start_knob - 120) <= 2, "motion sheet_volume: start knob %d expected ~120",
+          start_knob);
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 120, 258, 300, 258, 500.0, 60.0, true);
+    motion_cost_begin("sheet_volume");
+    int frames = 0, active = 0, bad_err = 0, zero = 0, nonmono = 0, step_excess = 0, bad_hook = 0,
+        bad_vol = 0, release_jump = 0, final_bad = 0;
+    double max_err = 0, max_hook_err = 0;
+    bool release_seen = false, have_prev = false;
+    double prev_fx = 0, prev_knob = 0;
+    int quiet = 0;
+    int last_knob = start_knob;
+    for (int fi = 0; fi < 140; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      int knob = -1;
+      bool have_knob = white_row_span(fb, 258, 16, 344, &knob, nullptr, nullptr);
+      if (m.released) release_seen = true;
+      if (m.down) {
+        active++;
+        if (!have_knob) {
+          bad_err++;
+          continue;
+        }
+        double exp = m.fx;
+        if (exp < 68) exp = 68;
+        if (exp > 328) exp = 328;
+        double err = fabs((double)knob - exp);
+        if (err > max_err) max_err = err;
+        if (err > 1.5) bad_err++;
+        double hx = (double)halo_music_ui_test_volume_x();
+        double herr = fabs((double)knob - hx);
+        if (herr > max_hook_err) max_hook_err = herr;
+        if (herr > 1.5) bad_hook++;
+        double frac = ((double)m.fx - 68.0) / 260.0;
+        frac = frac < 0 ? 0 : frac > 1 ? 1 : frac;
+        int exp_vol = (int)lround(frac * 100.0);
+        hui_playback pb;
+        hui_get_playback(&pb);
+        if (abs((int)pb.volume - exp_vol) > 1) bad_vol++;
+        if (have_prev) {
+          double fdelta = (double)m.fx - prev_fx;
+          double kdelta = (double)knob - prev_knob;
+          if (fabs(fdelta) >= 1.0) {
+            if (fabs(kdelta) < 1.0) zero++;
+            if (kdelta * fdelta < -0.5) nonmono++;
+            if (fabs(kdelta) > fabs(fdelta) + 1.5) step_excess++;
+          } else if (fabs(fdelta) < 0.2 && fabs(kdelta) > 1.0) {
+            nonmono++;
+          }
+        }
+        prev_fx = m.fx;
+        prev_knob = knob;
+        have_prev = true;
+        last_knob = knob;
+      } else if (release_seen && !m.down) {
+        if (have_knob) {
+          if (abs(knob - last_knob) > 3) release_jump++;
+          last_knob = knob;
+        }
+      }
+      if (release_seen && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && quiet >= 6 && fi > 5) break;
+    }
+    motion_cost_end();
+    hui_playback pb;
+    hui_get_playback(&pb);
+    int exp_final_x = 68 + (int)lroundf((float)pb.volume / 100.0f * 260.0f);
+    int final_knob = -1;
+    bool hk = white_row_span(hiby_display_host_fb(), 258, 16, 344, &final_knob, nullptr, nullptr);
+    if (!hk || abs(final_knob - exp_final_x) > 2) final_bad++;
+    // expected final volume from end of drag x=300: (300-68)/260=89.2% -> 89
+    check(abs((int)pb.volume - 89) <= 1, "motion sheet_volume: final volume %d expected ~89", (int)pb.volume);
+    check(active > 10, "motion sheet_volume: too few drag frames (%d)", active);
+    check(bad_err == 0, "motion sheet_volume: knob-vs-finger mismatches %d max_err=%.2f", bad_err, max_err);
+    check(bad_hook == 0, "motion sheet_volume: knob-vs-hook mismatches %d max_err=%.2f", bad_hook,
+          max_hook_err);
+    check(bad_vol == 0, "motion sheet_volume: %d frames with wrong volume value", bad_vol);
+    check(zero == 0, "motion sheet_volume: %d frames without knob motion while finger moved", zero);
+    check(nonmono == 0, "motion sheet_volume: %d reversals", nonmono);
+    check(step_excess == 0, "motion sheet_volume: %d steps larger than finger allows", step_excess);
+    check(release_jump == 0, "motion sheet_volume: %d release jumps >3px", release_jump);
+    check(final_bad == 0, "motion sheet_volume: final knob %d expected ~%d", final_knob, exp_final_x);
+    logf("// motion sheet_volume frames=%d active=%d max_err=%.2f max_hook_err=%.2f vol=%d final_knob=%d\n",
+         frames, active, max_err, max_hook_err, (int)pb.volume, final_knob);
+  }
+  DamageRes d2 = damage_check();
+  check(d2.shadow_diff == 0 && d2.fb_diff == 0, "motion sheet_volume: damage mismatch shadow=%llu fb=%llu",
+        (unsigned long long)d2.shadow_diff, (unsigned long long)d2.fb_diff);
+}
+
+static void check_motion_seek_volume(void) {
+  logf("// motion seek bar drag + Settings volume slider\n");
+  // --- Seek bar drag (continuous knob; 1:1 with finger) -----------------------
+  {
+    halo_music_ui_test_state("now_playing_paused");
+    settle();
+    hui_seek(0);
+    settle();
+    motion_reset_baseline();
+    int start_knob = 0;
+    bool hk0 = white_row_span(hiby_display_host_fb(), 366, 0, 359, &start_knob, nullptr, nullptr);
+    if (!hk0) start_knob = -1;
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 100, 366, 280, 366, 500.0, 60.0, true);
+    motion_cost_begin("seek_drag");
+    int frames = 0, active = 0, bad_err = 0, zero = 0, nonmono = 0, step_excess = 0, bad_hook = 0;
+    double max_err = 0, max_hook_err = 0;
+    bool release_seen = false, have_prev = false;
+    double prev_fx = 0, prev_knob = 0;
+    int quiet = 0;
+    for (int fi = 0; fi < 140; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      int knob = -1;
+      bool have_knob = white_row_span(fb, 366, 0, 359, &knob, nullptr, nullptr);
+      if (m.released) release_seen = true;
+      if (m.down) {
+        active++;
+        if (!have_knob) {
+          bad_err++;
+          continue;
+        }
+        double exp = m.fx;
+        if (exp < 16) exp = 16;
+        if (exp > 344) exp = 344;
+        double err = fabs((double)knob - exp);
+        if (err > max_err) max_err = err;
+        if (err > 1.5) bad_err++;
+        double hx = (double)halo_music_ui_test_progress_x();
+        double herr = fabs((double)knob - hx);
+        if (herr > max_hook_err) max_hook_err = herr;
+        if (herr > 1.5) bad_hook++;
+        if (have_prev) {
+          double fdelta = (double)m.fx - prev_fx;
+          double kdelta = (double)knob - prev_knob;
+          if (fabs(fdelta) >= 1.0) {
+            if (fabs(kdelta) < 1.0) zero++;
+            if (kdelta * fdelta < -0.5) nonmono++;
+            if (fabs(kdelta) > fabs(fdelta) + 1.5) step_excess++;
+          } else if (fabs(fdelta) < 0.2 && fabs(kdelta) > 1.0) {
+            nonmono++;
+          }
+        }
+        prev_fx = m.fx;
+        prev_knob = knob;
+        have_prev = true;
+      }
+      if (release_seen && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && quiet >= 4 && fi > 5) break;
+    }
+    motion_cost_end();
+    hui_playback pb;
+    hui_get_playback(&pb);
+    // last finger position 280 => frac (280-16)/328, target ms
+    double dur = pb.duration_ms > 0 ? (double)pb.duration_ms : 1.0;
+    double fexp = ((280.0 - 16.0) / 328.0);
+    int64_t exp_ms = (int64_t)llround(fexp * dur);
+    check(active > 10, "motion seek_drag: too few drag frames (%d)", active);
+    check(bad_err == 0, "motion seek_drag: knob-vs-finger mismatches %d max_err=%.2f", bad_err, max_err);
+    check(bad_hook == 0, "motion seek_drag: knob-vs-hook mismatches %d max_err=%.2f", bad_hook, max_hook_err);
+    check(zero == 0, "motion seek_drag: %d frames without knob motion while finger moved", zero);
+    check(nonmono == 0, "motion seek_drag: %d reversals", nonmono);
+    check(step_excess == 0, "motion seek_drag: %d steps larger than finger allows", step_excess);
+    check(llabs((long long)pb.position_ms - (long long)exp_ms) <= 100,
+          "motion seek_drag: seek %lld expected ~%lld", (long long)pb.position_ms, (long long)exp_ms);
+    check(halo_music_ui_test_scrubbing() == 0, "motion seek_drag: still scrubbing after release");
+    logf("// motion seek_drag frames=%d active=%d max_err=%.2f max_hook_err=%.2f pos=%lld exp=%lld\n",
+         frames, active, max_err, max_hook_err, (long long)pb.position_ms, (long long)exp_ms);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "motion seek_drag: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+
+  // --- Settings volume slider drag (row 1, y=198) ------------------------------
+  {
+    hui_setting_set(HUI_SET_VOLUME_MAX, 100);
+    halo_music_ui_screen_show(18);  // Settings
+    settle();
+    hui_set_volume(32);
+    settle();
+    hui_playback pb0;
+    hui_get_playback(&pb0);
+    check(pb0.volume_fixed == 0, "motion settings_volume: volume slider fixed/disabled");
+    motion_reset_baseline();
+    int start_knob = 0;
+    bool hk0 = white_row_span(hiby_display_host_fb(), 198, 16, 344, &start_knob, nullptr, nullptr);
+    check(hk0 && abs(start_knob - 121) <= 2, "motion settings_volume: start knob %d expected ~121", start_knob);
+    MotionScript sc;
+    sc.t0 = g_now_us;
+    motion_add_drag(sc, 0.0, 121, 198, 281, 198, 500.0, 60.0, true);
+    motion_cost_begin("settings_volume");
+    int frames = 0, active = 0, bad_err = 0, zero = 0, nonmono = 0, step_excess = 0, bad_hook = 0,
+        bad_vol = 0, bad_row = 0, release_jump = 0, final_bad = 0;
+    double max_err = 0, max_hook_err = 0;
+    bool release_seen = false, have_prev = false;
+    double prev_fx = 0, prev_knob = 0;
+    int quiet = 0;
+    int last_knob = start_knob;
+    for (int fi = 0; fi < 140; fi++) {
+      MotionFrame m = motion_frame(sc);
+      frames++;
+      const uint16_t *fb = hiby_display_host_fb();
+      int knob = -1;
+      bool have_knob = white_row_span(fb, 198, 16, 344, &knob, nullptr, nullptr);
+      if (m.released) release_seen = true;
+      if (m.down) {
+        active++;
+        if (halo_music_ui_test_slider_row() != 1) bad_row++;
+        if (!have_knob) {
+          bad_err++;
+          continue;
+        }
+        double exp = m.fx;
+        if (exp < 16) exp = 16;
+        if (exp > 344) exp = 344;
+        double err = fabs((double)knob - exp);
+        if (err > max_err) max_err = err;
+        if (err > 1.5) bad_err++;
+        double frac = ((double)m.fx - 16.0) / 328.0;
+        frac = frac < 0 ? 0 : frac > 1 ? 1 : frac;
+        double hfrac = (double)halo_music_ui_test_slider_frac();
+        double herr = fabs(hfrac - frac) * 328.0;
+        if (herr > max_hook_err) max_hook_err = herr;
+        if (herr > 2.0) bad_hook++;
+        int exp_vol = (int)lround(frac * 100.0);
+        hui_playback pb;
+        hui_get_playback(&pb);
+        if (abs((int)pb.volume - exp_vol) > 1) bad_vol++;
+        if (have_prev) {
+          double fdelta = (double)m.fx - prev_fx;
+          double kdelta = (double)knob - prev_knob;
+          if (fabs(fdelta) >= 1.0) {
+            if (fabs(kdelta) < 1.0) zero++;
+            if (kdelta * fdelta < -0.5) nonmono++;
+            if (fabs(kdelta) > fabs(fdelta) + 1.5) step_excess++;
+          } else if (fabs(fdelta) < 0.2 && fabs(kdelta) > 1.0) {
+            nonmono++;
+          }
+        }
+        prev_fx = m.fx;
+        prev_knob = knob;
+        have_prev = true;
+        last_knob = knob;
+      } else if (release_seen && !m.down) {
+        if (have_knob) {
+          if (abs(knob - last_knob) > 3) release_jump++;
+          last_knob = knob;
+        }
+      }
+      if (release_seen && m.bands == 0 && m.changed == 0) quiet++;
+      else quiet = 0;
+      if (release_seen && quiet >= 4 && fi > 5) break;
+    }
+    motion_cost_end();
+    hui_playback pb;
+    hui_get_playback(&pb);
+    int exp_final_x = 16 + (int)lroundf((float)pb.volume / 100.0f * 328.0f);
+    int final_knob = -1;
+    bool hk = white_row_span(hiby_display_host_fb(), 198, 16, 344, &final_knob, nullptr, nullptr);
+    if (!hk || abs(final_knob - exp_final_x) > 2) final_bad++;
+    // final finger x=281 => frac (281-16)/328=80.8% -> 81
+    check(abs((int)pb.volume - 81) <= 1, "motion settings_volume: final volume %d expected ~81", (int)pb.volume);
+    check(active > 10, "motion settings_volume: too few drag frames (%d)", active);
+    check(bad_row == 0, "motion settings_volume: slider row ownership mismatch on %d frames", bad_row);
+    check(bad_err == 0, "motion settings_volume: knob-vs-finger mismatches %d max_err=%.2f", bad_err, max_err);
+    check(bad_hook == 0, "motion settings_volume: frac-vs-hook mismatches %d max_err=%.2f px", bad_hook,
+          max_hook_err);
+    check(bad_vol == 0, "motion settings_volume: %d frames with wrong volume value", bad_vol);
+    check(zero == 0, "motion settings_volume: %d frames without knob motion while finger moved", zero);
+    check(nonmono == 0, "motion settings_volume: %d reversals", nonmono);
+    check(step_excess == 0, "motion settings_volume: %d steps larger than finger allows", step_excess);
+    check(release_jump == 0, "motion settings_volume: %d release jumps >3px", release_jump);
+    check(final_bad == 0, "motion settings_volume: final knob %d expected ~%d", final_knob, exp_final_x);
+    logf("// motion settings_volume frames=%d active=%d max_err=%.2f max_hook_err=%.2f vol=%d final_knob=%d\n",
+         frames, active, max_err, max_hook_err, (int)pb.volume, final_knob);
+    DamageRes d = damage_check();
+    check(d.shadow_diff == 0 && d.fb_diff == 0, "motion settings_volume: damage mismatch shadow=%llu fb=%llu",
+          (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff);
+  }
+}
+
+static uint32_t vec_median(const std::vector<uint32_t> &v) {
+  if (v.empty()) return 0;
+  std::vector<uint32_t> s = v;
+  std::sort(s.begin(), s.end());
+  size_t n = s.size();
+  if (n & 1) return s[n / 2];
+  return (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+static void motion_print_cost_summary(void) {
+  for (auto &c : g_costs) {
+    c.max_changed = 0;
+    c.max_band = 0;
+    for (uint32_t v : c.changed)
+      if (v > c.max_changed) c.max_changed = v;
+    for (uint32_t v : c.band)
+      if (v > c.max_band) c.max_band = v;
+    c.med_changed = vec_median(c.changed);
+    c.med_band = vec_median(c.band);
+  }
+  std::sort(g_costs.begin(), g_costs.end(), [](const MotionCost &a, const MotionCost &b) {
+    if (a.max_changed != b.max_changed) return a.max_changed > b.max_changed;
+    if (a.max_band != b.max_band) return a.max_band > b.max_band;
+    return a.name < b.name;
+  });
+  logf("\nmotion draw cost (sorted by max changed pixels; full screen = %d px; active frames exclude zero-damage frames):\n",
+       W * H);
+  logf("%-20s %6s %6s %6s %8s %8s %9s %9s\n", "motion", "frames", "active", "zero", "med_chg",
+       "max_chg", "med_band", "max_band");
+  int active_n = 0;
+  for (auto &c : g_costs) {
+    int total = c.frames;
+    int active = (int)c.changed.size();
+    int zero = total - active;
+    if (active > 0) active_n++;
+    check(active > 0, "motion draw cost %s: no active damaged frames", c.name.c_str());
+    check(c.med_changed <= c.max_changed && c.med_band <= c.max_band,
+          "motion draw cost %s: median > max", c.name.c_str());
+    logf("%-20s %6d %6d %6d %8u %8u %9u %9u\n", c.name.c_str(), total, active, zero, c.med_changed,
+         c.max_changed, c.med_band, c.max_band);
+  }
+  logf("motion draw cost entries=%zu active_entries=%d\n", g_costs.size(), active_n);
+}
+
+static void check_motion_round6(void) {
+  g_stat_live = false;
+  fake_restore_defaults();
+  logf("\n// ROUND 6 motion tests: 100 Hz finger, every 60 Hz frame, image-based position tracking\n");
+  check_motion_home();
+  check_motion_list();
+  check_motion_nav();
+  check_motion_sheet();
+  check_motion_seek_volume();
+  motion_print_cost_summary();
+}
+
 static void check_hooks(void) {
   int n = halo_music_ui_screen_count();
   logf("screen_count=%d\n", n);
@@ -3659,6 +5471,7 @@ int main(int argc, char **argv) {
   check_round5_empty_scan();
   check_round5_large();
   check_round5_aliases();
+  check_motion_round6();
 
   {
     FILE *mf = fopen((g_out + "/pngs.txt").c_str(), "wb");

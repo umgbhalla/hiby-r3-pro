@@ -786,3 +786,341 @@ the core adapter, so the delayed/large/empty tests are fake-provider integration
   event.
 - PNGs are in the temp output directory only (not committed). Full log:
   `.../halo-hosttest-r5/out/run.log`, manifest `.../out/pngs.txt`.
+
+---
+
+## R6. Motion tests, every-frame checks, mutation and draw cost (#620)
+
+Owner: `halo-motion-hosttest`. Date: 2027-01-02. Tested tree: main `f90bd95` plus
+`halo-motion-ui-audit`'s working-tree UI motion changes in `app/halo/port/ui/` (uncommitted
+at test time; `halo_music_ui.cpp` / `halo_music_ui.h` / `halo_ui_data_core.cpp`). Only
+`app/halo/port/hosttest/hosttest.cpp`, new `app/halo/port/hosttest/mutation_check.sh` and
+this report were written by this role. No UI/data/core/vendor/claude files were edited by
+this role; no git commit/push; static host-only (no device, adb, emulator, flashing).
+
+### R6.1 Harness model
+
+- **100 Hz finger, 60 Hz frames, every frame inspected.** Logical touch samples are
+  injected with `halo_input_inject_touch_logical()` at 10 ms spacing (down/stationary/
+  release timestamps on the frame wall clock); frames are driven with
+  `halo_input_set_now_us(g_now_us)` + `halo_hiby_frame_at(g_now_us)` at the existing
+  16,667 us cadence. All samples due at a frame time are injected before that frame, so the
+  real input ring, `hf_finger_t = now - HALO_HIBY_TOUCH_LOOKBACK_US (5000)`, and Halo's
+  finger interpolation (`halo_ui.cpp`) are exercised. No sleeps and no synthetic busy loops.
+- **Black-box pixel trackers (primary), UI live hooks (cross-check).** Home page offset is
+  measured from rendered pixels: a full-visible home icon is tracked by its 4-colour dither
+  palette run on row `cy+30` (glyph/label-free chord), giving integer page dx; title ink in
+  y40..84 is compared against the three rest-reference bright masks shifted by each page's
+  dx (catches fixed/swap titles and missing pages). List offset is tracked by exact
+  per-row pixel hashes across x16..315 (scrollbar/rail excluded), accumulating integer dy.
+  `halo_nav` is measured by the red Music-icon centroid (lower home) and the leftmost child
+  ink column (upper screen). Seek/volume/Settings knobs are measured from exact white
+  (`col_text`) pixel extents; cover-sheet open uses the surface panel top edge and the
+  volume knob y. The UI audit's hooks (`halo_music_ui_test_pager_offset/pager_x`,
+  `list_scroll/fling_v/flinging`, `scrub_ms/progress_x`, `volume_x/frac`, `sheet_amount`,
+  `slider_frac/row`) are used only as cross-checks/log values, so layout ignoring scroll/
+  pager state still fails the pixel trackers.
+- **Lookback + touch slop.** Content position is compared with the frame's interpolated
+  finger position (already at `now - 5000 us`), tolerance 1.5 px. Halo's intentional
+  ~10 px drag threshold is explicit: home-from-rest maps touch-down `x0` so the first active
+  drag frame catches up the slop (that frame is exempt from the per-frame step check;
+  every following active frame is checked); list maps `drag_start` anchor so the drag-start
+  frame does not move then follows finger delta; re-grab tests check the drag-start frame
+  separately.
+- **Per-frame checks (aggregated, with counts in failure text):** content vs finger max
+  error; missing position frames; direction reversals / tracker disagreement / overshoot;
+  frames with no content motion while the finger moved; per-frame step larger than finger
+  speed allows; hold drift; title-mask mismatch/unexplained bright ink; both pages visible
+  at half-slide (both pages' full icons on screen near off=0.500 and both titles present
+  together during the slide); list touch-down/drag-start/no-move-after-settle; fling
+  trajectory against the analytic `v*dt`, `exp(-3.2 dt)` decay; nav dx against the Material
+  standard ease + whole-pixel offset model; sheet open panel/knob against the 180 ms /
+  24 px smoothstep model; slider knobs against the continuous finger x; final rest frame
+  pixel-identical to the rest reference in y>=36 (status-bar clock excluded); and a
+  settled damage full-redraw check after each motion (22 motion damage checks, 0 mismatch).
+
+### R6.2 Exact commands and outputs
+
+#### Hosttest build (final tree, Hyperion via remote/run, nice -n 10)
+
+```text
+$ nice -n 10 third_party/remote/run nice -n 10 env \
+    HIBY_HOSTTEST_WORK=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-motion-final \
+    sh app/halo/port/hosttest/build.sh
+  patch 0001..0004 applied (.../hibybuild-motion-final/build/stage/host)
+  .../halo_draw.cpp:612: warning: 'HALO_INLINE' macro redefined (pre-existing vendor warning)
+build.sh: compiled 14 sources for host
+build.sh: compile-only: .../hibybuild-motion-final/build/host/obj
+build.sh: linked .../hibybuild-motion-final/halo-hosttest
+rc=0
+```
+
+No warnings from `hosttest/hosttest.cpp` or `png.h`.
+
+#### Hosttest run (final tree)
+
+```text
+$ nice -n 10 third_party/remote/run nice -n 10 env \
+    HIBY_HOSTTEST_WORK=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-motion-final \
+    sh -c '.../halo-hosttest .../out > .../run.log 2>&1; rc=$?; echo rc=$rc; tail ...'
+rc=0
+
+states_rendered=98 pngs=168
+damage: checks=1771 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=5880 static_states=75 static_dirty=0 live_states=23 live_dirty=16 live_presents=47
+frames=51574 checks=2755 fails=0
+```
+
+All previous 2,498 checks/screens/states still pass (total checks 2,755 = 2,498 existing
++ 257 round-6 checks; 22 extra damage full-redraw checks -> 1,771; 168 PNGs unchanged).
+`run.log` is `.../hibybuild-motion-final/run.log`; out is `.../hibybuild-motion-final/out`.
+
+#### PNG validation
+
+```text
+$ python3 <IHDR validation over .../hibybuild-motion-final/out/*.png and pngs.txt>
+pngs 168 bad 0 dims {(360, 480)}
+manifest 168 lines
+```
+
+#### Required full builds (final tree, Hyperion via remote/run, nice -n 10)
+
+```text
+$ nice -n 10 third_party/remote/run nice -n 10 env \
+    HIBY_BUILD_DIR=.../hibybuild-motion-final-default sh app/halo/port/build.sh all
+  patch 0001..0004 applied
+  .../halo_draw.cpp:612: warning: 'HALO_INLINE' macro redefined (pre-existing vendor warning)
+build.sh: compiled 14 sources for host
+build.sh: linked .../hibybuild-motion-final-default/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 14 sources for mips
+build.sh: linked .../hibybuild-motion-final-default/mips/hibyui
+rc=0
+
+$ nice -n 10 third_party/remote/run nice -n 10 env HIBY_CORE=1 \
+    CORE_OUT=.../corewf/claude-hyp HIBY_BUILD_DIR=.../hibybuild-motion-final-core \
+    sh app/halo/port/build.sh all
+  patch 0001..0004 applied
+  ... same pre-existing HALO_INLINE warning
+build.sh: compiled 13 sources for host
+build.sh: linked .../hibybuild-motion-final-core/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 13 sources for mips
+build.sh: linked .../hibybuild-motion-final-core/mips/hibyui
+rc=0
+```
+
+Both builds used only the pre-existing vendor `HALO_INLINE` warning.
+
+#### Mutation check (old home_layout swap-in-place line, private temp copy, not repo UI)
+
+`mutation_check.sh` copies `app/halo` to a private temp dir, replaces in that copy:
+
+```c
+- const float dx = floorf(halo_pager_x(s.pager, p) + 0.5f);  // whole pixels: text stays sharp while it slides
++ const float dx = floorf((float)p - s.pager.off.x) * (float)HALO_W;  // MUTATION: old swap-in-place
+```
+
+then builds and runs the full hosttest. Exact command and result:
+
+```text
+$ nice -n 10 third_party/remote/run nice -n 10 env \
+    HIBY_HOSTTEST_WORK=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-motion-mutation/work \
+    sh app/halo/port/hosttest/mutation_check.sh /tmp/halo-motion-mutation-hosttest
+  build: patch 0001..0004, compiled 14 sources, linked .../work/halo-hosttest (rc=0 build)
+mutation_rc=1
+FAIL: motion home_slow_0to1: content-vs-finger max err 349.00 px (expected <=1.5 px)
+FAIL: motion home_slow_0to1: 47 frames without content motion while finger moved
+FAIL: motion home_slow_0to1: both pages not visible halfway (frames=0 mid_off=1.000 icons=0)
+FAIL: motion home_slow_1to0: content-vs-finger max err 200.20 px (expected <=1.5 px)
+FAIL: motion home_flick_0to1: content-vs-finger max err 342.50 px (expected <=1.5 px)
+...
+frames=51579 checks=2755 fails=37
+```
+
+Mutation failure count: **37 failures** (all new fire on the home motion scenarios;
+existing static/rendered/PNG/damage checks still pass at rest, which is why round-5 missed
+it). The fixed tree has the same 2,755 checks with **0 failures** (`mutation_rc=1` vs
+`rc=0`).
+
+### R6.3 Motion scenario results (final tree)
+
+```text
+home_slow_0to1   frames=75 active=54 slop=3 target=1 max_err=0.50px max_step=5.0 max_post=43.0
+                 both_icon_frames=23 mid_off=0.500 mid_both=1 both_title_frames=16 title_pages=2 final_diff=0
+home_slow_1to0   frames=75 active=54 slop=3 target=0 max_err=0.50px max_step=5.0 max_post=43.0
+                 both_icon_frames=23 mid_off=0.500 mid_both=1 both_title_frames=2 title_pages=2 final_diff=0
+home_flick_0to1  frames=26 active=8 slop=1 target=1 max_err=0.50px max_step=25.0 max_post=44.0 mid_off=0.467 final_diff=0
+home_flick_1to0  frames=26 active=8 slop=1 target=0 max_err=0.50px max_step=25.0 max_post=44.0 mid_off=0.533 final_diff=0
+home_release20_0 frames=45 active=25 slop=4 target=0 max_err=0.33px max_step=4.0 max_post=20.0 final_diff=0
+home_release20_1 frames=45 active=25 slop=4 target=1 max_err=0.33px max_step=4.0 max_post=20.0 final_diff=0
+home_release50_0 frames=61 active=40 slop=3 target=1 max_err=0.50px max_step=5.0 max_post=48.0 mid_both=1 final_diff=0
+home_release50_1 frames=61 active=40 slop=3 target=0 max_err=0.50px max_step=5.0 max_post=48.0 mid_both=1 final_diff=0
+home_rubber_first frames=33 active=16 slop=2 target=0 max_err=0.32px max_step=4.0 max_post=9.0 final_diff=0
+home_rubber_last frames=33 active=16 slop=2 target=2 max_err=0.32px max_step=4.0 max_post=9.0 final_diff=0
+home_regrab      frames=70 releases=2 dragstart_jump=0.0px max_frame_jump=48.0px pixel_err=0.50px follow_err=0.52px
+list_drag        frames=55 active=45 max_err=0.50px max_fling_err=0.00px zero=0 nonmono=0 step_excess=0
+                 track_bad=0 hook_bad=0 touch_jump=0 dragstart_jump=0 post_move=0
+list_fling       frames=109 active=8 max_err=0.50px max_fling_err=1.00px zero=0 nonmono=0 step_excess=0
+                 track_bad=0 hook_bad=0 touch_jump=0 dragstart_jump=0 post_move=0
+list_regrab      frames=49 active=25 max_err=0.91px max_fling_err=0.83px zero=0 nonmono=0 step_excess=0
+                 track_bad=0 hook_bad=0 touch_jump=0 dragstart_jump=0 post_move=0
+nav_push         frames=18 damage_frames=17 missing_motion=0 max_upper_err=1.00 max_lower_err=0.00 final_diff=0
+nav_pop          frames=17 damage_frames=14 missing_motion=0 max_upper_err=0.00 max_lower_err=0.00 final_diff=0
+nav_back_drag    frames=33 damage_frames=24 missing_motion=0 max_upper_err=0.00 max_lower_err=1.00 final_diff=0
+sheet_open       frames=19 anim_frames=15 max_top_err=0.69 max_knob_err=0.81 bad_top=0 bad_knob=0
+sheet_control    frames=11 press_px=0->1637 shuffle=0->1
+sheet_volume     frames=34 active=27 max_err=1.00 max_hook_err=1.00 vol=89 final_knob=299
+seek_drag        frames=32 active=27 max_err=1.00 max_hook_err=1.00 pos=172244 exp=172244
+settings_volume  frames=30 active=25 max_err=1.00 max_hook_err=0.00 vol=81 final_knob=281
+```
+
+Notes:
+- Home both-pages mix at half-slide: both pages' full icons are present at off 0.500
+  (`mid_both=1`, 16-23 frames with both full icons for slow/release50; both page titles
+  are matched simultaneously for 2-16 frames during the slide). Flick/release20 are
+  shorter/partial slights so no half-slide mix assertion was required, but their title
+  masks and rest pages still matched (`title_bad=0`, `final_diff=0`). Rubber drags are
+  monotonic, match the rubber formula (max 0.32 px error), and spring back one way.
+- List: touch-down/drag-start frames are pixel-static, drag follows finger within 0.50 px
+  (re-grab 0.91 px), fling matches analytic decay within 1.00 px, re-grab during fling
+  stops with 0 jump and then follows the new drag; final scroll stable.
+- Nav: push open (0.30 s) and pop (0.26 s) match the shared-axis ease model within 1 px
+  and settle to the exact rest frame. A time-based ease frame may have expected dx step up
+  to ~19 px (whole-pixel `floor(30*a+0.5)`), so the time-based step bound is 22 px; a tail
+  frame whose alpha change is below visual quantization (`<2/128`) is exempt from the
+  damage-must-change-every-frame check. Edge-back drag follows the finger through the
+  same model (max 1 px) and closes to home rest.
+- Sheet open: panel top and volume knob y follow the 180 ms / 24 px smoothstep slide
+  (max 0.69 / 0.81 px error, monotonic, every animating frame damaged); control press
+  shows the COL_PRESS circle (1637 px) and release toggles shuffle; volume drag knob
+  matches finger and hook within 1.0 px, value 89%, final knob 299 (expected 68+0.89*260
+  = 299.4).
+- Seek drag knob matches finger/hook within 1.0 px, continuous, monotonic; release seeks
+  exactly to expected 172244 ms. Settings volume slider knob matches within 1.0 px
+  (continuous, hook frac 0 error); final volume 81%, final knob 281. Both volume tests
+  temporarily set `HUI_SET_VOLUME_MAX=100` to exercise the full 0..100 track; see findings.
+
+### R6.4 Draw cost per frame (damaged pixels, sorted largest first)
+
+Definitions: `changed` = exact RGB565 pixels that changed in the host framebuffer between
+consecutive frames (fb diff); `band` = `HaloHibyStats.pixels` delta = pixels drawn into
+band buffers and handed to the display shadow (damage span area, including unchanged
+pixels inside spans; render + copy work proxy). Median is over non-zero-damage frames
+inside each motion; `zero` counts frames in the scenario with no damage (slop/hold/idle).
+Full screen = 172,800 px.
+
+```text
+motion               frames active   zero  med_chg  max_chg  med_band  max_band
+home_regrab              70     54     16    18620    67915     86864    143008
+home_release50_0         61     49     12    18622    67915     86880    143008
+home_release50_1         61     49     12    18123    67580     89536    142944
+sheet_open               19     11      8     9346    66464     74816     74816
+home_flick_0to1          26     19      7    47703    64856    113856    128096
+home_flick_1to0          26     19      7    45986    64571    113600    127456
+home_slow_0to1           75     61     14    17133    64325     86272    126016
+home_slow_1to0           75     61     14    15706    64009     89248    125312
+nav_push                 18     18      0    12537    57357     85504    172800
+nav_back_drag            33     24      9    34283    53881     85376    172800
+nav_pop                  17     14      3    48504    52281     87552    172800
+home_release20_0         45     29     16    15559    41344     84832    112736
+home_release20_1         45     29     16    14146    39285     86080    113152
+home_rubber_last         33     19     14    15159    28909     83648     88160
+home_rubber_first        33     19     14    15363    28683     83872     88672
+list_regrab              49     32     17    19089    22228     69376    101472
+list_fling              109     86     23    12435    22095     63568    101472
+list_drag                55     42     13    14187    22095     66080    100480
+seek_drag                32     27      5      945     2374     13120     19136
+sheet_control            11      2      9     1978     2188     44928     44928
+sheet_volume             34     26      8      435      957      7936     10432
+settings_volume          30     23      7      437      548      6592      8128
+```
+
+Relation to the tight budget (full page slide render 7 ms + copy 7 ms = 14 ms of 16.7 ms;
+**inferred/illustrative linear scaling from the stated full-page figures, NOT measured on
+the device**):
+- Home slide/flick/release worst band 143,008 px = 82.8% full screen (~5.8 ms render +
+  5.8 ms copy inferred); classic slow drag worst band 126,016 px = 72.9% (~5.1 + 5.1 ms);
+  median active band ~86-89k px = 50-52% (~3.6 + 3.6 ms). Worst changed pixels 67,915 =
+  39.3% full screen (median active changed 15.7-47.7k = 9-28%). All home slide frames
+  stay below full-screen band area; the tight 14 ms budget is why span-area reduction
+  still matters for the ~50% median band cost.
+- Nav push/pop/edge-back worst band is full screen 172,800 (100%, ~14 ms inferred) from
+  the transition's `halo_damage_all` / full-frame redraw frames; median band ~85-88k
+  (49-51%). Changed max 52-57k (30-33%).
+- List drag/fling/regrab: worst band 101,472 px = 58.7% (~4.1 + 4.1 ms inferred), median
+  band 63.6-69.4k = 37-40%; worst changed 22,095 px = 12.8% (median 12.4-14.2k = 7-8%).
+- Sheet open: worst changed 66,464 px = 38.5% full screen, band 74,816 = 43.3% (~3.0 +
+  3.0 ms inferred), median band 74,816 (all active frames are the sliding panel).
+- Seek: worst changed 2,374 px = 1.4%, band 19,136 = 11.1% (~0.8 + 0.8 ms inferred);
+  median band 13,120 = 7.6%.
+- Sheet volume / Settings volume: worst changed 957 / 548 px (0.55% / 0.32%), band 10,432
+  / 8,128 px (6.0% / 4.7%, ~0.4 ms / ~0.3 ms inferred); median band 7,936 / 6,592.
+- Sheet control press: worst changed 2,188 px (1.3%), band 44,928 px (26%) for the
+  pressed-circle/toggle frame.
+
+### R6.5 UI motion bugs found and reported (UI owned by halo-motion-ui-audit)
+
+1. **Stale home page-dot edge pixels after a page slide (fixed in UI).** Home dots used
+   continuous `r = 3.2 + 1.3*near`; `halo_item_commit` hashes r at 1/16 px while
+   `halo_circle` draws the exact float. The last sub-1/16 px radius change was skipped as
+   no-damage, leaving 12 px (20 px with rubber) of stale antialias at dot edges: after
+   settle the damage full-redraw check showed shadow/fb mismatch 12/20 and final rest
+   differed from the reference at y457..463. Reported to audit; fixed by q16-quantizing dot
+   radius and animated geometry; final tests now show `final_diff=0` and damage 0 mismatch.
+2. **Volume slider cap snap at default Max volume 70 (reported, fixed in UI).** Sheet
+   volume dragged past 70% and Settings volume row dragged past 70% showed the knob
+   following the finger past the achievable cap (value stayed 70%) and then snapping back
+   ~50 px (sheet: 300->250 in one frame because `np_vol_show` step dt/0.08=0.208 >= 0.192)
+   / ~35 px (Settings: 281->245 on release). Reported to audit; UI now clamps continu-
+   ous volume/slider fractions to `max_volume_frac()`. Full-range tests raise
+   `HUI_SET_VOLUME_MAX=100` to exercise the whole track (expected 89% / 81%).
+3. **Home pager re-grab while settling (fixed in UI-owned pager).** Vendor
+   `halo_pager_update` snapped a new drag to the integer `p.page` (`page - (f.x-f.x0)/W`),
+   ignoring the current settle offset; grabbing mid-settle jumped. Audit added a UI-owned
+   home pager with touch freeze on press, drag-start continuity and resume-to-target on
+   release-without-drag. Test verifies drag-start jump 0.0 px (expected <=3 px) and
+   follow error 0.52 px. (An intermediate audit formula for last-page rubber also jumped
+   to off=2.169/61 px for a 17 px finger move; caught at 02:58, fixed by audit before
+   final; final rubber errors 0.32 px.)
+4. **Search for the same class of bug in `ui/halo_music_ui.cpp` (item 2 of #620).**
+   - `home_layout`: no rounding-before-scaling remains; page dx is whole-pixel via patched
+     `halo_pager_x` (max 0.5 px error observed); titles are drawn per page with that dx
+     (title mask matches exactly; no fixed-header title); dots use q16 radius + lerp color
+     (no threshold color swap). Residual: whole-pixel dx means 0/1 px quantization, ≤0.5 px.
+   - `page_layout` / `build_row_items` / `halo_list`: list top is rounded once with
+     `lroundf(list.scroll)` then rows are `top + i*64` (no integer divide/multiply of a
+     rounded scroll); first-row `floorf((CONTENT_Y-top)/64)` is index-only. Max content
+     error 0.50-0.91 px, drag-start/touch-down jump 0, re-grab continuous. `layout()` in
+     patched Halo floors the base once; no scale/fade on rectangular screen.
+   - Seek/sliders: continuous `q16(frac*CONTENT_W)` while dragging; Settings/EQ sliders
+     use continuous `slider_frac` while dragging; release snaps to the stored integer
+     value/step (≤ half step, observed ≤1.3 px). No page/scroll `(int)` in draw positions
+     elsewhere. `np_layout` long-title marquee still uses integer 1 px
+     `floorf((u-wait)*speed)` steps and restarts at offset 0 (not in the required motion
+     set; noted low).
+   - `home_icon_at` / tap activation uses `lroundf(pager.off.x)` only for hit-testing
+     (no visual swap). Nav shared-axis uses whole-pixel offsets from patch 0004, not
+     rounded-before-scale; no `(int)` swap of pages/covers/dots found in the motion paths.
+5. **Vendor/patched nav residual (reported to opencode by audit, not a UI bug):**
+   shared-axis transitions are time-based Material ease; a tail frame can have zero pixel
+   damage when the whole-pixel dx has landed and the alpha step is below the commit
+   quantisation; the test exempts that sub-quantised tail while still checking the measured
+   dx/alpha against the ease model and requiring damage on visually-changing frames.
+
+### R6.6 Limits / not run
+
+- Static host-only: no device, adb, emulator, flashing, audio, or panel timing measurement.
+  Render/copy ms figures above are inferred linear illustrations from the stated 7+7 ms
+  full-page budget, not measured on the R3 Pro.
+- The motion tests ran against the audit's working-tree UI motion changes in
+  `app/halo/port/ui/` (uncommitted when tested); the core `HIBY_CORE=1` build is
+  compile/link verified only, while the harness runs the fake provider (hooks are core-safe
+  no-ops).
+- Pixel trackers depend on rendered layout geometry (home icon chord row, nav red-icon box,
+  knob rows); they are self-calibrated from rest frames each run, and assert calibration
+  recovery. Navigation measurement relies on the red Music icon remaining visible at the
+  lower-home slide offset (-30..0 px); covers/list art had no motion inside the tested
+  transitions.
+- Existing round-3 sheet transport tap finding remains logged by the old checks; no new
+  motion bug remains in the final tree.
