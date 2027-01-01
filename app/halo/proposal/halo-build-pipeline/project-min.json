@@ -1,0 +1,15 @@
+{
+ "format": "popkastudio/2",
+ "board": "hiby",
+ "name": "HiBy minimal",
+ "screens": [
+  {
+   "id": "face",
+   "name": "Home",
+   "x": 0,
+   "y": 0,
+   "layers": []
+  }
+ ],
+ "functions": {}
+}
