@@ -27,11 +27,31 @@ start_adb
 # RAM-only kernel tweak: drop the touch driver's 30 ms wait. It checks the kernel first; failing is harmless.
 [ -x "$D/touchfast" ] && "$D/touchfast" 0 >> "$LOG" 2>&1
 
+# The link can die with the cable still in: a hub drops out and comes back, and the player stays invisible to the
+# computer until somebody replugs it. Cable power there but no computer talking for 30 s: take our USB side off the
+# bus and put it back, as a replug does. Then after 1, 2, 4, 5, 5 ... minutes, because a wall charger looks the same.
+# Only in plain adb mode: storage and DAC belong to the app.
+usb_guard() {
+  g=${GADGET:-/sys/class/android_usb/android0}; on=${USB_ONLINE:-/sys/class/power_supply/usb/online}
+  n=0; lim=3
+  while sleep "${GUARD_TICK:-10}"; do
+    s=$(cat $g/state 2>/dev/null)
+    if [ "$(cat $on 2>/dev/null)" != 1 ] || [ "$s" = CONFIGURED ]; then n=0; lim=3; continue; fi
+    if [ "$(cat $g/functions 2>/dev/null)" != adb ] || [ "$(cat $g/enable 2>/dev/null)" != 1 ]; then n=0; continue; fi
+    n=$((n+1)); [ $n -lt $lim ] && continue
+    echo "$(up) usb guard: cable in, state '$s', replugging in software" >> "$LOG"
+    echo 0 > $g/enable; sleep "${GUARD_OFF:-1}"
+    [ "$(cat $g/functions 2>/dev/null)" = adb ] && echo 1 > $g/enable
+    n=0; lim=$((lim*2)); [ $lim -gt 30 ] && lim=30
+  done
+}
+
 # 3) supervise. The music UI runs first; the debug UI takes over when the UI is missing, exits cleanly,
 #    crashes 3 times within 60 s of starting, or when $STATE/debug exists.
 #    On any crash, re-assert adb. NEVER fall to stock automatically, because stock reclaims the USB
 #    gadget and we lose the shell.
 up() { cut -d. -f1 /proc/uptime 2>/dev/null || date +%s; }
+usb_guard &
 i=0; bad=0
 while :; do
   BIN=$DBG
