@@ -47,6 +47,7 @@ void *lib_img_realloc(void *p, size_t n)
 typedef struct sink {
     int px, n, side, cx, cy, sw, sh;
     uint32_t *sum;               /* n*n * {r, g, b, count} */
+    int16_t  *err;               /* for row_565: two rows of errors, then one row of bytes. Same block */
     uint16_t *map;               /* source column or row inside the square -> box. Same block as sum */
 } sink;
 
@@ -59,10 +60,12 @@ static bool sink_init(sink *s, int sw, int sh, int px)
     s->cy = (sh - s->side) / 2;
     s->n = s->side < px ? s->side : px;
     size_t boxes = (size_t)s->n * (size_t)s->n * 4 * sizeof *s->sum;
-    s->sum = calloc(1, boxes + (size_t)s->side * sizeof *s->map);
+    size_t rows = (size_t)(px + 2) * (6 * sizeof *s->err + 4);
+    s->sum = calloc(1, boxes + rows + (size_t)s->side * sizeof *s->map);
     if (!s->sum) return false;
+    s->err = (int16_t *)((char *)s->sum + boxes);
     /* worked out once: two 64-bit divisions for each source pixel are slow on this CPU */
-    s->map = (uint16_t *)((char *)s->sum + boxes);
+    s->map = (uint16_t *)((char *)s->sum + boxes + rows);
     for (int i = 0; i < s->side; i++) s->map[i] = (uint16_t)((int64_t)i * s->n / s->side);
     return true;
 }
@@ -77,17 +80,45 @@ static void sink_px(sink *s, int x, int y, unsigned r, unsigned g, unsigned b)
 }
 
 /* averages, then scales up bilinearly when the source was smaller than asked */
+/* One row of 8-bit colours to RGB565. The panel has 32 or 64 steps a colour, so smooth skies show stripes. Each pixel hands
+ * what it lost to its neighbours that are still to come (Floyd-Steinberg, every second row backwards). The result
+ * depends on the picture only, so it never shimmers. e[0]: this row's share, e[1]: the next row's, px + 2 pixels each. */
+static void row_565(const uint8_t *in, int px, int y, int16_t *const e[2], uint16_t *out)
+{
+    int back = y & 1, d = back ? -1 : 1;
+    int16_t *now = e[back] + 3, *next = e[!back] + 3;
+    memset(next - 3, 0, (size_t)(px + 2) * 3 * sizeof *next);
+    for (int i = 0, x = back ? px - 1 : 0; i < px; i++, x += d) {
+        unsigned q[3];
+        for (int k = 0; k < 3; k++) {
+            int top = k == 1 ? 63 : 31, at = 3 * x + k;
+            int v = in[at] + (now[at] + (now[at] < 0 ? -8 : 8)) / 16;
+            v = v < 0 ? 0 : v > 255 ? 255 : v;
+            q[k] = (unsigned)((v * top + 127) / 255);
+            int lost = v - (int)(k == 1 ? q[k] << 2 | q[k] >> 4 : q[k] << 3 | q[k] >> 2);
+            now[at + 3 * d] = (int16_t)(now[at + 3 * d] + 7 * lost);
+            next[at - 3 * d] = (int16_t)(next[at - 3 * d] + 3 * lost);
+            next[at] = (int16_t)(next[at] + 5 * lost);
+            next[at + 3 * d] = (int16_t)(next[at + 3 * d] + lost);
+        }
+        out[x] = (uint16_t)(q[0] << 11 | q[1] << 5 | q[2]);
+    }
+}
+
 static void sink_finish(sink *s, uint16_t *out)
 {
     int n = s->n, px = s->px;
+    int16_t *const e[2] = { s->err, s->err + 3 * (px + 2) };
+    uint8_t *row = (uint8_t *)(s->err + 6 * (px + 2));
     for (size_t i = 0; i < (size_t)n * (size_t)n; i++) {
         uint32_t *c = s->sum + 4 * i;
-        if (c[3]) { c[0] /= c[3]; c[1] /= c[3]; c[2] /= c[3]; }
+        if (c[3]) for (int k = 0; k < 3; k++) c[k] = (c[k] + c[3] / 2) / c[3];
     }
     if (n == px) {                   /* the usual case: one box is one pixel */
-        for (size_t i = 0; i < (size_t)n * (size_t)n; i++) {
-            const uint32_t *c = s->sum + 4 * i;
-            out[i] = (uint16_t)((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3);
+        for (int y = 0; y < n; y++) {
+            const uint32_t *c = s->sum + 4 * (size_t)n * (size_t)y;
+            for (int x = 0; x < n; x++, c += 4) { row[3 * x] = (uint8_t)c[0]; row[3 * x + 1] = (uint8_t)c[1]; row[3 * x + 2] = (uint8_t)c[2]; }
+            row_565(row, px, y, e, out + (size_t)y * (size_t)px);
         }
         return;
     }
@@ -97,16 +128,15 @@ static void sink_finish(sink *s, uint16_t *out)
         for (int x = 0; x < px; x++) {
             int fx = x * (n - 1) * 256 / (px > 1 ? px - 1 : 1);
             int x0 = fx >> 8, x1 = x0 + 1 < n ? x0 + 1 : x0, wx = fx & 255;
-            unsigned v[3];
             for (int k = 0; k < 3; k++) {
                 uint32_t a = s->sum[4 * (y0 * n + x0) + k], b = s->sum[4 * (y0 * n + x1) + k];
                 uint32_t c = s->sum[4 * (y1 * n + x0) + k], d = s->sum[4 * (y1 * n + x1) + k];
-                v[k] = (unsigned)(((a * (unsigned)(256 - wx) + b * (unsigned)wx) * (unsigned)(256 - wy) +
+                unsigned v = (unsigned)(((a * (unsigned)(256 - wx) + b * (unsigned)wx) * (unsigned)(256 - wy) +
                                    (c * (unsigned)(256 - wx) + d * (unsigned)wx) * (unsigned)wy) >> 16);
-                if (v[k] > 255) v[k] = 255;
+                row[3 * x + k] = (uint8_t)(v > 255 ? 255 : v);
             }
-            out[y * px + x] = (uint16_t)((v[0] >> 3) << 11 | (v[1] >> 2) << 5 | (v[2] >> 3));
         }
+        row_565(row, px, y, e, out + (size_t)y * (size_t)px);
     }
 }
 
