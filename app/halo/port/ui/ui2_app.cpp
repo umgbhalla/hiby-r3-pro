@@ -13,6 +13,7 @@
 #include "ui2_screens.h"
 #include "ui2_draw.h"
 #include "ui2_widgets.h"
+#include "ui3_shade.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -2035,7 +2036,7 @@ void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
   s.battery_pct = bucket < 0 ? 0 : bucket;
   if (time_center) {
     s.title = nullptr;
-    s.time = app.clock_buf[0] ? app.clock_buf : "9:41";
+    s.time = app.clock_buf;  // empty: nobody set the clock
   } else {
     s.title = page.title[0] ? page.title : nullptr;
     s.time = nullptr;
@@ -3001,7 +3002,7 @@ static void setup_home_page(Ui2App &app) {
 
 // Clock text for the bar/Home/General Time row: UTC + CFG_TZ_MINUTES, 24h or 12h from
 // CFG_CLOCK_24H, using the same precedence as the Time wheel page (system realtime, then
-// diagnostics/fake clock). Never relies on the process's local timezone.
+// diagnostics/fake clock). Never relies on the process's local timezone. Empty when nobody set the clock.
 static void ui2_app_format_clock_utc(const Ui2App &app, char *buf, size_t n) {
   if (!buf || n == 0) return;
   buf[0] = 0;
@@ -3015,8 +3016,8 @@ static void ui2_app_format_clock_utc(const Ui2App &app, char *buf, size_t n) {
   if (!halo_system_clock_valid()) {
     if (app.diag.clock_ok && app.diag.clock_unix > 0) now = app.diag.clock_unix;
     else {
-      const int64_t hc = hui_get_clock();
-      now = hc > 0 ? hc : 1798761601LL;
+      now = hui_get_clock();
+      if (now <= 1735689600LL) return;  // before 2025, as halo_system_clock_valid()
     }
   }
   int64_t local = now + (int64_t)tz * 60;
@@ -3033,7 +3034,6 @@ static void ui2_app_format_clock_utc(const Ui2App &app, char *buf, size_t n) {
     if (hr == 0) hr = 12;
     snprintf(buf, n, "%d:%02d %s", hr, minute, hour >= 12 ? "PM" : "AM");
   }
-  if (!buf[0]) copy_str(buf, n, "9:41");
 }
 
 extern "C" int ui2_app_covers(void);
@@ -3074,6 +3074,7 @@ extern "C" void ui2_app_init(void) {
   ui2_refresh_services(app);
   ui2_refresh_playback(app);
   app.bt_setting_on = hui_setting_get(HUI_SET_BT_ON) > 0;
+  halo_input_set_keys_screen_off(hui_setting_get(HUI_SET_KEYS_SCREEN_OFF) != 0);
   halo_diag_reset();
   ui2_poll_diag(app, true, 0);
   int bl = halo_system_brightness_get();
@@ -3084,6 +3085,7 @@ extern "C" void ui2_app_init(void) {
   setup_home_page(app);
   app.inited = true;
   app.setup_done = false;
+  ui3_shade_init(app);
   app.dirty = true;
   halo_damage_all();
 }
@@ -3149,7 +3151,7 @@ static void handle_event(Ui2App &app, const hui_event &ev) {
       }
       break;
     case HUI_EV_ART:
-      if (ev.value > 0) halo_damage_all();
+      if (ev.value > 0 && !ui3_shade_active()) halo_damage_all();
       break;
     case HUI_EV_LYRICS:
       if (ev.id == app.lyrics_track) {
@@ -3279,6 +3281,7 @@ extern "C" void ui2_app_tick(float dt) {
   // Setting snapshot for the bar, and battery bucket hysteresis (never read in draw).
   {
     const bool bt_on = hui_setting_get(HUI_SET_BT_ON) > 0;
+    halo_input_set_keys_screen_off(hui_setting_get(HUI_SET_KEYS_SCREEN_OFF) != 0);
     if (bt_on != app.bt_setting_on) {
       app.bt_setting_on = bt_on;
       changed = true;
@@ -3357,6 +3360,10 @@ extern "C" void ui2_app_tick(float dt) {
   }
 
   if (app.has_track && halo_display_is_on()) app.np_time += dt;
+
+  // Lock page and the like: they keep their own picture, the page below gets no touch and does not repaint.
+  ui3_shade_tick(app, dt);
+  if (ui3_shade_touch(app)) return;
 
   // ---- updates: dialogs are modal; the keyboard is an overlay while pages keep ticking ----
   const bool kb_at_tick_start = app.kb_open;
@@ -3438,8 +3445,8 @@ extern "C" void ui2_app_tick(float dt) {
     // or on a frame where a drag just dismissed it.
     if (!app.kb_open && !kb_at_tick_start) back_gesture_update(app);
 
-    // Previous key hold 0.8 s = back on every page but Now Playing.
-    if (!app.kb_open && !kb_at_tick_start && app.depth > 0 && cur && cur->screen != UI2_SCR_NOW_PLAYING) {
+    // Previous key hold 0.8 s = back on every page but Now Playing. Not in the dark: the page stays as it was.
+    if (halo_display_is_on() && !app.kb_open && !kb_at_tick_start && app.depth > 0 && cur && cur->screen != UI2_SCR_NOW_PLAYING) {
       uint8_t down = halo_hiby_keys_down();
       if (down & HALO_HIBY_KEY_PREV) {
         app.prev_key_hold_ms += (int)(dt * 1000.0f + 0.5f);
@@ -3511,6 +3518,11 @@ extern "C" void ui2_app_tick(float dt) {
 extern "C" void ui2_app_draw(void) {
   Ui2App &app = g_app;
   if (!app.inited) return;
+  if (ui3_shade_active()) {
+    ui3_shade_draw(app);
+    draw_volume_overlay(app);
+    return;
+  }
   Ui2Page *top = ui2_nav_top();
   // While a push waits for its first rows the stack top is the child, but the
   // screen still shows the parent full (content + bar) with its pressed row.
@@ -3559,6 +3571,7 @@ void ui2_list_catch(HaloList &l) {
 
 // Home (at rest or while swiped) and the library pages paint every pixel themselves: the black clear before it would be wasted.
 extern "C" int ui2_app_covers(void) {
+  if (ui3_shade_active()) return 1;
   const Ui2Page *top = ui2_nav_top();
   if (g_app.push_wait && g_app.trans_mode == UI2_TRANS_NONE && g_app.depth > 0)
     top = &g_app.pages[g_app.depth - 1];
@@ -3572,7 +3585,8 @@ extern "C" void ui2_app_key(uint8_t mask) {
   Ui2App &app = g_app;
   if (!app.inited) return;
   if (!mask) return;
-  if (app.battery_low_open) {
+  if (ui3_shade_key(app, mask)) return;
+  if (app.battery_low_open && halo_display_is_on()) {  // in the dark the key acts and the dialog waits
     ui2_battery_low_close(app);
     halo_damage_all();
     return;

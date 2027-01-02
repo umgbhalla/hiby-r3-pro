@@ -376,8 +376,7 @@ void lock_draw(Ui2App &app, Ui2Page &page) {
   full_bg();
 
   if (band_hits_text(92, 76, 87)) {
-    const char *clock = app.clock_buf[0] ? app.clock_buf : "9:41";
-    ui2_text_style(UI2_TS_CLOCK, clock, 180, 92, 1, 300);
+    ui2_text_style(UI2_TS_CLOCK, app.clock_buf, 180, 92, 1, 300);
   }
 
   // cover_shadow is not shipped (widget helper is a safe no-op).
@@ -400,11 +399,11 @@ void lock_draw(Ui2App &app, Ui2Page &page) {
   }
 
   if (band_hits_text(400, 19, 22)) {
-    const char *title = (app.has_track && app.tr.title[0]) ? app.tr.title : "Amber Hour";
+    const char *title = (app.has_track && app.tr.title[0]) ? app.tr.title : "";
     ui2_text_style(UI2_TS_NP_TITLE, title, 180, 400, 1, 336);
   }
   if (band_hits_text(422, 16, 18)) {
-    const char *artist = (app.has_track && app.tr.artist[0]) ? app.tr.artist : "Copper & Pine";
+    const char *artist = (app.has_track && app.tr.artist[0]) ? app.tr.artist : "";
     ui2_text_style(UI2_TS_NP_SUB, artist, 180, 422, 1, 336);
   }
   if (band_hits_text(462, 16, 18))
