@@ -10,6 +10,7 @@
 
 #define WATCH_MS 20000     /* no computer took the new mode: go back, or adb would be lost */
 #define LEAVE_MS 3000      /* unplugged for this long: the mode ends */
+#define EJECT_MS 1000      /* how often to look whether the computer has ejected the card */
 
 static int node(svc_core *S, const char *name, const char *text)
 {
@@ -125,6 +126,7 @@ static void usb_done(svc_core *S, svc_job *j)
     S->st.usb_connected = 0;
     S->usb_seen = 0;
     S->usb_leave = 0;
+    S->usb_look = S->now + EJECT_MS;
     /* A release build may become a DAC before the cable is in; adb must never wait that long. */
     S->usb_watch = S->st.usb_mode == USB_STORAGE || (S->st.usb_mode == USB_DAC && SVC_DEV) ? S->now + WATCH_MS : 0;
     if (j->rc) svc_error(S, j->rc, j->rc == CORE_ERR_BUSY ? "the card is in use" : "the USB mode could not be changed");
@@ -194,6 +196,12 @@ void svc_usb_init(svc_core *S)
 void svc_usb_tick(svc_core *S)
 {
     if (S->usb_busy) return;
+    /* "Eject" on the computer: the driver closes the card by itself and says nothing. Seen on the player with macOS. */
+    if (S->st.usb_mode == USB_STORAGE && S->now >= S->usb_look) {
+        S->usb_look = S->now + EJECT_MS;
+        if (svc_lun_empty(S)) { usb_switch(S, USB_CHARGE); return; }
+    }
+    if (S->st.usb_mode == USB_STORAGE) svc_wake_at(S, S->usb_look);
     if (S->st.usb_mode != USB_CHARGE) {
         int lost = S->usb_watch && S->now >= S->usb_watch;
         if (lost || (S->usb_leave && S->now >= S->usb_leave)) {

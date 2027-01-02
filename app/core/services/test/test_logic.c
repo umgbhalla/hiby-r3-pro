@@ -429,6 +429,19 @@ static void t_usb(void)
     CHECK_INT(status().cards, 1);
     CHECK_INT(F.mounted_bad, 0);
 
+    /* "Eject" on the computer: the cable stays in, and the card comes back at once */
+    fake_put(SYS_GADGET "state", "CONFIGURED\n");
+    log_clear();
+    svc_usb_set_mode(USB_STORAGE);
+    run_for(5000);
+    CHECK_INT(status().usb_mode, USB_STORAGE);
+    fake_put(SYS_LUN, "\n");
+    run_for(1500);
+    CHECK_INT(status().usb_mode, USB_CHARGE);
+    CHECK_INT(said("\nmount /dev/mmcblk0p1 /mnt/sd_0"), 1);
+    CHECK_INT(status().cards, 1);
+    CHECK_INT(F.mounted_bad, 0);
+
     /* the card is in use and stays so */
     F.umount_rc = CORE_ERR_BUSY;
     ev_clear();

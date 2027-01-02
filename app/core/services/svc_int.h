@@ -112,7 +112,7 @@ struct svc_core {
     /* usb */
     svc_usb_mode usb_want;
     int      usb_busy, usb_seen;      /* seen: the computer has configured us since the switch */
-    int64_t  usb_watch, usb_leave;
+    int64_t  usb_watch, usb_leave, usb_look;
     /* bluetooth */
     int      bt_op, bt_scanning, bt_tries;
     int      bt_scan_want, wifi_scan_want;         /* asked for while the radio still starts */
