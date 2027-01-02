@@ -115,6 +115,7 @@ struct svc_core {
     int64_t  usb_watch, usb_leave;
     /* bluetooth */
     int      bt_op, bt_scanning, bt_tries;
+    int      bt_scan_want, wifi_scan_want;         /* asked for while the radio still starts */
     int64_t  bt_until, bt_retry, bt_scan_end, bt_scan_read;
     char     bt_target[18];
     svc_bt_device bt_dev[SVC_BT_MAX];

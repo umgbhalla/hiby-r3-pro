@@ -211,7 +211,7 @@ static void apply_setting(cfg_id id, int32_t v)
     case CFG_DSD_MODE: eng_set_dsd_mode(G.eng, (out_mode)v); break;
     default: break;
     }
-    if (G.wav) return;
+    if (G.no_svc) return;
     switch (id) {
     case CFG_BT_ON: svc_bt_enable(v); break;
     case CFG_BT_CODEC: svc_bt_set_codec((svc_bt_codec)v); break;
@@ -359,7 +359,7 @@ static core_port choose_port(uint8_t jacks, int bt, core_port forced)
 static int lineout_ok(void)
 {
     svc_status s;
-    if (G.wav) return 1;
+    if (G.no_svc) return 1;
     memset(&s, 0, sizeof s);
     svc_get_status(&s);
     return (s.jacks & port_jacks(PORT_LINEOUT)) != 0;
@@ -374,13 +374,13 @@ static void ctl_route(int again)
     uint8_t before;
     int bt, lost, resume, same_bt;
     memset(&s, 0, sizeof s);
-    if (!G.wav) svc_get_status(&s);
+    if (!G.no_svc) svc_get_status(&s);
     bt = s.bt == LINK_CONNECTED && s.bt_addr[0];
     lock();
     old = G.port;
     before = G.jacks;
     /* also when it was chosen in the moment the plug moved */
-    if (!G.wav && (!(s.jacks & port_jacks(PORT_LINEOUT)) || (s.jacks & ~before & port_jacks(PORT_LINEOUT)))) cfg_set(CFG_LINEOUT, 0);
+    if (!G.no_svc && (!(s.jacks & port_jacks(PORT_LINEOUT)) || (s.jacks & ~before & port_jacks(PORT_LINEOUT)))) cfg_set(CFG_LINEOUT, 0);
     lost = plug_lost(old, before, s.jacks) || (old == PORT_BLUETOOTH && !bt);
     if (lost && old == G.forced) G.forced = PORT_OFF;
     want = choose_port(s.jacks, bt, G.forced);
@@ -402,7 +402,7 @@ static void ctl_now_playing(void)
 {
     eng_status s;
     lib_track t;
-    if (G.wav || G.port != PORT_BLUETOOTH) return;
+    if (G.no_svc || G.port != PORT_BLUETOOTH) return;
     eng_get_status(G.eng, &s);
     if (!s.id || lib_get_track(G.lib, s.id, &t) < 0) return;
     svc_bt_now_playing(&t.tags, s.duration_ms, s.position_ms, s.state == ENG_PLAYING);
@@ -446,9 +446,9 @@ static void ctl_fade_end(ctl *c, int off)
         eng_sync(G.eng, 2500);    /* silent before the volume goes back to what it was */
         ctl_let_go();
         ctl_volume(c);
-        if (!G.wav) svc_power_off();
+        if (!G.no_svc) svc_power_off();
     } else {
-        if (!G.wav) svc_sleep_timer(0);   /* or the services switch off anyway after a minute */
+        if (!G.no_svc) svc_sleep_timer(0);   /* or the services switch off anyway after a minute */
         ctl_volume(c);
     }
 }
@@ -587,7 +587,7 @@ static void ctl_message(ctl *c, const pl_msg *m)
     default: break;
     }
     ctl_let_go();
-    if (G.wav) return;
+    if (G.no_svc) return;
     switch (m->type) {
     case MSG_EJECT: svc_card_eject(m->a); break;
     case MSG_USB_MODE: svc_usb_set_mode((svc_usb_mode)m->a); break;
@@ -633,7 +633,7 @@ static void *control(void *arg)
         if (todo & DO_SAVE) job(JOB_SAVE, 0, 0, 0, 0, NULL);
         if (have) { ctl_message(&c, &m); continue; }
         if (c.playing && eng_now_us() >= c.alive_at) {
-            if (!G.wav) svc_activity();
+            if (!G.no_svc) svc_activity();
             c.alive_at = eng_now_us() + ALIVE_MS * 1000u;
         }
         if (!eng_sig_wait(&G.s_ctl, ctl_wait_ms(&c))) ctl_fade_step(&c);
@@ -709,6 +709,7 @@ int pl_init(const pl_config *c)
     snprintf(G.dir, sizeof G.dir, "%s", dir);
     if (c && c->music_dir) snprintf(G.music, sizeof G.music, "%s", c->music_dir);
     G.wav = c && c->wav_out;
+    G.no_svc = G.wav && !c->services;
     ok_dir = make_dirs(G.dir) >= 0;
     if (pipe(G.fd) == 0) {
         fcntl(G.fd[0], F_SETFL, O_NONBLOCK); fcntl(G.fd[1], F_SETFL, O_NONBLOCK);
@@ -737,7 +738,7 @@ int pl_init(const pl_config *c)
     pl_store_load();
     if (!ok_dir) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_IO, "Settings cannot be saved");
     memset(&s, 0, sizeof s);
-    if (!G.wav) {
+    if (!G.no_svc) {
         if (svc_start(&sh) < 0) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_IO, "Bluetooth, Wi-Fi and battery are off");
         svc_get_status(&s);
     }
@@ -752,7 +753,7 @@ void pl_shutdown(void)
     if (!G.up) return;
     eng_pause(G.eng);
     eng_sync(G.eng, 2500);
-    if (!G.wav) svc_stop();           /* no hook runs after this */
+    if (!G.no_svc) svc_stop();           /* no hook runs after this */
     atomic_store(&G.quit, 1);
     eng_sig_post(&G.s_ctl);
     eng_sig_post(&G.s_work);
@@ -1133,7 +1134,7 @@ int pl_eq_preset_bands(int p, int16_t out[CFG_EQ_BANDS])
 
 /* ======== system ======== */
 
-#define SVC(call) (G.up && !G.wav ? (call) : CORE_ERR_STATE)
+#define SVC(call) (G.up && !G.no_svc ? (call) : CORE_ERR_STATE)
 
 void pl_get_services(svc_status *out)
 {
@@ -1141,14 +1142,14 @@ void pl_get_services(svc_status *out)
     memset(out, 0, sizeof *out);
     out->battery = -1;
     out->sleep_left_s = -1;
-    if (G.up && !G.wav) svc_get_status(out);
+    if (G.up && !G.no_svc) svc_get_status(out);
 }
 
 int pl_activity(void)
 {
     if (!G.up) return CORE_ERR_STATE;
     pl_todo(DO_UNFADE);
-    return G.wav ? CORE_OK : svc_activity();
+    return G.no_svc ? CORE_OK : svc_activity();
 }
 
 int pl_screen(int on)

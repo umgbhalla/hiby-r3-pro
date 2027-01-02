@@ -567,11 +567,20 @@ static void t_bt(void)
     run_for(0);
     CHECK_INT(status().bt, LINK_STARTING);
     CHECK_INT(said("BT:ON"), 1);
+    CHECK_INT(status().bt_scanning, 0);
+    svc_bt_scan(1);                                      /* the switch asks for both at once: this one waits */
+    run_for(0);
+    CHECK_INT(said("BT:SCAN"), 0);
+    CHECK_INT(status().bt_scanning, 1);
     sys("BT:ON:WAITINIT");
     run_for(2100);
     CHECK_INT(said("BT:ON"), 2);
     sys("BT:ON:OK");
     CHECK_INT(status().bt, LINK_IDLE);
+    CHECK_INT(said("BT:SCAN"), 1);
+    run_for(21000);
+    CHECK_INT(status().bt_scanning, 0);
+    log_clear();
     CHECK_INT(cfg_get(CFG_BT_ON), 1);
     fake_put(BT_LIST_FILE, "[{\"Name\":\"Old\",\"Address\":\"" A1 "\",\"Paired\":true,\"Icon\":\"audio-card\"}]");
     sys("BT:LIST:OK");
@@ -686,9 +695,15 @@ static void t_wifi(void)
     run_for(0);
     CHECK_INT(said("WIFI:ON:wlan0"), 1);
     CHECK_INT(status().wifi, LINK_STARTING);
+    svc_wifi_scan();
+    run_for(0);
+    CHECK_INT(status().wifi_scanning, 1);
     F.wpa_up = 1;
     sys("WIFI:ON:OK");
     CHECK_INT(status().wifi, LINK_IDLE);
+    CHECK_INT(status().wifi_scanning, 1);
+    run_for(7000);
+    CHECK_INT(status().wifi_scanning, 0);
 
     F.scan = "bssid / frequency / signal level / flags / ssid\n"
              "02:00:00:00:00:01\t2412\t-70\t[WPA2-PSK-CCMP][ESS]\tHome\n"

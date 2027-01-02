@@ -406,7 +406,7 @@ static int has_word(const char *s, const char *lower)
 static void bt_value(bt_node *nd, const char *key, const char *val, int is_str)
 {
     int yes = !strcmp(val, "true") || !strcmp(val, "yes") || !strcmp(val, "1");
-    if (has_word(key, "address")) {
+    if (has_word(key, "address") || !strcmp(key, "MAC")) {     /* MAC: what bt-adapter of this player writes */
         char m[18];
         if (svc_is_mac(val) && svc_find_mac(val, m)) memcpy(nd->d.addr, m, sizeof m);
     } else if (!strcmp(key, "Alias")) {

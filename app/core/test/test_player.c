@@ -56,7 +56,7 @@ int main(int argc, char **argv)
     tk_join(wav, sizeof wav, argv[2], "out.wav");
     alarm(120);
 
-    pl_config c = { data, music, wav };
+    pl_config c = { data, music, wav, 0 };
     int r = pl_init(&c);
     CHECK(r == CORE_OK, "pl_init: %s", core_strerror(r));
     if (r < 0) return 1;

@@ -97,6 +97,15 @@ static void lists(void)
     CHECK_STR(d[0].name, "\xf0\x9f\x98\x80? ?");
 
     /* every cut, every flipped bit, and random soup. The sanitizers are the judge. */
+    /* measured: /data/bt_scan.txt of firmware 2.2, name and address changed */
+    a = "{\n\t\"DEVICE\":\t[{\n\t\t\t\"MAC\":\t\"AA:BB:CC:00:00:07\",\n\t\t\t\"Name\":\t\"Desk\",\n\t\t\t\"Alias\":\t\"Desk\",\n"
+        "\t\t\t\"Icon\":\t\"computer\",\n\t\t\t\"Class\":\t3670284,\n\t\t\t\"LegacyPairing\":\tfalse,\n\t\t\t\"Paired\":\tfalse,\n"
+        "\t\t\t\"RSSI\":\t-59,\n\t\t\t\"UUIDs\":\t[\"AudioSource\"]\n\t\t}]\n}\n";
+    CHECK_INT(svc_bt_list_parse(a, strlen(a), d, 4), 1);
+    CHECK_STR(d[0].addr, "AA:BB:CC:00:00:07");
+    CHECK_STR(d[0].name, "Desk");
+    CHECK_INT(d[0].paired, 0);
+    CHECK_INT(d[0].audio, 0);
     a = "{\"devices\":[{\"Name\":\"A\\u00e9\\\"\",\"Address\":\"AA:BB:CC:00:00:01\",\"Class\":2360324,\"UUIDs\":[[\"x\",{}],\"AudioSink\"]},"
         "{\"Address\":\"AA:BB:CC:00:00:02\",\"Connected\":true}]}";
     size_t n = strlen(a);

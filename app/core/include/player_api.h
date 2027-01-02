@@ -27,8 +27,9 @@ extern "C" {
 typedef struct pl_config {          /* all may be NULL or 0 */
     const char *data_dir;           /* default /data/hibyui/core */
     const char *music_dir;          /* default: the mounted cards */
-    const char *wav_out;            /* write sound to this file, no sound device and no service is touched.
+    const char *wav_out;            /* write sound to this file: no sound device is opened and, without "services", no service runs.
                                      * "/dev/null": silent, but at real speed */
+    int         services;           /* with wav_out: start the services all the same. Sound still goes only there */
 } pl_config;
 int  pl_init(const pl_config *c);
 void pl_shutdown(void);             /* goes quiet, saves, stops all threads */

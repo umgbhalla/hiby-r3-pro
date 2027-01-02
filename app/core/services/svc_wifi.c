@@ -273,12 +273,18 @@ static void wifi_up(svc_core *S)
     S->wpa_events = 1;
     poll_soon(S, 0);
     list_read(S);
+    if (S->wifi_scan_want) {
+        svc_cmd c = { .kind = CMD_WIFI_SCAN };
+        S->wifi_scan_want = 0;
+        svc_wifi_cmd(S, &c);
+    }
 }
 
 static void failed(svc_core *S, int code, const char *text)
 {
     S->st.wifi = LINK_FAILED;
     S->wifi_until = 0;
+    S->wifi_scan_want = 0;
     svc_error(S, code, text);
 }
 
@@ -345,7 +351,7 @@ static void wifi_off(svc_core *S)
     S->st.wifi = LINK_OFF;
     receivers(S);
     S->wpa_events = 0;
-    S->wifi_join = S->wifi_is_new = S->wifi_wrong = S->wifi_count = 0;
+    S->wifi_join = S->wifi_is_new = S->wifi_wrong = S->wifi_count = S->wifi_scan_want = 0;
     S->wifi_until = S->wifi_poll = S->wifi_scan_due = S->wifi_ip_wait = 0;
     put(S->st.wifi_ssid, sizeof S->st.wifi_ssid, "");
     put(S->st.wifi_ip, sizeof S->st.wifi_ip, "");
@@ -464,6 +470,7 @@ void svc_wifi_cmd(svc_core *S, const svc_cmd *c)
         else if (c->a) svc_error(S, CORE_ERR_STATE, "starts when Wi-Fi is connected");
         return;
     }
+    if (c->kind == CMD_WIFI_SCAN && S->st.wifi == LINK_STARTING) { S->wifi_scan_want = 1; return; }
     if (S->st.wifi < LINK_IDLE || S->st.wifi == LINK_FAILED) { svc_error(S, CORE_ERR_STATE, "Wi-Fi is off"); return; }
     memcpy(j.s1, c->s1, sizeof c->s1);
     switch (c->kind) {

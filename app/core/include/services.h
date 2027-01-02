@@ -47,7 +47,7 @@ void svc_get_status(svc_status *out);      /* any thread, never blocks */
 
 /* ---- Bluetooth ---- */
 int svc_bt_enable(int on);
-int svc_bt_scan(int on);                   /* stops by itself after 20 s */
+int svc_bt_scan(int on);                   /* stops by itself after 12 s */
 int svc_bt_devices(svc_bt_device *out, int max);
 int svc_bt_pair(const char *addr);         /* and connect */
 int svc_bt_connect(const char *addr);

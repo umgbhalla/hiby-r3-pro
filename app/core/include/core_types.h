@@ -232,6 +232,7 @@ typedef struct svc_status {
     char     wifi_ssid[33], wifi_ip[16];
     uint64_t card_free, card_size;
     int32_t  sleep_left_s;       /* sleep timer, -1 off */
+    uint8_t  bt_scanning, wifi_scanning;   /* a search runs, or starts as soon as the radio is up */
 } svc_status;
 
 typedef enum svc_key { SVC_KEY_NONE = 0, SVC_KEY_PLAY, SVC_KEY_NEXT, SVC_KEY_PREV, SVC_KEY_VOL_UP, SVC_KEY_VOL_DOWN } svc_key;

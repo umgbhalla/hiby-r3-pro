@@ -26,6 +26,8 @@ void svc_error(svc_core *S, int code, const char *text)
 void svc_publish(svc_core *S)
 {
     S->st.sleep_left_s = -1;                       /* worked out when somebody asks */
+    S->st.bt_scanning = S->bt_scanning || S->bt_scan_want;
+    S->st.wifi_scanning = S->wifi_scan_due || S->wifi_scan_want;
     pthread_mutex_lock(&S->mu);
     /* st starts from zeroed memory and is only ever changed field by field */
     int diff = memcmp(&S->pub, &S->st, sizeof S->st) != 0 || (S->pub_sleep != 0) != (S->sleep_due != 0);

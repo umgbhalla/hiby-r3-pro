@@ -89,7 +89,7 @@ static int start(const char *wav)
     tk_join(music, sizeof music, audio, "e2e");
     if (wav[0] == '/') snprintf(out, sizeof out, "%s", wav);
     else tk_join(out, sizeof out, work, wav);
-    pl_config c = { data, music, out };
+    pl_config c = { data, music, out, 0 };
     int r = pl_init(&c);
     CHECK(r == CORE_OK, "pl_init: %s", core_strerror(r));
     if (r < 0) return 0;

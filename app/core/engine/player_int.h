@@ -64,7 +64,8 @@ typedef struct pl_lyrics { core_id id; int n; lib_lyric line[1000]; char text[64
 typedef struct pl_state {
     int        up;
     char       dir[200], music[CORE_PATH];
-    int        wav;
+    int        wav;            /* sound goes to a file or nowhere, never to a device */
+    int        no_svc;         /* the services were not started */
     output    *out;
     engine    *eng;
     library   *lib;

@@ -230,7 +230,7 @@ static void export_list(core_id id)
     if (name[0] && !G.music[0]) {
         svc_status s;
         memset(&s, 0, sizeof s);
-        if (!G.wav) svc_get_status(&s);
+        if (!G.no_svc) svc_get_status(&s);
         if (!(s.cards & 1)) { pl_event_out(PL_EV_NOTICE, id, CORE_ERR_NOENT, "No card to export to"); return; }
     }
     if (name[0]) {

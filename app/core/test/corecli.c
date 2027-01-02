@@ -169,7 +169,7 @@ static int api(const char *wav, char **files, int n)
 {
     char dir[] = "/tmp/corecli-XXXXXX";
     if (!mkdtemp(dir)) return fail("temporary folder", CORE_ERR_IO);
-    pl_config c = { dir, files[0], wav };
+    pl_config c = { dir, files[0], wav, 0 };
     (void)n;
     int r = pl_init(&c);
     if (r < 0) return fail("pl_init", r);

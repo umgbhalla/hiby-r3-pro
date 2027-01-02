@@ -9,7 +9,7 @@
 
 #define ON_MS       30000
 #define LINK_MS     30000
-#define SCAN_MS     20000
+#define SCAN_MS     12000     /* one search of the chip takes 10.24 s; bt-adapter writes its list only at the end */
 #define AUDIO_CONF  "/etc/bluetooth/audio.conf"
 
 /* ---- list --------------------------------------------------------------- */
@@ -83,7 +83,7 @@ static void op_end(svc_core *S, int code, const char *text)
     int op = S->bt_op;
     S->bt_op = BTOP_NONE;
     S->bt_until = S->bt_retry = 0;
-    if (op == BTOP_ON) S->st.bt = code ? LINK_FAILED : LINK_IDLE;
+    if (op == BTOP_ON) { S->st.bt = code ? LINK_FAILED : LINK_IDLE; if (code) S->bt_scan_want = 0; }
     else if (S->st.bt == LINK_CONNECTING) S->st.bt = S->st.bt_addr[0] ? LINK_CONNECTED : LINK_IDLE;
     if (code) svc_error(S, code, text);
 }
@@ -111,8 +111,19 @@ static void op_start(svc_core *S, int op, const char *what, const char *addr, in
     if (ask(S, what, addr, op)) op_end(S, CORE_ERR_BUSY, "busy, try again");
 }
 
+static void scan_start(svc_core *S)
+{
+    S->bt_scan_want = 0;
+    if (S->bt_scanning) return;
+    if (ask(S, "SCAN", NULL, 0)) { svc_error(S, CORE_ERR_BUSY, "busy, try again"); return; }
+    S->bt_scanning = 1;
+    S->bt_scan_end = S->now + SCAN_MS;
+    S->bt_scan_read = S->now + 3000;
+}
+
 static void scan_stop(svc_core *S)
 {
+    S->bt_scan_want = 0;
     if (!S->bt_scanning) return;
     S->bt_scanning = 0;
     S->bt_scan_end = S->bt_scan_read = 0;
@@ -244,7 +255,7 @@ static void bt_on(svc_core *S)
 static void bt_off(svc_core *S)
 {
     if (S->st.bt == LINK_OFF) return;
-    S->bt_scanning = 0;
+    S->bt_scanning = S->bt_scan_want = 0;
     S->bt_scan_end = S->bt_scan_read = 0;
     S->bt_op = BTOP_NONE;
     S->bt_until = S->bt_retry = 0;
@@ -267,15 +278,12 @@ void svc_bt_cmd(svc_core *S, const svc_cmd *c)
         return;
     }
     if (c->kind == CMD_BT_SCAN && !c->a) { scan_stop(S); return; }
+    if (c->kind == CMD_BT_SCAN && S->st.bt == LINK_STARTING) { S->bt_scan_want = 1; return; }
     if (S->st.bt < LINK_IDLE || S->st.bt == LINK_FAILED) { svc_error(S, CORE_ERR_STATE, "Bluetooth is off"); return; }
     if (S->bt_op) { svc_error(S, CORE_ERR_BUSY, "Bluetooth is busy"); return; }
     switch (c->kind) {
     case CMD_BT_SCAN:
-        if (S->bt_scanning) break;
-        if (ask(S, "SCAN", NULL, 0)) { svc_error(S, CORE_ERR_BUSY, "busy, try again"); break; }
-        S->bt_scanning = 1;
-        S->bt_scan_end = S->now + SCAN_MS;
-        S->bt_scan_read = S->now + 3000;
+        scan_start(S);
         break;
     case CMD_BT_PAIR: case CMD_BT_CONNECT: {
         svc_bt_device *d = find(S, c->s1);
@@ -301,6 +309,7 @@ static void op_result(svc_core *S, int ok)
     case BTOP_ON:
         op_end(S, ok ? CORE_OK : CORE_ERR_IO, "Bluetooth did not start");
         if (ok) ask(S, "LIST", NULL, 0);
+        if (ok && S->bt_scan_want) scan_start(S);
         break;
     case BTOP_PAIR: {
         svc_bt_device *d = find(S, addr);

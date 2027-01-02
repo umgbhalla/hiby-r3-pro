@@ -434,6 +434,9 @@ int halo_hiby_frame_at(int64_t now_us) {
     last_is = is;
   }
   if (activity && !was_dark) halo_system_activity();
+  // Somebody uses the player: restarts the "switch off when idle" timer, also for volume keys in the dark.
+  static int64_t told_us;
+  if (activity && now_us - told_us > 1000000) { told_us = now_us; hui_activity(); }
   // The tick consumes input wake flags (touch/PWR), advances the dim/off/standby timers,
   // restores the display on wake, and sets halo_woke().
   const uint8_t woke_bits = halo_system_tick(0);
