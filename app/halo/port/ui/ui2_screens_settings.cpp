@@ -133,7 +133,11 @@ enum {
   VF_ABOUT_AVAIL = 1u << 16,
   VF_ABOUT_SYN = 1u << 17,
   VF_WIFI_AVAIL = 1u << 18,
-  VF_DIAG_AVAIL = 1u << 19
+  VF_DIAG_AVAIL = 1u << 19,
+  VF_BT_ON = 1u << 20,
+  VF_BT_SCAN = 1u << 21,
+  VF_WIFI_ON = 1u << 22,
+  VF_WIFI_SCAN = 1u << 23
 };
 
 // Per-page private state (fits UI2Page::priv = 1024 bytes).
@@ -239,8 +243,11 @@ uint32_t g_bt_refresh_ms = 0;
 hui_wifi_net g_wifi[12];
 int g_wifi_n = 0;
 uint32_t g_wifi_refresh_ms = 0;
+bool g_bt_was_scanning = false;
+bool g_wifi_was_scanning = false;
 char g_bt_detail_addr[18] = {0};
 char g_bt_detail_name[64] = {0};
+bool g_bt_detail_audio = true;
 char g_wifi_ssid[33] = {0};
 
 // Local Screen Off / Player Off choices (persisted; brightness uses halo_system).
@@ -527,23 +534,62 @@ void eq_drag_label(int band, int32_t raw, char *out, size_t n) {
     snprintf(out, n, "%s   %.1f dB", label, (double)db);
 }
 
-// Bluetooth / Wi-Fi data refresh.
+bool bt_radio_on(const Ui2App &app) {
+  int32_t onv = hui_setting_get(HUI_SET_BT_ON);
+  if (onv != HUI_VALUE_INVALID) return onv > 0;
+  return app.services.bt != HUI_LINK_OFF && app.services.bt != HUI_LINK_FAILED &&
+         app.services.bt != HUI_LINK_UNAVAILABLE;
+}
+
+bool wifi_radio_on(const Ui2App &app) {
+  int32_t onv = hui_setting_get(HUI_SET_WIFI_ON);
+  if (onv != HUI_VALUE_INVALID) return onv > 0;
+  return app.services.wifi != HUI_LINK_OFF && app.services.wifi != HUI_LINK_FAILED &&
+         app.services.wifi != HUI_LINK_UNAVAILABLE;
+}
+
+int wifi_bars_for(int rssi) {
+  if (rssi == 0 || rssi <= -128) return 0;  // saved, not seen in the last search
+  if (rssi < -80) return 1;
+  if (rssi < -65) return 2;
+  return 3;
+}
+
+// Bluetooth / Wi-Fi data refresh. The radios write their list only when a search
+// ends, so never read a partial list while app.services.*_scanning is set.
 void refresh_bt_list(const Ui2App &app) {
+  g_bt_refresh_ms = halo_ms();
+  if (!bt_radio_on(app)) {
+    g_bt_n = 0;
+    return;
+  }
+  if (app.services.bt_scanning) return;
   g_bt_n = 0;
   if (app.caps.bt) {
-    int n = hui_bt_devices(g_bt, 8);
-    g_bt_n = n > 0 ? (n > 8 ? 8 : n) : 0;
+    hui_bt_device tmp[8];
+    int n = hui_bt_devices(tmp, 8);
+    if (n > 8) n = 8;
+    if (n < 0) n = 0;
+    // Audio devices keep their order; phones and computers (audio=0) go last.
+    for (int i = 0; i < n; i++)
+      if (tmp[i].audio) g_bt[g_bt_n++] = tmp[i];
+    for (int i = 0; i < n; i++)
+      if (!tmp[i].audio) g_bt[g_bt_n++] = tmp[i];
   }
-  g_bt_refresh_ms = halo_ms();
 }
 
 void refresh_wifi_list(const Ui2App &app) {
+  g_wifi_refresh_ms = halo_ms();
+  if (!wifi_radio_on(app)) {
+    g_wifi_n = 0;
+    return;
+  }
+  if (app.services.wifi_scanning) return;
   g_wifi_n = 0;
   if (app.caps.wifi) {
     int n = hui_wifi_networks(g_wifi, 12);
     g_wifi_n = n > 0 ? (n > 12 ? 12 : n) : 0;
   }
-  g_wifi_refresh_ms = halo_ms();
 }
 
 bool refresh_bt_if_changed(Ui2App &app) {
@@ -568,13 +614,21 @@ const char *link_text(hui_link l) {
   switch (l) {
     case HUI_LINK_OFF: return "Off";
     case HUI_LINK_STARTING: return "Starting";
-    case HUI_LINK_IDLE: return "Idle";
+    case HUI_LINK_IDLE: return "On";
     case HUI_LINK_CONNECTING: return "Connecting";
     case HUI_LINK_CONNECTED: return "Connected";
     case HUI_LINK_FAILED: return "Failed";
     case HUI_LINK_UNAVAILABLE: return "Unavailable";
     default: return "Off";
   }
+}
+
+void bt_result_toast(Ui2App &app, int rc) {
+  if (rc >= 0) return;
+  if (rc == HUI_ERR_BUSY)
+    ui2_toast_push(app, "Bluetooth is busy");
+  else
+    ui2_toast_push(app, ui2_err_label(rc));
 }
 
 const char *bt_codec_quality(const Ui2App &app, char *out, size_t n) {
@@ -642,9 +696,14 @@ void refresh_settings_top(Ui2App &app) {
       int32_t on = hui_setting_get(HUI_SET_BT_ON);
       if (app.services.bt == HUI_LINK_CONNECTED && app.services.bt_name[0])
         row_sub(r, app.services.bt_name);
-      else if (app.services.bt == HUI_LINK_CONNECTED || app.services.bt == HUI_LINK_CONNECTING ||
-               on > 0)
+      else if (app.services.bt == HUI_LINK_IDLE)
+        row_sub(r, "Not Connected");
+      else if (app.services.bt == HUI_LINK_CONNECTED ||
+               app.services.bt == HUI_LINK_CONNECTING || app.services.bt == HUI_LINK_STARTING ||
+               app.services.bt == HUI_LINK_FAILED)
         row_sub(r, link_text(app.services.bt));
+      else if (on > 0)
+        row_sub(r, "On");
       else
         row_sub(r, "Off");
     }
@@ -661,8 +720,14 @@ void refresh_settings_top(Ui2App &app) {
       int32_t on = hui_setting_get(HUI_SET_WIFI_ON);
       if (app.services.wifi == HUI_LINK_CONNECTED && app.services.wifi_ssid[0])
         row_sub(r, app.services.wifi_ssid);
-      else if (on > 0 || app.services.wifi != HUI_LINK_OFF)
+      else if (app.services.wifi == HUI_LINK_IDLE)
+        row_sub(r, "Not Connected");
+      else if (app.services.wifi == HUI_LINK_CONNECTED ||
+               app.services.wifi == HUI_LINK_CONNECTING || app.services.wifi == HUI_LINK_STARTING ||
+               app.services.wifi == HUI_LINK_FAILED)
         row_sub(r, link_text(app.services.wifi));
+      else if (on > 0)
+        row_sub(r, "On");
       else
         row_sub(r, "Off");
     }
@@ -1648,6 +1713,10 @@ void refresh_general(Ui2App &app) {
     RowSnap &r = v.rows[10];
     row_init(r, "Reset Settings");
     r.end = END_NONE;
+    if (app.reset_err_rc != 0) {
+      r.flags |= RF_DIS;
+      row_sub(r, "Unavailable");
+    }
   }
   {
     RowSnap &r = v.rows[11];
@@ -1674,7 +1743,15 @@ void draw_general_page(Ui2App &app, Ui2Page &page) {
     card_group(y, gn[g], [&](int j, RowSpec &r) {
       int i = gb[g] + j;
       row_to_spec(v.rows[i], r, st.pressed_row == i);
-      if (i == 11) {
+      if (i == 10) {
+        if (app.reset_err_rc != 0) {
+          r.disabled = true;
+          r.sub = "Unavailable";
+        } else {
+          r.disabled = false;
+          r.sub = nullptr;
+        }
+      } else if (i == 11) {
         if (app.reboot_err_rc != 0) {
           r.disabled = true;
           r.sub = "Unavailable";
@@ -1738,10 +1815,7 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
         else if (action == ACT_ABOUT) ui2_nav_push(UI2_SCR_ABOUT, nullptr, true);
         else if (action == ACT_DIAG) ui2_nav_push(UI2_SCR_DIAG, nullptr, true);
         else if (action == ACT_RESET) {
-          hui_settings_reset();
-          ui2_refresh_playback(app);
-          ui2_refresh_services(app);
-          ui2_toast_push(app, "Settings reset");
+          ui2_confirm_open(app, UI2_CONFIRM_RESET_SETTINGS);
         } else if (action == ACT_RESTART) {
           ui2_confirm_open(app, UI2_CONFIRM_REBOOT);
         }
@@ -2673,7 +2747,6 @@ void bt_refresh_services(Ui2App &app) { ui2_refresh_services(app); }
 
 void refresh_bt(Ui2App &app, Ui2Page &page) {
   ViewSnap &v = g_snap_tmp;
-  const SState &st = state_of(page);
   const int mode = page.launch.mode;
   if (mode == 2) {
     refresh_choice(app, HUI_SET_BT_CODEC);
@@ -2704,9 +2777,12 @@ void refresh_bt(Ui2App &app, Ui2Page &page) {
     v.rows_n = 3;
     {
       RowSnap &r = v.rows[0];
+      const bool can_connect = connected || g_bt_detail_audio;
       row_init(r, connected ? "Disconnect" : "Connect");
-      r.end = END_ARROW;
+      r.end = can_connect ? END_ARROW : END_NONE;
       row_sub(r, g_bt_detail_name[0] ? g_bt_detail_name : g_bt_detail_addr);
+      row_flag(r, RF_DIS, !can_connect);
+      if (!can_connect) row_sub(r, "Not an audio device");
     }
     {
       RowSnap &r = v.rows[1];
@@ -2728,30 +2804,37 @@ void refresh_bt(Ui2App &app, Ui2Page &page) {
     return;
   }
 
-  int32_t onv = hui_setting_get(HUI_SET_BT_ON);
-  bool on = onv > 0 || app.services.bt == HUI_LINK_CONNECTED ||
-            app.services.bt == HUI_LINK_CONNECTING || app.services.bt == HUI_LINK_IDLE;
-  const int dev_n = g_bt_n > 0 ? g_bt_n : 1;
-  v.list_n = dev_n;
-  v.rows_n = (uint8_t)(1 + dev_n + 1);
+  const bool on = bt_radio_on(app);
+  const bool scanning = on && app.services.bt_scanning != 0;
+  if (on) v.flags |= VF_BT_ON;
+  if (scanning) v.flags |= VF_BT_SCAN;
+  v.rows_n = 1;
   {
     RowSnap &r = v.rows[0];
     row_init(r, "Bluetooth");
     r.end = END_SWITCH;
     row_flag(r, RF_ON, on);
   }
+  if (!on) return;  // switch off: header/switch only, no list and no busy sign
+  const int dev_n = g_bt_n > 0 ? g_bt_n : 1;
+  v.list_n = dev_n;
+  v.rows_n = (uint8_t)(1 + dev_n + 1);
   for (int i = 0; i < dev_n; i++) {
     RowSnap &r = v.rows[1 + i];
     if (g_bt_n <= 0) {
-      row_init(r, "No devices");
-      row_sub(r, "Tap Devices to scan");
+      if (scanning) {
+        row_init(r, "Searching...");
+      } else {
+        row_init(r, "No devices");
+        row_sub(r, "Tap Devices to scan");
+      }
       r.flags |= RF_DIS;
       continue;
     }
     const hui_bt_device &dv = g_bt[i];
     row_init(r, dv.name[0] ? dv.name : dv.addr);
     char sub[96];
-    if (dv.connected) {
+    if (dv.connected && dv.audio) {
       const char *codec = app.services.bt_codec[0] ? app.services.bt_codec : "";
       const hui_setting_def *cd = hui_get_setting_def(HUI_SET_BT_CODEC);
       int32_t cv = hui_setting_get(HUI_SET_BT_CODEC);
@@ -2768,7 +2851,8 @@ void refresh_bt(Ui2App &app, Ui2Page &page) {
       copy_str(sub, sizeof(sub), "Not connected");
     }
     row_sub(r, sub);
-    r.end = END_GO;
+    r.end = dv.audio ? END_GO : END_NONE;
+    row_flag(r, RF_DIS, !dv.audio);
   }
   {
     RowSnap &r = v.rows[1 + dev_n];
@@ -2781,11 +2865,10 @@ void refresh_bt(Ui2App &app, Ui2Page &page) {
       r.end = END_NONE;
     }
   }
-  int frame = 0;
-  if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
-  char busy[16];
-  snprintf(busy, sizeof(busy), "busy_%d", frame);
-  copy_str(v.busy, sizeof(v.busy), busy);
+  if (scanning) {
+    const int frame = ui2_busy_frame(halo_ms());
+    copy_str(v.busy, sizeof(v.busy), ui2_busy_picture(frame));
+  }
 }
 
 void draw_bt_screen(Ui2App &app, Ui2Page &page) {
@@ -2815,8 +2898,9 @@ void draw_bt_screen(Ui2App &app, Ui2Page &page) {
   card_group(40 - s, 1, [&](int, RowSpec &r) {
     row_to_spec(v.rows[0], r, st.pressed_row == 0);
   });
+  if (!(v.flags & VF_BT_ON)) return;  // radio off: header/switch only
   if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132 - s, 0, 200);
-  if (band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 84, 115 - s);
+  if (v.busy[0] && band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 84, 115 - s);
   const int dev_n = v.list_n > 0 ? v.list_n : 1;
   const int dy = 143 - s;
   card_group(dy, dev_n, [&](int i, RowSpec &r) {
@@ -2841,9 +2925,13 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   }
   HaloFinger &f = halo_finger;
   const bool bt_avail = app.caps.bt && !ui2_setting_force_disabled(app, HUI_SET_BT_ON);
-  if (app.caps.bt && (uint32_t)(halo_ms() - g_bt_refresh_ms) >= 500u) {
-    if (refresh_bt_if_changed(app)) ui2_app_dirty(app);
-    (void)st;
+  if (app.caps.bt) {
+    const bool scanning_now = app.services.bt_scanning != 0;
+    const bool was = g_bt_was_scanning;
+    g_bt_was_scanning = scanning_now;
+    if ((was && !scanning_now) || (uint32_t)(halo_ms() - g_bt_refresh_ms) >= 500u) {
+      if (refresh_bt_if_changed(app)) ui2_app_dirty(app);
+    }
   }
   if (mode == 1) {
     // Device detail page.
@@ -2858,23 +2946,29 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
         int h = st.pressed_row;
         st.pressed_row = -1;
         if (h == 0) {
+          int rc = HUI_OK;
           if (app.services.bt == HUI_LINK_CONNECTED) {
-            hui_bt_disconnect(g_bt_detail_addr);
-          } else {
+            rc = hui_bt_disconnect(g_bt_detail_addr);
+          } else if (g_bt_detail_audio) {
             bool paired = false;
             for (int i = 0; i < g_bt_n; i++)
               if (strcmp(g_bt[i].addr, g_bt_detail_addr) == 0) paired = g_bt[i].paired;
-            if (!paired) hui_bt_pair(g_bt_detail_addr);
-            hui_bt_connect(g_bt_detail_addr);
+            rc = paired ? hui_bt_connect(g_bt_detail_addr) : hui_bt_pair(g_bt_detail_addr);
           }
+          bt_result_toast(app, rc);
           bt_refresh_services(app);
           refresh_bt_list(app);
           ui2_app_dirty(app);
         } else if (h == 1) {
-          hui_bt_forget(g_bt_detail_addr);
-          bt_refresh_services(app);
-          refresh_bt_list(app);
-          ui2_nav_pop(true);
+          int rc = hui_bt_forget(g_bt_detail_addr);
+          if (rc < 0) {
+            bt_result_toast(app, rc);
+            ui2_app_dirty(app);
+          } else {
+            bt_refresh_services(app);
+            refresh_bt_list(app);
+            ui2_nav_pop(true);
+          }
         } else if (h == 2) {
           if (!ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
             Ui2Launch l;
@@ -2893,9 +2987,10 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   }
   if (!bt_avail) return;
 
-  const int dev_n = g_bt_n > 0 ? g_bt_n : 1;
-  const int sq_y = 143 + dev_n * 64 + 11;
-  const int content_bottom = bt_list_bottom(g_bt_n, sq_y);
+  const bool bt_on = bt_radio_on(app);
+  const int dev_n = (bt_on && g_bt_n > 0) ? g_bt_n : (bt_on ? 1 : 0);
+  const int sq_y = 143 + (dev_n > 0 ? dev_n : 1) * 64 + 11;
+  const int content_bottom = bt_on ? bt_list_bottom(g_bt_n, sq_y) : 0;
   st.max_scroll = (float)(content_bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
@@ -2906,8 +3001,9 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   const int s = sscroll(st);
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0) hit = 0;
-    else {
+    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0)
+      hit = 0;
+    else if (bt_on) {
       int dh = group_hit((int)f.x0, (int)f.y0, 143 - s, dev_n, 0);
       if (dh >= 0 && g_bt_n > 0) hit = 10 + dh;
       else if (group_hit((int)f.x0, (int)f.y0, sq_y - s, 1, 0) == 0) hit = 5;
@@ -2922,47 +3018,48 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
       int row = st.pressed_row;
       st.pressed_row = -1;
       if (row == 0) {
-        bool cur_on = hui_setting_get(HUI_SET_BT_ON) > 0 || app.services.bt == HUI_LINK_CONNECTED ||
-                      app.services.bt == HUI_LINK_CONNECTING || app.services.bt == HUI_LINK_IDLE;
+        bool cur_on = bt_radio_on(app);
         bool next = !cur_on;
         hui_bt_enable(next ? 1 : 0);
         if (!ui2_setting_force_disabled(app, HUI_SET_BT_ON)) hui_setting_set(HUI_SET_BT_ON, next ? 1 : 0);
-        bt_refresh_services(app);
         if (next) {
-          hui_bt_scan(1);
-          st.scanning = true;
-          st.scan_start_ms = halo_ms();
+          int rc = hui_bt_scan(1);
+          bt_result_toast(app, rc);
         } else {
           hui_bt_scan(0);
-          st.scanning = false;
+          g_bt_n = 0;
         }
+        bt_refresh_services(app);
         refresh_bt_list(app);
         ui2_app_dirty(app);
-      } else if (row == 5) {
+      } else if (row == 5 && bt_on) {
         if (!ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
           Ui2Launch l;
           l.mode = 2;
           copy_str(l.title, sizeof(l.title), "Sound Quality");
           ui2_nav_push(UI2_SCR_BT, &l, true);
         }
-      } else if (row >= 10 && g_bt_n > 0) {
+      } else if (row >= 10 && bt_on && g_bt_n > 0) {
         int di = row - 10;
         if (di >= 0 && di < g_bt_n) {
           if (f.x0 >= 296.0f) {
             copy_str(g_bt_detail_addr, sizeof(g_bt_detail_addr), g_bt[di].addr);
             copy_str(g_bt_detail_name, sizeof(g_bt_detail_name), g_bt[di].name);
+            g_bt_detail_audio = g_bt[di].audio != 0;
             Ui2Launch l;
             l.mode = 1;
             copy_str(l.title, sizeof(l.title), g_bt[di].name[0] ? g_bt[di].name : g_bt[di].addr);
             ui2_nav_push(UI2_SCR_BT, &l, true);
-          } else {
+          } else if (g_bt[di].audio) {
             const hui_bt_device &dv = g_bt[di];
-            if (dv.connected) {
-              hui_bt_disconnect(dv.addr);
-            } else {
-              if (!dv.paired) hui_bt_pair(dv.addr);
-              hui_bt_connect(dv.addr);
-            }
+            int rc = HUI_OK;
+            if (dv.connected)
+              rc = hui_bt_disconnect(dv.addr);
+            else if (dv.paired)
+              rc = hui_bt_connect(dv.addr);
+            else
+              rc = hui_bt_pair(dv.addr);  // pair() connects itself; never call connect() after it
+            bt_result_toast(app, rc);
             bt_refresh_services(app);
             refresh_bt_list(app);
           }
@@ -2974,22 +3071,23 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
     }
   }
   // Tap header "Devices" to start/stop scanning.
-  if (f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f && f.x0 >= 8.0f &&
-      f.x0 < 352.0f) {
-    st.scanning = !st.scanning;
-    hui_bt_scan(st.scanning ? 1 : 0);
-    if (st.scanning) st.scan_start_ms = halo_ms();
+  if (bt_on && f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f &&
+      f.x0 >= 8.0f && f.x0 < 352.0f) {
+    const bool scanning = app.services.bt_scanning != 0;
+    int rc = hui_bt_scan(scanning ? 0 : 1);
+    bt_result_toast(app, rc);
+    bt_refresh_services(app);
     refresh_bt_list(app);
     ui2_app_dirty(app);
   }
-  // Animate busy sign while scanning.
-  if (st.scanning) ui2_app_dirty(app);
+  // Busy sign animation comes from the cached busy picture in the snapshot
+  // (changes once per 83 ms only while scanning), so no unconditional dirty.
 }
 
 // --- Wi-Fi -----------------------------------------------------------------
 void refresh_wifi(Ui2App &app, Ui2Page &page) {
+  (void)page;
   ViewSnap &v = g_snap_tmp;
-  const SState &st = state_of(page);
   const bool wifi_avail = app.caps.wifi && !ui2_setting_force_disabled(app, HUI_SET_WIFI_ON);
   if (!wifi_avail) {
     v.rows_n = 1;
@@ -3001,33 +3099,44 @@ void refresh_wifi(Ui2App &app, Ui2Page &page) {
     return;
   }
   v.flags |= VF_WIFI_AVAIL;
-  int32_t onv = hui_setting_get(HUI_SET_WIFI_ON);
-  bool on = onv > 0 || app.services.wifi == HUI_LINK_CONNECTED ||
-            app.services.wifi == HUI_LINK_CONNECTING || app.services.wifi == HUI_LINK_IDLE;
-  const int net_n = g_wifi_n > 0 ? g_wifi_n : 1;
-  v.list_n = net_n;
-  v.rows_n = (uint8_t)(1 + net_n + 2);
+  const bool on = wifi_radio_on(app);
+  const bool scanning = on && app.services.wifi_scanning != 0;
+  if (on) v.flags |= VF_WIFI_ON;
+  if (scanning) v.flags |= VF_WIFI_SCAN;
+  v.rows_n = 1;
   {
     RowSnap &r = v.rows[0];
     row_init(r, "Wi-Fi");
     r.end = END_SWITCH;
     row_flag(r, RF_ON, on);
   }
+  if (!on) return;  // radio off: header/switch only, no list and no busy sign
+  const int net_n = g_wifi_n > 0 ? g_wifi_n : 1;
+  v.list_n = net_n;
+  v.rows_n = (uint8_t)(1 + net_n + 2);
   for (int i = 0; i < net_n; i++) {
     RowSnap &r = v.rows[1 + i];
     if (g_wifi_n <= 0) {
-      row_init(r, "No networks");
-      row_sub(r, "Tap Networks to scan");
+      if (scanning) {
+        row_init(r, "Searching...");
+      } else {
+        row_init(r, "No networks");
+        row_sub(r, "Tap Networks to scan");
+      }
       r.flags |= RF_DIS;
       continue;
     }
     const hui_wifi_net &wn = g_wifi[i];
     row_init(r, wn.ssid);
     char sub[64];
-    if (wn.connected) copy_str(sub, sizeof(sub), "Connected");
+    const bool seen = wn.rssi != 0;
+    if (wn.connected)
+      copy_str(sub, sizeof(sub), "Connected");
     else if (app.services.wifi == HUI_LINK_CONNECTING && app.services.wifi_ssid[0] &&
              strcmp(app.services.wifi_ssid, wn.ssid) == 0)
       copy_str(sub, sizeof(sub), "Connecting");
+    else if (!seen)
+      copy_str(sub, sizeof(sub), wn.saved ? "Saved, not in range" : "Not in range");
     else if (wn.saved)
       copy_str(sub, sizeof(sub), "Saved");
     else
@@ -3036,26 +3145,21 @@ void refresh_wifi(Ui2App &app, Ui2Page &page) {
     row_flag(r, RF_BLUE, wn.connected);
     r.end = END_NET;
     row_flag(r, RF_LOCK, wn.secured);
-    int bars = 3;
-    if (wn.rssi < -80) bars = 1;
-    else if (wn.rssi < -65) bars = 2;
-    if (wn.rssi == 0) bars = 3;
-    r.bars = (uint8_t)bars;
+    r.bars = (uint8_t)wifi_bars_for(wn.rssi);
   }
   for (int i = 0; i < 2; i++) {
     RowSnap &r = v.rows[1 + net_n + i];
     row_init(r, i == 0 ? "AirPlay" : "DLNA");
     r.end = END_SWITCH;
-    bool cap = i == 0 ? app.caps.airplay != 0 : app.caps.dlna != 0;
-    row_flag(r, RF_ON, cap && (i == 0 ? app.services.airplay != 0 : app.services.dlna != 0));
-    row_flag(r, RF_DIS, !cap);
-    if (!cap) row_sub(r, "Unavailable");
+    // Held grey until the owner has tried both services on the player.
+    row_flag(r, RF_ON, false);
+    row_flag(r, RF_DIS, true);
+    row_sub(r, "Unavailable");
   }
-  int frame = 0;
-  if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
-  char busy[16];
-  snprintf(busy, sizeof(busy), "busy_%d", frame);
-  copy_str(v.busy, sizeof(v.busy), busy);
+  if (scanning) {
+    const int frame = ui2_busy_frame(halo_ms());
+    copy_str(v.busy, sizeof(v.busy), ui2_busy_picture(frame));
+  }
 }
 
 void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
@@ -3073,8 +3177,9 @@ void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
   card_group(40 - s, 1, [&](int, RowSpec &r) {
     row_to_spec(v.rows[0], r, st.pressed_row == 0);
   });
+  if (!(v.flags & VF_WIFI_ON)) return;  // radio off: header/switch only
   if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132 - s, 0, 220);
-  if (band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 92, 115 - s);
+  if (v.busy[0] && band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 92, 115 - s);
   const int net_n = v.list_n > 0 ? v.list_n : 1;
   const int ny = 143 - s;
   card_group(ny, net_n, [&](int i, RowSpec &r) {
@@ -3090,15 +3195,21 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  if (app.caps.wifi && (uint32_t)(halo_ms() - g_wifi_refresh_ms) >= 800u) {
-    if (refresh_wifi_if_changed(app)) ui2_app_dirty(app);
+  if (app.caps.wifi) {
+    const bool scanning_now = app.services.wifi_scanning != 0;
+    const bool was = g_wifi_was_scanning;
+    g_wifi_was_scanning = scanning_now;
+    if ((was && !scanning_now) || (uint32_t)(halo_ms() - g_wifi_refresh_ms) >= 800u) {
+      if (refresh_wifi_if_changed(app)) ui2_app_dirty(app);
+    }
   }
   const bool wifi_avail = app.caps.wifi && !ui2_setting_force_disabled(app, HUI_SET_WIFI_ON);
   if (!wifi_avail) return;
 
-  const int net_n = g_wifi_n > 0 ? g_wifi_n : 1;
-  const int sw_y = 143 + net_n * 64 + 11;
-  const int content_bottom = sw_y + 2 * 64 + 4 + 12;
+  const bool wifi_on = wifi_radio_on(app);
+  const int net_n = (wifi_on && g_wifi_n > 0) ? g_wifi_n : (wifi_on ? 1 : 0);
+  const int sw_y = 143 + (net_n > 0 ? net_n : 1) * 64 + 11;
+  const int content_bottom = wifi_on ? sw_y + 2 * 64 + 4 + 12 : 0;
   st.max_scroll = (float)(content_bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
@@ -3109,13 +3220,15 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   const int s = sscroll(st);
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0) hit = 0;
-    else {
+    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0)
+      hit = 0;
+    else if (wifi_on) {
       int nh = group_hit((int)f.x0, (int)f.y0, 143 - s, net_n, 0);
       if (nh >= 0 && g_wifi_n > 0) {
         hit = 10 + nh;
-      } else if (group_hit((int)f.x0, (int)f.y0, sw_y - s, 2, 0) >= 0) {
-        hit = 5 + group_hit((int)f.x0, (int)f.y0, sw_y - s, 2, 0);
+      } else {
+        int sh = group_hit((int)f.x0, (int)f.y0, sw_y - s, 2, 0);
+        if (sh >= 0) hit = 5 + sh;
       }
     }
   }
@@ -3128,23 +3241,20 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
       int row = st.pressed_row;
       st.pressed_row = -1;
       if (row == 0) {
-        int32_t cur = hui_setting_get(HUI_SET_WIFI_ON);
-        bool on = cur > 0 || app.services.wifi == HUI_LINK_CONNECTED ||
-                  app.services.wifi == HUI_LINK_CONNECTING || app.services.wifi == HUI_LINK_IDLE;
+        bool on = wifi_radio_on(app);
         bool next = !on;
         hui_wifi_enable(next ? 1 : 0);
         if (!ui2_setting_force_disabled(app, HUI_SET_WIFI_ON)) hui_setting_set(HUI_SET_WIFI_ON, next ? 1 : 0);
-        ui2_refresh_services(app);
         if (next) {
-          hui_wifi_scan();
-          st.scanning = true;
-          st.scan_start_ms = halo_ms();
+          int rc = hui_wifi_scan();
+          if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
         } else {
-          st.scanning = false;
+          g_wifi_n = 0;
         }
+        ui2_refresh_services(app);
         refresh_wifi_list(app);
         ui2_app_dirty(app);
-      } else if (row >= 10 && g_wifi_n > 0) {
+      } else if (row >= 10 && wifi_on && g_wifi_n > 0) {
         int ni = row - 10;
         if (ni >= 0 && ni < g_wifi_n) {
           const hui_wifi_net &wn = g_wifi[ni];
@@ -3153,7 +3263,8 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
               copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), wn.ssid);
               ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
             } else {
-              hui_wifi_connect(wn.ssid, "");
+              int rc = hui_wifi_connect(wn.ssid, "");
+              if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
               ui2_refresh_services(app);
               refresh_wifi_list(app);
             }
@@ -3166,16 +3277,17 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
     }
   }
   // Header "Networks" tap: scan.
-  if (f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f && f.x0 >= 8.0f &&
-      f.x0 < 352.0f) {
-    hui_wifi_scan();
-    st.scanning = true;
-    st.scan_start_ms = halo_ms();
+  if (wifi_on && f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f &&
+      f.x0 >= 8.0f && f.x0 < 352.0f) {
+    int rc = hui_wifi_scan();
+    if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
+    ui2_refresh_services(app);
     refresh_wifi_list(app);
     ui2_app_dirty(app);
   }
   // Long press a network row (600 ms): forget a saved/connected network.
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.long_fired && f.y0 >= 143.0f) {
+  if (wifi_on && f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.long_fired &&
+      f.y0 >= 143.0f) {
     int nh = group_hit((int)f.x0, (int)f.y0, 143 - s, net_n, 0);
     if (nh >= 0 && nh < g_wifi_n) {
       if ((int)(halo_ms() - f.t0) >= 600) {
@@ -3200,7 +3312,6 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
     if (st.pressed_row >= 0 && f.released) st.pressed_row = -1;
   }
   if (st.long_fired && f.down) ui2_app_dirty(app);
-  if (st.scanning) ui2_app_dirty(app);
 }
 
 // ---------------------------------------------------------------------------
@@ -3836,7 +3947,28 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
   }
 }
 
+// The setting a page is for. It follows from the page alone, so nobody who opens one can forget it.
+int setting_of_screen(int screen) {
+  switch (screen) {
+    case UI2_SCR_DSD:        return HUI_SET_DSD_MODE;
+    case UI2_SCR_GAIN:       return HUI_SET_GAIN;
+    case UI2_SCR_FILTER:     return HUI_SET_DAC_FILTER;
+    case UI2_SCR_BALANCE:    return HUI_SET_BALANCE;
+    case UI2_SCR_VOLUME_MAX: return HUI_SET_VOLUME_MAX;
+    case UI2_SCR_REPLAYGAIN: return HUI_SET_REPLAYGAIN;
+    case UI2_SCR_REPEAT:     return HUI_SET_REPEAT;
+    case UI2_SCR_SHUFFLE:    return HUI_SET_SHUFFLE;
+    case UI2_SCR_GAPLESS:    return HUI_SET_GAPLESS;
+    case UI2_SCR_USB:        return HUI_SET_USB_MODE;
+    case UI2_SCR_SLEEP:      return HUI_SET_SLEEP_TIMER;
+    case UI2_SCR_LANGUAGE:   return HUI_SET_LANGUAGE;
+    default:                 return -1;
+  }
+}
+
 void state_enter(Ui2App &app, Ui2Page &page) {
+  const int own = setting_of_screen(page.screen);
+  if (own >= 0) page.launch.arg = own;
   SState &st = state_of(page);
   st = SState{};
   memset(&snap_of(page), 0, sizeof(ViewSnap));
@@ -3986,11 +4118,15 @@ void ops_leave(Ui2App &app, Ui2Page &page) {
     if (halo_diag_led_status(&st) == 0 && st.active) halo_diag_led_restore();
     halo_diag_led_status(&app.led);
   } else if (page.screen == UI2_SCR_SETTINGS && page.launch.mode == SM_TOP) {
-    // Reset the per-visit power/restart error state when leaving Settings.
+    // Reset the per-visit power/restart/reset error state when leaving Settings.
     app.power_err_rc = 0;
     app.reboot_err_rc = 0;
+    app.reset_err_rc = 0;
   } else if (page.screen == UI2_SCR_BT) {
-    if (page.launch.mode == 0 && app.caps.bt) hui_bt_scan(0);
+    if (page.launch.mode == 0 && app.caps.bt) {
+      hui_bt_scan(0);
+      g_bt_was_scanning = false;
+    }
   } else if (page.screen == UI2_SCR_WIFI) {
     SState &st = state_of(page);
     st.scanning = false;
