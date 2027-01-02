@@ -339,7 +339,7 @@ void ui3_lockctl_touch(Ui2App &app) {
   }
   if (g_hand == HAND_BUTTON) {
     const bool on = ui2_touch_hit(button_rect(g_button), x, y) && usable(app, g_button);
-    press(f.down && on ? g_button : BTN_NONE);
+    press(f.down && on && ui2_press_shown() ? g_button : BTN_NONE);
     if (f.released && on) act(app, g_button);
   }
   if (g_hand == HAND_VOLUME && app.pb.volume_fixed) g_hand = HAND_PANEL;  // line out came meanwhile

@@ -146,7 +146,7 @@ void grid_update(Ui2App &app, Ui2Page &page, float dt) {
   if (grid_scroll() != s) ui2_app_dirty(app);
 
   const int was = page.pressed_row;
-  page.pressed_row = f.down && !f.dragging && !f.owner && f.y0 >= 44.0f ? grid_hit(f.x0, f.y0) : -1;
+  page.pressed_row = f.down && !f.dragging && !f.owner && f.y0 >= 44.0f && ui2_press_shown() ? grid_hit(f.x0, f.y0) : -1;
   if (f.released && f.tap && !f.owner && f.y0 >= 44.0f) {
     const int cell = grid_hit(f.x0, f.y0);
     if (cell >= 0) {
@@ -219,6 +219,7 @@ struct Preview {
   int colour;     // the one being made or shown
   int rows;       // finished rows
   int pressed;    // button under the finger
+  bool shown;     // and it looks pressed
   bool swiped;    // this finger has changed the colour already
   bool leaving;   // a button was pressed: back as soon as both pages are whole
 } g_prev;
@@ -283,6 +284,10 @@ void prev_update(Ui2App &app, Ui2Page &, float) {
     for (int did = 0; did < kSlice && p.rows < H && (!did || time.left()); did += kChunk, p.rows += kChunk)
       ui3_wall_rows(p.kind, p.colour, p.rows, kChunk, p.px + p.rows * W);
     if (p.rows >= H) ui2_app_dirty(app);  // the whole picture and its dot, in one frame
+  }
+  if (p.shown != ui2_press_shown()) {
+    p.shown = !p.shown;
+    if (p.pressed != BTN_NONE) halo_damage(kBtnX[p.pressed], kBtnY, kBtnX[p.pressed] + kBtnW - 1, kBtnY + kBtnH - 1);
   }
   if (p.leaving) {
     grid_make();

@@ -872,6 +872,27 @@ void ui2_page_empty(int y, int h) { ui2_tile_pic("page_empty", 0, y, UI2_W, h); 
 // ---------------------------------------------------------------------------
 // Buttons, field, keys, switch
 // ---------------------------------------------------------------------------
+static bool g_press_shown = true;
+
+bool ui2_press_shown(void) { return g_press_shown; }
+
+void ui2_press_tick(void) {
+  static float x, y;
+  static uint32_t since;
+  const HaloFinger &f = halo_finger;
+  const bool was = g_press_shown;
+  if (!f.down) {
+    g_press_shown = true;
+  } else if (f.pressed || (!was && (fabsf(f.x - x) > 4.0f || fabsf(f.y - y) > 4.0f))) {
+    g_press_shown = false;
+    x = f.x;
+    y = f.y;
+    since = f.pressed ? f.t0 : halo_ms();
+  } else if (!was && !f.dragging && halo_ms() - since >= 100u) {
+    g_press_shown = true;
+  }
+}
+
 const char *ui2_button_sprite(Ui2ButtonKind kind, bool pressed) {
   switch (kind) {
     case UI2_BTN_SLATE: return pressed ? "btn_slate_down" : "btn_slate";
@@ -889,7 +910,7 @@ void ui2_button_draw(Ui2ButtonKind kind, int x, int y, int w, const char *label,
   if (h <= 0) h = small ? 42 : 48;
   if (w <= 0 || h <= 0) return;
   if (!band_hits_y(y, y + h - 1) || x > band_x1() || x + w - 1 < band_x0()) return;
-  ui2_nine(ui2_button_sprite(kind, pressed), x, y, w, h);
+  ui2_nine(ui2_button_sprite(kind, pressed && g_press_shown), x, y, w, h);
   if (!label) return;
   const Ui2TextStyle st =
       (Ui2TextStyle)(label_style >= 0 ? label_style : (kind == UI2_BTN_SMALL ? UI2_TS_BUTTON_DARK : UI2_TS_BUTTON));
@@ -910,7 +931,7 @@ void ui2_tool_button_draw(Ui2ToolKind kind, int x, int y, int w, const char *lab
   if (h <= 0) h = 40;
   if (w <= 0 || h <= 0) return;
   if (!band_hits_y(y, y + h - 1) || x > band_x1() || x + w - 1 < band_x0()) return;
-  ui2_nine(ui2_tool_sprite(kind, pressed), x, y, w, h);
+  ui2_nine(ui2_tool_sprite(kind, pressed && g_press_shown), x, y, w, h);
   if (!label) return;
   const Ui2TextStyle st = (Ui2TextStyle)(label_style >= 0 ? label_style : UI2_TS_BUTTON);
   const int baseline = y + (h - 2) / 2 + 6;

@@ -318,7 +318,7 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
 
   // Pressed icon under a still finger (never while the pager is dragged).
   int pressed = -1;
-  if (f.down && !f.dragging && !f.owner && !page.pager.drag) {
+  if (f.down && !f.dragging && !f.owner && !page.pager.drag && ui2_press_shown()) {
     int rel = icon_at(f.x, f.y);
     int pg = resting_page(page.pager);
     if (rel >= 0 && f.y >= 44.0f) pressed = pg * kPerPage + rel;

@@ -16721,6 +16721,47 @@ static void check_cover_ground(void) {
   state_ok("home");
 }
 
+// Nothing may light up under a finger that is about to swipe or scroll; a finger that rests does show what it is on.
+static void check_press_look(void) {
+  logf("\n// Press look: only after the finger has rested for 100 ms\n");
+  static const struct { const char *state; int x, y; } at[] = {
+      {"home", 101, 90}, {"home_2", 101, 90}, {"music_menu", 180, 290}, {"settings", 180, 275}, {"settings_sound", 180, 110}, {"general", 180, 228},
+      {"artists", 150, 260}, {"albums", 150, 260}, {"songs", 150, 260}, {"album_page", 150, 290}, {"queue", 180, 300},
+      {"wallpaper", 96, 146}, {"now_playing_controls", 180, 178}, {"wall_preview_2_2", 111, 426}};
+  for (const auto &p : at) {
+    for (const int way : {0, 1, 2}) {  // rests, scrolls, swipes
+      if (!state_ok(p.state)) break;
+      settle();
+      const Snap base = take_snap();
+      touch_down_xy(p.x, p.y);
+      int early = 0;
+      for (int i = 0; i < 4; i++) {
+        frame_once();
+        early += take_snap().fb != base.fb;
+      }
+      check(early == 0, "%s: a touch changed the picture at once (%d of 4 frames)", p.state, early);
+      if (way == 0) {
+        for (int i = 0; i < 6; i++) frame_once();
+        const Snap s = take_snap();
+        int n = 0;
+        for (int i = 0; i < W * H; i++) n += s.fb[i] != base.fb[i];
+        check(ui2_press_shown() && n > 200, "%s: a resting finger shows nothing (%d pixels)", p.state, n);
+      } else {
+        int lit = 0;
+        for (int i = 1; i <= 25; i++) {
+          touch_move_xy(p.x + (way == 2 ? 6 * i : 0), p.y - (way == 1 ? 3 * i : 0));
+          frame_once();
+          lit += ui2_press_shown();
+        }
+        check(lit == 0, "%s: lit up in %d frames of a %s", p.state, lit, way == 1 ? "scroll" : "swipe");
+      }
+      touch_up_xy(p.x + (way == 2 ? 150 : 0), p.y - (way == 1 ? 75 : 0));
+      settle();
+    }
+  }
+  state_ok("home");
+}
+
 static void check_clock_face_page(void) {
   logf("\n// UI3 clock faces: the page that picks one\n");
   for (const int choice : {UI3_FACE_BLACK << 4, UI3_FACE_WHITE << 4 | 1, UI3_FACE_DIGITAL << 4 | 2}) {
@@ -16736,9 +16777,11 @@ static void check_clock_face_page(void) {
     for (const int y : {220, 428}) {
       touch_down_xy(100, y);
       const int first = frame_once() + frame_once();
-      int bands = 0;
+      int press = 0, bands = 0;
+      for (int i = 0; i < 10; i++) press += frame_once();
       for (int i = 0; i < 20; i++) bands += frame_once();
-      check(bands == 0 && (y == 220 ? first == 0 : first > 0 && first <= 4), "finger at y %d: %d bands at first, %d while it lies still", y, first, bands);
+      check(first == 0 && bands == 0 && (y == 220 ? press == 0 : press > 0 && press <= 4),
+            "finger at y %d: %d bands at first, %d when it looks pressed, %d while it lies still", y, first, press, bands);
       check_damage_clean("clock face, finger down");
       if (y == 220) {
         touch_up_xy(100, y);  // a tap on the face: the next colour
@@ -17150,6 +17193,7 @@ int main(int argc, char **argv) {
   check_preview_whole();
   check_cover_ground();
   check_clock_face_page();
+  check_press_look();
   check_reset_looks();
   check_round14_art();
   check_round14_soft();

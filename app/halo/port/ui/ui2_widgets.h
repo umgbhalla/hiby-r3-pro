@@ -288,6 +288,12 @@ enum Ui2ButtonKind {
   UI2_BTN_SMALL,
   UI2_BTN_COUNT
 };
+// One rule for everything that lights up or darkens under a finger (icons, rows, covers, buttons): only after the finger has
+// rested in one place for 100 ms. A swipe or a scroll that begins on a row never flashes it. A short tap acts at once, as
+// before. Not for keyboard keys and dialogs: nothing moves there, so they answer at the first touch.
+void ui2_press_tick(void);   // once a tick, after halo_finger_update()
+bool ui2_press_shown(void);  // stays the same for all bands of a frame. No finger on the glass: true
+
 // "btn_slate" ... ; pressed selects the _down picture. Only the five kinds
 // shipped in UI2-SPEC.md v2 section 6 exist in ui2_art2 (btn_blue/green/grey/
 // light were left out of the shipped set by ui2-art-fonts).

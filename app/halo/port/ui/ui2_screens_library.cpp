@@ -2712,10 +2712,10 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
   }
   if (page.list.list.moving || page.list.list.flinging || page.list.list.back_on) ui2_app_dirty(app);
 
-  // ---- pressed row visual (after 50 ms) ----
+  // ---- pressed row visual (ui2_press_shown) ----
   int new_pressed = -1;
   if (f.down && !f.dragging && !f.owner && pv.press_v >= 0 && pv.press_btn == BTN_NONE &&
-      (uint32_t)(halo_ms() - f.t0) >= 50u)
+      ui2_press_shown())
     new_pressed = pv.press_v;
   if (page.pressed_row != new_pressed) {
     page.pressed_row = new_pressed;

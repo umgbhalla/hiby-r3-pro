@@ -288,7 +288,7 @@ void row_to_spec(const RowSnap &c, RowSpec &r, bool pressed, const SState *st = 
   r.on = (c.flags & RF_ON) != 0;
   r.disabled = (c.flags & RF_DIS) != 0;
   r.selected = (c.flags & RF_SEL) != 0;
-  r.pressed = pressed;
+  r.pressed = pressed && ui2_press_shown();
   r.blue = (c.flags & RF_BLUE) != 0;
   r.sel_fade = (st && row >= 0 && st->fade_active && st->fade_row == row)
                    ? return_fade_amount(*st)

@@ -1254,7 +1254,7 @@ void draw_queue_row(Ui2App &app, NowState &st, const hui_row &row, int idx, int 
     ui2_fmt_time(dur, (int)(row.duration_ms / 1000u), false);
     ui2_text_style(UI2_TS_DUR_DARK, dur, 348, y + 40, 2, 58);
   }
-  if (st.pressed_row == idx && band_hits(y, y + 63)) {
+  if (st.pressed_row == idx && ui2_press_shown() && band_hits(y, y + 63)) {
     // Light pressed wash over the charcoal row.
     ui2_fill_alpha(0, y, 359, y + 63, 0xFFFFFF, 20);
   }
@@ -1860,7 +1860,7 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
     for (int i = 0; i < 5; i++) {
       const int x = 16 + 72 * i;
       const int cx = 36 + 72 * i, cy = 178;
-      if (st.controls_arm == i + 1) halo_circle((float)cx, (float)cy, 24.0f, 0xFFFFFF, 0.14f * a);
+      if (st.controls_arm == i + 1 && ui2_press_shown()) halo_circle((float)cx, (float)cy, 24.0f, 0xFFFFFF, 0.14f * a);
       ui2_pic_draw_name_a(icons[i], x, 158, alpha);
     }
   }

@@ -3242,6 +3242,7 @@ extern "C" void ui2_app_tick(float dt) {
   if (dt < 0.0f) dt = 0.0f;
   halo_finger_update();
   HaloFinger &f = halo_finger;
+  ui2_press_tick();
   app.frame_no++;
   bool changed = false;
   bool anim_changed = false;

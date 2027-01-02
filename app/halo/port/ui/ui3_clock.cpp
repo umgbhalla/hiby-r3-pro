@@ -247,7 +247,7 @@ void picker_touch(Ui2App &app) {
   if (f.owner != &p || p.arm == ARM_NONE) return;
   const Ui2TouchRect &button = p.arm == ARM_CANCEL ? kCancelTouch : kSetTouch;
   const bool over = p.arm != ARM_FACE && ui2_touch_hit(button, (int)f.x, (int)f.y);
-  p.down = f.down && over;
+  p.down = f.down && over && ui2_press_shown();
   if (!f.released) return;
   const int arm = p.arm, choice = p.clock.choice, face = choice >> 4;
   p.arm = ARM_NONE;
