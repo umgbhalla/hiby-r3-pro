@@ -81,6 +81,7 @@ enum Ui2ScreenId {
   UI2_SCR_EMPTY_SCANNING,
   UI2_SCR_EMPTY_NO_CARD,
   UI2_SCR_LOCK,
+  UI2_SCR_TIME,          // date/time wheel page, owned by the settings group
   UI2_SCR_MAX
 };
 

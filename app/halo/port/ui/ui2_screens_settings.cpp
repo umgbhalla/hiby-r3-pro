@@ -46,7 +46,9 @@ enum {
   SM_LIBRARY = 12,
   SM_GENERAL = 13,
   SM_SCREEN_OFF = 14,
-  SM_PLAYER_OFF = 15
+  SM_PLAYER_OFF = 15,
+  SM_RESUME = 16,
+  SM_TIMEZONE = 17
 };
 
 // Row end elements.
@@ -111,6 +113,12 @@ struct ViewSnap {
   char valtxt[24];
   char pre[32];
   char busy[16];
+  // Time wheel snapshot (built in refresh_time; draw formats nothing).
+  int8_t tw_24h;
+  int8_t tw_active;
+  int16_t tw_base[6];
+  float tw_p[6];
+  char tw_labels[6][5][16];
 };
 
 enum {
@@ -185,6 +193,19 @@ struct SState {
   uint32_t keys_sig = 0;
   uint32_t led_sig = 0;
   bool sig_init = false;
+
+  // Date & time wheel page (UI2_SCR_TIME).
+  bool time_init = false;
+  int time_hour = 12;      // 0..23
+  int time_min = 0;        // 0..59
+  int time_day = 1;        // 1..31
+  int time_month = 1;      // 1..12
+  int time_year = 2027;    // 2000..2099
+  int time_24h = 1;        // pending 24-hour mode
+  int time_tz = 0;         // pending time zone (minutes from UTC)
+  int time_col = -1;       // logical wheel column being dragged (0..5)
+  float time_p0 = 0.0f;    // column index at finger down
+  float time_p = 0.0f;     // continuous column position while dragging
 };
 
 SState g_states[UI2_MAX_DEPTH + 2];
@@ -250,23 +271,19 @@ char g_bt_detail_name[64] = {0};
 bool g_bt_detail_audio = true;
 char g_wifi_ssid[33] = {0};
 
-// Local Screen Off / Player Off choices (persisted; brightness uses halo_system).
+// Local Screen Off choice (display setting, persisted; brightness uses halo_system).
 int g_screen_off_choice = 2;
-int g_player_off_choice = 2;
 bool g_local_prefs_loaded = false;
 
 const char *const kScreenOffOpts[5] = {"Off", "After 15 seconds", "After 30 seconds",
                                        "After 1 minute", "After 5 minutes"};
 const int kScreenOffMs[5] = {0, 15000, 30000, 60000, 300000};
-const char *const kPlayerOffOpts[5] = {"Off", "After 1 minute", "After 5 minutes",
-                                       "After 15 minutes", "After 30 minutes"};
 
 void load_local_prefs() {
   if (g_local_prefs_loaded) return;
   g_local_prefs_loaded = true;
   int32_t v = 0;
   if (halo_prefs_get_i32("display/screen_off_choice", &v)) g_screen_off_choice = iclamp((int)v, 0, 4);
-  if (halo_prefs_get_i32("display/player_off_choice", &v)) g_player_off_choice = iclamp((int)v, 0, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,13 +1145,35 @@ void draw_brightness_card(const Ui2App &app) {
 }
 
 int screen_sleep_bottom() {
-  // Sleep Timer row at 316, card bottom 384 + padding.
-  return 396;
+  // Second card at row_y 316 with 2 rows: card bottom 448 + pad.
+  return 460;
+}
+
+void player_off_value_text(const Ui2App &app, char *out, size_t n) {
+  if (!hui_get_setting_def(HUI_SET_IDLE_OFF_MIN) ||
+      ui2_setting_force_disabled(app, HUI_SET_IDLE_OFF_MIN)) {
+    copy_str(out, n, ui2_setting_disabled_note(app, HUI_SET_IDLE_OFF_MIN, "Unavailable"));
+    return;
+  }
+  int32_t v = hui_setting_get(HUI_SET_IDLE_OFF_MIN);
+  if (v == HUI_VALUE_INVALID) {
+    copy_str(out, n, "Unavailable");
+  } else if (v <= 0) {
+    copy_str(out, n, "Off");
+  } else {
+    snprintf(out, n, "%d min", (int)v);
+  }
+}
+
+void tz_value_text(int mins, char *out, size_t n) {
+  const char sign = mins < 0 ? '-' : '+';
+  const int a = mins < 0 ? -mins : mins;
+  snprintf(out, n, "UTC%c%02d:%02d", sign, a / 60, a % 60);
 }
 
 void refresh_sleep(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
-  v.rows_n = 3;
+  v.rows_n = 4;
   {
     RowSnap &r = v.rows[0];
     row_init(r, "Screen Off");
@@ -1145,7 +1184,15 @@ void refresh_sleep(Ui2App &app) {
     RowSnap &r = v.rows[1];
     row_init(r, "Player Off");
     r.end = END_ARROW;
-    row_sub(r, kPlayerOffOpts[iclamp(g_player_off_choice, 0, 4)]);
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_IDLE_OFF_MIN);
+    row_flag(r, RF_DIS, dis);
+    if (dis) {
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_IDLE_OFF_MIN, "Unavailable"));
+    } else {
+      char sub[32];
+      player_off_value_text(app, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
   }
   {
     RowSnap &r = v.rows[2];
@@ -1165,6 +1212,14 @@ void refresh_sleep(Ui2App &app) {
       row_sub(r, sub);
     }
   }
+  {
+    RowSnap &r = v.rows[3];
+    row_init(r, "Charging Light");
+    r.end = END_SWITCH;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_LED);
+    row_flag(r, RF_DIS, dis);
+    row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_LED) > 0);
+  }
 }
 
 void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
@@ -1178,8 +1233,8 @@ void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
   card_group(177 - s, 2, [&](int i, RowSpec &r) {
     row_to_spec(v.rows[i], r, st.pressed_row == i);
   });
-  card_group(316 - s, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[2], r, st.pressed_row == 2);
+  card_group(316 - s, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i);
   });
 }
 
@@ -1263,8 +1318,8 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
     int h = group_hit((int)f.x0, (int)f.y0, 177 - s, 2, 0);
     if (h >= 0) hit = h;
     else {
-      h = group_hit((int)f.x0, (int)f.y0, 316 - s, 1, 0);
-      if (h >= 0) hit = 2;
+      h = group_hit((int)f.x0, (int)f.y0, 316 - s, 2, 0);
+      if (h >= 0) hit = 2 + h;
     }
   }
   if (f.down && hit != st.pressed_row) {
@@ -1281,13 +1336,21 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
         copy_str(l.title, sizeof(l.title), "Screen Off");
         ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
       } else if (row == 1) {
-        Ui2Launch l;
-        l.mode = SM_PLAYER_OFF;
-        copy_str(l.title, sizeof(l.title), "Player Off");
-        ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        if (!ui2_setting_force_disabled(app, HUI_SET_IDLE_OFF_MIN)) {
+          Ui2Launch l;
+          l.mode = SM_PLAYER_OFF;
+          copy_str(l.title, sizeof(l.title), "Player Off");
+          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        }
       } else if (row == 2) {
         if (!ui2_setting_force_disabled(app, HUI_SET_SLEEP_TIMER))
           ui2_nav_push(UI2_SCR_SLEEP, nullptr, true);
+      } else if (row == 3) {
+        if (!ui2_setting_force_disabled(app, HUI_SET_LED)) {
+          int32_t cur = hui_setting_get(HUI_SET_LED);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          ui2_apply_setting(app, HUI_SET_LED, cur ? 0 : 1);
+        }
       }
       ui2_app_dirty(app);
     }
@@ -1683,13 +1746,36 @@ void refresh_general(Ui2App &app) {
       row_sub(r, sub);
     }
   }
-  static const char *const titles[6] = {"Keys with Screen Off", "Headset Keys", "Pause on Unplug",
-                                        "Next Folder", "Resume", "Time"};
-  for (int i = 0; i < 6; i++) {
+  static const char *const titles[4] = {"Keys with Screen Off", "Headset Keys", "Pause on Unplug",
+                                        "Next Folder"};
+  static const uint8_t toggle_ids[4] = {HUI_SET_KEYS_SCREEN_OFF, HUI_SET_HEADSET_KEYS,
+                                        HUI_SET_UNPLUG_PAUSE, HUI_SET_FOLDER_SKIP};
+  for (int i = 0; i < 4; i++) {
     RowSnap &r = v.rows[2 + i];
     row_init(r, titles[i]);
-    r.flags |= RF_DIS;
-    row_sub(r, "Unavailable");
+    r.end = END_SWITCH;
+    bool dis = ui2_setting_force_disabled(app, toggle_ids[i]);
+    row_flag(r, RF_DIS, dis);
+    row_flag(r, RF_ON, !dis && hui_setting_get(toggle_ids[i]) > 0);
+  }
+  {
+    RowSnap &r = v.rows[6];
+    row_init(r, "Resume");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_RESUME);
+    if (dis) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_RESUME, "Unavailable"));
+    } else {
+      ui2_setting_value_text(app, HUI_SET_RESUME, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
+  }
+  {
+    RowSnap &r = v.rows[7];
+    row_init(r, "Time");
+    r.end = END_ARROW;
+    row_sub(r, app.clock_buf[0] ? app.clock_buf : "");
   }
   {
     RowSnap &r = v.rows[8];
@@ -1799,24 +1885,36 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
       st.pressed_row = -1;
       const ViewSnap &v = snap_of(page);
       bool disabled = i < 0 || i >= v.rows_n || (v.rows[i].flags & RF_DIS) != 0;
-      int action = ACT_NONE;
-      switch (i) {
-        case 0: action = ACT_USB; break;
-        case 1: action = ACT_LANGUAGE; break;
-        case 8: action = ACT_ABOUT; break;
-        case 9: action = ACT_DIAG; break;
-        case 10: action = ACT_RESET; break;
-        case 11: action = ACT_RESTART; break;
-        default: break;
-      }
       if (!disabled) {
-        if (action == ACT_USB) ui2_nav_push(UI2_SCR_USB, nullptr, true);
-        else if (action == ACT_LANGUAGE) ui2_nav_push(UI2_SCR_LANGUAGE, nullptr, true);
-        else if (action == ACT_ABOUT) ui2_nav_push(UI2_SCR_ABOUT, nullptr, true);
-        else if (action == ACT_DIAG) ui2_nav_push(UI2_SCR_DIAG, nullptr, true);
-        else if (action == ACT_RESET) {
+        if (i == 0) {
+          ui2_nav_push(UI2_SCR_USB, nullptr, true);
+        } else if (i == 1) {
+          ui2_nav_push(UI2_SCR_LANGUAGE, nullptr, true);
+        } else if (i >= 2 && i <= 5) {
+          static const uint8_t toggle_ids[4] = {HUI_SET_KEYS_SCREEN_OFF, HUI_SET_HEADSET_KEYS,
+                                                HUI_SET_UNPLUG_PAUSE, HUI_SET_FOLDER_SKIP};
+          uint8_t id = toggle_ids[i - 2];
+          int32_t cur = hui_setting_get(id);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          ui2_apply_setting(app, id, cur ? 0 : 1);
+        } else if (i == 6) {
+          if (!ui2_setting_force_disabled(app, HUI_SET_RESUME)) {
+            Ui2Launch l;
+            l.mode = SM_RESUME;
+            copy_str(l.title, sizeof(l.title), "Resume");
+            ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          }
+        } else if (i == 7) {
+          Ui2Launch l;
+          copy_str(l.title, sizeof(l.title), "Time");
+          ui2_nav_push(UI2_SCR_TIME, &l, true);
+        } else if (i == 8) {
+          ui2_nav_push(UI2_SCR_ABOUT, nullptr, true);
+        } else if (i == 9) {
+          ui2_nav_push(UI2_SCR_DIAG, nullptr, true);
+        } else if (i == 10) {
           ui2_confirm_open(app, UI2_CONFIRM_RESET_SETTINGS);
-        } else if (action == ACT_RESTART) {
+        } else if (i == 11) {
           ui2_confirm_open(app, UI2_CONFIRM_REBOOT);
         }
       }
@@ -2107,6 +2205,13 @@ void refresh_slider(Ui2App &app, Ui2Page &page) {
         snprintf(valtxt, sizeof(valtxt), "%d dB", show_val);
     } else if (setting == HUI_SET_VOLUME_MAX) {
       snprintf(valtxt, sizeof(valtxt), "%d%%", show_val);
+    } else if (setting == HUI_SET_IDLE_OFF_MIN) {
+      if (show_val <= 0)
+        copy_str(valtxt, sizeof(valtxt), "Off");
+      else
+        snprintf(valtxt, sizeof(valtxt), "%d min", show_val);
+    } else if (setting == HUI_SET_TZ_MINUTES) {
+      tz_value_text(show_val, valtxt, sizeof(valtxt));
     }
     copy_str(v.valtxt, sizeof(v.valtxt), valtxt);
   }
@@ -2119,6 +2224,12 @@ void refresh_slider(Ui2App &app, Ui2Page &page) {
                    note2, sizeof(note2));
   } else if (setting == HUI_SET_VOLUME_MAX) {
     copy_str(note1, sizeof(note1), "Above 70% asks first.");
+    nl = 1;
+  } else if (setting == HUI_SET_IDLE_OFF_MIN) {
+    copy_str(note1, sizeof(note1), "Off keeps the player on until its battery ends.");
+    nl = 1;
+  } else if (setting == HUI_SET_TZ_MINUTES) {
+    copy_str(note1, sizeof(note1), "Applied to the clock and the Time page.");
     nl = 1;
   } else if (si.def->note && si.def->note[0]) {
     nl = wrap_note(si.def->note, note1, sizeof(note1), note2, sizeof(note2));
@@ -2156,6 +2267,16 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
       if (band_text(112)) {
         ui2_text_style(UI2_TS_SUB, "0", 16, 112, 0, 30);
         ui2_text_style(UI2_TS_SUB, "100", 344, 112, 2, 36);
+      }
+    } else if (setting == HUI_SET_IDLE_OFF_MIN) {
+      if (band_text(112)) {
+        ui2_text_style(UI2_TS_SUB, "Off", 16, 112, 0, 60);
+        ui2_text_style(UI2_TS_SUB, "120 min", 344, 112, 2, 80);
+      }
+    } else if (setting == HUI_SET_TZ_MINUTES) {
+      if (band_text(112)) {
+        ui2_text_style(UI2_TS_SUB, "UTC-12:00", 16, 112, 0, 90);
+        ui2_text_style(UI2_TS_SUB, "UTC+14:00", 344, 112, 2, 90);
       }
     }
   }
@@ -2773,7 +2894,8 @@ void refresh_bt(Ui2App &app, Ui2Page &page) {
       r.flags |= RF_DIS;
       return;
     }
-    const bool connected = app.services.bt == HUI_LINK_CONNECTED;
+    const bool connected = app.services.bt == HUI_LINK_CONNECTED &&
+                           strcmp(app.services.bt_addr, g_bt_detail_addr) == 0;
     v.rows_n = 3;
     {
       RowSnap &r = v.rows[0];
@@ -2947,7 +3069,9 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
         st.pressed_row = -1;
         if (h == 0) {
           int rc = HUI_OK;
-          if (app.services.bt == HUI_LINK_CONNECTED) {
+          const bool is_connected = app.services.bt == HUI_LINK_CONNECTED &&
+                                    strcmp(app.services.bt_addr, g_bt_detail_addr) == 0;
+          if (is_connected) {
             rc = hui_bt_disconnect(g_bt_detail_addr);
           } else if (g_bt_detail_audio) {
             bool paired = false;
@@ -3899,6 +4023,474 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
 }
 
 // ---------------------------------------------------------------------------
+// Date & Time wheel page (UI2_SCR_TIME)
+// ---------------------------------------------------------------------------
+// nano 7 style picker wheels: hour/min/(AM/PM or 24h), day/month/year, plus a
+// 24-Hour Time switch and a Time Zone row, Cancel and Save. All external data
+// reads and formatting happen in init/refresh; draw only reads the snapshot.
+const int kTimeRowH = 28;
+const int kTimePanelY = 36;
+const int kTimePanelH = 110;
+const int kTimeDateY = 152;
+const int kTimeCardY = 272;
+const int kTimeBtnY = 416;
+const int kTimeBtnH = 48;
+const int kTimeYearMin = 2000;
+const int kTimeYearMax = 2099;
+
+bool time_is_leap(int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); }
+
+int time_days_in_month(int y, int m) {
+  static const int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m < 1) m = 1;
+  if (m > 12) m = 12;
+  if (m == 2 && time_is_leap(y)) return 29;
+  return days[m - 1];
+}
+
+int time_wrap(int v, int lo, int hi) {
+  const int span = hi - lo + 1;
+  if (span <= 0) return lo;
+  int r = (v - lo) % span;
+  if (r < 0) r += span;
+  return lo + r;
+}
+
+int64_t time_floor_div(int64_t a, int64_t b) {
+  int64_t q = a / b;
+  if ((a % b) != 0 && ((a < 0) != (b < 0))) q--;
+  return q;
+}
+
+// Howard Hinnant's civil calendar conversions (days since 1970-01-01, UTC).
+int64_t time_days_from_civil(int y, int m, int d) {
+  y -= m <= 2 ? 1 : 0;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+void time_civil_from_days(int64_t z, int &y, int &m, int &d) {
+  z += 719468;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const unsigned doe = (unsigned)(z - era * 146097);
+  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  y = (int)((int64_t)yoe + era * 400);
+  const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const unsigned mp = (5 * doy + 2) / 153;
+  d = (int)(doy - (153 * mp + 2) / 5 + 1);
+  m = (int)(mp + (mp < 10 ? 3 : -9));
+  y += m <= 2 ? 1 : 0;
+}
+
+void time_unix_to_fields(int64_t unix_sec, int tz_min, int &y, int &mo, int &d, int &h, int &mi) {
+  const int64_t local = unix_sec + (int64_t)tz_min * 60;
+  const int64_t days = time_floor_div(local, 86400);
+  int64_t sod = local - days * 86400;
+  if (sod < 0) sod += 86400;
+  time_civil_from_days(days, y, mo, d);
+  h = (int)(sod / 3600);
+  mi = (int)((sod % 3600) / 60);
+}
+
+int64_t time_fields_to_unix(int y, int mo, int d, int h, int mi, int tz_min) {
+  const int64_t days = time_days_from_civil(y, mo, d);
+  return days * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 - (int64_t)tz_min * 60;
+}
+
+int time_col_value(const SState &st, int col) {
+  switch (col) {
+    case 0:  // hour
+      if (st.time_24h) return st.time_hour;
+      return st.time_hour % 12 == 0 ? 12 : st.time_hour % 12;
+    case 1: return st.time_min;
+    case 2: return st.time_hour >= 12 ? 1 : 0;
+    case 3: return st.time_day;
+    case 4: return st.time_month;
+    case 5: return st.time_year;
+    default: return 0;
+  }
+}
+
+void time_set_col(SState &st, int col, int v) {
+  switch (col) {
+    case 0:
+      if (st.time_24h) {
+        st.time_hour = time_wrap(v, 0, 23);
+      } else {
+        const int disp = time_wrap(v, 1, 12);
+        const bool pm = st.time_hour >= 12;
+        st.time_hour = (disp % 12) + (pm ? 12 : 0);
+      }
+      break;
+    case 1:
+      st.time_min = time_wrap(v, 0, 59);
+      break;
+    case 2: {
+      const bool pm = time_wrap(v, 0, 1) != 0;
+      st.time_hour = (st.time_hour % 12) + (pm ? 12 : 0);
+      break;
+    }
+    case 3: {
+      const int dim = time_days_in_month(st.time_year, st.time_month);
+      st.time_day = time_wrap(v, 1, dim);
+      break;
+    }
+    case 4: {
+      st.time_month = time_wrap(v, 1, 12);
+      const int dim = time_days_in_month(st.time_year, st.time_month);
+      if (st.time_day > dim) st.time_day = dim;
+      break;
+    }
+    case 5: {
+      st.time_year = time_wrap(v, kTimeYearMin, kTimeYearMax);
+      const int dim = time_days_in_month(st.time_year, st.time_month);
+      if (st.time_day > dim) st.time_day = dim;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void time_col_range(const SState &st, int col, int &lo, int &hi) {
+  switch (col) {
+    case 0: lo = st.time_24h ? 0 : 1; hi = st.time_24h ? 23 : 12; break;
+    case 1: lo = 0; hi = 59; break;
+    case 2: lo = 0; hi = 1; break;
+    case 3: lo = 1; hi = time_days_in_month(st.time_year, st.time_month); break;
+    case 4: lo = 1; hi = 12; break;
+    case 5: lo = kTimeYearMin; hi = kTimeYearMax; break;
+    default: lo = 0; hi = 0; break;
+  }
+}
+
+void time_label_for(int col, int val, const SState &st, bool h24, char *out, size_t n) {
+  (void)st;
+  static const char *const months[12] = {"January", "February", "March",     "April",
+                                         "May",     "June",     "July",      "August",
+                                         "September", "October", "November", "December"};
+  switch (col) {
+    case 0:
+      if (h24)
+        snprintf(out, n, "%02d", val);
+      else
+        snprintf(out, n, "%d", val);
+      break;
+    case 1: snprintf(out, n, "%02d", val); break;
+    case 2: copy_str(out, n, val ? "PM" : "AM"); break;
+    case 3: snprintf(out, n, "%d", val); break;
+    case 4: copy_str(out, n, months[iclamp(val, 1, 12) - 1]); break;
+    case 5: snprintf(out, n, "%d", val); break;
+    default: out[0] = 0; break;
+  }
+}
+
+void init_time_state(Ui2App &app, Ui2Page &page) {
+  SState &st = state_of(page);
+  int32_t v24 = hui_setting_get(HUI_SET_CLOCK_24H);
+  st.time_24h = (v24 == HUI_VALUE_INVALID) ? 1 : (v24 > 0 ? 1 : 0);
+  int32_t tz = hui_setting_get(HUI_SET_TZ_MINUTES);
+  st.time_tz = (tz == HUI_VALUE_INVALID) ? 0 : iclamp((int)tz, -720, 840);
+  int64_t now = halo_system_realtime_sec();
+  if (!halo_system_clock_valid()) {
+    if (app.diag.clock_ok && app.diag.clock_unix > 0)
+      now = app.diag.clock_unix;
+    else {
+      const int64_t hc = hui_get_clock();
+      now = hc > 0 ? hc : 1798761601LL;
+    }
+  }
+  int y = 2027, mo = 1, d = 1, h = 0, mi = 0;
+  time_unix_to_fields(now, st.time_tz, y, mo, d, h, mi);
+  st.time_year = iclamp(y, kTimeYearMin, kTimeYearMax);
+  st.time_month = iclamp(mo, 1, 12);
+  st.time_day = iclamp(d, 1, time_days_in_month(st.time_year, st.time_month));
+  st.time_hour = iclamp(h, 0, 23);
+  st.time_min = iclamp(mi, 0, 59);
+  st.time_col = -1;
+  st.time_p0 = st.time_p = 0.0f;
+  st.time_init = true;
+}
+
+void refresh_time(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  ViewSnap &v = g_snap_tmp;
+  SState &st = state_of(page);
+  if (!st.time_init) init_time_state(app, page);
+  const bool h24 = st.time_24h != 0;
+  v.tw_24h = h24 ? 1 : 0;
+  v.tw_active = (int8_t)st.time_col;
+  for (int c = 0; c < 6; c++) {
+    int lo = 0, hi = 0;
+    time_col_range(st, c, lo, hi);
+    int idx = 0;
+    float p = 0.0f;
+    if (st.time_col == c) {
+      p = st.time_p;
+      idx = (int)lroundf(st.time_p);
+    } else {
+      idx = time_col_value(st, c);
+      p = (float)idx;
+    }
+    v.tw_p[c] = p;
+    v.tw_base[c] = (int16_t)idx;
+    for (int off = -2; off <= 2; off++) {
+      const int wrapped = time_wrap(idx + off, lo, hi);
+      time_label_for(c, wrapped, st, h24, v.tw_labels[c][off + 2],
+                     sizeof(v.tw_labels[c][off + 2]));
+    }
+  }
+  v.rows_n = 2;
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "24-Hour Time");
+    r.end = END_SWITCH;
+    row_flag(r, RF_ON, h24);
+  }
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Time Zone");
+    r.end = END_ARROW;
+    char tzb[32];
+    tz_value_text(st.time_tz, tzb, sizeof(tzb));
+    row_sub(r, tzb);
+  }
+}
+
+void time_wheel_geom(bool h24, int &ncols, int cols[3], int centers[3]) {
+  if (h24) {
+    ncols = 2;
+    cols[0] = 0;
+    cols[1] = 1;
+    centers[0] = 96;
+    centers[1] = 264;
+  } else {
+    ncols = 3;
+    cols[0] = 0;
+    cols[1] = 1;
+    cols[2] = 2;
+    centers[0] = 68;
+    centers[1] = 180;
+    centers[2] = 292;
+  }
+}
+
+void draw_time_wheel_panel(const ViewSnap &v, int panel_y, const int cols[3], const int centers[3],
+                           int ncols, int logical_offset) {
+  (void)logical_offset;
+  if (!band_touches(panel_y, kTimePanelH)) return;
+  ui2_nine("card_dark", 12, panel_y, 336, kTimePanelH);
+  const int center = panel_y + kTimePanelH / 2;
+  const int band_top = center - kTimeRowH / 2;
+  const int band_bot = center + kTimeRowH / 2;
+  if (band_touches(band_top, kTimeRowH)) {
+    ui2_fill_alpha(18, band_top, 341, band_bot, 0xFFFFFF, 18);
+    ui2_fill_alpha(18, band_top, 341, band_top, 0x9AA3AD, 150);
+    ui2_fill_alpha(18, band_bot, 341, band_bot, 0x8A9098, 150);
+  }
+  for (int ci = 0; ci < ncols; ci++) {
+    const int c = cols[ci];
+    const float p = v.tw_p[c];
+    const int base = v.tw_base[c];
+    for (int j = -2; j <= 2; j++) {
+      const char *txt = v.tw_labels[c][j + 2];
+      if (!txt[0]) continue;
+      const float yc = (float)center + ((float)(base + j) - p) * (float)kTimeRowH;
+      if (yc < panel_y + 10.0f || yc > panel_y + kTimePanelH - 10.0f) continue;
+      const float dist = fminf(1.0f, fabsf((float)(base + j) - p));
+      const float alpha = 1.0f - 0.55f * dist;
+      if (!band_text((int)lroundf(yc) + 7, 22, 12)) continue;
+      ui2_text_style_a(UI2_TS_ROW_DARK, txt, centers[ci], (int)lroundf(yc) + 7, 1, ci == 1 ? 120 : 100,
+                       alpha);
+    }
+  }
+}
+
+void draw_time_page(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const bool h24 = v.tw_24h != 0;
+  int ncols = 2, cols[3] = {0, 1, 0}, centers[3] = {0, 0, 0};
+  time_wheel_geom(h24, ncols, cols, centers);
+  draw_time_wheel_panel(v, kTimePanelY, cols, centers, ncols, 0);
+  const int dcols[3] = {3, 4, 5};
+  const int dcenters[3] = {68, 180, 292};
+  draw_time_wheel_panel(v, kTimeDateY, dcols, dcenters, 3, 3);
+  // 24-Hour Time switch and Time Zone rows.
+  const int s = 0;
+  card_group(kTimeCardY - s, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
+  });
+  // Cancel / Save.
+  draw_btn(UI2_BTN_SLATE, 8, kTimeBtnY, 168, kTimeBtnH, "Cancel", st.pressed_btn == 0, true);
+  draw_btn(UI2_BTN_NAVY, 184, kTimeBtnY, 168, kTimeBtnH, "Save", st.pressed_btn == 1, true);
+}
+
+void save_time_page(Ui2App &app, Ui2Page &page, SState &st) {
+  const int64_t unix_sec = time_fields_to_unix(st.time_year, st.time_month, st.time_day, st.time_hour,
+                                               st.time_min, st.time_tz);
+  const int rc = hui_set_clock(unix_sec);
+  if (rc < 0) {
+    ui2_toast_push(app, ui2_err_label(rc));
+    ui2_app_dirty(app);
+    return;
+  }
+  hui_setting_set(HUI_SET_CLOCK_24H, st.time_24h ? 1 : 0);
+  hui_setting_set(HUI_SET_TZ_MINUTES, st.time_tz);
+  ui2_refresh_services(app);
+  ui2_toast_push(app, "Time set");
+  (void)page;
+  ui2_nav_pop(true);
+}
+
+int time_col_hit(bool h24, int x, int y) {
+  if (y >= kTimePanelY && y < kTimePanelY + kTimePanelH) {
+    const int n = h24 ? 2 : 3;
+    int cell = (int)(((int64_t)(x - 12) * n) / 336);
+    if (cell < 0) cell = 0;
+    if (cell >= n) cell = n - 1;
+    return cell;
+  }
+  if (y >= kTimeDateY && y < kTimeDateY + kTimePanelH) {
+    int cell = (int)(((int64_t)(x - 12) * 3) / 336);
+    if (cell < 0) cell = 0;
+    if (cell >= 3) cell = 2;
+    return 3 + cell;
+  }
+  return -1;
+}
+
+int time_col_center_y(int col) {
+  return col <= 2 ? (kTimePanelY + kTimePanelH / 2) : (kTimeDateY + kTimePanelH / 2);
+}
+
+void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
+  (void)dt;
+  SState &st = state_of(page);
+  if (!st.time_init) init_time_state(app, page);
+  HaloFinger &f = halo_finger;
+
+  // A changed Time Zone setting (from its subpage) keeps the shown instant.
+  {
+    int32_t tz_now = hui_setting_get(HUI_SET_TZ_MINUTES);
+    if (tz_now == HUI_VALUE_INVALID) tz_now = st.time_tz;
+    const int new_tz = iclamp((int)tz_now, -720, 840);
+    if (new_tz != st.time_tz) {
+      const int64_t u = time_fields_to_unix(st.time_year, st.time_month, st.time_day, st.time_hour,
+                                            st.time_min, st.time_tz);
+      int y = st.time_year, mo = st.time_month, d = st.time_day, h = st.time_hour, mi = st.time_min;
+      time_unix_to_fields(u, new_tz, y, mo, d, h, mi);
+      st.time_year = iclamp(y, kTimeYearMin, kTimeYearMax);
+      st.time_month = iclamp(mo, 1, 12);
+      st.time_day = iclamp(d, 1, time_days_in_month(st.time_year, st.time_month));
+      st.time_hour = iclamp(h, 0, 23);
+      st.time_min = iclamp(mi, 0, 59);
+      st.time_tz = new_tz;
+      ui2_app_dirty(app);
+    }
+  }
+
+  // Active wheel drag finishes first.
+  if (st.time_col >= 0) {
+    if (f.down && f.owner == &st) {
+      const float p = st.time_p0 - ((f.y - f.y0) / (float)kTimeRowH);
+      if (fabsf(p - st.time_p) > 0.001f) {
+        st.time_p = p;
+        ui2_app_dirty(app);
+      }
+    }
+    if (f.released) {
+      const int col = st.time_col;
+      if (f.owner == &st) {
+        if (f.tap) {
+          const int center = time_col_center_y(col);
+          const int steps = (int)lroundf((f.y0 - (float)center) / (float)kTimeRowH);
+          if (steps != 0) time_set_col(st, col, time_col_value(st, col) + steps);
+        } else {
+          time_set_col(st, col, (int)lroundf(st.time_p));
+        }
+      }
+      st.time_col = -1;
+      ui2_app_dirty(app);
+    }
+    return;
+  }
+
+  // Buttons.
+  int btn = -1;
+  if (f.down && !f.owner && f.y0 >= (float)(kTimeBtnY - 8) &&
+      f.y0 < (float)(kTimeBtnY + kTimeBtnH + 8)) {
+    if (f.x0 >= 0.0f && f.x0 < 180.0f) btn = 0;
+    else if (f.x0 >= 180.0f && f.x0 <= 360.0f) btn = 1;
+  }
+  if (f.down && btn != st.pressed_btn) {
+    st.pressed_btn = btn;
+    if (btn >= 0) st.pressed_row = -1;
+    ui2_app_dirty(app);
+  }
+  if (f.released) {
+    if (f.tap && !f.owner && st.pressed_btn >= 0) {
+      const int b = st.pressed_btn;
+      st.pressed_btn = -1;
+      if (b == 0) {
+        ui2_nav_pop(true);
+        return;
+      }
+      if (b == 1) {
+        save_time_page(app, page, st);
+        return;
+      }
+    }
+    st.pressed_btn = -1;
+  }
+
+  // Card rows.
+  const int s = 0;
+  int row_hit = -1;
+  if (f.down && !f.dragging && !f.owner && f.y0 >= 44.0f)
+    row_hit = group_hit((int)f.x0, (int)f.y0, kTimeCardY - s, 2, 0);
+  if (f.down && row_hit != st.pressed_row && st.pressed_btn < 0) {
+    st.pressed_row = row_hit;
+    ui2_app_dirty(app);
+  }
+  if (f.released) {
+    if (f.tap && !f.owner && st.pressed_row >= 0) {
+      const int r = st.pressed_row;
+      st.pressed_row = -1;
+      if (r == 0) {
+        st.time_24h = st.time_24h ? 0 : 1;
+        ui2_app_dirty(app);
+      } else if (r == 1) {
+        Ui2Launch l;
+        l.mode = SM_TIMEZONE;
+        copy_str(l.title, sizeof(l.title), "Time Zone");
+        ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+      }
+    }
+    st.pressed_row = -1;
+  }
+
+  // Wheel press claims the finger.
+  if (f.pressed && !f.owner && f.y0 >= (float)kTimePanelY &&
+      f.y0 < (float)(kTimeDateY + kTimePanelH)) {
+    const int col = time_col_hit(st.time_24h != 0, (int)f.x0, (int)f.y0);
+    if (col >= 0 && halo_finger_claim(&st)) {
+      st.time_col = col;
+      st.time_p0 = (float)time_col_value(st, col);
+      st.time_p = st.time_p0;
+      st.pressed_row = -1;
+      st.pressed_btn = -1;
+      ui2_app_dirty(app);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Screen ops dispatch
 // ---------------------------------------------------------------------------
 void refresh_view(Ui2App &app, Ui2Page &page) {
@@ -3912,7 +4504,8 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
     else if (mode == SM_LIBRARY) refresh_library(app, false);
     else if (mode == SM_GENERAL) refresh_general(app);
     else if (mode == SM_SCREEN_OFF) refresh_local_choice(kScreenOffOpts, 5, g_screen_off_choice);
-    else if (mode == SM_PLAYER_OFF) refresh_local_choice(kPlayerOffOpts, 5, g_player_off_choice);
+    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE) refresh_slider(app, page);
+    else if (mode == SM_RESUME) refresh_choice(app, HUI_SET_RESUME);
   } else {
     switch (screen) {
       case UI2_SCR_EQ:
@@ -3937,6 +4530,7 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
       case UI2_SCR_RESCAN: refresh_rescan(app); break;
       case UI2_SCR_ABOUT: refresh_about(app); break;
       case UI2_SCR_DIAG: refresh_diag(app); break;
+      case UI2_SCR_TIME: refresh_time(app, page); break;
       default: break;
     }
   }
@@ -3982,7 +4576,15 @@ void state_enter(Ui2App &app, Ui2Page &page) {
       st.scroll = st.max_scroll;
       // Keep launch.mode as TOP for later draws after the initial scroll.
       page.launch.mode = SM_TOP;
+    } else if (mode == SM_PLAYER_OFF) {
+      page.launch.arg = HUI_SET_IDLE_OFF_MIN;
+    } else if (mode == SM_TIMEZONE) {
+      page.launch.arg = HUI_SET_TZ_MINUTES;
+    } else if (mode == SM_RESUME) {
+      page.launch.arg = HUI_SET_RESUME;
     }
+  } else if (screen == UI2_SCR_TIME) {
+    init_time_state(app, page);
   } else if (screen == UI2_SCR_EQ) {
     st.eq_band = -1;
     st.eq_finger = false;
@@ -4044,8 +4646,10 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
     else if (mode == SM_GENERAL) update_general_page(app, page, dt);
     else if (mode == SM_SCREEN_OFF)
       update_local_choice(app, page, kScreenOffOpts, 5, g_screen_off_choice);
-    else if (mode == SM_PLAYER_OFF)
-      update_local_choice(app, page, kPlayerOffOpts, 5, g_player_off_choice);
+    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE)
+      update_slider_page(app, page, dt);
+    else if (mode == SM_RESUME)
+      update_choice_page(app, page, HUI_SET_RESUME, dt);
     refresh_view(app, page);
     return;
   }
@@ -4069,6 +4673,7 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
     case UI2_SCR_RESCAN: update_rescan(app, page, dt); break;
     case UI2_SCR_ABOUT: update_about(app, page, dt); break;
     case UI2_SCR_DIAG: update_diagnostics(app, page, dt); break;
+    case UI2_SCR_TIME: update_time_page(app, page, dt); break;
     default: break;
   }
   refresh_view(app, page);
@@ -4086,7 +4691,8 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
       else if (mode == SM_LIBRARY) draw_library_info(app, page, false);
       else if (mode == SM_GENERAL) draw_general_page(app, page);
       else if (mode == SM_SCREEN_OFF) draw_local_choice(app, page);
-      else if (mode == SM_PLAYER_OFF) draw_local_choice(app, page);
+      else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE) draw_slider_screen(app, page);
+      else if (mode == SM_RESUME) draw_choice_page(app, page);
       break;
     }
     case UI2_SCR_EQ: draw_eq(app, page); break;
@@ -4108,6 +4714,7 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
     case UI2_SCR_RESCAN: draw_rescan(app, page); break;
     case UI2_SCR_ABOUT: draw_about(app, page); break;
     case UI2_SCR_DIAG: draw_diagnostics(app, page); break;
+    case UI2_SCR_TIME: draw_time_page(app, page); break;
     default: break;
   }
 }
@@ -4143,6 +4750,8 @@ bool ops_back_blocked(Ui2App &app, Ui2Page &page) {
 }
 
 void ops_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
+  const bool in_group = (page.screen >= UI2_SCR_SETTINGS && page.screen <= UI2_SCR_DIAG) ||
+                        page.screen == UI2_SCR_TIME;
   switch (ev.type) {
     case HUI_EV_SCAN:
       if (page.screen == UI2_SCR_RESCAN || page.screen == UI2_SCR_SETTINGS ||
@@ -4168,7 +4777,7 @@ void ops_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
     case HUI_EV_SETTING:
     case HUI_EV_SERVICES:
     case HUI_EV_LIVE:
-      if (page.screen >= UI2_SCR_SETTINGS && page.screen <= UI2_SCR_DIAG) ui2_app_dirty(app);
+      if (in_group) ui2_app_dirty(app);
       break;
     default:
       break;
@@ -4180,8 +4789,7 @@ void ops_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
     case HUI_EV_SETTING:
     case HUI_EV_SERVICES:
     case HUI_EV_LIVE:
-      if (page.screen >= UI2_SCR_SETTINGS && page.screen <= UI2_SCR_DIAG)
-        refresh_view(app, page);
+      if (in_group) refresh_view(app, page);
       break;
     default:
       break;
@@ -4207,13 +4815,68 @@ void set_eq_bands(const int32_t *vals) {
     hui_setting_set((uint8_t)(HUI_SET_EQ_B0 + i), vals[i]);
 }
 
+// Test-state helpers for the simulated radios (state setup only, no UI logic
+// tests here). A finish scan advances the fake provider by its 12 s search.
+void test_radio_bt(Ui2App &app, bool on, bool scanning, bool finish) {
+  if (!on) {
+    if (hui_setting_get(HUI_SET_BT_ON) > 0 || app.services.bt != HUI_LINK_OFF)
+      hui_bt_enable(0);
+    g_bt_n = 0;
+    ui2_refresh_services(app);
+    return;
+  }
+  if (hui_setting_get(HUI_SET_BT_ON) <= 0) hui_bt_enable(1);
+  ui2_refresh_services(app);
+  if (scanning) {
+    g_bt_n = 0;
+    hui_bt_scan(1);
+    if (finish) {
+      hui_tick(12000);
+      ui2_refresh_services(app);
+      g_bt_n = 0;
+      refresh_bt_list(app);
+    }
+  } else {
+    g_bt_n = 0;
+    refresh_bt_list(app);
+  }
+  ui2_refresh_services(app);
+}
+
+void test_radio_wifi(Ui2App &app, bool on, bool scanning, bool finish) {
+  if (!on) {
+    if (hui_setting_get(HUI_SET_WIFI_ON) > 0 || app.services.wifi != HUI_LINK_OFF)
+      hui_wifi_enable(0);
+    g_wifi_n = 0;
+    ui2_refresh_services(app);
+    return;
+  }
+  if (hui_setting_get(HUI_SET_WIFI_ON) <= 0) hui_wifi_enable(1);
+  ui2_refresh_services(app);
+  if (scanning) {
+    g_wifi_n = 0;
+    hui_wifi_scan();
+    if (finish) {
+      hui_tick(12000);
+      ui2_refresh_services(app);
+      g_wifi_n = 0;
+      refresh_wifi_list(app);
+    }
+  } else {
+    g_wifi_n = 0;
+    refresh_wifi_list(app);
+  }
+  ui2_refresh_services(app);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Group entry points
 // ---------------------------------------------------------------------------
 const Ui2ScreenOps *ui2_group_settings_ops(int screen) {
-  if (screen >= UI2_SCR_SETTINGS && screen <= UI2_SCR_DIAG) return &kOps;
+  if ((screen >= UI2_SCR_SETTINGS && screen <= UI2_SCR_DIAG) || screen == UI2_SCR_TIME)
+    return &kOps;
   return nullptr;
 }
 
@@ -4250,6 +4913,22 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
     return open_state(UI2_SCR_SETTINGS, SM_SCREEN_OFF, "Screen Off");
   if (strcmp(name, "player_off") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_PLAYER_OFF, "Player Off");
+  if (strcmp(name, "resume") == 0 || strcmp(name, "general_resume") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_RESUME, "Resume");
+  if (strcmp(name, "time_zone") == 0 || strcmp(name, "timezone") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_TIMEZONE, "Time Zone");
+  if (strcmp(name, "time") == 0 || strcmp(name, "date_time") == 0 ||
+      strcmp(name, "date_and_time") == 0 || strcmp(name, "settings_time") == 0 ||
+      strcmp(name, "time_wheel") == 0 || strcmp(name, "time_page") == 0)
+    return open_state(UI2_SCR_TIME, 0, "Time");
+  if (strcmp(name, "time_12h") == 0) {
+    hui_setting_set(HUI_SET_CLOCK_24H, 0);
+    return open_state(UI2_SCR_TIME, 0, "Time");
+  }
+  if (strcmp(name, "time_24h") == 0) {
+    hui_setting_set(HUI_SET_CLOCK_24H, 1);
+    return open_state(UI2_SCR_TIME, 0, "Time");
+  }
 
   if (strcmp(name, "settings_confirm_off") == 0 ||
       strcmp(name, "settings_switch_off_confirm") == 0 || strcmp(name, "confirm_power_off") == 0 ||
@@ -4274,6 +4953,18 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
     app.arm_confirm = 0;
     app.confirm_err_rc = strcmp(name, "settings_error_restart") == 0 ? HUI_ERR_IO : 0;
     if (app.confirm_err_rc) app.reboot_err_rc = app.confirm_err_rc;
+    ui2_app_dirty(app);
+    return rc;
+  }
+  if (strcmp(name, "settings_confirm_reset") == 0 || strcmp(name, "confirm_reset") == 0 ||
+      strcmp(name, "reset_settings_confirm") == 0 || strcmp(name, "settings_error_reset") == 0) {
+    int rc = open_state(UI2_SCR_SETTINGS, SM_TOP_END, "Settings");
+    app.confirm_action = UI2_CONFIRM_RESET_SETTINGS;
+    app.confirm_shown_action = UI2_CONFIRM_RESET_SETTINGS;
+    app.confirm_anim = 1.0f;
+    app.arm_confirm = 0;
+    app.confirm_err_rc = strcmp(name, "settings_error_reset") == 0 ? HUI_ERR_IO : 0;
+    if (app.confirm_err_rc) app.reset_err_rc = app.confirm_err_rc;
     ui2_app_dirty(app);
     return rc;
   }
@@ -4371,47 +5062,77 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (strcmp(name, "usb_mode") == 0 || strcmp(name, "disabled_usb") == 0 ||
       strcmp(name, "usb_confirm") == 0)
     return open_state(UI2_SCR_USB, 0, "USB Mode", HUI_SET_USB_MODE);
-  if (strcmp(name, "bluetooth") == 0 || strcmp(name, "disabled_bt") == 0)
+  if (strcmp(name, "bluetooth") == 0 || strcmp(name, "disabled_bt") == 0 ||
+      strcmp(name, "bluetooth_off") == 0 || strcmp(name, "bt_off") == 0) {
+    test_radio_bt(app, false, false, false);
     return open_state(UI2_SCR_BT);
+  }
   if (strcmp(name, "bt_scanning") == 0 || strcmp(name, "bluetooth_scanning") == 0) {
-    int rc = open_state(UI2_SCR_BT);
-    hui_bt_scan(1);
-    Ui2Page *top = ui2_nav_top();
-    if (top) {
-      SState &st = state_of(*top);
-      st.scanning = true;
-      st.scan_start_ms = halo_ms();
+    test_radio_bt(app, true, true, false);
+    return open_state(UI2_SCR_BT);
+  }
+  if (strcmp(name, "bt_results") == 0 || strcmp(name, "bt_list") == 0 ||
+      strcmp(name, "bt_on") == 0 || strcmp(name, "bluetooth_on") == 0) {
+    test_radio_bt(app, true, true, true);
+    return open_state(UI2_SCR_BT);
+  }
+  if (strcmp(name, "bt_connected") == 0) {
+    test_radio_bt(app, true, true, true);
+    if (g_bt_n > 0) {
+      for (int i = 0; i < g_bt_n; i++) {
+        if (!g_bt[i].audio) continue;
+        hui_tick(2);
+        hui_bt_pair(g_bt[i].addr);  // pair connects by itself
+        break;
+      }
+      ui2_refresh_services(app);
+      g_bt_n = 0;
+      refresh_bt_list(app);
     }
-    return rc;
+    return open_state(UI2_SCR_BT);
   }
   if (strcmp(name, "bt_detail") == 0 || strcmp(name, "bluetooth_devices") == 0) {
-    if (g_bt_n == 0) {
-      // No real devices under the fake provider: keep the list page visible.
-      return open_state(UI2_SCR_BT);
-    }
+    test_radio_bt(app, true, true, true);
+    if (g_bt_n == 0) return open_state(UI2_SCR_BT);
     copy_str(g_bt_detail_addr, sizeof(g_bt_detail_addr), g_bt[0].addr);
     copy_str(g_bt_detail_name, sizeof(g_bt_detail_name), g_bt[0].name);
+    g_bt_detail_audio = g_bt[0].audio != 0;
     return open_state(UI2_SCR_BT, 1, g_bt[0].name[0] ? g_bt[0].name : g_bt[0].addr);
   }
   if (strcmp(name, "bt_codec") == 0 || strcmp(name, "sound_quality") == 0)
     return open_state(UI2_SCR_BT, 2, "Sound Quality");
-  if (strcmp(name, "wifi") == 0 || strcmp(name, "disabled_wifi") == 0)
+  if (strcmp(name, "wifi") == 0 || strcmp(name, "disabled_wifi") == 0 ||
+      strcmp(name, "wifi_off") == 0) {
+    test_radio_wifi(app, false, false, false);
     return open_state(UI2_SCR_WIFI);
+  }
   if (strcmp(name, "wifi_scan") == 0 || strcmp(name, "wifi_scanning") == 0) {
-    int rc = open_state(UI2_SCR_WIFI);
-    hui_wifi_scan();
-    Ui2Page *top = ui2_nav_top();
-    if (top) {
-      SState &st = state_of(*top);
-      st.scanning = true;
-      st.scan_start_ms = halo_ms();
-    }
-    return rc;
+    test_radio_wifi(app, true, true, false);
+    return open_state(UI2_SCR_WIFI);
+  }
+  if (strcmp(name, "wifi_results") == 0 || strcmp(name, "wifi_list") == 0 ||
+      strcmp(name, "wifi_on") == 0) {
+    test_radio_wifi(app, true, true, true);
+    return open_state(UI2_SCR_WIFI);
+  }
+  if (strcmp(name, "wifi_connected") == 0) {
+    test_radio_wifi(app, true, true, true);
+    hui_wifi_connect("Home", "");
+    ui2_refresh_services(app);
+    g_wifi_n = 0;
+    refresh_wifi_list(app);
+    return open_state(UI2_SCR_WIFI);
   }
   if (strcmp(name, "wifi_keyboard") == 0 || strcmp(name, "wifi_password") == 0) {
+    test_radio_wifi(app, true, true, true);
     int rc = open_state(UI2_SCR_WIFI);
-    if (g_wifi_n > 0) copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), g_wifi[0].ssid);
-    else copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), "Attic");
+    copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), "Attic");
+    for (int i = 0; i < g_wifi_n; i++) {
+      if (g_wifi[i].secured && !g_wifi[i].saved) {
+        copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), g_wifi[i].ssid);
+        break;
+      }
+    }
     ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
     return rc;
   }

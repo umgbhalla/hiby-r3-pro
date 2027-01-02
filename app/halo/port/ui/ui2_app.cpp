@@ -111,7 +111,7 @@ const char *const kCatTitles[UI2_SCR_COUNT] = {
 
 const char *const kInternalNames[UI2_SCR_MAX - UI2_SCR_COUNT] = {
     "Album", "Charging", "Battery Empty", "Empty Library", "Empty Scanning",
-    "Empty No Card", "Lock"};
+    "Empty No Card", "Lock", "Time"};
 
 int screen_group_impl(int id) {
   if (id == UI2_SCR_HOME) return UI2_GROUP_HOME;
@@ -119,6 +119,7 @@ int screen_group_impl(int id) {
   if (id == UI2_SCR_ALBUM_PAGE) return UI2_GROUP_LIBRARY;
   if (id == UI2_SCR_QUEUE || id == UI2_SCR_NOW_PLAYING) return UI2_GROUP_NOWPLAYING;
   if (id >= UI2_SCR_SETTINGS && id <= UI2_SCR_REPEAT) return UI2_GROUP_SETTINGS;
+  if (id == UI2_SCR_TIME) return UI2_GROUP_SETTINGS;
   if (id >= UI2_SCR_USB && id <= UI2_SCR_DIAG) return UI2_GROUP_MISC;
   if (id >= UI2_SCR_CHARGING && id <= UI2_SCR_LOCK) return UI2_GROUP_MISC;
   return UI2_GROUP_NONE;
@@ -701,6 +702,7 @@ bool ui2_confirm_is_open(const Ui2App &app) {
 void ui2_confirm_open(Ui2App &app, int action) {
   if (action == UI2_CONFIRM_POWER_OFF && app.power_err_rc != 0) return;
   if (action == UI2_CONFIRM_REBOOT && app.reboot_err_rc != 0) return;
+  if (action == UI2_CONFIRM_RESET_SETTINGS && app.reset_err_rc != 0) return;
   app.confirm_action = action;
   app.confirm_shown_action = action;
   app.confirm_err_rc = 0;
@@ -1330,6 +1332,7 @@ static void reset_home_state(Ui2App &app) {
   app.confirm_err_rc = 0;
   app.power_err_rc = 0;
   app.reboot_err_rc = 0;
+  app.reset_err_rc = 0;
   app.battery_low_open = false;
   app.battery_low_anim = 0.0f;
   app.battery_low_arm = 0;
@@ -1573,6 +1576,9 @@ static int open_catalog(int screen, int mode = 0, int arg = 0, const char *title
     case UI2_SCR_LOCK:
       l.title[0] = 0;
       break;
+    case UI2_SCR_TIME:
+      copy_str(l.title, sizeof(l.title), "Time");
+      break;
     default:
       break;
   }
@@ -1696,6 +1702,20 @@ extern "C" int ui2_app_test_state(const char *name) {
     halo_damage_all();
     return 0;
   }
+  if (strcmp(name, "settings_confirm_reset") == 0 || strcmp(name, "confirm_reset") == 0 ||
+      strcmp(name, "reset_settings_confirm") == 0 || strcmp(name, "reset_confirm") == 0 ||
+      strcmp(name, "settings_error_reset") == 0) {
+    open_catalog(UI2_SCR_SETTINGS, 1, 0, "Settings");
+    app.confirm_action = UI2_CONFIRM_RESET_SETTINGS;
+    app.confirm_shown_action = UI2_CONFIRM_RESET_SETTINGS;
+    app.confirm_anim = 1.0f;
+    app.arm_confirm = 0;
+    app.confirm_err_rc = strcmp(name, "settings_error_reset") == 0 ? HUI_ERR_IO : 0;
+    if (app.confirm_err_rc) app.reset_err_rc = app.confirm_err_rc;
+    app.dirty = true;
+    halo_damage_all();
+    return 0;
+  }
   if (strcmp(name, "battery_low") == 0) {
     open_catalog(UI2_SCR_ALBUMS);
     app.battery_low_open = true;
@@ -1715,6 +1735,10 @@ extern "C" int ui2_app_test_state(const char *name) {
     hui_get_scan_status(&app.scan);
     return open_catalog(UI2_SCR_EMPTY_SCANNING);
   }
+  if (strcmp(name, "time") == 0 || strcmp(name, "date_time") == 0 ||
+      strcmp(name, "date_and_time") == 0 || strcmp(name, "settings_time") == 0 ||
+      strcmp(name, "time_wheel") == 0 || strcmp(name, "time_page") == 0)
+    return open_catalog(UI2_SCR_TIME);
   if (strcmp(name, "volume") == 0) {
     open_catalog(UI2_SCR_ALBUMS);
     app.volume_panel_shown = true;
@@ -2116,29 +2140,34 @@ static void draw_confirm_dialog(Ui2App &app) {
   if (!ui2_confirm_is_open(app)) return;
   if (!band_hits_y(kDlgY, kDlgY + kDlgH - 1)) return;
   const int ga = (int)(clampf(app.confirm_anim, 0.0f, 1.0f) * 255.0f);
-  const bool power = app.confirm_shown_action == UI2_CONFIRM_POWER_OFF;
+  const int act = app.confirm_shown_action;
+  const bool power = act == UI2_CONFIRM_POWER_OFF;
+  const bool reboot = act == UI2_CONFIRM_REBOOT;
+  const char *verb = power ? "Switch off" : reboot ? "Restart" : "Reset";
   Ui2DialogSpec d;
   d.x = kDlgX; d.y = kDlgY; d.w = kDlgW; d.h = kDlgH;
   d.fade = ga;
-  d.title = power ? "Switch off?" : "Restart?";
+  d.title = power ? "Switch off?" : reboot ? "Restart?" : "Reset settings?";
   char err[64];
   const bool failed = app.confirm_err_rc != 0;
   if (failed) {
-    snprintf(err, sizeof(err), "%s unavailable (%d)", power ? "Switch off" : "Restart",
-             (int)app.confirm_err_rc);
+    snprintf(err, sizeof(err), "%s unavailable (%d)", verb, (int)app.confirm_err_rc);
     d.line1 = err;
     d.line2 = nullptr;
   } else if (power) {
     d.line1 = "The music stops and the";
     d.line2 = "player turns off.";
-  } else {
+  } else if (reboot) {
     d.line1 = "The music stops and the";
     d.line2 = "player starts again.";
+  } else {
+    d.line1 = "All settings return to";
+    d.line2 = "their defaults.";
   }
   d.nbuttons = 2;
   d.buttons[0].label = "Cancel";
   d.buttons[0].kind = UI2_DIALOG_BTN_NAVY;
-  d.buttons[1].label = power ? "Switch Off" : "Restart";
+  d.buttons[1].label = power ? "Switch Off" : reboot ? "Restart" : "Reset";
   d.buttons[1].kind = UI2_DIALOG_BTN_RED;
   const int pressed = failed ? -1 : (app.arm_confirm == 2 ? 0 : (app.arm_confirm == 1 ? 1 : -1));
   draw_dialog_box(d, pressed, failed, ga);
@@ -2394,15 +2423,30 @@ static void update_confirm_dialog(Ui2App &app, float dt) {
       if (a == 2) {
         ui2_confirm_close(app);
       } else if (a == 1) {
-        int rc = app.confirm_action == UI2_CONFIRM_POWER_OFF ? hui_power_off() : hui_reboot();
+        int rc = HUI_ERR_ARG;
+        if (app.confirm_action == UI2_CONFIRM_POWER_OFF)
+          rc = hui_power_off();
+        else if (app.confirm_action == UI2_CONFIRM_REBOOT)
+          rc = hui_reboot();
+        else if (app.confirm_action == UI2_CONFIRM_RESET_SETTINGS)
+          rc = hui_settings_reset();
         if (rc == HUI_OK) {
+          if (app.confirm_action == UI2_CONFIRM_RESET_SETTINGS) {
+            ui2_toast_push(app, "Settings reset");
+            ui2_refresh_playback(app);
+            ui2_refresh_services(app);
+          }
           ui2_confirm_close(app);
+          app.dirty = true;
         } else {
           app.confirm_err_rc = rc < 0 ? rc : -1;
           if (app.confirm_action == UI2_CONFIRM_POWER_OFF)
             app.power_err_rc = app.confirm_err_rc;
-          else
+          else if (app.confirm_action == UI2_CONFIRM_REBOOT)
             app.reboot_err_rc = app.confirm_err_rc;
+          else
+            app.reset_err_rc = app.confirm_err_rc;
+          app.dirty = true;
         }
       }
     }
@@ -2711,6 +2755,43 @@ static void setup_home_page(Ui2App &app) {
   if (ops && ops->enter) ops->enter(app, h);
 }
 
+// Clock text for the bar/Home/General Time row: UTC + CFG_TZ_MINUTES, 24h or 12h from
+// CFG_CLOCK_24H, using the same precedence as the Time wheel page (system realtime, then
+// diagnostics/fake clock). Never relies on the process's local timezone.
+static void ui2_app_format_clock_utc(const Ui2App &app, char *buf, size_t n) {
+  if (!buf || n == 0) return;
+  buf[0] = 0;
+  int32_t v24 = hui_setting_get(HUI_SET_CLOCK_24H);
+  const bool h24 = (v24 == HUI_VALUE_INVALID) ? true : (v24 > 0);
+  int32_t vtz = hui_setting_get(HUI_SET_TZ_MINUTES);
+  int tz = (vtz == HUI_VALUE_INVALID) ? 0 : (int)vtz;
+  if (tz < -720) tz = -720;
+  if (tz > 840) tz = 840;
+  int64_t now = halo_system_realtime_sec();
+  if (!halo_system_clock_valid()) {
+    if (app.diag.clock_ok && app.diag.clock_unix > 0) now = app.diag.clock_unix;
+    else {
+      const int64_t hc = hui_get_clock();
+      now = hc > 0 ? hc : 1798761601LL;
+    }
+  }
+  int64_t local = now + (int64_t)tz * 60;
+  int64_t days = local / 86400;
+  int64_t rem = local % 86400;
+  if (rem < 0) { rem += 86400; days--; }
+  (void)days;
+  const int hour = (int)(rem / 3600);
+  const int minute = (int)((rem % 3600) / 60);
+  if (h24) {
+    snprintf(buf, n, "%02d:%02d", hour, minute);
+  } else {
+    int hr = hour % 12;
+    if (hr == 0) hr = 12;
+    snprintf(buf, n, "%d:%02d %s", hr, minute, hour >= 12 ? "PM" : "AM");
+  }
+  if (!buf[0]) copy_str(buf, n, "9:41");
+}
+
 extern "C" int ui2_app_covers(void);
 extern "C" void ui2_app_init(void) {
   halo_hiby_set_cover_check(ui2_app_covers);
@@ -2754,8 +2835,7 @@ extern "C" void ui2_app_init(void) {
   app.brightness = bl <= 0 ? 0 : (bl * 100 + 127) / 255;
   if (app.brightness > 100) app.brightness = 100;
   halo_diag_led_status(&app.led);
-  halo_system_format_clock(app.clock_buf, sizeof(app.clock_buf), false);
-  if (!app.clock_buf[0]) copy_str(app.clock_buf, sizeof(app.clock_buf), "9:41");
+  ui2_app_format_clock_utc(app, app.clock_buf, sizeof(app.clock_buf));
   setup_home_page(app);
   app.inited = true;
   app.setup_done = false;
@@ -2773,8 +2853,7 @@ extern "C" void ui2_app_setup(void) {
     halo_diag_reset();
     ui2_poll_diag(app, true, 0);
     halo_diag_led_status(&app.led);
-    halo_system_format_clock(app.clock_buf, sizeof(app.clock_buf), false);
-    if (!app.clock_buf[0]) copy_str(app.clock_buf, sizeof(app.clock_buf), "9:41");
+    ui2_app_format_clock_utc(app, app.clock_buf, sizeof(app.clock_buf));
     app.setup_done = true;
     app.dirty = true;
     halo_damage_all();
@@ -2990,8 +3069,7 @@ extern "C" void ui2_app_tick(float dt) {
   // Clock (bar/Home time).
   {
     char tmp[16];
-    halo_system_format_clock(tmp, sizeof(tmp), false);
-    if (!tmp[0]) copy_str(tmp, sizeof(tmp), "9:41");
+    ui2_app_format_clock_utc(app, tmp, sizeof(tmp));
     if (strcmp(tmp, app.clock_buf) != 0) {
       copy_str(app.clock_buf, sizeof(app.clock_buf), tmp);
       changed = true;

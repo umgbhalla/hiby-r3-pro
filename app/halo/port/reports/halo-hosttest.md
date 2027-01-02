@@ -1784,3 +1784,101 @@ Both builds emitted only the pre-existing vendor `HALO_INLINE` macro warning.
 - Parallel agents' working-tree edits (`ui2-r9-app/library/settings/now/misc` plus
   core and vendor patches) were present during final runs; this role did not edit or
   commit them.
+
+## R10. Round 10 hosttest coverage, exact final runs and gaps
+
+Owner: `ui2-r10-hosttest`. Files written (only these):
+
+- `app/halo/port/hosttest/hosttest.cpp`
+- `app/halo/port/reports/halo-hosttest.md` (this section)
+
+No edits to `app/halo/port/ui/*` (UI/data/module owners), `app/core`, `app/halo/vendor`, `assets`, `docs`, `build.sh`; no commit/push, no device/adb/emulator, no Apple art, no GPL/LGPL, no private/secrets. The working tree contained the landed round-10 UI/data edits and claude's `app/core/services/*` changes; hosttest was linked/run against that tree. Labels: **verified** = ran on Hyperion/this host; **observed** = read in source; **not run** = not exercised on the player.
+
+### R10.1 What changed in hosttest
+
+Preserved all round 1–9 checks (38 catalogue screens/order, states, damage pairs 38x37 = 1406, idle clean, loading-delay 0..20, live search, delayed answers, NP blurred cover/queue, motion, ui2_demo, widgets/draw/art references). Updated existing expectations that round 10 intentionally changed and added rendering/integration checks (no new state-logic unit tests, #509):
+
+- **Reset Settings confirm (#810 item 1).** General Reset row tap opens `UI2_CONFIRM_RESET_SETTINGS` (no tap wipe; Cancel/outside change nothing; settings snapshot identical before/after tap/Cancel; no immediate toast). Verifies dialog dim/card region, Reset vs Restart dialog distinct only inside the shared card box, Cancel, Confirm success restores every enabled setting default + toasts `Settings reset` + refreshes services (Wi-Fi link returns Off), failure (`hui_fake_set_reset_result(HUI_ERR_IO)`) keeps dialog open with `confirm_err_rc/reset_err_rc == HUI_ERR_IO`, red button inert/repeat tap snapshot-identical, Cancel greys the row with `Unavailable` (title no longer dark), re-open blocked while error stands, and leaving the top Settings page clears `reset_err_rc`. Test-state aliases checked: `settings_confirm_reset`, `confirm_reset`, `reset_settings_confirm`, `reset_confirm`, `settings_error_reset`. Fixed the old single-tap-wipe expectation in `check_settings_actions` and `check_screen_geometry`/caps=0 disabled expectations.
+- **Bluetooth / Wi-Fi scanning, busy sign, search results (#810 item 2).** Fake caps default 1/1 with radios off; explicit `hui_fake_set_radio_caps(0,0)` then restore `(1,1)` covers the disabled rows. Radio off is switch-only (no list/busy; list-area tap no-op; idle 60 frames clean). Switch-on starts the 12 s search: `Searching...` + busy sign visible; busy sign animates across frames (`BT scanning busy anim: dirty=3 presents=3 busy_diff=267 total_diff=267`, same 267/267 for Wi-Fi) with all changed pixels inside the 24x24 busy box; no result/action before the end (tap at a result row before 12 s is a no-op; `hui_fake_*_scan_ms()` near 12000 and only 300 ms later still scanning/Searching); after the fake tick reaches 12000 ms results appear and scan flags/remaining ms clear. BT header tap cancels scan and leaves empty `No devices` + `Tap Devices to scan` (busy sign gone; idle clean); BT radio off during scan and Wi-Fi off during scan clear scanning/ms and return to switch-only. Wi-Fi idle empty (saved networks forgotten) renders `No networks` + `Tap Networks to scan`. Tests use state/pixel text-width checks (`UI2_TS_*` widths on card rows) so the expected labels are verified, not just screen nonblank.
+- **Bluetooth rows, pair-only, sorting/greying (#810 item 3).** After a finished scan the UI list is audio-first (`Nova Buds`, `Harbour Speaker`, then grey `Kite Phone`, `Work Laptop` with `ROW_OFF` title style). Audio row left tap pairs and connects (`Nova Buds`, `Connected, SBC`) with no `Bluetooth is busy` toast; the fake pair-auto-connect busy pattern is also checked at the data boundary (`hui_bt_pair` connects, an immediate same-frame `hui_bt_connect` returns `HUI_ERR_BUSY`). Audio=0 row left tap does nothing; its arrow opens detail with Connect disabled/`Not an audio device` (tap no-op) while `Forget Device`/`Sound Quality` remain present and Sound Quality opens. `bt_detail` audio Connect works without busy toast and shows Disconnect. Existing Wi-Fi keyboard checks preserved.
+- **Status text + saved out-of-range Wi-Fi (#810 item 4).** Top Settings shows `Not Connected` (pixel width matches exactly, not Idle/On) for on+idle BT/Wi-Fi, device name/SSID when connected, and `Off` when off. BT connected/pairs sub `Connected, SBC`; Wi-Fi connected row shows `Connected` with signal bars. Wi-Fi scan results render `Home, Attic, Guest, Studio, Cabin` in strongest-first order; `Cabin` (rssi 0 saved, not seen) is last, draws **0** dark pixels in its signal-icon box, and its sub text width matches `Saved, not in range`; `Home` is `Saved` with signal bars. Pre-scan saved `Home`/`Cabin` both show rssi 0 with no signal bars and `Saved, not in range`.
+- **General / Screen and Sleep wiring + removed rows (#810 item 5).** General rows 2–5 toggle only their own settings (`Keys with Screen Off`/`keys_screen_off`, `Headset Keys`/`headset_keys`, `Pause on Unplug`/`unplug_pause`, `Next Folder`/`folder_skip`) and render their labels; Resume opens the choice page (`launch.arg == HUI_SET_RESUME`, rows Off/Track/Track and position) and applies only Resume; Time row opens `UI2_SCR_TIME`. Screen and Sleep `Player Off` opens the `idle_off_min` slider page (`launch.arg == HUI_SET_IDLE_OFF_MIN`, left `Off`, right `120 min`, drag changes only idle_off_min to Off; old choice page/pref gone), `Charging Light` toggles only `HUI_SET_LED`, Sleep Timer still opens screen 32. Full-screen old `player_off`/`screen` states still render. Removed old Player Off choice labels are not present (slider page now); all previously-dead General key/time rows are actionable (no dead `Unavailable` rows for existing settings).
+- **Date/time wheel page (`UI2_SCR_TIME`, internal id 45) (#810 item 5).** Verifies group/settings/bar ops, screen/current hooks, 24h (2-column hour/minute) and 12h (3 columns with AM/PM) renders, day/month/year wheel text, selection band lines in both panels, 24h vs 12h time-panel difference while date panel stays byte-identical. Interactions: 24h hour tap `00→01` + Save calls `hui_set_clock(1798765200)` (2027-01-01 01:00 UTC), toast `Time set`, pop; hour drag Save same instant; Cancel changes neither fake clock nor settings and no toast; 12h minute drag Save `00:59`; 12h AM→PM drag Save `12:00`; day/month/year taps Save `2028-02-02 00:00`; 24-Hour Time row pending + Save writes `clock_24h=0` keeping instant; Time Zone row opens `SM_TIMEZONE` (`launch.arg == tz_minutes`), slider drag changes only tz to +14h (840), back shifts the shown local time, Save writes `clock_24h=1`/`tz_minutes=840` and keeps the instant; test-state aliases `time/date_time/date_and_time/settings_time/time_wheel/time_page` open page 45 (`screen_current=-1`, title `Time`), and `time_12h/time_24h/time_zone` set/open correctly. Fake clock range/formatting is deterministic via the host fixed clock (`2027-01-01 00:00:01 UTC`).
+- **General > Time row vs Time page clock agreement (claude follow-up after #833).** Added after the `ui2_app.cpp` clock fix: General Time row (`app.clock_buf`) and the Time wheel page are verified to agree for **24h ON + nonzero tz** (`tz_minutes=+330` -> row `05:30` and page hour `05`/minute `30`, date `1 January 2027`), **12h OFF** (`5:30 AM`, page hour `5`/minute `30`/`AM`), a **tz shift via setting** (`tz_minutes=-300` -> row `7:00 PM`, page `7 00 PM`, date `31 December 2026`; 24h ON -> row `19:00`, page `19 00`), with the row refreshing live while the General page stays open. Also forces the invalid-realtime fallback path (`halo_system_clock_valid()` false and `diag.clock_ok` false) and checks `hui_set_clock` refreshes the open row and page (`05:34` -> `18:07`; 12h `6:07 PM`), then restores the normal host clocks. Wheel label checks use bright-pixel bounding boxes inside each wheel cell (center/width against shipped font metrics), not just nonblank renders.
+- **Every row-reachable settings page opened by tapping its row (#824).** Real finger path from Settings top → Sound / Screen and Sleep / Library / General → child pages: titles and owning `launch.arg`/action checked, and every actionable page change verified to land in exactly one setting id (`settings_only_changed` compares all 43 `HUI_SET_*` values). Covers BT/Wi-Fi switches, EQ, Digital Filter, Gain, Volume Limit, Balance, Gapless inline, Replay Gain, DSD (disabled options no-op), Screen Off, Player Off, Sleep Timer, Charging Light, Library Auto Scan + Scan Now→Rescan, General Language, Resume, Time, About, Diagnostics, Reset/Restart confirms. Direct-push `launch.arg=0` checks for catalogue-only setting pages without a row (`Gapless`, `Shuffle`, `Repeat`, `USB`) verify `state_enter()` derives the right setting (and disabled USB remains inert).
+- **Stale-state handling in tests.** `settings_reset_clean()` now calls `hui_init()` (after restoring caps/reset-result) so fake paired devices, forgotten saved Wi-Fi seeds and radio flags do not leak between radio scenarios; radio kStates use `CFG_RADIO` cleanup after rendering so `bt_scanning`/`wifi_scan`/finished-result states do not affect later screens/pairs. `fake_restore_defaults()` also restores `hui_fake_set_reset_result(HUI_OK)` and `hui_fake_set_radio_caps(1,1)`.
+
+New rendered states (+12, total 157 named states + 38 screens = 195 renders / 210 PNGs): `bt_results`, `bt_connected`, `bt_detail`, `wifi_results`, `wifi_connected` (static, radio cleaned after render); `settings_confirm_reset`, `settings_error_reset`, `resume`, `time_zone`, `time`, `time_12h`, `time_24h` (static/internal page 45); `bt_scanning` and `wifi_scan` are now marked live (busy sign animation, idle dirty=12/presents=12 each, damage 0/0). All PNGs are 360x480.
+
+### R10.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Final reruns below are on the tree with claude's `ui2_app.cpp` clock fix and the new General-Time-row/page agreement checks.
+
+Hosttest build + 20 same-dir cycles + 5 fresh-output-dir cycles:
+
+```text
+$ third_party/remote/run nice -n10 sh -c '...'
+  patches 0001..0005 applied; only pre-existing vendor halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 29 sources for host
+build.sh: compile-only: .../hibybuild-hosttest-r10-final/work/build/host/obj
+build.sh: link .../hibybuild-hosttest-r10-final/work/halo-hosttest
+hosttest_build_rc=0
+cycle 1..20: rc=0 frames=51959 checks=6178 fails=0  (all 20 identical)
+fresh 1..5:  rc=0 frames=51959 checks=6178 fails=0
+```
+
+Key final-run log lines (`.../hibybuild-hosttest-r10-final/run-20.log`):
+
+```text
+// bar kinds seen: light=37 dark=3 nofill=2 none=2
+// NP blurred backdrop vs no-cover: side_diff=14968 top_diff=12650 bot_diff=24089
+// NP side blur: avg_step=1.49 luma_range=28..75 (span=47)
+// NP new art song: art 1001->1002 art_requests=1
+// BT scanning busy anim: dirty=3 presents=3 busy_diff=267 total_diff=267
+// WiFi scanning busy anim: dirty=3 presents=3 busy_diff=267 total_diff=267
+// row centre Switch Off: ink_y=423..438 sum=861 want=863 (diff=-2) px=287
+// row centre Replay Gain: ink_y=92..111 sum=203 want=201 (diff=2) px=334
+// list loading delays 0..20: fast_no_flash=19 after300_text=2 white_frames=187 text_frames=3
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+states_rendered=195 pngs=210
+damage: checks=2174 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=13323 static_states=199 static_dirty=0 live_states=19 live_dirty=19 live_presents=707
+frames=51959 checks=6178 fails=0
+```
+
+Output validation: `.../hibybuild-hosttest-r10-final/out/` has 210 PNGs (`pngs.txt` 210 lines) + `run.log`; all 210 validated with the stdlib Python PNG reader (signature/CRC/IHDR 360x480 depth 8 colour 2, zlib inflate, raw length 480*(1+360*3), filter 0 each row): `pngs_txt=210 validated=210 bad=0 sizes={518983}`. New state renders included `state_settings_confirm_reset/error_reset`, `state_resume/time_zone`, `state_time/time_12h/time_24h`, `state_bt_results/bt_connected/bt_detail`, `state_wifi_results/wifi_connected`, and live `state_bt_scanning`/`state_wifi_scan`.
+
+Required builds (final tree, Hyperion `nice -n10`):
+
+```text
+$ third_party/remote/run nice -n10 env HIBY_BUILD_DIR=.../hibybuild-r10-default \
+    ./app/halo/port/build.sh all
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-r10-default/host/halo_host
+build.sh: compiled 29 sources for mips
+build.sh: linked .../hibybuild-r10-default/mips/hibyui
+default_rc=0
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=.../hibybuild-r10-core-final HIBY_BUILD_DIR=.../hibybuild-r10-corebuild-final \
+    ./app/halo/port/build.sh all
+build.sh: compiled 28 sources for host
+build.sh: building app/core plain -> .../hibybuild-r10-core-final/plain/libcore.a
+== plain: 262 objects, 8 programs
+build.sh: linked .../hibybuild-r10-corebuild-final/host/halo_host
+build.sh: compiled 28 sources for mips
+build.sh: building app/core mips -> .../hibybuild-r10-core-final/mips/libcore.a
+== mips: 262 objects, 8 programs
+build.sh: linked .../hibybuild-r10-corebuild-final/mips/hibyui
+core_rc=0
+```
+
+Both builds emitted only the pre-existing vendor `HALO_INLINE` warning. Strict single-file host compile of `hosttest.cpp` also returns rc=0 with only pre-existing unused-variable/function warnings (none from the round-10 additions).
+
+### R10.3 Limits / gaps
+
+- Host-only as before: no device/adb/emulator, no on-device timing, no physical touch, no audio, no commit/push.
+- `HIBY_CORE=1` was compile/link verified through a fresh scratch core output; hosttest itself ran on the fake data provider, not the core adapter. Reset success was verified through `hui_settings_reset()` fake return plus UI refresh/toast; actual core `pl_settings_reset` persistence was not executed.
+- Text labels are verified by pixel ink bounding widths against the shipped font metrics plus row/tap behavior, not an OCR pass. Dialog labels/geometry use card-box/region diff and existing dialog geometry; no separate mock exists for the new Reset dialog or Time wheel page.
+- Wi-Fi “done + empty” after a **completed** search is not reachable with the current fixed fake seed (a completed scan always yields the seeded networks); hosttest covers idle empty `No networks` after forgetting saved networks (scanning false, list empty) and BT cancel-empty `No devices`. Busy animation dirty counts are checked for both radios; live `bt_scanning`/`wifi_scan` kStates intentionally show idle dirty=12/presents=12 while the search runs (damage remains 0/0).
+- All row-reachable settings pages were opened by real row taps; catalogue pages without any Settings row (`Shuffle`, `Repeat`, `Gapless` page, `USB`, `Storage`) were verified by direct push/`state_enter` arg checks and existing catalogue renders, not by tapping a non-existent row. Time wheel interaction covers hour tap/drag, 12h minute/AM-PM drag, day/month/year taps, 24h switch, timezone slider, Save/Cancel, and aliases; exhaustive wrap/leap-year boundary combinations were not enumerated.
+- Parallel agents' working-tree edits (`ui2/*`, `halo_ui_data*`, `app/core/services/*`) were present during final runs; this role edited only `app/halo/port/hosttest/hosttest.cpp` and this report.

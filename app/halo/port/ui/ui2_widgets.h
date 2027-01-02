@@ -305,6 +305,12 @@ void ui2_key_draw(Ui2KeyKind kind, int x, int y, int w, int h = 46, bool pressed
 #define UI2_SWITCH_H 36
 void ui2_switch_draw(int x, int y, bool on, bool with_label = true);
 
+// Busy sign: 12 still pictures busy_0..busy_11, one each 83 ms (UI2-SPEC v5/8).
+// Shown only while a radio search runs (app.services.bt_scanning / wifi_scanning).
+int ui2_busy_frame(uint32_t ms);             // (ms / 83) % 12
+const char *ui2_busy_picture(int frame);     // literal "busy_0".."busy_11"
+void ui2_busy_draw(int x, int y, int frame); // 24x24, band early-out
+
 // ---------------------------------------------------------------------------
 // Sliders (horizontal) and vertical EQ bands
 // ---------------------------------------------------------------------------

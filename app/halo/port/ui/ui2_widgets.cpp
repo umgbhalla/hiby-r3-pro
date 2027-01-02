@@ -920,6 +920,23 @@ void ui2_switch_draw(int x, int y, bool on, bool with_label) {
   else ui2_text_style(UI2_TS_SWITCH_OFF, "OFF", x + 41, y + 22, 1, 40);
 }
 
+static const char *const kBusyPictures[12] = {
+    "busy_0", "busy_1", "busy_2", "busy_3", "busy_4", "busy_5",
+    "busy_6", "busy_7", "busy_8", "busy_9", "busy_10", "busy_11"};
+
+int ui2_busy_frame(uint32_t ms) { return (int)((ms / 83u) % 12u); }
+
+const char *ui2_busy_picture(int frame) {
+  frame %= 12;
+  if (frame < 0) frame += 12;
+  return kBusyPictures[frame];
+}
+
+void ui2_busy_draw(int x, int y, int frame) {
+  if (!band_hits_y(y, y + 23) || x > band_x1() || x + 23 < band_x0()) return;
+  ui2_pic_draw_name(ui2_busy_picture(frame), x, y);
+}
+
 // ---------------------------------------------------------------------------
 // Sliders
 // ---------------------------------------------------------------------------

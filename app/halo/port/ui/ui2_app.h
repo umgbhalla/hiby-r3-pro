@@ -35,7 +35,8 @@
 enum { UI2_NP_MODE_NORMAL = 0, UI2_NP_MODE_CONTROLS = 1, UI2_NP_MODE_LYRICS = 2,
        UI2_NP_MODE_LYRICS_UNAVAILABLE = 3, UI2_NP_MODE_QUEUE = 4 };
 
-enum { UI2_CONFIRM_NONE = 0, UI2_CONFIRM_POWER_OFF = 1, UI2_CONFIRM_REBOOT = 2 };
+enum { UI2_CONFIRM_NONE = 0, UI2_CONFIRM_POWER_OFF = 1, UI2_CONFIRM_REBOOT = 2,
+       UI2_CONFIRM_RESET_SETTINGS = 3 };
 
 enum Ui2TransitionMode { UI2_TRANS_NONE = 0, UI2_TRANS_PUSH, UI2_TRANS_POP, UI2_TRANS_DRAG_BACK };
 
@@ -88,7 +89,7 @@ struct Ui2App {
   uint32_t volume_panel_until_ms = 0;
   float volume_panel_anim = 0.0f;
 
-  // ---- confirm dialog (Switch off / Restart) ----
+  // ---- confirm dialog (Switch off / Restart / Reset settings) ----
   int confirm_action = UI2_CONFIRM_NONE;
   int confirm_shown_action = UI2_CONFIRM_POWER_OFF;  // kept during close fade
   float confirm_anim = 0.0f;     // 0 closed .. 1 shown
@@ -96,6 +97,7 @@ struct Ui2App {
   int confirm_err_rc = 0;
   int power_err_rc = 0;
   int reboot_err_rc = 0;
+  int reset_err_rc = 0;
   uint64_t confirm_serial = 0;
 
   // ---- battery low dialog (10 %) ----

@@ -351,6 +351,18 @@ typedef enum hui_setting_id {
   HUI_SET_STORAGE,
   HUI_SET_ABOUT,
   HUI_SET_DIAGNOSTICS,
+  /* round 10: core settings from settings_keys.h */
+  HUI_SET_RESUME,           /* resume: 0 off, 1 track, 2 track and position */
+  HUI_SET_UNPLUG_PAUSE,     /* unplug_pause: 0/1 */
+  HUI_SET_FOLDER_SKIP,      /* folder_skip: 0/1, carry on into next folder/album */
+  HUI_SET_KEYS_SCREEN_OFF,  /* keys_screen_off: transport keys with screen off */
+  HUI_SET_HEADSET_KEYS,     /* headset_keys: 0/1 */
+  HUI_SET_IDLE_OFF_MIN,     /* idle_off_min: 0..120 minutes, 0 never */
+  HUI_SET_LED,              /* led: charging/status light 0/1 */
+  HUI_SET_CLOCK_24H,        /* clock_24h: 0 = 12-hour, 1 = 24-hour */
+  HUI_SET_TZ_MINUTES,       /* tz_minutes: -720..840 minutes from UTC */
+  HUI_SET_AIRPLAY_ON,       /* airplay_on: disabled until device check */
+  HUI_SET_DLNA_ON,          /* dlna_on: disabled until device check */
   HUI_SET_COUNT
 } hui_setting_id;
 
@@ -475,6 +487,7 @@ int  hui_sleep_timer(int minutes);             /* pl_sleep_timer */
 int  hui_power_off(void);                      /* pl_power_off */
 int  hui_reboot(void);                         /* pl_reboot */
 int  hui_set_clock(int64_t unix_seconds);      /* pl_set_clock */
+int64_t hui_get_clock(void);                   /* current unix seconds (fake: last set value) */
 void hui_get_storage(hui_storage_info *out);
 void hui_get_about(hui_about_info *out);
 void hui_get_diagnostics(hui_diagnostics *out);
@@ -507,7 +520,17 @@ uint32_t hui_fake_art_requests(void);
  * HUI_ERR_UNSUPP); hui_fake_set_art_unavailable(1) makes hui_art() return NULL
  * without scheduling HUI_EV_ART. */
 void hui_fake_set_power_result(int rc);
+void hui_fake_set_reset_result(int rc);  /* return value of hui_settings_reset(); default HUI_OK */
 void hui_fake_set_art_unavailable(int on);
+/* Round 10 radio simulation: default Bluetooth and Wi-Fi caps are 1 (radios
+ * off, bt_on/wifi_on default 0) with deterministic devices/networks; AirPlay
+ * and DLNA caps stay 0.  Override caps here (persists across hui_init; 0 makes
+ * that radio unavailable).  hui_bt_scan/hui_wifi_scan keep results/list
+ * unchanged until 12000 ms of hui_tick() time has passed; scan_ms reports the
+ * remaining time of an active search (0 when idle). */
+void hui_fake_set_radio_caps(int bt, int wifi);
+int  hui_fake_bt_scan_ms(void);
+int  hui_fake_wifi_scan_ms(void);
 
 #ifdef __cplusplus
 }

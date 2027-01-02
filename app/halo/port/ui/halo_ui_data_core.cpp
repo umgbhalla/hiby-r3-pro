@@ -24,6 +24,7 @@
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -159,6 +160,7 @@ const char *const kOptBtCodec[5] = {"Auto", "SBC", "AAC", "LDAC", "UAT"};
 const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
 const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
                                      "Italiano", "Polski", "Русский"};
+const char *const kOptResume[3] = {"Off", "Track", "Track and position"};
 
 #define HUI_DEF_ROW(ids, keys, labels, kinds, mn, mx, st, df, oc, opts, disopts, unit, dis, note) \
   { (uint8_t)(ids), (keys), (labels), (kinds), (mn), (mx), (st), (df), (uint8_t)(oc), (opts), \
@@ -197,6 +199,17 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_STORAGE, "storage", "Storage", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_ABOUT, "about", "About", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_DIAGNOSTICS, "diagnostics", "Diagnostics", HUI_SET_INFO, 0, 0, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_RESUME, "resume", "Resume", HUI_SET_CHOICE, 0, 2, 1, 2, 3, kOptResume, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_UNPLUG_PAUSE, "unplug_pause", "Pause on Unplug", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_FOLDER_SKIP, "folder_skip", "Next Folder", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_KEYS_SCREEN_OFF, "keys_screen_off", "Keys with Screen Off", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_HEADSET_KEYS, "headset_keys", "Headset Keys", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_IDLE_OFF_MIN, "idle_off_min", "Player Off", HUI_SET_SLIDER, 0, 120, 1, 5, 0, nullptr, 0, "min", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_LED, "led", "Charging Light", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_CLOCK_24H, "clock_24h", "24-Hour Time", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TZ_MINUTES, "tz_minutes", "Time Zone", HUI_SET_SLIDER, -720, 840, 15, 0, 0, nullptr, 0, "min", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_AIRPLAY_ON, "airplay_on", "AirPlay", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Unavailable"),
+    HUI_DEF_ROW(HUI_SET_DLNA_ON, "dlna_on", "DLNA", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Unavailable"),
 };
 #undef HUI_DEF_ROW
 
@@ -228,6 +241,17 @@ int cfg_for_setting(uint8_t id) {
     case HUI_SET_BT_CODEC:    return CFG_BT_CODEC;
     case HUI_SET_WIFI_ON:     return CFG_WIFI_ON;
     case HUI_SET_SCAN_AUTO:   return CFG_SCAN_AUTO;
+    case HUI_SET_RESUME:      return CFG_RESUME;
+    case HUI_SET_UNPLUG_PAUSE:return CFG_UNPLUG_PAUSE;
+    case HUI_SET_FOLDER_SKIP: return CFG_FOLDER_SKIP;
+    case HUI_SET_KEYS_SCREEN_OFF: return CFG_KEYS_SCREEN_OFF;
+    case HUI_SET_HEADSET_KEYS:return CFG_HEADSET_KEYS;
+    case HUI_SET_IDLE_OFF_MIN:return CFG_IDLE_OFF_MIN;
+    case HUI_SET_LED:         return CFG_LED;
+    case HUI_SET_CLOCK_24H:   return CFG_CLOCK_24H;
+    case HUI_SET_TZ_MINUTES:  return CFG_TZ_MIN;
+    case HUI_SET_AIRPLAY_ON:  return CFG_AIRPLAY_ON;
+    case HUI_SET_DLNA_ON:     return CFG_DLNA_ON;
     default:                  return -1;
   }
 }
@@ -773,6 +797,7 @@ int hui_sleep_timer(int minutes) { return pl_sleep_timer(minutes); }
 int hui_power_off(void) { return power_down(false); }
 int hui_reboot(void) { return power_down(true); }
 int hui_set_clock(int64_t unix_seconds) { return pl_set_clock(unix_seconds); }
+int64_t hui_get_clock(void) { return (int64_t)time(nullptr); }
 
 void hui_get_storage(hui_storage_info *out) {
   if (!out) return;
@@ -831,7 +856,11 @@ void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,
 void hui_fake_reset_stats(void) {}
 uint32_t hui_fake_art_requests(void) { return 0; }
 void hui_fake_set_power_result(int rc) { (void)rc; }
+void hui_fake_set_reset_result(int rc) { (void)rc; }
 void hui_fake_set_art_unavailable(int on) { (void)on; }
+void hui_fake_set_radio_caps(int bt, int wifi) { (void)bt; (void)wifi; }
+int  hui_fake_bt_scan_ms(void) { return 0; }
+int  hui_fake_wifi_scan_ms(void) { return 0; }
 
 }  // extern "C"
 

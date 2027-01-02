@@ -145,6 +145,7 @@ static void live_stat_frame(void);
 
 static int64_t cb_mono_us(void) { return (int64_t)g_now_us; }
 static int64_t cb_realtime_sec(void) { return 1798761601LL; }  // 2027-01-01 05:30:01 local; fixed avoids idle minute-rollover damage
+static int64_t cb_bad_realtime_sec(void) { return 1000000LL; }  // pre-2025: forces clock fallback path
 
 static int g_step_frames = 0;
 
@@ -668,6 +669,8 @@ static void fake_restore_defaults(void) {
   hui_fake_set_large_library(0, 0);
   hui_fake_set_scan_status(0, 0, 0, 0, "");
   hui_fake_set_power_result(HUI_ERR_UNSUPP);
+  hui_fake_set_reset_result(HUI_OK);
+  hui_fake_set_radio_caps(1, 1);
   hui_fake_set_art_unavailable(0);
   hui_fake_reset_stats();
 }
@@ -3666,6 +3669,113 @@ static void ink_bbox_y(const Snap &s, int x0, int y0, int x1, int y1, int luma_m
     }
 }
 
+// Text ink horizontal bbox on a light card: verifies which label/sub-label a
+// row actually drew by comparing its pixel width with the shipped font metrics.
+static void ink_bbox_x(const Snap &s, int x0, int y0, int x1, int y1, int luma_max, int *minx,
+                       int *maxx, int *count) {
+  *minx = W;
+  *maxx = -1;
+  *count = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c == 0 || luma(c) >= luma_max) continue;
+      (*count)++;
+      if (x < *minx) *minx = x;
+      if (x > *maxx) *maxx = x;
+    }
+}
+
+static void check_text_ink(const char *what, const Snap &s, Ui2TextStyle st, const char *txt,
+                           int x0, int baseline, int maxw, int tol = 14) {
+  int minx = W, maxx = -1, n = 0;
+  int x1 = x0 + (maxw > 0 ? maxw : (W - x0));
+  if (x1 > 344) x1 = 344;  // stay inside the white card, away from card edge stripes
+  ink_bbox_x(s, x0, baseline - 18, x1, baseline + 6, 228, &minx, &maxx, &n);
+  const int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: text ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx >= minx) {
+    const int got = maxx - minx + 1;
+    check(abs(got - want) <= tol,
+          "%s: ink width %d expected %d for '%s' (min=%d max=%d n=%d)", what, got, want, txt,
+          minx, maxx, n);
+  }
+}
+
+static int row_pixel_diff(const Snap &s, int ya, int yb, int x0, int x1) {
+  int n = 0;
+  if (ya < 0 || ya >= H || yb < 0 || yb >= H) return 0;
+  for (int x = x0; x < x1 && x < W; x++)
+    if (s.fb[ya * W + x] != s.fb[yb * W + x]) n++;
+  return n;
+}
+
+static void settings_snapshot_all(int32_t out[HUI_SET_COUNT]) {
+  for (int i = 0; i < HUI_SET_COUNT; i++) out[i] = hui_setting_get((uint8_t)i);
+}
+
+// Id of the single changed setting, or -1 when zero or several changed.
+static int settings_only_changed(const int32_t *a, const int32_t *b) {
+  int id = -1, n = 0;
+  for (int i = 0; i < HUI_SET_COUNT; i++) {
+    if (a[i] == b[i]) continue;
+    id = i;
+    n++;
+  }
+  return n == 1 ? id : -1;
+}
+
+static void settings_reset_clean(void) {
+  hui_fake_set_radio_caps(1, 1);
+  hui_fake_set_reset_result(HUI_OK);
+  hui_init();  // full fake reset: default settings, empty BT list, seeded WiFi saves
+  settle();
+}
+
+static void check_wheel_text(const char *what, const Snap &s, int cx, int baseline,
+                             Ui2TextStyle st, const char *txt) {
+  int minx = 0, maxx = 0, n = 0;
+  const int x0 = cx - 48 < 20 ? 20 : cx - 48;  // inside the dark panel border
+  const int x1 = cx + 48 > 340 ? 340 : cx + 48;
+  minx = W;
+  maxx = -1;
+  n = 0;
+  for (int y = baseline - 18; y < baseline + 6; y++)
+    for (int x = x0; x < x1; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c == 0 || maxch(c) < 150) continue;
+      n++;
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+    }
+  const int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: wheel text ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx >= minx) {
+    const int got = maxx - minx + 1;
+    const int center = (minx + maxx) / 2;
+    check(abs(got - want) <= 14 && abs(center - cx) <= 4,
+          "%s: wheel text '%s' bbox x=%d..%d center=%d (want center=%d width=%d want_w=%d)",
+          what, txt, minx, maxx, center, cx, got, want);
+  }
+}
+
+static int64_t test_days_from_civil(int y, int m, int d) {
+  y -= m <= 2 ? 1 : 0;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+static int64_t test_unix_time(int y, int m, int d, int hh, int mi, int tz_min) {
+  return test_days_from_civil(y, m, d) * 86400 + (int64_t)hh * 3600 + (int64_t)mi * 60 -
+         (int64_t)tz_min * 60;
+}
+
 // ---------------------------------------------------------------------------
 // Home: 2 pages x 6 glass icon pictures over fixed graphite wallpaper
 // ---------------------------------------------------------------------------
@@ -4157,14 +4267,18 @@ static void check_screen_geometry(void) {
     check(r8of(c_card) > 230 && g8of(c_card) > 230 && b8of(c_card) > 230,
           "settings card not white (%04x)", c_card);
     check(c_card != c_stripe, "settings card and stripes identical");
-    // Disabled BT and WiFi rows: tap no-op.
-    Snap before = s;
+    // Disabled BT and WiFi rows with caps 0: tap no-op.
+    hui_fake_set_radio_caps(0, 0);
+    show_screen(18);
+    Snap before = take_snap();
     tap(180, 72);
     check(halo_music_ui_screen_current() == 18 && snap_diff(before, take_snap()) == 0,
           "settings disabled Bluetooth row acted");
     tap(180, 136);
     check(halo_music_ui_screen_current() == 18 && snap_diff(before, take_snap()) == 0,
           "settings disabled Wi-Fi row acted");
+    hui_fake_set_radio_caps(1, 1);
+    settle();
     // Active groups: Sound, Screen and Sleep, Library, General open same screen with new mode/title.
     static const int gy[4] = {211, 275, 339, 403};
     static const char *const titles[4] = {"Sound", "Screen and Sleep", "Library", "General"};
@@ -4834,7 +4948,8 @@ static void check_settings_actions(void) {
     check(halo_music_ui_screen_current() == 0, "USB Cancel did not pop Home (cur=%d)",
           halo_music_ui_screen_current());
   }
-  // BT / Wi-Fi disabled screens: rows and actions no-op; wifi keyboard Cancel closes overlay.
+  // BT / Wi-Fi disabled screens (caps 0): rows and actions no-op; wifi keyboard Cancel closes overlay.
+  hui_fake_set_radio_caps(0, 0);
   for (int scr : {30, 31}) {
     show_screen(scr);
     Snap s = take_snap();
@@ -4842,6 +4957,8 @@ static void check_settings_actions(void) {
     check(halo_music_ui_screen_current() == scr && snap_diff(s, take_snap()) == 0,
           "disabled %s row acted", scr == 30 ? "Bluetooth" : "Wi-Fi");
   }
+  hui_fake_set_radio_caps(1, 1);
+  settle();
   state_ok("wifi_keyboard");
   {
     check(ui2_keyboard_is_open(ui2_app()), "wifi_keyboard did not open keyboard");
@@ -4918,10 +5035,20 @@ static void check_settings_actions(void) {
     check(halo_music_ui_screen_current() == 33, "General Language row cur=%d", 
           halo_music_ui_screen_current());
     state_ok("general");
-    Snap g = take_snap();
-    tap(180, 200); // disabled Keys row
-    check(halo_music_ui_screen_current() == 18 && snap_diff(g, take_snap()) == 0,
-          "General disabled row acted");
+    int32_t keys0 = hui_setting_get(HUI_SET_KEYS_SCREEN_OFF);
+    int32_t snap_keys[HUI_SET_COUNT];
+    settings_snapshot_all(snap_keys);
+    tap(180, 200); // Keys with Screen Off toggle
+    int32_t snap_keys2[HUI_SET_COUNT];
+    settings_snapshot_all(snap_keys2);
+    check(halo_music_ui_screen_current() == 18 &&
+              hui_setting_get(HUI_SET_KEYS_SCREEN_OFF) != keys0 &&
+              settings_only_changed(snap_keys, snap_keys2) == HUI_SET_KEYS_SCREEN_OFF,
+          "General Keys with Screen Off row wrong (cur=%d val=%d->%d)",
+          halo_music_ui_screen_current(), (int)keys0,
+          (int)hui_setting_get(HUI_SET_KEYS_SCREEN_OFF));
+    hui_setting_set(HUI_SET_KEYS_SCREEN_OFF, keys0);
+    settle();
     drag(180, 460, 180, 80, 12, true);
     settle();
     drag(180, 460, 180, 80, 12, true);
@@ -4943,10 +5070,22 @@ static void check_settings_actions(void) {
     settle();
     drag(180, 460, 180, 80, 12, true);
     settle();
-    tap(180, 368); // Reset Settings
+    int32_t pre_reset[HUI_SET_COUNT];
+    settings_snapshot_all(pre_reset);
+    tap(180, 368); // Reset Settings now asks first
     settle();
-    check(ui2_app().toast_showing && strstr(ui2_app().toast_active, "Settings reset") != nullptr,
-          "Reset Settings toast missing ('%s')", ui2_app().toast_active);
+    check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS,
+          "Reset Settings single tap did not open confirm (%d)", ui2_app().confirm_action);
+    int32_t post_reset[HUI_SET_COUNT];
+    settings_snapshot_all(post_reset);
+    check(memcmp(pre_reset, post_reset, sizeof pre_reset) == 0,
+          "Reset Settings single tap changed settings");
+    check(!(ui2_app().toast_showing &&
+            strstr(ui2_app().toast_active, "Settings reset") != nullptr),
+          "Reset Settings single tap toasted reset");
+    tap(100, 295); // Cancel
+    settle();
+    check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "Reset confirm Cancel did not close");
     tap(180, 430); // Restart -> confirm dialog
     settle();
     check(ui2_app().confirm_action == UI2_CONFIRM_REBOOT, "Restart did not open confirm (%d)",
@@ -5027,6 +5166,1548 @@ static void check_settings_actions(void) {
     settle();
     check(!ui2_keyboard_is_open(ui2_app()), "playlist rename keyboard Cancel did not close");
   }
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: Reset confirm, radio scanning/pair/status, settings wiring, Time
+// ---------------------------------------------------------------------------
+static void check_round10_reset(void) {
+  logf("\n// ROUND 10 Reset Settings confirm dialog checks\n");
+  settings_reset_clean();
+  // Real finger path: Settings top -> General, scrolled to the Reset row.
+  state_ok("settings");
+  tap(180, 403);
+  settle();
+  Ui2Page *p = ui2_nav_top();
+  check(p && p->screen == 18 && strcmp(p->title, "General") == 0, "Reset path General title '%s'",
+        p ? p->title : "?");
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+  hui_setting_set(HUI_SET_LED, 0);
+  hui_setting_set(HUI_SET_CLOCK_24H, 0);
+  hui_setting_set(HUI_SET_KEYS_SCREEN_OFF, 0);
+  settle();
+  int32_t changed_before[HUI_SET_COUNT];
+  settings_snapshot_all(changed_before);
+  check(hui_setting_get(HUI_SET_LED) == 0 && hui_setting_get(HUI_SET_CLOCK_24H) == 0 &&
+            hui_setting_get(HUI_SET_KEYS_SCREEN_OFF) == 0,
+        "reset test setup did not change settings");
+  Snap plain_general = take_snap();
+
+  // One tap only opens the confirm; nothing is wiped.
+  tap(180, 368);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS,
+        "Reset row tap confirm_action=%d", ui2_app().confirm_action);
+  check(ui2_app().confirm_shown_action == UI2_CONFIRM_RESET_SETTINGS,
+        "Reset row confirm_shown_action=%d", ui2_app().confirm_shown_action);
+  int32_t changed_after[HUI_SET_COUNT];
+  settings_snapshot_all(changed_after);
+  check(memcmp(changed_before, changed_after, sizeof changed_before) == 0,
+        "Reset row single tap wiped/changed settings");
+  check(!(ui2_app().toast_showing &&
+          strstr(ui2_app().toast_active, "Settings reset") != nullptr),
+        "Reset row single tap toasted reset");
+  Snap reset_dlg = take_snap();
+  // Dialog geometry: dimmed background outside the card differs from plain General.
+  check(snap_diff(reset_dlg, plain_general) > 5000, "Reset dialog did not dim the page");
+  // The dialog's Cancel/Reset buttons are at 38..179 and 180..321, y 263..322.
+  Snap outside = take_snap();
+  tap(180, 420);  // below the dialog card, modal must consume it
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS &&
+            snap_diff(outside, take_snap()) == 0,
+        "tap outside Reset dialog acted (action=%d)", ui2_app().confirm_action);
+  tap(100, 295);  // Cancel
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "Reset Cancel did not close (%d)",
+        ui2_app().confirm_action);
+  int32_t after_cancel[HUI_SET_COUNT];
+  settings_snapshot_all(after_cancel);
+  check(memcmp(changed_before, after_cancel, sizeof changed_before) == 0,
+        "Reset Cancel changed settings");
+  check(!(ui2_app().toast_showing &&
+          strstr(ui2_app().toast_active, "Settings reset") != nullptr),
+        "Reset Cancel toasted reset");
+
+  // Reopen and confirm: resets all settings, closes, toasts, refresh services.
+  hui_setting_set(HUI_SET_WIFI_ON, 1);
+  settle();
+  check(ui2_app().services.wifi != HUI_LINK_OFF, "WiFi on before reset did not refresh services");
+  tap(180, 368);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS,
+        "Reset reopen failed (%d)", ui2_app().confirm_action);
+  tap(250, 295);  // red Reset
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "Reset Confirm did not close (%d)",
+        ui2_app().confirm_action);
+  check(ui2_app().toast_showing &&
+            strstr(ui2_app().toast_active, "Settings reset") != nullptr,
+        "Reset Confirm toast missing ('%s')", ui2_app().toast_active);
+  int defaults_ok = 1;
+  for (int i = 0; i < HUI_SET_COUNT; i++) {
+    const hui_setting_def *d = hui_get_setting_def((uint8_t)i);
+    if (!d || d->disabled) continue;
+    if (hui_setting_get((uint8_t)i) != d->def) defaults_ok = 0;
+  }
+  check(defaults_ok == 1, "Reset Confirm did not restore setting defaults");
+  check(hui_setting_get(HUI_SET_LED) == 1 &&
+            hui_setting_get(HUI_SET_CLOCK_24H) == 1 &&
+            hui_setting_get(HUI_SET_KEYS_SCREEN_OFF) == 1,
+        "Reset Confirm left changed settings (led=%d 24h=%d keys=%d)",
+        (int)hui_setting_get(HUI_SET_LED), (int)hui_setting_get(HUI_SET_CLOCK_24H),
+        (int)hui_setting_get(HUI_SET_KEYS_SCREEN_OFF));
+  check(hui_setting_get(HUI_SET_WIFI_ON) == 0 && ui2_app().services.wifi == HUI_LINK_OFF,
+        "Reset Confirm did not refresh services (wifi_on=%d link=%d)",
+        (int)hui_setting_get(HUI_SET_WIFI_ON), ui2_app().services.wifi);
+  advance_frames(210);  // let the 3 s toast dismiss before pixel-stable error checks
+  settle();
+
+  // Error path: negative reset result keeps the dialog open with a disabled red
+  // button and greys the row until Settings is left.
+  hui_fake_set_reset_result(HUI_ERR_IO);
+  hui_setting_set(HUI_SET_LED, 0);
+  settle();
+  Snap normal_row = take_snap();
+  check(dark_count(normal_row, 20, 340, 300, 372, 80) > 20,
+        "Reset row normal title not dark");
+  tap(180, 368);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS,
+        "Reset error reopen failed (%d)", ui2_app().confirm_action);
+  tap(250, 295);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS &&
+            ui2_app().confirm_err_rc == HUI_ERR_IO && ui2_app().reset_err_rc == HUI_ERR_IO,
+        "Reset failure did not stay open/error (action=%d err=%d reset=%d)",
+        ui2_app().confirm_action, ui2_app().confirm_err_rc, ui2_app().reset_err_rc);
+  check(hui_setting_get(HUI_SET_LED) == 0, "Reset failure still changed settings");
+  Snap error_dlg = take_snap();
+  check(snap_diff(reset_dlg, error_dlg) > 300, "Reset error dialog did not change");
+  tap(250, 295);  // disabled red button ignores input
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS &&
+            snap_diff(error_dlg, take_snap()) == 0,
+        "Reset error red button was not disabled (action=%d)", ui2_app().confirm_action);
+  tap(100, 295);  // Cancel
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "Reset error Cancel did not close");
+  Snap error_row = take_snap();
+  check(snap_diff_region(normal_row, error_row, 20, 336, 340, 392) > 120,
+        "Reset error row did not grey/change");
+  check(dark_count(error_row, 20, 340, 300, 372, 80) == 0,
+        "Reset error row title is still dark");
+  check_text_ink("Reset error row sub", error_row, UI2_TS_SUB, "Unavailable", 20, 336 + 50, 298);
+  Snap error_row2 = take_snap();
+  tap(180, 368);  // blocked while reset_err_rc != 0
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE &&
+            snap_diff(error_row2, take_snap()) == 0,
+        "Reset row reopened while error standing (action=%d)", ui2_app().confirm_action);
+  // Leaving the top Settings page clears reset_err_rc (General -> Settings top -> Home).
+  tap(30, 20);
+  settle();
+  p = ui2_nav_top();
+  check(p && p->screen == 18 && strcmp(p->title, "Settings") == 0,
+        "Reset back to Settings top title '%s'", p ? p->title : "?");
+  check(ui2_app().reset_err_rc == HUI_ERR_IO,
+        "Reset error cleared too early on General leave (%d)", ui2_app().reset_err_rc);
+  tap(30, 20);
+  settle();
+  check(halo_music_ui_screen_current() == 0 && ui2_app().reset_err_rc == 0,
+        "Leaving Settings top did not clear reset_err_rc (cur=%d err=%d)",
+        halo_music_ui_screen_current(), ui2_app().reset_err_rc);
+  hui_fake_set_reset_result(HUI_OK);
+
+  // Named test states and aliases.
+  static const char *const aliases[] = {"settings_confirm_reset", "confirm_reset",
+                                        "reset_settings_confirm", "reset_confirm",
+                                        "settings_error_reset"};
+  for (const char *nm : aliases) {
+    state_ok(nm);
+    check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS &&
+              ui2_app().confirm_shown_action == UI2_CONFIRM_RESET_SETTINGS,
+          "state %s confirm action wrong (%d/%d)", nm, ui2_app().confirm_action,
+          ui2_app().confirm_shown_action);
+    if (strcmp(nm, "settings_error_reset") == 0)
+      check(ui2_app().confirm_err_rc == HUI_ERR_IO && ui2_app().reset_err_rc == HUI_ERR_IO,
+            "state %s error not set (%d/%d)", nm, ui2_app().confirm_err_rc,
+            ui2_app().reset_err_rc);
+    else
+      check(ui2_app().confirm_err_rc == 0 && ui2_app().reset_err_rc == 0,
+            "state %s unexpected error (%d/%d)", nm, ui2_app().confirm_err_rc,
+            ui2_app().reset_err_rc);
+  }
+  // Reset and Restart dialogs share the card box; only the box content differs.
+  state_ok("settings_confirm_reset");
+  Snap rdlg = take_snap();
+  state_ok("settings_confirm_restart");
+  Snap bdlg = take_snap();
+  check(snap_diff(rdlg, bdlg) > 300, "Reset and Restart dialogs not visually distinct (%llu)",
+        (unsigned long long)snap_diff(rdlg, bdlg));
+  check(snap_diff_region(rdlg, bdlg, 0, 0, W, 141) == 0 &&
+            snap_diff_region(rdlg, bdlg, 0, 341, W, H) == 0,
+        "Reset/Restart dialog geometry differs outside card box");
+  // Error state renders its error line and disabled button.
+  state_ok("settings_error_reset");
+  Snap edlg = take_snap();
+  check(snap_diff(edlg, rdlg) > 300, "Reset error dialog visual unchanged");
+  settings_reset_clean();
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: Bluetooth / Wi-Fi switching, scanning, sorting, pair, statuses
+// ---------------------------------------------------------------------------
+static void check_round10_radios(void) {
+  logf("\n// ROUND 10 Bluetooth / Wi-Fi scan, pair, sort and status checks\n");
+  auto check_idle_clean = [](const char *what) {
+    IdleRes id = idle_frames(60);
+    g_idle_frames += 60;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 &&
+              id.display_presents == 0,
+          "%s: idle 60f not clean bands=%u dirty=%u presents=%u disp=%u", what, id.bands,
+          id.dirty_frames, id.presents, id.display_presents);
+  };
+  auto check_busy_anim = [](const char *what, int bx0, int by0, int bx1, int by1) {
+    Snap a = take_snap();
+    IdleRes id = idle_frames(14);
+    g_idle_frames += 14;
+    Snap b = take_snap();
+    uint64_t busy = snap_diff_region(a, b, bx0, by0, bx1, by1);
+    uint64_t total = snap_diff(a, b);
+    logf("// %s busy anim: dirty=%u presents=%u busy_diff=%llu total_diff=%llu\n", what,
+         id.dirty_frames, id.presents, (unsigned long long)busy, (unsigned long long)total);
+    check(id.dirty_frames > 0 && busy > 0, "%s: busy sign did not animate (dirty=%u diff=%llu)",
+          what, id.dirty_frames, (unsigned long long)busy);
+    check(total == busy, "%s: scanning dirtied outside busy sign (total=%llu busy=%llu)", what,
+          (unsigned long long)total, (unsigned long long)busy);
+  };
+
+  settings_reset_clean();
+  // Capability off: rows disabled, taps no-op.
+  hui_fake_set_radio_caps(0, 0);
+  settle();
+  for (int scr : {30, 31}) {
+    state_ok(scr == 30 ? "disabled_bt" : "disabled_wifi");
+    Snap s = take_snap();
+    tap(180, 72);
+    check(halo_music_ui_screen_current() == scr && snap_diff(s, take_snap()) == 0,
+          "caps=0 %s row acted", scr == 30 ? "Bluetooth" : "Wi-Fi");
+  }
+  hui_fake_set_radio_caps(1, 1);
+  settle();
+
+  // --- Bluetooth radio off: switch only, no list/busy, idle clean.
+  state_ok("bluetooth");
+  {
+    check(ui2_app().services.bt == HUI_LINK_OFF && hui_fake_bt_scan_ms() == 0,
+          "BT off state wrong link=%d scan_ms=%d", ui2_app().services.bt,
+          hui_fake_bt_scan_ms());
+    Snap off = take_snap();
+    check_idle_clean("BT radio off");
+    Snap off2 = take_snap();
+    tap(180, 220);
+    settle();
+    check(halo_music_ui_screen_current() == 30 && snap_diff(off2, take_snap()) == 0,
+          "BT radio off list-area tap acted");
+  }
+
+  // --- BT switch on starts a 12 s search: Searching + animated busy, no results yet.
+  state_ok("bluetooth");
+  tap_release_only(180, 72, 1);
+  advance_frames(3);
+  check(ui2_app().services.bt_scanning == 1, "BT switch did not start scanning");
+  {
+    int rem = hui_fake_bt_scan_ms();
+    check(rem >= 11000 && rem <= 12000, "BT scan remaining %d expected ~12000", rem);
+    Snap scr = take_snap();
+    check_text_ink("BT scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 39,
+                   280);
+    check_busy_anim("BT scanning", 82, 113, 110, 141);
+    rem = hui_fake_bt_scan_ms();
+    if (rem > 400) hui_tick((uint32_t)(rem - 400));
+    frame_once();
+    Snap near = take_snap();
+    check(ui2_app().services.bt_scanning == 1 && hui_fake_bt_scan_ms() > 0,
+          "BT scan ended early (ms=%d)", hui_fake_bt_scan_ms());
+    check_text_ink("BT near-end Searching", near, UI2_TS_ROW_OFF, "Searching...", 20,
+                   143 + 39, 280);
+    hui_services sv;  // no UI list/action before the search ends
+    hui_get_services(&sv);
+    tap_release_only(180, 175, 1);
+    advance_frames(2);
+    hui_get_services(&sv);
+    check(ui2_app().services.bt_scanning == 1 &&
+              halo_music_ui_screen_current() == 30 && !ui2_app().toast_showing &&
+              sv.bt != HUI_LINK_CONNECTED,
+          "BT list/result acted before scan end (scan=%d cur=%d toast=%d link=%d)",
+          ui2_app().services.bt_scanning, halo_music_ui_screen_current(),
+          (int)ui2_app().toast_showing, sv.bt);
+    rem = hui_fake_bt_scan_ms();  // finish after 12 s of fake time
+    if (rem > 0) hui_tick((uint32_t)rem + 50);
+    frame_once();
+    settle();
+    check(ui2_app().services.bt_scanning == 0 && hui_fake_bt_scan_ms() == 0,
+          "BT scan did not finish at 12 s (flag=%d ms=%d)", ui2_app().services.bt_scanning,
+          hui_fake_bt_scan_ms());
+    Snap res = take_snap();
+    check(snap_diff(near, res) > 1000, "BT results did not appear at scan end");
+    check_text_ink("BT row0 Nova Buds audio-first", res, UI2_TS_ROW, "Nova Buds", 20, 143 + 27,
+                   280);
+    check_text_ink("BT row1 Harbour Speaker", res, UI2_TS_ROW, "Harbour Speaker", 20, 207 + 27,
+                   280);
+    check_text_ink("BT row2 Kite Phone grey", res, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
+                   280);
+    check_text_ink("BT row3 Work Laptop grey", res, UI2_TS_ROW_OFF, "Work Laptop", 20, 335 + 27,
+                   280);
+    check_idle_clean("BT scan results");
+  }
+
+  // --- Pair-only: audio row pair connects by itself, no busy toast.
+  {
+    state_ok("bt_results");
+    settle();
+    tap(180, 175);  // row0 Nova Buds, left/connect zone
+    settle();
+    hui_services sv;
+    hui_get_services(&sv);
+    check(sv.bt == HUI_LINK_CONNECTED && strcmp(sv.bt_name, "Nova Buds") == 0,
+          "BT pair auto-connect wrong link=%d name='%s'", sv.bt, sv.bt_name);
+    check(!(ui2_app().toast_showing &&
+            strstr(ui2_app().toast_active, "Bluetooth is busy") != nullptr),
+          "BT pair called connect after pair / busy toast '%s'", ui2_app().toast_active);
+    Snap conn = take_snap();
+    check_text_ink("BT connected sub", conn, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50, 232);
+  }
+  // Non-audio row: grey, left tap does nothing; detail Connect disabled.
+  {
+    settings_reset_clean();
+    state_ok("bt_results");
+    settle();
+    tap(180, 303);  // row2 Kite Phone (audio=0)
+    settle();
+    check(halo_music_ui_screen_current() == 30 && !ui2_app().toast_showing,
+          "BT audio=0 row left tap acted/toasted (cur=%d toast=%d)",
+          halo_music_ui_screen_current(), (int)ui2_app().toast_showing);
+    hui_services sv;
+    hui_get_services(&sv);
+    check(sv.bt != HUI_LINK_CONNECTED, "BT audio=0 row connected (%d)", sv.bt);
+    tap(320, 303);  // arrow zone opens detail
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 30 && p->launch.mode == 1 && strcmp(p->title, "Kite Phone") == 0,
+          "BT audio=0 detail wrong screen=%d mode=%d title='%s'", p ? p->screen : -9,
+          p ? p->launch.mode : -9, p ? p->title : "?");
+    Snap det = take_snap();
+    check_text_ink("BT audio=0 detail sub", det, UI2_TS_SUB, "Not an audio device", 20, 90, 280);
+    check_text_ink("BT audio=0 detail Forget", det, UI2_TS_ROW, "Forget Device", 20, 104 + 27,
+                   280);
+    check_text_ink("BT audio=0 detail Sound Quality", det, UI2_TS_ROW, "Sound Quality", 20,
+                   168 + 27, 280);
+    Snap det2 = take_snap();
+    tap(180, 72);
+    settle();
+    hui_get_services(&sv);
+    check(ui2_nav_top() && ui2_nav_top()->launch.mode == 1 &&
+              sv.bt != HUI_LINK_CONNECTED && snap_diff(det2, take_snap()) == 0,
+          "BT audio=0 detail Connect acted");
+    tap(180, 200);  // Sound Quality stays available
+    settle();
+    {
+      Ui2Page *sp = ui2_nav_top();
+      check(sp && sp->screen == 30 && sp->launch.mode == 2 &&
+                strcmp(sp->title, "Sound Quality") == 0,
+            "BT audio=0 detail Sound Quality row failed (screen=%d mode=%d title='%s')",
+            sp ? sp->screen : -9, sp ? sp->launch.mode : -9, sp ? sp->title : "?");
+    }
+    tap(30, 20);
+    settle();
+    check(ui2_nav_top() && ui2_nav_top()->screen == 30 && ui2_nav_top()->launch.mode == 1,
+          "BT audio=0 Sound Quality back failed");
+    tap(30, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 30, "BT audio=0 detail back failed");
+  }
+  // Audio detail state: Connect pairs/connects without busy toast.
+  {
+    settings_reset_clean();
+    state_ok("bt_detail");
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 30 && p->launch.mode == 1 && strcmp(p->title, "Nova Buds") == 0,
+          "bt_detail title '%s'", p ? p->title : "?");
+    tap(180, 72);
+    settle();
+    hui_services sv;
+    hui_get_services(&sv);
+    check(sv.bt == HUI_LINK_CONNECTED && strcmp(sv.bt_name, "Nova Buds") == 0,
+          "bt_detail Connect did not connect (%d '%s')", sv.bt, sv.bt_name);
+    check(!(ui2_app().toast_showing &&
+            strstr(ui2_app().toast_active, "Bluetooth is busy") != nullptr),
+          "bt_detail pair followed by busy connect toast");
+    Snap det = take_snap();
+    check_text_ink("BT detail connected row", det, UI2_TS_ROW, "Disconnect", 20, 40 + 27, 280);
+  }
+  // Fake auto-connect busy pattern: a connect immediately after pair sees BUSY.
+  {
+    settings_reset_clean();
+    hui_bt_enable(1);
+    hui_bt_scan(1);
+    hui_tick(12000);
+    hui_bt_device devs[8];
+    int n = hui_bt_devices(devs, 8);
+    const char *addr = nullptr;
+    for (int i = 0; i < n; i++)
+      if (devs[i].audio) {
+        addr = devs[i].addr;
+        break;
+      }
+    check(n >= 4 && addr != nullptr, "fake BT scan seed wrong n=%d", n);
+    if (addr) {
+      check(hui_bt_pair(addr) == HUI_OK, "fake pair failed");
+      hui_services sv;
+      hui_get_services(&sv);
+      check(sv.bt == HUI_LINK_CONNECTED, "fake pair did not auto-connect (%d)", sv.bt);
+      int rc = hui_bt_connect(addr);
+      check(rc == HUI_ERR_BUSY, "fake pair+connect same frame rc=%d expected BUSY", rc);
+    }
+    settings_reset_clean();
+  }
+  // Cancel via Devices header: stops scanning, shows No devices, idle clean.
+  {
+    state_ok("bt_scanning");
+    settle();
+    Snap scanning = take_snap();
+    tap(180, 122);  // Devices header toggles search off
+    settle();
+    check(ui2_app().services.bt_scanning == 0 && hui_fake_bt_scan_ms() == 0,
+          "BT header cancel did not stop scan (flag=%d ms=%d)", ui2_app().services.bt_scanning,
+          hui_fake_bt_scan_ms());
+    check_idle_clean("BT scan stopped");
+    Snap stop = take_snap();
+    check_text_ink("BT stopped No devices", stop, UI2_TS_ROW_OFF, "No devices", 20, 143 + 27,
+                   280);
+    check_text_ink("BT stopped sub", stop, UI2_TS_SUB, "Tap Devices to scan", 20, 143 + 50, 280);
+    check(snap_diff_region(scanning, stop, 82, 113, 110, 141) > 0,
+          "BT busy sign still visible after cancel");
+  }
+  // Radio off during a scan clears scanning and returns to switch-only.
+  {
+    state_ok("bt_scanning");
+    settle();
+    tap(180, 72);
+    settle();
+    check(ui2_app().services.bt_scanning == 0 && hui_fake_bt_scan_ms() == 0,
+          "BT radio off did not clear scanning (flag=%d ms=%d)",
+          ui2_app().services.bt_scanning, hui_fake_bt_scan_ms());
+    check(ui2_app().services.bt == HUI_LINK_OFF, "BT radio off link=%d",
+          ui2_app().services.bt);
+    check(halo_music_ui_screen_current() == 30, "BT radio off left screen");
+    check_idle_clean("BT radio off after scan");
+  }
+
+  // --- Wi-Fi radio off: switch only, no list/busy, idle clean.
+  settings_reset_clean();
+  state_ok("wifi");
+  {
+    check(ui2_app().services.wifi == HUI_LINK_OFF && hui_fake_wifi_scan_ms() == 0,
+          "WiFi off state wrong link=%d scan_ms=%d", ui2_app().services.wifi,
+          hui_fake_wifi_scan_ms());
+    Snap off = take_snap();
+    check_idle_clean("WiFi radio off");
+    Snap off2 = take_snap();
+    tap(180, 220);
+    settle();
+    check(halo_music_ui_screen_current() == 31 && snap_diff(off2, take_snap()) == 0,
+          "WiFi radio off list-area tap acted");
+  }
+  // Wi-Fi switch on starts search: Searching + animated busy; results at 12 s end.
+  state_ok("wifi");
+  tap_release_only(180, 72, 1);
+  advance_frames(3);
+  check(ui2_app().services.wifi_scanning == 1, "WiFi switch did not start scan");
+  {
+    int rem = hui_fake_wifi_scan_ms();
+    check(rem >= 11000 && rem <= 12000, "WiFi scan remaining %d expected ~12000", rem);
+    Snap scr = take_snap();
+    check_text_ink("WiFi scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 39,
+                   280);
+    check_busy_anim("WiFi scanning", 90, 113, 118, 141);
+    rem = hui_fake_wifi_scan_ms();
+    if (rem > 400) hui_tick((uint32_t)(rem - 400));
+    frame_once();
+    Snap near = take_snap();
+    check(ui2_app().services.wifi_scanning == 1 && hui_fake_wifi_scan_ms() > 0,
+          "WiFi scan ended early (ms=%d)", hui_fake_wifi_scan_ms());
+    check_text_ink("WiFi near-end Searching", near, UI2_TS_ROW_OFF, "Searching...", 20,
+                   143 + 39, 280);
+    rem = hui_fake_wifi_scan_ms();
+    if (rem > 0) hui_tick((uint32_t)rem + 50);
+    frame_once();
+    settle();
+    check(ui2_app().services.wifi_scanning == 0 && hui_fake_wifi_scan_ms() == 0,
+          "WiFi scan did not finish at 12 s (flag=%d ms=%d)", ui2_app().services.wifi_scanning,
+          hui_fake_wifi_scan_ms());
+    Snap res = take_snap();
+    check(snap_diff(near, res) > 1000, "WiFi results did not appear at scan end");
+    check_text_ink("WiFi row0 Home", res, UI2_TS_ROW, "Home", 20, 143 + 27, 232);
+    check_text_ink("WiFi row1 Attic", res, UI2_TS_ROW, "Attic", 20, 207 + 27, 232);
+    check_text_ink("WiFi row2 Guest", res, UI2_TS_ROW, "Guest", 20, 271 + 27, 232);
+    check_text_ink("WiFi row3 Studio", res, UI2_TS_ROW, "Studio", 20, 335 + 27, 232);
+    check_text_ink("WiFi row4 Cabin", res, UI2_TS_ROW, "Cabin", 20, 399 + 27, 232);
+    check_text_ink("WiFi Home Saved", res, UI2_TS_SUB, "Saved", 20, 143 + 50, 232);
+    check(dark_count(res, 314, 143 + 20, 338, 143 + 44, 240) > 8,
+          "WiFi Home in-range row has no signal bars");
+    check_text_ink("WiFi Cabin out-of-range text", res, UI2_TS_SUB, "Saved, not in range", 20,
+                   399 + 50, 232);
+    check(dark_count(res, 314, 399 + 20, 338, 399 + 44, 240) == 0,
+          "WiFi Cabin rssi0 row drew signal bars");
+    check_idle_clean("WiFi scan results");
+  }
+  // Turn Wi-Fi off during a search: scanning cleared, switch-only page.
+  {
+    state_ok("wifi_scan");
+    settle();
+    check(ui2_app().services.wifi_scanning == 1, "wifi_scan state not scanning");
+    tap(180, 72);
+    settle();
+    check(ui2_app().services.wifi_scanning == 0 && hui_fake_wifi_scan_ms() == 0,
+          "WiFi off did not clear scanning (flag=%d ms=%d)",
+          ui2_app().services.wifi_scanning, hui_fake_wifi_scan_ms());
+    check(halo_music_ui_screen_current() == 31, "WiFi off left screen");
+    Snap off = take_snap();
+    tap(180, 220);
+    settle();
+    check(snap_diff(off, take_snap()) == 0, "WiFi off list-area tap acted");
+    check_idle_clean("WiFi radio off after scan");
+  }
+  // Idle empty Wi-Fi list: No networks.
+  {
+    settings_reset_clean();
+    hui_wifi_enable(1);
+    settle();
+    check(hui_wifi_forget("Home") == HUI_OK && hui_wifi_forget("Cabin") == HUI_OK,
+          "WiFi forget saved networks failed");
+    settle();
+    show_screen(31);
+    settle();
+    Snap empty = take_snap();
+    check(ui2_app().services.wifi_scanning == 0, "WiFi empty state scanning");
+    check_text_ink("WiFi empty No networks", empty, UI2_TS_ROW_OFF, "No networks", 20, 143 + 27,
+                   280);
+    check_text_ink("WiFi empty sub", empty, UI2_TS_SUB, "Tap Networks to scan", 20, 143 + 50,
+                   280);
+    check_idle_clean("WiFi empty list");
+  }
+  // Pre-scan saved networks (rssi 0) and AirPlay/DLNA grey non-actionable rows.
+  {
+    settings_reset_clean();
+    hui_wifi_enable(1);
+    settle();
+    show_screen(31);
+    settle();
+    Snap pre = take_snap();
+    check_text_ink("WiFi pre Home Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
+                   143 + 50, 232);
+    check_text_ink("WiFi pre Cabin Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
+                   207 + 50, 232);
+    check(dark_count(pre, 314, 143 + 20, 338, 143 + 44, 240) == 0,
+          "WiFi pre-scan Home rssi0 drew signal bars");
+    check(dark_count(pre, 314, 207 + 20, 338, 207 + 44, 240) == 0,
+          "WiFi pre-scan Cabin rssi0 drew signal bars");
+    check_text_ink("AirPlay row title grey", pre, UI2_TS_ROW_OFF, "AirPlay", 20, 282 + 27, 232);
+    check_text_ink("DLNA row title grey", pre, UI2_TS_ROW_OFF, "DLNA", 20, 346 + 27, 232);
+    check_text_ink("AirPlay row Unavailable", pre, UI2_TS_SUB, "Unavailable", 20, 282 + 50, 232);
+    check_text_ink("DLNA row Unavailable", pre, UI2_TS_SUB, "Unavailable", 20, 346 + 50, 232);
+    Snap pre2 = take_snap();
+    tap(180, 313);
+    settle();
+    check(halo_music_ui_screen_current() == 31 && snap_diff(pre2, take_snap()) == 0,
+          "AirPlay row acted");
+    tap(180, 377);
+    settle();
+    check(halo_music_ui_screen_current() == 31 && snap_diff(pre2, take_snap()) == 0,
+          "DLNA row acted");
+    int32_t a = hui_setting_get(HUI_SET_AIRPLAY_ON);
+    int32_t d = hui_setting_get(HUI_SET_DLNA_ON);
+    check(a == HUI_VALUE_INVALID || a == 0, "AirPlay setting changed (%d)", (int)a);
+    check(d == HUI_VALUE_INVALID || d == 0, "DLNA setting changed (%d)", (int)d);
+  }
+  // Connected Wi-Fi row shows Connected with bars.
+  {
+    state_ok("wifi_connected");
+    settle();
+    Snap wc = take_snap();
+    check_text_ink("WiFi connected row sub", wc, UI2_TS_SUB, "Connected", 20, 143 + 50, 232);
+    check(dark_count(wc, 314, 143 + 20, 338, 143 + 44, 240) > 8,
+          "WiFi connected row has no signal bars");
+  }
+  // Settings top status text: no Idle; Not Connected when on+idle, names when connected, Off when off.
+  {
+    settings_reset_clean();
+    hui_bt_enable(1);
+    hui_wifi_enable(1);
+    settle();
+    show_screen(18);
+    settle();
+    Snap top = take_snap();
+    check_text_ink("Settings top BT Not Connected", top, UI2_TS_SUB, "Not Connected", 20, 90, 298);
+    check_text_ink("Settings top WiFi Not Connected", top, UI2_TS_SUB, "Not Connected", 20, 154,
+                   298);
+    state_ok("bt_connected");
+    show_screen(18);
+    settle();
+    top = take_snap();
+    check_text_ink("Settings top BT connected name", top, UI2_TS_SUB, "Nova Buds", 20, 90, 298);
+    state_ok("wifi_connected");
+    show_screen(18);
+    settle();
+    top = take_snap();
+    check_text_ink("Settings top WiFi connected ssid", top, UI2_TS_SUB, "Home", 20, 154, 298);
+    settings_reset_clean();
+    state_ok("settings");
+    top = take_snap();
+    check_text_ink("Settings top BT Off", top, UI2_TS_SUB, "Off", 20, 90, 298);
+    check_text_ink("Settings top WiFi Off", top, UI2_TS_SUB, "Off", 20, 154, 298);
+  }
+  settings_reset_clean();
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: General and Screen and Sleep new setting wiring
+// ---------------------------------------------------------------------------
+static void check_round10_general_sleep(void) {
+  logf("\n// ROUND 10 General / Screen and Sleep setting wiring checks\n");
+  settings_reset_clean();
+  struct ToggleRow {
+    int tap_y;
+    int row_y;
+    uint8_t id;
+    const char *label;
+  };
+  static const ToggleRow rows[4] = {
+      {200, 168, HUI_SET_KEYS_SCREEN_OFF, "Keys with Screen Off"},
+      {264, 232, HUI_SET_HEADSET_KEYS, "Headset Keys"},
+      {328, 296, HUI_SET_UNPLUG_PAUSE, "Pause on Unplug"},
+      {392, 360, HUI_SET_FOLDER_SKIP, "Next Folder"},
+  };
+  for (const ToggleRow &tr : rows) {
+    state_ok("general");
+    Snap s = take_snap();
+    check_text_ink(tr.label, s, UI2_TS_ROW, tr.label, 20, tr.row_y + 39, 248);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    int32_t old = hui_setting_get(tr.id);
+    tap(180, tr.tap_y);
+    settle();
+    settings_snapshot_all(after);
+    Ui2Page *p = ui2_nav_top();
+    check(halo_music_ui_screen_current() == 18 && p && strcmp(p->title, "General") == 0 &&
+              settings_only_changed(before, after) == tr.id &&
+              hui_setting_get(tr.id) == (old ? 0 : 1),
+          "General '%s' toggle wrong (changed=%d val=%d->%d cur=%d)", tr.label,
+          settings_only_changed(before, after), (int)old, (int)hui_setting_get(tr.id),
+          halo_music_ui_screen_current());
+    check_damage_clean("General toggle row");
+  }
+  // Resume row opens the choice page and applies only Resume.
+  settings_reset_clean();
+  state_ok("general");
+  {
+    Snap gs = take_snap();
+    check_text_ink("General Resume label", gs, UI2_TS_ROW, "Resume", 20, 424 + 27, 298);
+    tap(180, 455);
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Resume") == 0 &&
+              p->launch.arg == HUI_SET_RESUME,
+          "General Resume page wrong title='%s' arg=%d", p ? p->title : "?",
+          p ? p->launch.arg : -1);
+    Snap rs = take_snap();
+    check_text_ink("Resume Off row", rs, UI2_TS_ROW, "Off", 20, 40 + 39, 492);
+    check_text_ink("Resume Track row", rs, UI2_TS_ROW, "Track", 20, 104 + 39, 492);
+    check_text_ink("Resume Track+pos row", rs, UI2_TS_ROW_BLUE, "Track and position", 20,
+                   168 + 39, 290);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_RESUME &&
+              hui_setting_get(HUI_SET_RESUME) == 1,
+          "Resume choice changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_RESUME));
+  }
+  // Screen and Sleep (opened by tapping its row): Player Off slider + Charging Light.
+  settings_reset_clean();
+  state_ok("settings");
+  tap(180, 275);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Screen and Sleep") == 0,
+          "Screen and Sleep tap title '%s'", p ? p->title : "?");
+    Snap sleep = take_snap();
+    check_text_ink("Player Off row label", sleep, UI2_TS_ROW, "Player Off", 20, 241 + 27, 298);
+    check_text_ink("Player Off row 5 min", sleep, UI2_TS_SUB, "5 min", 20, 241 + 50, 298);
+    check_text_ink("Charging Light row label", sleep, UI2_TS_ROW, "Charging Light", 20,
+                   380 + 39, 248);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 412);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_LED &&
+              hui_setting_get(HUI_SET_LED) == 0,
+          "Charging Light toggle wrong (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_LED));
+    check_damage_clean("Charging Light toggle");
+  }
+  settings_reset_clean();
+  state_ok("settings");
+  tap(180, 275);
+  settle();
+  tap(180, 272);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Player Off") == 0 &&
+              p->launch.arg == HUI_SET_IDLE_OFF_MIN,
+          "Player Off page wrong title='%s' arg=%d", p ? p->title : "?",
+          p ? p->launch.arg : -1);
+    Snap ps = take_snap();
+    check_text_ink("Player Off slider left Off", ps, UI2_TS_SUB, "Off", 16, 112, 36);
+    check(dark_count(ps, 318, 90, 350, 118, 228) > 5,
+          "Player Off slider right '120 min' label missing");
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag(150, 105, 20, 105, 10, true);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_IDLE_OFF_MIN &&
+              hui_setting_get(HUI_SET_IDLE_OFF_MIN) == 0,
+          "Player Off slider wrong (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_IDLE_OFF_MIN));
+    check_damage_clean("Player Off slider");
+  }
+  settings_reset_clean();
+  state_ok("settings");
+  tap(180, 275);
+  settle();
+  tap(180, 348);
+  settle();
+  check(halo_music_ui_screen_current() == 32, "Screen and Sleep Sleep Timer row cur=%d",
+        halo_music_ui_screen_current());
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: UI2_SCR_TIME date/time wheel page
+// ---------------------------------------------------------------------------
+static void check_time_wheel_render(const char *what, const Snap &s, bool h24) {
+  if (h24) {
+    check(bright_count(s, 56, 77, 136, 105) > 8, "%s: 24h hour wheel text missing", what);
+    check(bright_count(s, 224, 77, 304, 105) > 8, "%s: 24h minute wheel text missing", what);
+  } else {
+    check(bright_count(s, 28, 77, 108, 105) > 8, "%s: 12h hour wheel text missing", what);
+    check(bright_count(s, 140, 77, 220, 105) > 8, "%s: 12h minute wheel text missing", what);
+    check(bright_count(s, 252, 77, 332, 105) > 8, "%s: 12h AM/PM wheel text missing", what);
+  }
+  check(bright_count(s, 28, 193, 108, 221) > 5, "%s: day wheel text missing", what);
+  check(bright_count(s, 140, 193, 220, 221) > 5, "%s: month wheel text missing", what);
+  check(bright_count(s, 252, 193, 332, 221) > 5, "%s: year wheel text missing", what);
+  check(row_pixel_diff(s, 77, 76, 18, 341) > 100, "%s: time selection band top line missing",
+        what);
+  check(row_pixel_diff(s, 105, 106, 18, 341) > 100, "%s: time selection band bottom missing",
+        what);
+  check(row_pixel_diff(s, 193, 192, 18, 341) > 100, "%s: date selection band top missing",
+        what);
+  check(row_pixel_diff(s, 221, 222, 18, 341) > 100, "%s: date selection band bottom missing",
+        what);
+}
+
+static void check_round10_time(void) {
+  logf("\n// ROUND 10 date/time wheel page checks\n");
+  settings_reset_clean();
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  hui_set_clock(1798761601);
+  settle();
+  state_ok("time_24h");
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == UI2_SCR_TIME && strcmp(p->title, "Time") == 0,
+          "time_24h page screen=%d title='%s'", p ? p->screen : -9, p ? p->title : "?");
+    check(halo_music_ui_screen_current() == -1 && ui2_app_page_current() == UI2_SCR_TIME,
+          "time_24h cur=%d page=%d", halo_music_ui_screen_current(), ui2_app_page_current());
+    check(ui2_screen_group(UI2_SCR_TIME) == UI2_GROUP_SETTINGS &&
+              ui2_screen_bar_flags(UI2_SCR_TIME) == 0 &&
+              ui2_group_settings_ops(UI2_SCR_TIME) != nullptr,
+          "UI2_SCR_TIME group/bar/ops wrong (g=%d flags=%u ops=%p)",
+          ui2_screen_group(UI2_SCR_TIME), ui2_screen_bar_flags(UI2_SCR_TIME),
+          (void *)ui2_group_settings_ops(UI2_SCR_TIME));
+    Snap s24 = take_snap();
+    check_time_wheel_render("time_24h", s24, true);
+    hui_setting_set(HUI_SET_CLOCK_24H, 1);
+    settle();
+    state_ok("time_12h");
+    Snap s12 = take_snap();
+    check_time_wheel_render("time_12h", s12, false);
+    check(snap_diff_region(s24, s12, 12, 36, 348, 146) > 500,
+          "12h/24h time wheels not visually different");
+    check(snap_diff_region(s24, s12, 12, 152, 348, 262) == 0,
+          "date wheels changed between 24h and 12h");
+    check(snap_diff_region(s24, s12, 12, 272, 348, 400) > 30,
+          "24-Hour Time switch row changed nothing");
+  }
+  // Tap hour row + Save -> hui_set_clock(2027-01-01 01:00 UTC), toast, pop.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_24h");
+  tap(96, 119);
+  settle();
+  tap(268, 440);
+  settle();
+  check(halo_music_ui_screen_current() == 0, "Time Save did not pop Home (cur=%d)",
+        halo_music_ui_screen_current());
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 1, 0, 0),
+        "Time hour tap Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 1, 0, 0));
+  check(ui2_app().toast_showing && strstr(ui2_app().toast_active, "Time set") != nullptr,
+        "Time Save toast missing ('%s')", ui2_app().toast_active);
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 1 && hui_setting_get(HUI_SET_TZ_MINUTES) == 0,
+        "Time Save changed settings (24h=%d tz=%d)", (int)hui_setting_get(HUI_SET_CLOCK_24H),
+        (int)hui_setting_get(HUI_SET_TZ_MINUTES));
+  // Drag hour wheel 00 -> 01 + Save.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_24h");
+  drag(96, 91, 96, 63, 10, true);
+  settle();
+  tap(268, 440);
+  settle();
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 1, 0, 0),
+        "Time hour drag Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 1, 0, 0));
+  // Cancel changes neither clock nor settings.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  hui_set_clock(1800000000);
+  settle();
+  state_ok("time_24h");
+  Snap before_edit = take_snap();
+  tap(96, 119);
+  settle();
+  check(snap_diff(before_edit, take_snap()) > 20, "Time wheel tap did not redraw hour");
+  tap(92, 440);
+  settle();
+  check(halo_music_ui_screen_current() == 0, "Time Cancel did not pop Home (cur=%d)",
+        halo_music_ui_screen_current());
+  check(hui_get_clock() == 1800000000, "Time Cancel changed clock (%lld)",
+        (long long)hui_get_clock());
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 1 && hui_setting_get(HUI_SET_TZ_MINUTES) == 0,
+        "Time Cancel changed settings");
+  check(!(ui2_app().toast_showing && strstr(ui2_app().toast_active, "Time set") != nullptr),
+        "Time Cancel toasted Time set");
+  // 12h minute drag 00 -> 59 + Save writes 24h=0 and 00:59 local.
+  hui_setting_set(HUI_SET_CLOCK_24H, 0);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_12h");
+  drag(180, 91, 180, 119, 10, true);
+  settle();
+  tap(268, 440);
+  settle();
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 0, 59, 0),
+        "Time 12h minute drag Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 0, 59, 0));
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 0, "Time 12h Save did not keep 24h off (%d)",
+        (int)hui_setting_get(HUI_SET_CLOCK_24H));
+  // 12h AM -> PM drag + Save -> 12:00.
+  hui_setting_set(HUI_SET_CLOCK_24H, 0);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_12h");
+  drag(292, 91, 292, 119, 10, true);
+  settle();
+  tap(268, 440);
+  settle();
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 12, 0, 0),
+        "Time 12h AM/PM Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 12, 0, 0));
+  // Day/month/year wheel taps + Save.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_24h");
+  tap(68, 235);   // day 1 -> 2
+  settle();
+  tap(180, 235);  // month 1 -> 2
+  settle();
+  tap(292, 235);  // year 2027 -> 2028
+  settle();
+  tap(268, 440);
+  settle();
+  check(hui_get_clock() == test_unix_time(2028, 2, 2, 0, 0, 0),
+        "Time date wheels Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2028, 2, 2, 0, 0, 0));
+  // 24-Hour Time switch pending -> Save writes clock_24h and keeps instant.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_24h");
+  Snap pre_sw = take_snap();
+  tap(180, 304);
+  settle();
+  Snap post_sw = take_snap();
+  check(snap_diff_region(pre_sw, post_sw, 12, 36, 348, 146) > 300,
+        "24-Hour Time row did not switch wheel layout");
+  tap(268, 440);
+  settle();
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 0 && hui_setting_get(HUI_SET_TZ_MINUTES) == 0,
+        "24-Hour switch Save wrong settings (24h=%d tz=%d)",
+        (int)hui_setting_get(HUI_SET_CLOCK_24H), (int)hui_setting_get(HUI_SET_TZ_MINUTES));
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 0, 0, 0),
+        "24-Hour switch Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 0, 0, 0));
+  // Time Zone -> slider subpage; back shifts display; Save keeps the instant.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  settle();
+  state_ok("time_24h");
+  tap(180, 368);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Time Zone") == 0 &&
+              p->launch.arg == HUI_SET_TZ_MINUTES,
+          "Time Zone row wrong title='%s' arg=%d", p ? p->title : "?",
+          p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag(100, 105, 340, 105, 12, true);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_TZ_MINUTES &&
+              hui_setting_get(HUI_SET_TZ_MINUTES) == 840,
+          "Time Zone slider wrong (id=%d tz=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_TZ_MINUTES));
+    tap(30, 20);
+    settle();
+    p = ui2_nav_top();
+    check(p && p->screen == UI2_SCR_TIME, "Time Zone back left Time page (screen=%d)",
+          p ? p->screen : -9);
+  }
+  tap(268, 440);
+  settle();
+  check(hui_get_clock() == test_unix_time(2027, 1, 1, 14, 0, 840),
+        "Time TZ Save clock=%lld expected %lld", (long long)hui_get_clock(),
+        (long long)test_unix_time(2027, 1, 1, 14, 0, 840));
+  check(hui_setting_get(HUI_SET_TZ_MINUTES) == 840 && hui_setting_get(HUI_SET_CLOCK_24H) == 1,
+        "Time TZ Save settings wrong (tz=%d 24h=%d)",
+        (int)hui_setting_get(HUI_SET_TZ_MINUTES), (int)hui_setting_get(HUI_SET_CLOCK_24H));
+  // App test-state aliases open the internal Time page (light bar, settings group).
+  static const char *const aliases[] = {"time",       "date_time", "date_and_time",
+                                        "settings_time", "time_wheel", "time_page"};
+  for (const char *nm : aliases) {
+    hui_setting_set(HUI_SET_CLOCK_24H, 1);
+    settle();
+    state_ok(nm);
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == UI2_SCR_TIME && strcmp(p->title, "Time") == 0 &&
+              halo_music_ui_screen_current() == -1 && ui2_app_page_current() == UI2_SCR_TIME,
+          "Time alias %s wrong screen=%d cur=%d page=%d title='%s'", nm,
+          p ? p->screen : -9, halo_music_ui_screen_current(), ui2_app_page_current(),
+          p ? p->title : "?");
+  }
+  // time_12h / time_24h states set the setting and open the page.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  settle();
+  state_ok("time_12h");
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 0 && ui2_app_page_current() == UI2_SCR_TIME,
+        "time_12h state did not set 24h=0/open page");
+  state_ok("time_24h");
+  check(hui_setting_get(HUI_SET_CLOCK_24H) == 1 && ui2_app_page_current() == UI2_SCR_TIME,
+        "time_24h state did not set 24h=1/open page");
+  state_ok("time_zone");
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Time Zone") == 0 &&
+              p->launch.arg == HUI_SET_TZ_MINUTES,
+          "time_zone state wrong title='%s'", p ? p->title : "?");
+  }
+  settings_reset_clean();
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  hui_set_clock(1798761601);
+  settle();
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: General > Time row vs Time wheel page clock agreement
+// ---------------------------------------------------------------------------
+static void open_general_scrolled(void) {
+  state_ok("settings");
+  tap(180, 403);
+  settle();
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+}
+
+static void check_general_time_row(const char *what, const char *expected) {
+  Snap g = take_snap();
+  check(strcmp(ui2_app().clock_buf, expected) == 0, "%s: clock_buf='%s' expected '%s'", what,
+        ui2_app().clock_buf, expected);
+  check_text_ink(what, g, UI2_TS_SUB, expected, 20, 133 + 50, 298);
+}
+
+static void check_round10_clock_row(void) {
+  logf("\n// ROUND 10 General Time row vs Time page clock agreement\n");
+  settings_reset_clean();
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 330);  // UTC 00:00 + 5:30 = 05:30
+  settle();
+  // 24h ON + nonzero tz: row and wheel page agree (05:30, date unchanged).
+  open_general_scrolled();
+  check_general_time_row("General Time row 24h tz+330", "05:30");
+  tap(180, 165);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == UI2_SCR_TIME, "clock row Time page open failed (screen=%d)",
+          p ? p->screen : -9);
+    Snap t = take_snap();
+    check_wheel_text("Time page 24h tz+330", t, 96, 98, UI2_TS_ROW_DARK, "05");
+    check_wheel_text("Time page 24h min tz+330", t, 264, 98, UI2_TS_ROW_DARK, "30");
+    check_wheel_text("Time page date day", t, 68, 214, UI2_TS_ROW_DARK, "1");
+    check_wheel_text("Time page date month", t, 180, 214, UI2_TS_ROW_DARK, "January");
+    check_wheel_text("Time page date year", t, 292, 214, UI2_TS_ROW_DARK, "2027");
+  }
+  tap(30, 20);
+  settle();
+  Ui2Page *p = ui2_nav_top();
+  check(p && p->screen == 18 && strcmp(p->title, "General") == 0,
+        "Time page back to General failed (title='%s')", p ? p->title : "?");
+  // Changing clock_24h OFF via setting refreshes the open row; page agrees (5:30 AM).
+  hui_setting_set(HUI_SET_CLOCK_24H, 0);
+  settle();
+  check_general_time_row("General Time row 12h tz+330 after setting", "5:30 AM");
+  tap(180, 165);
+  settle();
+  {
+    Snap t = take_snap();
+    check_wheel_text("Time page 12h hour tz+330", t, 68, 98, UI2_TS_ROW_DARK, "5");
+    check_wheel_text("Time page 12h min tz+330", t, 180, 98, UI2_TS_ROW_DARK, "30");
+    check_wheel_text("Time page 12h AM tz+330", t, 292, 98, UI2_TS_ROW_DARK, "AM");
+  }
+  tap(30, 20);
+  settle();
+  // Changing tz_minutes via setting shifts both row and page date/time (prev day 19:00).
+  hui_setting_set(HUI_SET_TZ_MINUTES, -300);
+  settle();
+  check_general_time_row("General Time row 12h tz-300 after setting", "7:00 PM");
+  tap(180, 165);
+  settle();
+  {
+    Snap t = take_snap();
+    check_wheel_text("Time page 12h hour tz-300", t, 68, 98, UI2_TS_ROW_DARK, "7");
+    check_wheel_text("Time page 12h min tz-300", t, 180, 98, UI2_TS_ROW_DARK, "00");
+    check_wheel_text("Time page 12h PM tz-300", t, 292, 98, UI2_TS_ROW_DARK, "PM");
+    check_wheel_text("Time page date day tz-300", t, 68, 214, UI2_TS_ROW_DARK, "31");
+    check_wheel_text("Time page date month tz-300", t, 180, 214, UI2_TS_ROW_DARK, "December");
+    check_wheel_text("Time page date year tz-300", t, 292, 214, UI2_TS_ROW_DARK, "2026");
+  }
+  tap(30, 20);
+  settle();
+  // 24h ON on the same shifted time: row 19:00 and page 19 00 agree.
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  settle();
+  check_general_time_row("General Time row 24h tz-300 after setting", "19:00");
+  tap(180, 165);
+  settle();
+  {
+    Snap t = take_snap();
+    check_wheel_text("Time page 24h hour tz-300", t, 96, 98, UI2_TS_ROW_DARK, "19");
+    check_wheel_text("Time page 24h min tz-300", t, 264, 98, UI2_TS_ROW_DARK, "00");
+  }
+  tap(30, 20);
+  settle();
+
+  // Clock fallback path: invalidate system + diagnostics clock so both the app
+  // row and the Time page follow hui_set_clock().
+  settings_reset_clean();
+  hui_setting_set(HUI_SET_CLOCK_24H, 1);
+  hui_setting_set(HUI_SET_TZ_MINUTES, 0);
+  halo_system_set_time_source(cb_mono_us, cb_bad_realtime_sec);
+  HaloDiagClock bad_dc = {cb_mono_us, cb_bad_realtime_sec};
+  halo_diag_set_clock(&bad_dc);
+  ui2_poll_diag(ui2_app(), true, 0);
+  check(!halo_system_clock_valid() && !ui2_app().diag.clock_ok,
+        "bad clock fixture still valid (sys=%d diag=%d)", (int)halo_system_clock_valid(),
+        (int)ui2_app().diag.clock_ok);
+  const int64_t t1 = test_unix_time(2027, 1, 1, 5, 34, 0);
+  check(hui_set_clock(t1) == HUI_OK, "hui_set_clock test 1 failed");
+  settle();
+  check(strcmp(ui2_app().clock_buf, "05:34") == 0,
+        "clock_buf after hui_set_clock fallback '%s' expected '05:34'", ui2_app().clock_buf);
+  open_general_scrolled();
+  check_general_time_row("General Time row hui_set_clock 05:34", "05:34");
+  tap(180, 165);
+  settle();
+  {
+    Snap t = take_snap();
+    check_wheel_text("Time page hui_set_clock hour 05", t, 96, 98, UI2_TS_ROW_DARK, "05");
+    check_wheel_text("Time page hui_set_clock min 34", t, 264, 98, UI2_TS_ROW_DARK, "34");
+  }
+  tap(30, 20);
+  settle();
+  // hui_set_clock again refreshes the already-open row and the reopened page (18:07).
+  const int64_t t2 = test_unix_time(2027, 1, 1, 18, 7, 0);
+  check(hui_set_clock(t2) == HUI_OK, "hui_set_clock test 2 failed");
+  settle();
+  check_general_time_row("General Time row hui_set_clock 18:07", "18:07");
+  tap(180, 165);
+  settle();
+  {
+    Snap t = take_snap();
+    check_wheel_text("Time page hui_set_clock hour 18", t, 96, 98, UI2_TS_ROW_DARK, "18");
+    check_wheel_text("Time page hui_set_clock min 07", t, 264, 98, UI2_TS_ROW_DARK, "07");
+  }
+  // 12h fallback format also agrees.
+  hui_setting_set(HUI_SET_CLOCK_24H, 0);
+  settle();
+  check(strcmp(ui2_app().clock_buf, "6:07 PM") == 0,
+        "clock_buf 12h after hui_set_clock '%s' expected '6:07 PM'", ui2_app().clock_buf);
+  // Restore normal host clocks.
+  halo_system_set_time_source(cb_mono_us, cb_realtime_sec);
+  HaloDiagClock good_dc = {cb_mono_us, cb_realtime_sec};
+  halo_diag_set_clock(&good_dc);
+  ui2_poll_diag(ui2_app(), true, 0);
+  hui_set_clock(1798761601);
+  settings_reset_clean();
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 10: every row-reachable settings page opened by tap (#824)
+// ---------------------------------------------------------------------------
+static void check_round10_tap_navigation(void) {
+  logf("\n// ROUND 10 row-tap settings navigation + isolated setting checks\n");
+  auto top_page = [](const char *what, int screen, const char *title) -> Ui2Page * {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == screen && strcmp(p->title, title) == 0,
+          "%s: screen=%d title='%s' expected %d/'%s'", what, p ? p->screen : -9,
+          p ? p->title : "?", screen, title);
+    return p;
+  };
+  auto open_settings = [&]() {
+    settings_reset_clean();
+    state_ok("settings");
+  };
+  // Top Settings: Bluetooth and Wi-Fi rows open their pages and change only their radio setting.
+  open_settings();
+  tap(180, 72);
+  settle();
+  top_page("Settings BT row tap", 30, "Bluetooth");
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 72);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_BT_ON &&
+              hui_setting_get(HUI_SET_BT_ON) == 1,
+          "Bluetooth page switch changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_BT_ON));
+    tap(30, 20);
+    settle();
+    top_page("Bluetooth back to Settings", 18, "Settings");
+  }
+  open_settings();
+  tap(180, 136);
+  settle();
+  top_page("Settings WiFi row tap", 31, "Wi-Fi");
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 72);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_WIFI_ON &&
+              hui_setting_get(HUI_SET_WIFI_ON) == 1,
+          "Wi-Fi page switch changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_WIFI_ON));
+    tap(30, 20);
+    settle();
+    top_page("Wi-Fi back to Settings", 18, "Settings");
+  }
+  // Sound row -> each Sound page, checking title, page setting and one-setting change.
+  {
+    open_settings();
+    tap(180, 211);
+    settle();
+    top_page("Settings Sound row tap", 18, "Sound");
+    // Equalizer
+    tap(180, 72);
+    settle();
+    top_page("Sound EQ row tap", 19, "Equalizer");
+    {
+      int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+      settings_snapshot_all(before);
+      tap(320, 70);
+      settle();
+      settings_snapshot_all(after);
+      check(settings_only_changed(before, after) == HUI_SET_EQ_ON,
+            "EQ page switch changed wrong setting (id=%d)", settings_only_changed(before, after));
+      tap(30, 20);
+      settle();
+      top_page("EQ back to Sound", 18, "Sound");
+    }
+  }
+  // Digital Filter
+  open_settings();
+  tap(180, 211);
+  settle();
+  tap(180, 136);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound Filter row tap", 22, "Digital Filter");
+    check(p && p->launch.arg == HUI_SET_DAC_FILTER, "Filter arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_DAC_FILTER,
+          "Filter page changed wrong setting (id=%d)", settings_only_changed(before, after));
+  }
+  // Gain
+  open_settings();
+  tap(180, 211);
+  settle();
+  tap(180, 200);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound Gain row tap", 21, "Gain");
+    check(p && p->launch.arg == HUI_SET_GAIN, "Gain arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 216);
+    tap(300, 59);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_GAIN &&
+              hui_setting_get(HUI_SET_GAIN) == 1,
+          "Gain page changed wrong setting (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_GAIN));
+  }
+  // Volume Limit
+  open_settings();
+  tap(180, 211);
+  settle();
+  tap(180, 275);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound Volume Limit row tap", 24, "Max Volume");
+    check(p && p->launch.arg == HUI_SET_VOLUME_MAX, "MaxVol arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag(200, 105, 100, 105, 10, true);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_VOLUME_MAX &&
+              hui_setting_get(HUI_SET_VOLUME_MAX) != 70,
+          "Max Volume changed wrong setting (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_VOLUME_MAX));
+  }
+  // Balance
+  open_settings();
+  tap(180, 211);
+  settle();
+  tap(180, 339);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound Balance row tap", 23, "Balance");
+    check(p && p->launch.arg == HUI_SET_BALANCE, "Balance arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag(180, 105, 100, 105, 10, true);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_BALANCE &&
+              hui_setting_get(HUI_SET_BALANCE) != 0,
+          "Balance changed wrong setting (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_BALANCE));
+  }
+  // Gapless inline switch (Sound row, no page).
+  open_settings();
+  tap(180, 211);
+  settle();
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 403);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_GAPLESS,
+          "Sound Gapless switch changed wrong setting (id=%d)",
+          settings_only_changed(before, after));
+    top_page("Gapless switch stays Sound", 18, "Sound");
+  }
+  // Replay Gain
+  open_settings();
+  tap(180, 211);
+  settle();
+  tap(180, 470);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound Replay Gain row tap", 26, "Replay Gain");
+    check(p && p->launch.arg == HUI_SET_REPLAYGAIN, "ReplayGain arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_REPLAYGAIN,
+          "Replay Gain changed wrong setting (id=%d)", settings_only_changed(before, after));
+  }
+  // DSD (scrolled Sound page; enabled option only, arg still wired).
+  open_settings();
+  tap(180, 211);
+  settle();
+  drag(180, 450, 180, 140, 12, true);
+  settle();
+  tap(180, 250);
+  settle();
+  {
+    Ui2Page *p = top_page("Sound DSD row tap", 20, "DSD Mode");
+    check(p && p->launch.arg == HUI_SET_DSD_MODE, "DSD arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == -1 &&
+              memcmp(before, after, sizeof before) == 0,
+          "DSD disabled option changed a setting");
+  }
+  // Screen and Sleep row and its pages.
+  open_settings();
+  tap(180, 275);
+  settle();
+  top_page("Settings Screen and Sleep row tap", 18, "Screen and Sleep");
+  tap(180, 208);
+  settle();
+  top_page("Screen and Sleep Screen Off row tap", 18, "Screen Off");
+  tap(30, 20);
+  settle();
+  top_page("Screen Off back", 18, "Screen and Sleep");
+  tap(180, 272);
+  settle();
+  {
+    Ui2Page *p = top_page("Screen and Sleep Player Off row tap", 18, "Player Off");
+    check(p && p->launch.arg == HUI_SET_IDLE_OFF_MIN, "Player Off arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag(150, 105, 20, 105, 10, true);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_IDLE_OFF_MIN &&
+              hui_setting_get(HUI_SET_IDLE_OFF_MIN) == 0,
+          "Player Off changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_IDLE_OFF_MIN));
+    tap(30, 20);
+    settle();
+    top_page("Player Off back", 18, "Screen and Sleep");
+  }
+  open_settings();
+  tap(180, 275);
+  settle();
+  tap(180, 348);
+  settle();
+  {
+    Ui2Page *p = top_page("Screen and Sleep Sleep Timer row tap", 32, "Sleep Timer");
+    check(p && p->launch.arg == HUI_SET_SLEEP_TIMER, "Sleep arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_SLEEP_TIMER &&
+              hui_setting_get(HUI_SET_SLEEP_TIMER) == 1,
+          "Sleep Timer changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_SLEEP_TIMER));
+    tap(30, 20);
+    settle();
+    top_page("Sleep Timer back", 18, "Screen and Sleep");
+  }
+  // Charging Light in-page switch.
+  open_settings();
+  tap(180, 275);
+  settle();
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 412);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_LED,
+          "Charging Light changed wrong setting (id=%d)", settings_only_changed(before, after));
+    top_page("Charging Light stays Screen and Sleep", 18, "Screen and Sleep");
+  }
+  // Library row: Automatic Scan switch and Scan Now button -> Rescan page.
+  open_settings();
+  tap(180, 339);
+  settle();
+  top_page("Settings Library row tap", 18, "Library");
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 308);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_SCAN_AUTO,
+          "Library Automatic Scan changed wrong setting (id=%d)",
+          settings_only_changed(before, after));
+    tap(90, 376);
+    settle();
+    top_page("Library Scan Now -> Rescan", 35, "Library Rescan");
+    hui_scan_cancel();
+    tap(30, 20);
+    settle();
+    top_page("Rescan back to Library", 18, "Library");
+  }
+  // General row: Language, Resume, Time, About, Diagnostics, Reset/Restart confirms.
+  open_settings();
+  tap(180, 403);
+  settle();
+  top_page("Settings General row tap", 18, "General");
+  tap(180, 136);
+  settle();
+  {
+    Ui2Page *p = top_page("General Language row tap", 33, "Language");
+    check(p && p->launch.arg == HUI_SET_LANGUAGE, "Language arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_LANGUAGE &&
+              hui_setting_get(HUI_SET_LANGUAGE) == 1,
+          "Language changed wrong setting (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_LANGUAGE));
+    tap(30, 20);
+    settle();
+    top_page("Language back to General", 18, "General");
+  }
+  open_settings();
+  tap(180, 403);
+  settle();
+  tap(180, 455);
+  settle();
+  {
+    Ui2Page *p = top_page("General Resume row tap", 18, "Resume");
+    check(p && p->launch.arg == HUI_SET_RESUME, "Resume arg=%d", p ? p->launch.arg : -1);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_RESUME &&
+              hui_setting_get(HUI_SET_RESUME) == 1,
+          "Resume changed wrong setting (id=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_RESUME));
+    tap(30, 20);
+    settle();
+    top_page("Resume back to General", 18, "General");
+  }
+  open_settings();
+  tap(180, 403);
+  settle();
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+  drag(180, 460, 180, 80, 12, true);
+  settle();
+  tap(180, 165);
+  settle();
+  {
+    Ui2Page *p = top_page("General Time row tap", UI2_SCR_TIME, "Time");
+    check(p && halo_music_ui_screen_current() == -1 && ui2_app_page_current() == UI2_SCR_TIME,
+          "General Time row cur=%d page=%d", halo_music_ui_screen_current(),
+          ui2_app_page_current());
+    tap(30, 20);
+    settle();
+    top_page("Time back to General", 18, "General");
+  }
+  // After returning from Time, General stays scrolled to the end: About, Diagnostics, Reset, Restart.
+  tap(180, 228);
+  settle();
+  top_page("General About row tap", 36, "About");
+  tap(30, 20);
+  settle();
+  top_page("About back to General", 18, "General");
+  tap(180, 292);
+  settle();
+  top_page("General Diagnostics row tap", 37, "Diagnostics");
+  tap(30, 20);
+  settle();
+  top_page("Diagnostics back to General", 18, "General");
+  tap(180, 368);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_RESET_SETTINGS,
+        "General Reset row tap no confirm (%d)", ui2_app().confirm_action);
+  tap(100, 295);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "General Reset Cancel failed");
+  top_page("Reset Cancel stays General", 18, "General");
+  tap(180, 430);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_REBOOT,
+        "General Restart row tap no confirm (%d)", ui2_app().confirm_action);
+  tap(100, 295);
+  settle();
+  check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "General Restart Cancel failed");
+  // Direct push with launch.arg 0 (finger footgun) for catalogue pages without a row:
+  // state_enter() must still derive the owning setting id.
+  struct DirectPage {
+    int screen;
+    int setting;
+    int tap_y;
+    const char *title;
+  };
+  static const DirectPage directs[] = {
+      {UI2_SCR_GAPLESS, HUI_SET_GAPLESS, 72, "Gapless"},
+      {UI2_SCR_SHUFFLE, HUI_SET_SHUFFLE, 72, "Shuffle"},
+      {UI2_SCR_REPEAT, HUI_SET_REPEAT, 136, "Repeat"},
+      {UI2_SCR_USB, HUI_SET_USB_MODE, 72, "USB Mode"},
+  };
+  for (const DirectPage &dp : directs) {
+    settings_reset_clean();
+    ui2_nav_home(false);
+    settle();
+    ui2_nav_push(dp.screen, nullptr, false);
+    settle();
+    Ui2Page *p = top_page("direct push page", dp.screen, dp.title);
+    check(p && p->launch.arg == dp.setting, "direct push %s arg=%d expected %d", dp.title,
+          p ? p->launch.arg : -1, dp.setting);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, dp.tap_y);
+    settle();
+    settings_snapshot_all(after);
+    if (dp.screen == UI2_SCR_USB)
+      check(memcmp(before, after, sizeof before) == 0, "direct USB disabled acted");
+    else
+      check(settings_only_changed(before, after) == dp.setting,
+            "direct push %s changed wrong setting (id=%d)", dp.title,
+            settings_only_changed(before, after));
+  }
+  settings_reset_clean();
 }
 
 // ---------------------------------------------------------------------------
@@ -6203,7 +7884,7 @@ static const char *const kScreenNamesExpected[38] = {
     "Bluetooth",    "Wi-Fi",       "Sleep Timer",   "Language",     "Storage",        "Library Rescan",
     "About",        "Diagnostics"};
 
-enum { CFG_NONE = 0, CFG_EMPTY, CFG_LARGE, CFG_SCANEMPTY };
+enum { CFG_NONE = 0, CFG_EMPTY, CFG_LARGE, CFG_SCANEMPTY, CFG_RADIO };
 struct StateDef {
   const char *name;
   int cur;
@@ -6282,9 +7963,16 @@ static const StateDef kStates[] = {
     {"settings_general", 18, 18, false, 0},
     {"screen_off", 18, 18, false, 0},
     {"player_off", 18, 18, false, 0},
+    {"resume", 18, 18, false, 0},
+    {"time_zone", 18, 18, false, 0},
     {"settings_confirm_off", 18, 18, false, 0},
     {"settings_confirm_restart", 18, 18, false, 0},
+    {"settings_confirm_reset", 18, 18, false, 0},
     {"settings_error_off", 18, 18, false, 0},
+    {"settings_error_reset", 18, 18, false, 0},
+    {"time", -1, 45, false, 0},
+    {"time_12h", -1, 45, false, 0},
+    {"time_24h", -1, 45, false, 0},
     {"eq", 19, 19, false, 0},
     {"eq_center", 19, 19, false, 0},
     {"eq_curve", 19, 19, false, 0},
@@ -6311,12 +7999,17 @@ static const StateDef kStates[] = {
     {"disabled_usb", 29, 29, false, 0},
     {"bluetooth", 30, 30, false, 0},
     {"disabled_bt", 30, 30, false, 0},
-    {"bt_scanning", 30, 30, false, 0},
+    {"bt_scanning", 30, 30, true, CFG_RADIO},
     {"bt_codec", 30, 30, false, 0},
+    {"bt_results", 30, 30, false, CFG_RADIO},
+    {"bt_connected", 30, 30, false, CFG_RADIO},
+    {"bt_detail", 30, 30, false, CFG_RADIO},
     {"wifi", 31, 31, false, 0},
     {"disabled_wifi", 31, 31, false, 0},
-    {"wifi_scan", 31, 31, false, 0},
-    {"wifi_keyboard", 31, 31, false, 0},
+    {"wifi_scan", 31, 31, true, CFG_RADIO},
+    {"wifi_results", 31, 31, false, CFG_RADIO},
+    {"wifi_connected", 31, 31, false, CFG_RADIO},
+    {"wifi_keyboard", 31, 31, false, CFG_RADIO},
     {"sleep_timer", 32, 32, false, 0},
     {"language", 33, 33, false, 0},
     {"storage", 34, 34, false, 0},
@@ -6451,7 +8144,14 @@ int main(int argc, char **argv) {
     snprintf(label, sizeof label, "state_%s", d.name);
     snprintf(base, sizeof base, "state_%s", d.name);
     run_state(label, base, d.cur, d.page, d.live);
-    if (d.cfg != CFG_NONE) fake_restore_defaults();
+    if (d.cfg != CFG_NONE) {
+      if (d.cfg == CFG_RADIO) {
+        hui_fake_set_reset_result(HUI_OK);
+        hui_settings_reset();
+        settle();
+      }
+      fake_restore_defaults();
+    }
   }
   fake_restore_defaults();
 
@@ -6464,6 +8164,12 @@ int main(int argc, char **argv) {
   check_now_playing_actions();
   check_round9_np_backdrop();
   check_settings_actions();
+  check_round10_reset();
+  check_round10_radios();
+  check_round10_general_sleep();
+  check_round10_time();
+  check_round10_clock_row();
+  check_round10_tap_navigation();
   check_round9_rows_and_lazy();
   check_diagnostics_and_misc();
   check_library_modes();
