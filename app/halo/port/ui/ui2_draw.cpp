@@ -118,6 +118,9 @@ static void copy_words(uint16_t *d, const uint16_t *s, int n) {
 }
 
 void ui2_copy_px(uint16_t *d, const uint16_t *s, int n) { copy_words(d, s, n); }
+void ui2_repeat_px(uint16_t *d, int n, int period) {
+  for (int have = period; have > 0 && have < n; have *= 2) copy_words(d + have, d, imin(have, n - have));
+}
 
 // Opaque run with tint: 32-bit stores of tinted pairs still.
 static void copy_tinted(uint16_t *d, const uint16_t *s, int n, uint16_t tint, int amt) {

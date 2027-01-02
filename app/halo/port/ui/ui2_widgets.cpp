@@ -226,6 +226,18 @@ static void nine_emit(uint16_t *drow, int dx0, int dx1, int sx0, int period, int
   } else {
     sx = sx0 + (a - dx0);
   }
+  if (ga >= 255 && period > 0 && b - a + 1 > period) {  // the long middle of a card, bar or button: mostly solid
+    bool solid = true;
+    for (int i = 0; i < period; i++) solid &= sa[sx0 + i] >= 255;
+    if (solid) {
+      for (int dx = a; dx < a + period; dx++) {
+        drow[dx] = sc[sx];
+        if (++sx >= sx0 + period) sx = sx0;
+      }
+      ui2_repeat_px(drow + a, b - a + 1, period);
+      return;
+    }
+  }
   if (ga >= 255) {
     for (int dx = a; dx <= b; dx++) {
       const int pa = sa[sx];
@@ -307,6 +319,17 @@ bool ui2_tile_pic(const char *name, int x, int y, int w, int h) {
   const int cy0 = imax(y, band_y0()), cy1 = imin(y + h - 1, band_y1());
   if (cx0 > cx1 || cy0 > cy1) return true;
   const int pw = p->w, ph = p->h;
+  if (p->opaque && p->row_off[ph] == (uint32_t)ph) {  // solid, one run per row: a page background
+    for (int yy = cy0; yy <= cy1; yy++) {
+      const uint16_t *src = p->px + p->runs[(yy - y) % ph].px;
+      uint16_t *d = halo_row(yy) + cx0;
+      const int n = cx1 - cx0 + 1, first = imin(pw, n), at = (cx0 - x) % pw, head = imin(first, pw - at);
+      ui2_copy_px(d, src + at, head);
+      if (head < first) ui2_copy_px(d + head, src, first - head);
+      ui2_repeat_px(d, n, first);
+    }
+    return true;
+  }
   for (int oy = 0; oy < h; oy += ph) {
     for (int ox = 0; ox < w; ox += pw) {
       const int tx = x + ox, ty = y + oy;

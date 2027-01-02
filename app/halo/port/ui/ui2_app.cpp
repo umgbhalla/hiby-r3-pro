@@ -3003,6 +3003,13 @@ extern "C" void ui2_app_draw(void) {
   (void)draw_overlays;
 }
 
+void ui2_list_catch(HaloList &l) {
+  const HaloFinger &f = halo_finger;
+  if (!f.pressed || !l.flinging || fabsf(l.fling_v) < 60.0f || !halo_finger_claim(&l)) return;
+  l.g_start = l.scroll;
+  l.g_ref = f.y;
+}
+
 // Home (at rest or while swiped) and the library pages paint every pixel themselves: the black clear before it would be wasted.
 extern "C" int ui2_app_covers(void) {
   const Ui2Page *top = ui2_nav_top();

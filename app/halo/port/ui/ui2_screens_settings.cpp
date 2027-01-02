@@ -163,6 +163,8 @@ void load_local_prefs() {
 // ---------------------------------------------------------------------------
 // Scroll / press helpers
 // ---------------------------------------------------------------------------
+int sscroll_of(float v) { return (int)lroundf(v); }
+
 void scroll_press(SState &st, const HaloFinger &f) {
   if (f.pressed && !f.owner) {
     st.touch_y0 = f.y0;
@@ -171,41 +173,29 @@ void scroll_press(SState &st, const HaloFinger &f) {
   }
 }
 
+// The same physics as the lists: follows the finger, glides on, gives way and springs back at the ends. One page is in
+// front at a time, so one set of it serves all; it starts afresh when the page or its place was changed by something else.
+HaloList g_glide;
+const SState *g_glide_of;
+float g_dt = 1.0f / 60.0f;
+
 bool scroll_move(SState &st, HaloFinger &f, float max_scroll) {
-  if (!f.down) {
-    st.drag_scroll = false;
-    return false;
+  const float total = 480.0f + max_scroll;
+  if (g_glide_of != &st || g_glide.total != total || g_glide.scroll != -st.scroll) {
+    if (st.scroll > max_scroll) st.scroll = max_scroll;
+    halo_list_init(g_glide, &total, 1, 0.0f, 480.0f);
+    g_glide.scroll = g_glide.last = -st.scroll;
+    g_glide_of = &st;
   }
-  if (!st.drag_scroll && !f.dragging) st.last_y = f.y;
-  if (!st.drag_scroll && f.dragging && f.drag_start && !f.owner && !f.horiz &&
-      st.touch_y0 >= 44.0f) {
-    if (halo_finger_claim(&st)) {
-      st.drag_scroll = true;
-      st.last_y = f.y;
-    }
-  }
-  if (st.drag_scroll) {
-    if (f.owner == &st) {
-      const float dy = f.y - st.last_y;
-      st.last_y = f.y;
-      if (dy != 0.0f) {
-        float ns = st.scroll - dy;
-        if (ns < 0.0f) ns = 0.0f;
-        if (ns > max_scroll) ns = max_scroll;
-        ns = (float)lroundf(ns);
-        if (ns != st.scroll) {
-          st.scroll = ns;
-          return true;
-        }
-      }
-    } else {
-      st.drag_scroll = false;
-    }
-  }
-  return false;
+  if (st.touch_y0 >= 44.0f) ui2_list_catch(g_glide);
+  halo_list_update(g_glide, g_dt, max_scroll > 0.0f && st.touch_y0 >= 44.0f);
+  st.drag_scroll = f.down && f.owner == &g_glide;
+  const bool moved = sscroll_of(-g_glide.scroll) != sscroll_of(st.scroll);
+  st.scroll = -g_glide.scroll;
+  return moved;
 }
 
-int sscroll(const SState &st) { return (int)lroundf(st.scroll); }
+int sscroll(const SState &st) { return sscroll_of(st.scroll); }
 
 // Row index of a card group at scrolled row y (groups use row_y - scroll + i*64).
 int group_hit(int x, int y, int first_row_y, int nrows, int scroll) {
@@ -602,7 +592,6 @@ void update_settings_top(Ui2App &app, Ui2Page &page, float dt) {
   HaloFinger &f = halo_finger;
   st.max_scroll = (float)(settings_top_bottom() - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   const bool moved = scroll_move(st, f, st.max_scroll);
   if (moved) {
@@ -845,7 +834,6 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
   HaloFinger &f = halo_finger;
   st.max_scroll = (float)(sound_bottom() - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -1014,7 +1002,6 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
   load_local_prefs();
   st.max_scroll = (float)(screen_sleep_bottom() - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
 
   // Slider claims first.
@@ -1091,7 +1078,6 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
   const float content_bottom = (float)(40 + n * 64 + 4 + 12);
   st.max_scroll = content_bottom - 480.0f;
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -1295,7 +1281,6 @@ void update_library_info(Ui2App &app, Ui2Page &page, float dt) {
   const int bottom = (page.screen == UI2_SCR_STORAGE) ? 536 : library_info_bottom();
   st.max_scroll = (float)(bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -1453,7 +1438,6 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
   HaloFinger &f = halo_finger;
   st.max_scroll = (float)(general_bottom() - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -1604,7 +1588,6 @@ void update_choice_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
   }
   st.max_scroll = (float)(choice_bottom(app, setting) - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -2473,7 +2456,6 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   const int content_bottom = bt_list_bottom(g_bt_n, sq_y);
   st.max_scroll = (float)(content_bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -2653,7 +2635,6 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   const int content_bottom = sw_y + 2 * 64 + 4 + 12;
   st.max_scroll = (float)(content_bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -2948,7 +2929,6 @@ void update_about(Ui2App &app, Ui2Page &page, float dt) {
   build_about(app, ad);
   st.max_scroll = (float)(about_bottom(ad) - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) ui2_app_dirty(app);
   if (f.released) {
@@ -3262,7 +3242,6 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
   DiagLayout dl = diag_layout();
   st.max_scroll = (float)(dl.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  if (st.scroll > st.max_scroll) st.scroll = st.max_scroll;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
     st.pressed_row = -1;
@@ -3373,6 +3352,7 @@ void state_enter(Ui2App &app, Ui2Page &page) {
 
 void ops_update(Ui2App &app, Ui2Page &page, float dt) {
   const int screen = page.screen;
+  g_dt = dt;
   if (screen == UI2_SCR_SETTINGS) {
     load_local_prefs();
     const int mode = page.launch.mode;

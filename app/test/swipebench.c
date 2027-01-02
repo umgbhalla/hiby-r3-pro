@@ -1,7 +1,8 @@
 /* swipebench.c - frame rate of the running app under a fake finger.
- *   swipebench [reports per second, default 100] [swipes, default 16]
+ *   swipebench [reports per second, default 100] [swipes, default 16] [v = up and down | t = page slides]
+ * t taps the first icon or row, then Back, by turns, so it times opening and closing a page.
  * Swipes left and right across the middle of the screen: 300 ms of finger, then 400 ms for the
- * page to settle. Counts finished panel transfers (the lcdc line of /proc/interrupts) and the time
+ * page to settle; frames/s is over all of that time, also while nothing moves. Counts finished panel transfers (the lcdc line of /proc/interrupts) and the time
  * between them: at 60 Hz a steady app shows 16-17 ms, a missed frame 33 ms. */
 #include <fcntl.h>
 #include <linux/input.h>
@@ -30,6 +31,8 @@ static double idle(void) { double v[4] = {0}; FILE *f = fopen("/proc/uptime", "r
 /* The kernel's record has two 32-bit times; libc's struct may be longer. */
 static void ev(int type, int code, int val) { struct { uint32_t s, us; uint16_t t, c; int32_t v; } e = {0, 0, type, code, val}; if (write(tp, &e, sizeof e) != sizeof e) perror("inject"); }
 static void move(int x, int y) { ev(EV_ABS, ABS_MT_POSITION_X, x); ev(EV_ABS, ABS_MT_POSITION_Y, y); }
+static int up, tap;
+static void go(int p) { if (tap) { if (p == 310) move(101, 110); else move(14, 18); } else if (up) move(180, p); else move(p, 250); }
 static long gap[5], seen; static double at;              /* gaps: up to 20, 28, 37, 54 ms, longer */
 static void sample(void) {
   long e = eof(); double t = now();
@@ -41,6 +44,8 @@ static void until(double t) { do { sample(); double d = t - now(); if (d > 0) us
 
 int main(int c, char **v) {
   int hz = c > 1 ? atoi(v[1]) : 100, n = c > 2 ? atoi(v[2]) : 16;
+  up = c > 3 && *v[3] == 'v';
+  tap = c > 3 && *v[3] == 't';
   if (hz < 1 || n < 1) return 2;
   for (int i = 0; i < 16 && tp < 0; i++) {
     char p[32], name[64] = "";
@@ -56,11 +61,13 @@ int main(int c, char **v) {
   long drag = 0, settle = 0;
   double td = 0, ts = 0, t0 = now(), i0 = idle();
   for (int k = 0; k < n; k++) {
-    int a = k & 1 ? 40 : 310, b = k & 1 ? 310 : 40, m = hz * 3 / 10;
+    int a = k & 1 ? 100 : 400, b = k & 1 ? 400 : 100, m = hz * 3 / 10;
     double t = now(); long e = eof();
     at = 0; seen = e;                                      /* the first frame starts a new count */
-    move(a, 250); ev(EV_KEY, BTN_TOUCH, 1); ev(EV_SYN, SYN_REPORT, 0);
-    for (int i = 1; i <= m; i++) { until(t + (double)i / hz); move(a + (b - a) * i / m, 250); ev(EV_SYN, SYN_REPORT, 0); }
+    if (!up) a = k & 1 ? 40 : 310, b = k & 1 ? 310 : 40;
+    go(a); ev(EV_KEY, BTN_TOUCH, 1); ev(EV_SYN, SYN_REPORT, 0);
+    if (tap) until(t + .05);
+    else for (int i = 1; i <= m; i++) { until(t + (double)i / hz); go(a + (b - a) * i / m); ev(EV_SYN, SYN_REPORT, 0); }
     ev(EV_KEY, BTN_TOUCH, 0); ev(EV_SYN, SYN_REPORT, 0);
     double t1 = now(); long e1 = eof();
     at = 0;

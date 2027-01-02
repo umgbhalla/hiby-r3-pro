@@ -288,6 +288,7 @@ void ui2_bar_draw(Ui2App &app, const Ui2Page &page);
 // Ui2Page::list fields automatically).
 void ui2_list_open(Ui2App &app, Ui2List &l, const hui_query &q);
 void ui2_list_close(Ui2List &l);
+void ui2_list_catch(HaloList &l);  // before halo_list_update: a touch on a gliding list stops it and is no tap
 void ui2_list_set_count(Ui2List &l, int n, bool preserve_scroll);
 void ui2_list_on_event(Ui2App &app, Ui2List &l, const hui_event &ev);
 void ui2_list_ensure_ready(Ui2App &app, Ui2List &l);

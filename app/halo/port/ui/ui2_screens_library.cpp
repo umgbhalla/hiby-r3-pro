@@ -2223,6 +2223,7 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
   bool take_touch = !page.rail_active && !pv.grip_drag && !(screen == UI2_SCR_SEARCH && app.kb_open);
   if (take_touch || page.list.list_ready) {
     const float old_sc = page.list.list.scroll;
+    if (take_touch && halo_finger.y0 >= 44.0f) ui2_list_catch(page.list.list);
     halo_list_update(page.list.list, dt, take_touch, false);
     if (fabsf(page.list.list.scroll - old_sc) > 0.01f) {
       pv.last_scroll = page.list.list.scroll;
