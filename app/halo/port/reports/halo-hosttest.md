@@ -2464,3 +2464,299 @@ clean.
 - Labels are verified by rendered ink widths/positions against shipped font
   metrics and state/geometry checks, not OCR; no real network names/passwords
   or secrets were used.
+
+## R13. Round 13 hosttest coverage, exact final runs and gaps
+
+Owner: `ui3-r13-hosttest` (subagent, round 13). Base HEAD `7d94c86` + current
+round-13 fonts/icons/Now Playing/UI working tree, date 2027-01-02. Files written
+by this role (only these): `app/halo/port/hosttest/hosttest.cpp` and this report
+(`hosttest/build.sh` and `hosttest/png.h` unchanged). No UI/fonts/art/assets/
+core/vendor/docs edits; no commit/push, device/adb, emulator, network or secrets.
+`measured` = final Hyperion hosttest/build output below; `observed` = read in
+source; `not run` = not exercised on device.
+
+### R13.1 What the harness now covers
+
+1. **Fonts/styles compile and expectations.**
+   - Removed the deleted `inter_18` symbol and all old font/style references;
+     reference text rendering now uses `ui2_font("reg16")`. The 35-entry style
+     expected table matches `ui2_widgets.cpp` by name: `bold22/bold19/bold16/
+     reg20/reg16`, large digits `bold40/bold64/reg76`, new `UI2_TS_BAR_DARK_NP`
+     and `UI2_TS_SUB_SETTINGS`; greys `777777`/`666970`; `ROW_BLUE 236CC4`,
+     `ROW_OFF B2B4B7`, `HEAD 556574` and `NOTE 5E6B7E` with no shadow, button/
+     dialog black-100%-above shadows, `EMPTY 707F91`/`EMPTY_S 5E6B7E`,
+     `NP_TITLE` Bold19 white and `NP_SUB` Bold16 A9A9A9 above-100% shadows.
+   - Checks all 8 faces (size/line/ascent/glyph count), rejects removed names
+     (`bold12/14/17/20`, `reg15/17`, `inter_*`, `gl_r_*` negative lookups),
+     rejects old rounded colours in the style table, measures the new width
+     growth and fixed-label fits (`Now Playing` 115, `Recently Played` 149,
+     `All of the People` 169, `Rowan…` 264 <=268, `Quiet songs…` 329 <=332,
+     `Unavailable…` 256, `When nobody touches it` 225, NP time 55/60,
+     DUR 50/67, Frames 332, About 282, Wi-Fi hint 225, toast 596 >552).
+   - Ellipsis/fade fits at new limits 268/294/332/306/280/58 (tabular DUR
+     included), renders row helper baselines (one-line y+40, two-line
+     y+27/+50) exact against direct text, and checks actual rendered core
+     colours (Halo neutral-grey quantised `777777` vs `666970`, `236CC4`,
+     `B2B4B7`, `556574`, `5E6B7E`, `707F91`) plus NP title shadow above.
+   - Updated widget references: bar baseline 23, light/dark/NP dark variants,
+     `show_pause`/`bt_connected`, charging `battery_*_charge_*` and no bolt sign
+     slot, dynamic toast geometry for the wider face, Pct→bucket battery
+     conversion (`ui2_battery_draw`), fixed icon-pressed reference, and the
+     round-13 ui2_demo slide metrics (`114,422 / 112,079`, skipped `50,640`,
+     band max `105,568`).
+
+2. **Now Playing 3-line panel and cropped 312x290 cover.**
+   - Default fixture (`Nova Field` / `Aerial Lines` / `Open Skies`) lines checked
+     at measured ink boxes/precision: artist baseline 51 rows 39..50 x141..219
+     mid180 luma<=171; title baseline 70 rows 56..69 x126..233 mid180 max255;
+     album baseline 88 rows 76..91 x138..222 mid180 luma<=171; max width 328.
+     Shadow row y55 has dark pixels, y72..74 none.
+   - 66 px title panel y32..97; cropped cover exact: `ui2_cover_get(...,312)`
+     interior rows 12..299/cols 1..310 matches 0 mismatch, 30% dark edge rows/
+     cols exact (`w_blend(...,77)`), panel y97 not cover row, cover starts y98;
+     full-redraw damage clean with 0 art reads.
+   - Fixed-slot metadata states added to the catalogue: `now_playing_missing_meta`
+     / `np_missing_meta` / `now_playing_no_artist_album`, `now_playing_no_album`
+     / `np_no_album`, `now_playing_no_artist` / `np_no_artist`, and live
+     `now_playing_long_meta` / `np_long_meta`. Checks empty slots stay empty,
+     title stays baseline70, aliases return 0, `now_playing_paused` restores
+     metadata, long artist/album marquee independently with title band static
+     (first move frame 118, 22 shifts per line, 0 outside-strip/title diffs).
+   - Live AirPlay/DLNA/USB 3-line mapping rechecked: line 1 empty y33..53 (0
+     bright px), line 2 source baseline70 (y56..73), line 3 combined sub
+     baseline88 (y76..91); cover/backdrop parity region y98..388 to
+     `now_playing_no_cover` 0 diff; live controls shifted +22 and touch/scrub
+     press/seek/icon taps rechecked; no-track restore checks.
+   - Controls: title-panel tap no-op; first changed row 98, title panel y32..97
+     0 diff, sheet y98..221 + shadow y222..227, top/time/icon ink rows, new
+     y194 icon taps/repeat toggle and lower-cover close. Lyrics: title panel
+     y32..97 untouched, dark panel y98..387, text ink bounds ~119..349, words
+     tap returns controls. Queue: headers 53/71 on 44 px panel, queue duration
+     right edge ~348 at y+40 max58; Song Info 53/71 headers and facts/scroll/
+     Close rechecked. Long-title marquee bands updated (title rows 52..75;
+     live long subtitle line3 rows 75..91; title band 0 diff).
+   - App kept+cache constant checked at runtime: `ui2_kept_memory_bytes() ==
+     1,819,392`.
+
+3. **194-sprite icon set and UI wiring.**
+   - Validates all 194 packed sprite names/meta dimensions and budget macros
+     (`UI2_ART2_SPRITE_COUNT 194`, packed `1,904,115` B, module `1,917,623` B,
+     headroom `179,529` B), key sizes (Home 12 icons 140x140 disc108 at16,8,
+     transport 56x56, list 36x36, status/batteries, switch, knob, tracks, mark).
+   - `list_now_playing`/`_sel` are 36x36 fully transparent (0 runs/px);
+     `list_settings`/`_sel` ship 36x36 with 28x28 ink; `mark_playing` bbox
+     x2..17 y5..19 max luma<=45 (near-black), selected white, dark blue;
+     `list_playlists`/`list_shuffle` flat blue-grey lighter top vs bottom;
+     transport ink boxes exact 44x45 play, 32x45 pause, 40x34 prev/next;
+     repeat/shuffle/list/heart boxes, `sym_heart_on` blue vs white heart;
+     `stat_play/pause_{light,dark}` blue glass vs white; Bluetooth light grey
+     vs connected light blue, dark white; 14 `battery_*_charge_*` sprites have
+     the dark bolt inside the level; switch knob interior has no grip lines.
+   - Music Menu row0: left sign absent x12..15 matches row background, text
+     x16 max294, speaker `mark_playing` matches 56/56 solid pixels at 328,y+20.
+     Bar wiring: dark NP play/pause 60/60 and 96/96, connected Bluetooth light
+     26/26 at x304 and dark 26/26 at x286 beside play, grey Bluetooth 26/26,
+     charging Home dark and Music Menu light and lock `battery_*_charge_80`
+     194/194 with no separate bolt sign at 304/286/268.
+   - Width/ellipsis sweep representative library rows (Artists/Playlists/Folders/
+     Songs/Search) fit/render; keyboard Wi-Fi hint `666970` dominates old
+     `777777` (403 vs 47 anti-alias px); search caret and playlist picker plus
+     use `236CC4` (old `2466BE` absent); toasts: `toast_long` clipped within
+     max width (line2 x67..337), balanced 2-line phrase renders both lines
+     fully (265/255 ink vs 267/257 advances); diagnostics FPS both unavailable
+     -> `unavailable` and one missing -> `n/a`, Buttons injected key lower-case
+     `last:`, SD mounted dynamically from fixture, Frames representative 332 px
+     string fits x16 max332, diagnostics row x16 width ok.
+   - Home fallback colours are source-only (all 12 packed `icon_*` present so
+     fallback path is not reachable); packed Home composite checks (round 8)
+     cover all 12 icons/pages/swipes/pressed. `list_settings` is packed/validated
+     but no current Settings list row draws it.
+
+4. **Regression coverage preserved.** All r1–12 states/checks remain (catalogue
+   38 screens, 183 named states now vs 174 in r12); updated for round 13:
+   one-line baseline +40, Settings/BT/Wi-Fi second-line `SUB_SETTINGS`, time zone
+   max width 110, NP cover regions y98..388, live bands/controls +22, marquee
+   bands, diagnostics x16/max332/FPS/SD/Buttons, toast widget width, widget bar
+   reference, icon-pressed reference and demo sweep. New logging line for r13
+   UI finding: `ui2_bar_draw` passes `Ui2BarSpec::battery_pct` to
+   `ui2_battery_draw_bucket_state` (bucket API; raw pct 72 would normalize to 0)
+   while app callers pass `app.battery_bucket`; widget tests use normalized
+   buckets like the app and `ui2_battery_draw` pct conversion separately tested.
+
+### R13.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Final tree: HEAD `7d94c86` + working tree with only hosttest/report edited by
+this role. Hosttest work dir and output PNGs left at
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r13-final/ht`
+(`out/` plus `fresh1..3/`, logs `cycle1..10`, build log); mirrored back locally
+at the same path. Build dirs ran on Hyperion via the wrapper's scratch mirror
+`/Users/umang/hyp-build/scratch/ui3/r13-final/{default,core,corebuild,strict}`
+and locally at `/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/
+r13-final/{default,core,corebuild,strict}`.
+
+Hosttest build + 10 same-dir cycles + 3 fresh dirs + PNG validation:
+
+```text
+$ third_party/remote/run nice -n10 sh -c '<final script: build hosttest, 10
+    cycles into .../ui3/r13-final/ht/out, 3 fresh dirs .../fresh1..3, validate>'
+hosttest_build_rc=0
+--- build warnings ---
+.../stage/host/app/halo/vendor/Halo/src/halo_draw.cpp:612:9: warning: 'HALO_INLINE' macro redefined [-Wmacro-redefined]
+build.sh: compiled 29 sources for host
+build.sh: linked .../ui3/r13-final/ht/work/halo-hosttest
+cycle 1..10: rc=0 states_rendered=221 pngs=236
+  damage: checks=2284 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=15418 static_states=245 static_dirty=0 live_states=29
+        live_dirty=19 live_presents=707
+  frames=62559 checks=10726 fails=0          (all 10 identical)
+fresh 1..3: rc=0 states_rendered=221 pngs=236
+  damage: checks=2284 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=15418 static_states=245 static_dirty=0 live_states=29
+        live_dirty=19 live_presents=707
+  frames=62559 checks=10726 fails=0
+cycle_unique_log_sha=1
+fresh_unique_log_sha=3   (fresh logs differ only embedded png= output paths; same summaries)
+all_unique_log_sha=4
+out: pngs=236 manifest_lines=236 manifest_missing=0 bad=0 min_size=518983 max_size=518983
+fresh1..3: pngs=236 manifest_lines=236 manifest_missing=0 bad=0 sizes=518983
+png_validate_all=ok   (360x480, depth8 colour2, stored filter0, CRC+zlib inflate)
+states=183 (catalogue=38, named=183; 221 renders, 236 PNGs)
+```
+
+Key measured r13 log lines (cycle 10, identical cycles):
+
+```text
+// r13 widths: NP=115 Recent=149 People=169 Rowan=264 Quiet=329 Unavail=256 Head=225 NPtime=55/60 DUR=50/67 Frames=332 About=282 KbHint=225 Toast=596
+// r13 NP fixture artist='Nova Field' title='Aerial Lines' album='Open Skies'
+// r13 long_meta widths artist=557 album=531
+// r13 long_meta first=118 line1=22 line3=22 title_bad=0 outside_bad=0
+// r13 Music Menu row0 mark_playing match=56/56
+// r13 dark NP play match=60/60
+// r13 dark NP pause match=96/96
+// r13 BT connected light match=26/26
+// r13 dark NP playing bar play match=60/60
+// r13 BT connected dark match=26/26 at x286
+// r13 BT grey light match=26/26
+// r13 Home charging battery dark match=194/194
+// r13 Music Menu charging battery light match=194/194
+// r13 lock charging battery match=194/194
+// r13 toast_long line ink 66..330 / 67..337
+// r13 two-line toast ink widths 265/255 x=66..330 / 67..321 expected ~267/257
+// r13 diag sy strings buttons='none down · last: Vol- (114), 1 wakes'
+// r13 diag SD string '184.0 / 994.7 GB · Mounted' width=249 err=0
+// r13 diag Frames string '62203 frames · 29097 drawn, 33106 clean' width=376 (max332)
+UI-FINDING: Song Info translucent bar shadow y76..83 shows scrolled facts (309 px, rows 76..83, scroll=626)
+UI-FINDING: ui2_bar_draw expects Ui2BarSpec::battery_pct as a bucket value (unknown pct normalizes to 0); app passes app.battery_bucket
+UI-FINDING: ui2_dim_page_buf ignores nonzero x0/y0 (writes at 0,0; app only calls 0,0 full-screen)
+```
+
+New named states rendered to PNGs: `now_playing_missing_meta`,
+`np_missing_meta`, `now_playing_no_artist_album`, `now_playing_no_album`,
+`np_no_album`, `now_playing_no_artist`, `np_no_artist`,
+`now_playing_long_meta`, `np_long_meta` (9 new; +9 renders/+9 PNGs). All static
+states idle clean; the 27+2 live states are `now_playing*`/`diagnostics*`/
+`rescan_running`/radio scanning etc plus the two `long_meta` marquee states.
+
+### R13.3 Required builds, strict compiles, binary sizes and RAM
+
+Default build (fresh scratch output, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_BUILD_DIR=/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r13-final/default \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor Halo.h/halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 29 sources for host
+build.sh: linked .../ui3/r13-final/default/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 29 sources for mips
+build.sh: linked .../ui3/r13-final/default/mips/hibyui
+default_rc=0
+```
+
+Core build (fresh scratch outputs, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r13-final/core \
+    HIBY_BUILD_DIR=/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r13-final/corebuild \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 28 sources for host
+build.sh: building app/core plain -> .../ui3/r13-final/core/plain/libcore.a
+== plain: 262 objects, 8 programs
+build.sh: linked .../ui3/r13-final/corebuild/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 28 sources for mips
+build.sh: building app/core mips -> .../ui3/r13-final/core/mips/libcore.a
+== mips: 262 objects, 8 programs
+build.sh: linked .../ui3/r13-final/corebuild/mips/hibyui
+core_rc=0
+```
+
+Strict host and strict MIPS compile of `hosttest.cpp` (`-Wall -Wextra
+-Wpedantic -Wno-unknown-pragmas -Wno-ignored-pragmas`, Hyperion):
+
+```text
+strict_host_rc=0 warnings=0 size=4333032
+strict_mips_rc=0 warnings=0 size=4725748
+git diff --check: clean
+```
+
+Exact binary sizes before (round-12 final scratch artifacts) -> after (round-13
+final builds, bytes):
+
+| Binary | Before (r12) | After (r13) | Delta |
+|---|---:|---:|---:|
+| default `host/halo_host` | 4,138,680 | 3,896,904 | -241,776 |
+| default `mips/hibyui` | 9,907,896 | 9,706,528 | -201,368 |
+| core `host/halo_host` | 6,079,944 | 5,838,184 | -241,760 |
+| core `mips/hibyui` | 16,916,464 | 16,715,108 | -201,356 |
+
+Final RAM constants (measured; runtime check + `nm -S` on round-13 MIPS
+`ui2_screens_now.cpp.o`):
+
+```text
+app kept pages + cover cache (ui2_kept_memory_bytes)   1,819,392 B
+NP g_np_px (312*312*2)                                   194,688 B
+NP g_np_soft + g_np_soft_tmp (2*45*60*3)                  16,200 B
+NP g_np_title_px (360*66*2)                               47,520 B
+NP g_np_ctrl_px (360*92*2)                                66,240 B
+NP g_np_side_px (2*24*290*2)                              27,840 B
+NP g_np_big_px (360*290*2)                               208,800 B
+NP module arrays total                                   561,288 B  (+ g_pow_lut 256 = 561,544 B)
+Total app + NP                                          2,380,680 B = 2.271 MiB (< 2.5 MiB, 2,621,440 B)
+```
+
+### R13.4 Limitations / gaps
+
+- Host-only as before: no device/adb/emulator; no panel timing/colour,
+  physical touch/audio, or on-device MIPS execution; `HIBY_CORE=1` built and
+  linked only (fresh plain/mips core, 262 objects/8 programs each), not run
+  under hosttest.
+- Home fallback colours (Music E27B02, Now Playing 267AF0, Playlists A741DA,
+  Folders 25B7F4, Equalizer 4F637D, Settings 262E30, Favourites CD2B20, Recent
+  E4E4E4, Search A741DA, Bluetooth 267AF0, Wi-Fi 0F95E0, USB 4F637D) are
+  observed in `ui2_screens_home.cpp`; all 12 packed `icon_*` sprites are
+  present so the fallback path is not exercised in renders (existing packed
+  Home composite/idle checks pass).
+- `list_settings`/`_sel` sprites are packed and validated (solid 28x28 gear in
+  36x36) but current UI has no Settings list row to draw them (per icons/
+  integration reports).
+- `ui2_bar_draw` expects a normalized bucket in `Ui2BarSpec::battery_pct`
+  (passing raw 72 draws bucket 0); app callers pass `app.battery_bucket`, so
+  app bars are correct. This is logged as a UI-FINDING; hosttest passes bucket
+  values to bar cases and tests `ui2_battery_draw` pct conversion separately.
+- Diagnostics SD mounted text contains host statvfs values (Hyperion run showed
+  `184.0 / 994.7 GB · Mounted`, width 249; earlier local run `43.x / 494.3 GB`);
+  the check computes the expected string dynamically and verifies fit/ellipsis.
+  Frames at 62,203 harness frames is 376 px > max332 and would ellipsize; the
+  representative 1,394-frame fixture string is 332 px and fits (verified).
+  Diagnostics FPS unavailable/n/a checks mutate the snapshot within the poll
+  window; the full fixture/key injection uses Vol- (114) for lower-case `last:`.
+- The existing Song Info bar-shadow translucency finding y76..83 remains
+  (309 px at scroll=626 in the 3-line header layout) and the existing
+  `ui2_dim_page_buf` nonzero x0/y0 note remains; neither is a failure.
+- No OCR/image comparison is performed; layout/text is verified by
+  rendered ink boxes/widths against shipped font metrics, exact cover/sprite
+  pixel checks, and state interactions.

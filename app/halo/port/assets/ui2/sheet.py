@@ -67,21 +67,23 @@ def make(o, meta, out, font):
     names = list(M.PAIRS)
     if "icon_music" in o:
         bgs = [("dark", None, "3A393A"), ("light", None, "E8EAEC")] + [(w, o[w], "000000") for w in ("wall_graphite", "wall_dusk", "wall_tide") if w in o]
+        rows = (len(names) + 5) // 6
+        srows = (len(names) + 7) // 8
         for bn, bp, rgb in bgs:
-            cv = Canvas(6 * 132, 4 * 152 + 8, rgb)
+            cv = Canvas(6 * 132, rows * 152 + 8, rgb)
             if bp is not None:
-                cv.tile(bp, 0, 0, 792, 616)
+                cv.tile(bp, 0, 0, 792, rows * 152 + 8)
             for i, n in enumerate(names):
                 x, y = (i % 6) * 132, (i // 6) * 152
                 cv.pic(o["icon_" + n], x + 2, y + 4)
                 light = bn == "light"
                 cv.text(M.TITLES[n], x + 66, y + 134, f(17), "1A1C1E" if light else "FFFFFF", shadow=0 if light else 1)
             cv.save(path("icons_" + bn))
-        cv = Canvas(8 * 60, 3 * 60 * 2)
-        cv.rect(0, 180, 480, 360, "FFFFFF")
+        cv = Canvas(8 * 60, srows * 60 * 2)
+        cv.rect(0, srows * 60, 480, srows * 120, "FFFFFF")
         for j in range(2):
             for i, n in enumerate(names):
-                cv.pic(o["small_" + n], (i % 8) * 60 + 2, (i // 8) * 60 + 2 + j * 180)
+                cv.pic(o["small_" + n], (i % 8) * 60 + 2, (i // 8) * 60 + 2 + j * srows * 60)
         cv.save(path("small"))
     if "wall_graphite" in o and "icon_music" in o:
         pages = (("wall_graphite", ("music", "artists", "albums", "songs", "playlists", "search")),

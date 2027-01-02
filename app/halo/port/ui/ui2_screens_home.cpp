@@ -39,19 +39,21 @@ struct HomeIconDef {
 
 // Page 1: Music, Now Playing, Playlists, Folders, Equalizer, Settings.
 // Page 2: Favourites, Recent, Search, Bluetooth, Wi-Fi, USB.
+// Fallback disc colours (used only if packed art is missing) follow the
+// round 13 r-icons body colours.
 const HomeIconDef kIcons[kIconN] = {
-    {"icon_music",       "Music",       0xE07000, UI2_SCR_MUSIC_MENU,  0, HUI_LIB_SONGS,       "Music",        0, 0, 0},
-    {"icon_now_playing", "Now Playing", 0x9C103C, UI2_SCR_NOW_PLAYING, 0, HUI_LIB_SONGS,       "",             1, 0, 0},
-    {"icon_playlists",   "Playlists",   0x2A922C, UI2_SCR_PLAYLISTS,   1, HUI_LIB_PLAYLISTS,   "Playlists",    0, 1, 0},
-    {"icon_folders",     "Folders",     0x1090D8, UI2_SCR_FOLDERS,     1, HUI_LIB_FOLDERS,     "Folders",      1, 1, 0},
-    {"icon_equalizer",   "Equalizer",   0x22272C, UI2_SCR_EQ,          0, HUI_LIB_SONGS,       "Equalizer",    0, 2, 0},
-    {"icon_settings",    "Settings",    0x4A5059, UI2_SCR_SETTINGS,    0, HUI_LIB_SONGS,       "Settings",     1, 2, 0},
-    {"icon_favourites",  "Favourites",  0xC81C1C, UI2_SCR_FAVOURITES,  1, HUI_LIB_FAVORITES,   "Favourites",   0, 0, 1},
-    {"icon_recently",    "Recent",      0x0C8C82, UI2_SCR_RECENT,      1, HUI_LIB_RECENT_PLAYED, "Recently Played", 1, 0, 1},
-    {"icon_search",      "Search",      0x4A6686, UI2_SCR_SEARCH,      0, HUI_LIB_SONGS,       "Search",       0, 1, 1},
-    {"icon_bluetooth",   "Bluetooth",   0x1440C4, UI2_SCR_BT,          0, HUI_LIB_SONGS,       "Bluetooth",    1, 1, 1},
-    {"icon_wifi",        "Wi-Fi",       0x12A056, UI2_SCR_WIFI,        0, HUI_LIB_SONGS,       "Wi-Fi",        0, 2, 1},
-    {"icon_usb",         "USB",         0x6E820A, UI2_SCR_USB,         0, HUI_LIB_SONGS,       "USB Mode",     1, 2, 1},
+    {"icon_music",       "Music",       0xE27B02, UI2_SCR_MUSIC_MENU,  0, HUI_LIB_SONGS,       "Music",        0, 0, 0},
+    {"icon_now_playing", "Now Playing", 0x267AF0, UI2_SCR_NOW_PLAYING, 0, HUI_LIB_SONGS,       "",             1, 0, 0},
+    {"icon_playlists",   "Playlists",   0xA741DA, UI2_SCR_PLAYLISTS,   1, HUI_LIB_PLAYLISTS,   "Playlists",    0, 1, 0},
+    {"icon_folders",     "Folders",     0x25B7F4, UI2_SCR_FOLDERS,     1, HUI_LIB_FOLDERS,     "Folders",      1, 1, 0},
+    {"icon_equalizer",   "Equalizer",   0x4F637D, UI2_SCR_EQ,          0, HUI_LIB_SONGS,       "Equalizer",    0, 2, 0},
+    {"icon_settings",    "Settings",    0x262E30, UI2_SCR_SETTINGS,    0, HUI_LIB_SONGS,       "Settings",     1, 2, 0},
+    {"icon_favourites",  "Favourites",  0xCD2B20, UI2_SCR_FAVOURITES,  1, HUI_LIB_FAVORITES,   "Favourites",   0, 0, 1},
+    {"icon_recently",    "Recent",      0xE4E4E4, UI2_SCR_RECENT,      1, HUI_LIB_RECENT_PLAYED, "Recently Played", 1, 0, 1},
+    {"icon_search",      "Search",      0xA741DA, UI2_SCR_SEARCH,      0, HUI_LIB_SONGS,       "Search",       0, 1, 1},
+    {"icon_bluetooth",   "Bluetooth",   0x267AF0, UI2_SCR_BT,          0, HUI_LIB_SONGS,       "Bluetooth",    1, 1, 1},
+    {"icon_wifi",        "Wi-Fi",       0x0F95E0, UI2_SCR_WIFI,        0, HUI_LIB_SONGS,       "Wi-Fi",        0, 2, 1},
+    {"icon_usb",         "USB",         0x4F637D, UI2_SCR_USB,         0, HUI_LIB_SONGS,       "USB Mode",     1, 2, 1},
 };
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }

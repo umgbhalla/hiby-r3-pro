@@ -4,7 +4,7 @@
 #include "ui2_demo.h"
 
 #include <Halo.h>
-#include "halo_assets.h"
+#include "ui2_fonts.h"
 #include "ui2_draw.h"
 
 #include <math.h>
@@ -359,7 +359,8 @@ void damage_items(int shift) {
       if (ix + ICON - 1 >= 0 && ix < HALO_W) halo_damage(ix, iy, ix + ICON - 1, iy + ICON - 1);
       const int lx = kColX[i & 1] + page * 360 - shift;
       const int ly = kRowY[i >> 1] + kLabelDY;
-      const int lw = halo_text_width(inter_18, kLabels[idx], 0);
+      const HaloFont *lf = ui2_font("reg16");
+      const int lw = lf ? halo_text_width(*lf, kLabels[idx], 0) : 0;
       if (lx + lw / 2 + 2 >= 0 && lx - lw / 2 - 2 < HALO_W)
         halo_damage(lx - lw / 2 - 2, ly - 1, lx + lw / 2 + 2, ly + 24);
     }
@@ -448,7 +449,8 @@ void ui2_demo_draw(void) {
       const int idx = page * 6 + i;
       const int lx = kColX[i & 1] + page * 360 - shift;
       const int ly = kRowY[i >> 1] + kLabelDY;
-      ui2_text(inter_18, kLabels[idx], lx, ly, 0xF2F6F8, UI2_TEXT_SHADOW, 1, 0, -1, 0.0f, 0x000000, 0.55f, 1.0f);
+      if (const HaloFont *lf = ui2_font("reg16"))
+        ui2_text(*lf, kLabels[idx], lx, ly, 0xF2F6F8, UI2_TEXT_SHADOW, 1, 0, -1, 0.0f, 0x000000, 0.55f, 1.0f);
     }
   // Page dots (same geometry as the Halo pager: current dot bigger/brighter).
   const float off = g.pager.off.x;

@@ -87,15 +87,17 @@ def music_menu(s):
             s.tile("row_selected", 0, y, W, ROW)
         else:
             s.white_row(y)
-        s.pic("list_" + n + ("_sel" if on else ""), 12, y + 14)
-        s.text(t, 60, y + (27 if d else 39), "row_sel" if on else "row", maxw=250)
+        tx = 16 if i == 0 else 60                      # Now Playing row: no sign at the left
+        if i != 0:
+            s.pic("list_" + n + ("_sel" if on else ""), 12, y + 14)
+        s.text(t, tx, y + (27 if d else 39), "row_sel" if on else "row", maxw=250 + (44 if i == 0 else 0))
         if d:
-            s.text(d, 60, y + 50, "sub", maxw=250)
+            s.text(d, tx, y + 50, "sub", maxw=250 + (44 if i == 0 else 0))
             s.pic("mark_playing", 328, y + 20)
         else:
             s.pic("row_arrow_sel" if on else "row_arrow", 334, y + 22)
         s.touch("Row: " + t, 0, y, W, ROW, "tap: open")
-    s.also("pictures of rows 1 to 7: " + ", ".join("list_" + n for n, _, _ in items))
+    s.also("pictures of rows 1 to 7: Now Playing has no left sign; " + ", ".join("list_" + n for n, _, _ in items[1:]))
     s.also("rows 8 to 11, below the edge: Album Artists (list_album_artists), Favourites (list_favourites), Recently Played (list_recently), Recently Added (list_recently)")
     s.bar("Music")
     s.under_bar()

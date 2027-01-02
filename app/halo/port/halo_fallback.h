@@ -1,5 +1,6 @@
-// Letters our baked fonts do not have: Chinese, Japanese, Korean, Thai, Greek, Cyrillic and more. They are drawn from the fonts
-// that the stock firmware leaves in /usr/resource/fonts, kept in a small cache, and work in every halo_text call.
+// Letters our baked fonts do not have: ui-heros for Latin/Vietnamese, cut ui-arimo for Greek/Cyrillic/signs,
+// and the player's own fonts in /usr/resource/fonts for Chinese, Japanese, Korean and Thai. Kept in a small cache;
+// works in every halo_text call.
 #pragma once
 #ifdef __cplusplus
 extern "C" {

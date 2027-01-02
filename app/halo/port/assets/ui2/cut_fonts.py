@@ -2,20 +2,19 @@
 # requires-python = ">=3.10"
 # dependencies = ["fonttools==4.60.1"]
 # ///
-"""Cut Inter-Bold.ttf and Inter-Regular.ttf out of the variable Inter font.
+"""Cut the UI2 fallback/display fonts from the official originals.
 
-    uv run cut_fonts.py InterVariable.ttf OUT_DIR [optical size, default 20]
+Round 13 moved the UI fonts from Inter to `ui-heros` (cut TeX Gyre Heros 2.004,
+GUST Font License / LPPL 1.3c or later) and `ui-arimo` (Arimo 1.341, OFL 1.1).
+The real cutting tool is now:
 
-Source: the variable font of https://github.com/rsms/inter or of Google Fonts (links pinned in
-docs/design/ui2/ASSETS.md). Inter is under the SIL Open Font License 1.1: ship its licence text.
-Optical size 20 has tighter letter gaps than the static files, closer to the look we want.
+    uv run --script app/halo/port/tools/fallback_fonts.py --cuts \\
+        DIR_WITH_texgyreheros-bold.otf_AND_texgyreheros-regular.otf ARIMO_VARIABLE.ttf
+
+It writes the cut fonts in app/halo/port/assets/fonts/, documented with source
+links, hashes and the change note in assets/fonts/FONT-CHANGES.md. There is no
+Inter font in this repo any more.
 """
-import os
 import sys
 
-from fontTools.ttLib import TTFont
-from fontTools.varLib.instancer import instantiateVariableFont
-
-for name, weight in (("Bold", 700), ("Regular", 400)):
-    f = instantiateVariableFont(TTFont(sys.argv[1], recalcTimestamp=False), {"wght": weight, "opsz": float((sys.argv[3:] or [20])[0])})
-    f.save(os.path.join(sys.argv[2], "Inter-%s.ttf" % name))
+sys.exit("cut_fonts.py was replaced by app/halo/port/tools/fallback_fonts.py --cuts")

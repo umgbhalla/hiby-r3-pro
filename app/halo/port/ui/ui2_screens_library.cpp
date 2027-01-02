@@ -1211,9 +1211,15 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
   if (sel) ui2_row_selected(y, 1.0f, false);
   else ui2_row_white(y, false);
 
-  char icon[48];
-  snprintf(icon, sizeof(icon), "%s%s", kIcons[v], sel ? "_sel" : "");
-  if (!ui2_pic_draw_name(icon, 12, y + 14)) ui2_pic_draw_name(kIcons[v], 12, y + 14);
+  // Round 13 r-icons: the Now Playing row has no sign at the left; its text
+  // starts at the row edge and the near-black speaker mark sits at the right.
+  if (v != 0) {
+    char icon[48];
+    snprintf(icon, sizeof(icon), "%s%s", kIcons[v], sel ? "_sel" : "");
+    if (!ui2_pic_draw_name(icon, 12, y + 14)) ui2_pic_draw_name(kIcons[v], 12, y + 14);
+  }
+  const int tx = v == 0 ? 16 : 60;
+  const int mx = v == 0 ? 294 : 250;
 
   if (v == 0) {
     const uint8_t live_kind = music_menu_live_kind(app);
@@ -1221,8 +1227,8 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
       char sub[160];
       if (app.tr.artist[0]) snprintf(sub, sizeof(sub), "%s, %s", app.tr.title, app.tr.artist);
       else snprintf(sub, sizeof(sub), "%s", app.tr.title[0] ? app.tr.title : "Now Playing");
-      ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Now Playing", 60, y + 27, 0, 250);
-      ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 250);
+      ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Now Playing", tx, y + 27, 0, mx);
+      ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, tx, y + 50, 0, mx);
       ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 328, y + 20);
     } else if (live_kind != HUI_LIVE_NONE) {
       // External source: source name on the title line, live metadata or
@@ -1243,16 +1249,16 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
           snprintf(sub, sizeof(sub), "%s", app.live.format);
       }
       if (!sub[0]) snprintf(sub, sizeof(sub), "%s", live_playing ? "Playing" : "Paused");
-      ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, src, 60, y + 27, 0, 250);
-      ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 250);
+      ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, src, tx, y + 27, 0, mx);
+      ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, tx, y + 50, 0, mx);
       if (live_playing) ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 328, y + 20);
     } else {
-      ui2_text_style(UI2_TS_ROW_OFF, "Now Playing", 60, y + 27, 0, 250);
-      ui2_text_style(UI2_TS_SUB, "Nothing playing", 60, y + 50, 0, 250);
+      ui2_text_style(UI2_TS_ROW_OFF, "Now Playing", tx, y + 27, 0, mx);
+      ui2_text_style(UI2_TS_SUB, "Nothing playing", tx, y + 50, 0, mx);
     }
     return;
   }
-  ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, kLabels[v], 60, y + 39, 0, 250);
+  ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, kLabels[v], tx, y + 40, 0, mx);
   ui2_row_arrow(334, y + 22, sel);
 }
 
@@ -1329,7 +1335,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   if ((screen == UI2_SCR_SONGS || screen == UI2_SCR_FAVOURITES) && v == 0) {
     if (sel) ui2_row_selected(y, 1.0f, strip);
     else ui2_row_white(y, strip);
-    ui2_text_style(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Shuffle", 16, y + 39, 0, 250);
+    ui2_text_style(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Shuffle", 16, y + 40, 0, 250);
     ui2_pic_draw_name(sel ? "list_shuffle_sel" : "list_shuffle", 292, y + 14);
     return;
   }
@@ -1364,7 +1370,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
     draw_thumb64(app, hr.art, 0, y);
     char sub[192];
     draw_group_sub(page, hr, screen, sub, sizeof(sub));
-    const int mx = playing ? 222 : 246;
+    const int mx = playing ? 222 : 268;
     ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 76, y + 27, 0, mx);
     if (sub[0]) ui2_text_style(missing ? UI2_TS_SUB : (sel ? UI2_TS_SUB_SEL : UI2_TS_SUB), sub, 76, y + 50, 0, mx);
     if (playing) ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 304, y + 20);
@@ -1375,8 +1381,8 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
     ui2_pic_draw_name(sel ? "list_folders_sel" : "list_folders", 12, y + 14);
     char sub[192];
     draw_group_sub(page, hr, screen, sub, sizeof(sub));
-    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 60, y + 27, 0, 266);
-    if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 266);
+    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 60, y + 27, 0, 280);
+    if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 280);
     return;
   }
 
@@ -1384,15 +1390,15 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
     char sub[64];
     if (missing) copy_str(sub, sizeof(sub), "Missing");
     else snprintf(sub, sizeof(sub), "%u %s", (unsigned)hr.count, hr.count == 1 ? "song" : "songs");
-    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 306);
-    ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 306);
+    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 332);
+    ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 332);
     return;
   }
 
   if (playlist_layout) {
     char sub[192];
     draw_group_sub(page, hr, screen, sub, sizeof(sub));
-    const int mx = missing ? 306 : 306;
+    const int mx = 332;
     ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, mx);
     if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, mx);
     return;
@@ -1401,15 +1407,15 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   if (search_layout) {
     char sub[192];
     draw_search_sub(hr, sub, sizeof(sub));
-    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 300);
-    ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 300);
+    ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 306);
+    ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 306);
     ui2_row_arrow(334, y + 22, sel);
     return;
   }
 
   if (song_layout) {
     const char *sub = missing ? "Missing" : hr.subtitle;
-    const int mx = playing ? 282 : 306;
+    const int mx = playing ? 282 : 332;
     ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, mx);
     if (sub && sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, mx);
     if (playing) ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 304, y + 20);
@@ -1419,8 +1425,8 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   // Fallback: plain 2-line row.
   char sub[192];
   draw_group_sub(page, hr, screen, sub, sizeof(sub));
-  ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, hr.title, 16, y + 27, 0, 306);
-  if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 306);
+  ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, hr.title, 16, y + 27, 0, 332);
+  if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 332);
   (void)extra;
   (void)data_idx;
 }
@@ -1523,8 +1529,8 @@ static void draw_playlist_pick_row(Ui2App &app, Ui2Page &page, int v, int y) {
   ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 282);
   if (hr.subtitle[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, hr.subtitle, 16, y + 50, 0, 282);
   // Blue plus at the right.
-  ui2_fill(318, y + 30, 334, y + 33, 0x2466BE);
-  ui2_fill(325, y + 23, 328, y + 40, 0x2466BE);
+  ui2_fill(318, y + 30, 334, y + 33, UI2_COL_BLUE);
+  ui2_fill(325, y + 23, 328, y + 40, UI2_COL_BLUE);
   (void)app;
   (void)data_idx;
 }
@@ -1543,9 +1549,9 @@ static void draw_album_song_row(Ui2App &app, Ui2Page &page, int data_idx, int y,
   char dur[16];
   dur[0] = 0;
   if (hr.duration_ms > 0) ui2_fmt_time(dur, (int)(hr.duration_ms / 1000u), false);
-  ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, num, 34, y + 39, 2, 30);
-  ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 48, y + 39, 0, 216);
-  if (dur[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_DUR, dur, 344, y + 39, 2, 52);
+  ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, num, 34, y + 40, 2, 30);
+  ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 48, y + 40, 0, 216);
+  if (dur[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_DUR, dur, 344, y + 40, 2, 52);
   if (playing) ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 270, y + 20);
 }
 
@@ -1822,7 +1828,7 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
         int w = ui2_text_style(UI2_TS_ROW, pv.search_text, 46, 65, 0, 196);
         int cx = 46 + w + 2;
         if (cx > 246) cx = 246;
-        ui2_fill(cx, 48, cx + 1, 67, 0x2466BE);
+        ui2_fill(cx, 48, cx + 1, 67, UI2_COL_BLUE);
       }
       const bool cancel_p = halo_finger.down && !halo_finger.dragging && !halo_finger.owner &&
                             pv.press_btn == BTN_CANCEL;

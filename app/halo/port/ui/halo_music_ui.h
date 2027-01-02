@@ -1,7 +1,7 @@
 // halo_music_ui.h — Halo music player UI entry points for HiBy R3 Pro, 360x480.
 //
 // Round 8 (claude #711): the active UI is the new UI2 look (ui/ui2_*.cpp: final
-// glass/Inter art, bars, cards, sliders, dialogs, overlays and screen modules). The
+// glass art, bars, cards, sliders, dialogs, overlays and screen modules). The
 // old flat nano-style UI has been deleted. halo_music_ui.cpp is now a thin adapter
 // that forwards this stable C API to ui2_app_setup/tick/draw/loop/key and the
 // ui2_app_* test hooks, so halo_hiby.cpp and the host harness keep their wiring.

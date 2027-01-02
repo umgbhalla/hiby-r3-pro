@@ -2,17 +2,6 @@
 #pragma once
 #include <Halo.h>
 
-extern const HaloFont inter_28;  // Inter-SemiBold.ttf 28 px, 399 glyphs, line 35, ascent 28
-extern const HaloFont inter_23;  // Inter-Medium.ttf 23 px, 399 glyphs, line 29, ascent 23
-extern const HaloFont inter_23_sb;  // Inter-SemiBold.ttf 23 px, 399 glyphs, line 29, ascent 23
-extern const HaloFont inter_18;  // Inter-Medium.ttf 18 px, 399 glyphs, line 23, ascent 18
-extern const HaloFont inter_64;  // Inter-SemiBold.ttf 64 px, 39 glyphs, line 78, ascent 62
-extern const HaloFont gl_r_title;  // alias of inter_28
-extern const HaloFont gl_r_t32;  // alias of inter_23
-extern const HaloFont gl_r_t28;  // alias of inter_18
-extern const HaloFont gl_r_t56;  // alias of inter_28
-extern const HaloFont gl_r_n64;  // alias of inter_64
-extern const HaloFont gl_r_n24;  // alias of inter_18
 extern const HaloMask ic_play;  // fa-solid-900.ttf 0xf04b 32 px, 24x28
 extern const HaloMask ic_pause;  // fa-solid-900.ttf 0xf04c 32 px, 20x24
 extern const HaloMask ic_stop;  // fa-solid-900.ttf 0xf04d 32 px, 24x24

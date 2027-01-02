@@ -453,7 +453,7 @@ int end_max_w(int end, int override_w) {
 void draw_row_content(int yy, const RowSpec &r) {
   const bool has_sub = r.sub && r.sub[0];
   const int max_w = end_max_w(r.end, r.max_w);
-  const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 39));
+  const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 40));
   const bool pressed = r.pressed && !r.disabled;
   if (r.title && r.title[0] && band_text(ty)) {
     Ui2TextStyle ts = UI2_TS_ROW;
@@ -466,11 +466,11 @@ void draw_row_content(int yy, const RowSpec &r) {
     const int sx = r.align == 1 ? 180 : 20;
     const int sa = r.align;
     if (r.disabled)
-      ui2_text_style_a(UI2_TS_SUB, r.sub, sx, yy + 50, sa, max_w, 0.55f);
+      ui2_text_style_a(UI2_TS_SUB_SETTINGS, r.sub, sx, yy + 50, sa, max_w, 0.55f);
     else if (pressed)
       ui2_text_style(UI2_TS_SUB_SEL, r.sub, sx, yy + 50, sa, max_w);
     else
-      ui2_text_style(UI2_TS_SUB, r.sub, sx, yy + 50, sa, max_w);
+      ui2_text_style(UI2_TS_SUB_SETTINGS, r.sub, sx, yy + 50, sa, max_w);
   }
   switch (r.end) {
     case END_ARROW:
@@ -583,7 +583,7 @@ void draw_foot(const char *l1, const char *l2, int base) {
 int wrap_note(const char *txt, char *l1, size_t n1, char *l2, size_t n2) {
   l1[0] = l2[0] = 0;
   if (!txt || !txt[0]) return 0;
-  const HaloFont *f = ui2_font("reg15");
+  const HaloFont *f = ui2_font("reg16");
   if (!f) {
     copy_str(l1, n1, txt);
     return l2[0] ? 2 : 1;
@@ -954,7 +954,7 @@ void refresh_settings_top(Ui2App &app) {
       row_sub(r, sub);
     }
   }
-  // Card 3: Switch Off (single row; one-line baseline +39, two lines +27/+50).
+  // Card 3: Switch Off (single row; one-line baseline +40, two lines +27/+50).
   {
     RowSnap &r = v.rows[6];
     row_init(r, "Switch Off");
@@ -980,7 +980,7 @@ void draw_settings_top(Ui2App &app, Ui2Page &page) {
     row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i);
   });
 
-  // Card 3: Switch Off (single row; no second line centres at +39).
+  // Card 3: Switch Off (single row; no second line centres at +40).
   card_group(446 - s, 1, [&](int, RowSpec &r) {
     row_to_spec(v.rows[6], r, st.pressed_row == 6);
     if (app.power_err_rc != 0) {
@@ -1189,7 +1189,7 @@ void refresh_sound(Ui2App &app) {
     row_flag(r, RF_DIS, dis);
     row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_GAPLESS) > 0);
   }
-  // 6 Replay Gain: one line with no second line (+39), two lines when unavailable (+27/+50).
+  // 6 Replay Gain: one line with no second line (+40), two lines when unavailable (+27/+50).
   {
     RowSnap &r = v.rows[6];
     row_init(r, "Replay Gain");
@@ -2543,8 +2543,8 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
       draw_slider_center_mark(180, 92, 118);
     } else if (setting == HUI_SET_VOLUME_MAX) {
       if (band_text(112)) {
-        ui2_text_style(UI2_TS_SUB, "0", 16, 112, 0, 30);
-        ui2_text_style(UI2_TS_SUB, "100", 344, 112, 2, 36);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "0", 16, 112, 0, 30);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "100", 344, 112, 2, 36);
       }
     }
   }
@@ -2570,13 +2570,13 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
   if (band_touches(69, 72)) {
     if (setting == HUI_SET_IDLE_OFF_MIN) {
       if (band_text(86)) {
-        ui2_text_style(UI2_TS_SUB, "Off", 16, 86, 0, 60);
-        ui2_text_style(UI2_TS_SUB, "120 min", 344, 86, 2, 80);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "Off", 16, 86, 0, 60);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "120 min", 344, 86, 2, 80);
       }
     } else if (setting == HUI_SET_TZ_MINUTES) {
       if (band_text(86)) {
-        ui2_text_style(UI2_TS_SUB, "UTC-12:00", 16, 86, 0, 90);
-        ui2_text_style(UI2_TS_SUB, "UTC+14:00", 344, 86, 2, 90);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "UTC-12:00", 16, 86, 0, 110);
+        ui2_text_style(UI2_TS_SUB_SETTINGS, "UTC+14:00", 344, 86, 2, 110);
       }
     }
   }
@@ -4023,7 +4023,7 @@ void build_about(Ui2App &app, AboutData &ad) {
     copy_str(batt, sizeof(batt), "unavailable");
   add(labels[5], batt);
   if (ab.serial[0]) add(labels[6], ab.serial);
-  add(labels[7], "Inter (OFL 1.1), Halo");
+  add(labels[7], "Heros (GUST), Arimo (OFL)");
 }
 
 int about_bottom(const AboutData &ad) {
@@ -4181,12 +4181,15 @@ void diag_row_fill(const Ui2App &app, int i, RowSnap &r) {
         if (dg.loop_fps_ok)
           snprintf(loop, sizeof(loop), "%.1f/s", (double)dg.loop_fps);
         else
-          copy_str(loop, sizeof(loop), "unavailable");
+          copy_str(loop, sizeof(loop), "n/a");
         if (dg.dirty_fps_ok)
           snprintf(dirty, sizeof(dirty), "%.1f/s", (double)dg.dirty_fps);
         else
-          copy_str(dirty, sizeof(dirty), "unavailable");
-        snprintf(sub, sizeof(sub), "%s · loop %s, dirty %s", tmp, loop, dirty);
+          copy_str(dirty, sizeof(dirty), "n/a");
+        if (!dg.loop_fps_ok && !dg.dirty_fps_ok)
+          copy_str(sub, sizeof(sub), tmp);
+        else
+          snprintf(sub, sizeof(sub), "%s · loop %s, dirty %s", tmp, loop, dirty);
       }
       row_sub(r, sub);
       row_flag(r, RF_DIS, !dg.fps_ok);
@@ -4241,7 +4244,7 @@ void diag_row_fill(const Ui2App &app, int i, RowSnap &r) {
         char val[64];
         halo_diag_format_keys(val, sizeof(val), &app.keys);
         if (app.keys.last_pressed_ok)
-          snprintf(sub, sizeof(sub), "%s · Last: %s (%u), %u wakes", val,
+          snprintf(sub, sizeof(sub), "%s · last: %s (%u), %u wakes", val,
                    app.keys.last_pressed_name, (unsigned)app.keys.last_pressed_code,
                    (unsigned)app.keys.wake_count);
         else
@@ -4271,22 +4274,22 @@ void diag_row_fill(const Ui2App &app, int i, RowSnap &r) {
       halo_diag_format_sd(tmp, sizeof(tmp), &dg);
       switch (dg.sd_error) {
         case HALO_DIAG_SD_ERR_NONE:
-          snprintf(sub, sizeof(sub), "%s · Mounted, free / total", tmp);
+          snprintf(sub, sizeof(sub), "%s · Mounted", tmp);
           break;
         case HALO_DIAG_SD_ERR_ABSENT:
-          snprintf(sub, sizeof(sub), "%s · No card inserted", tmp);
+          copy_str(sub, sizeof(sub), tmp);
           r.flags |= RF_DIS;
           break;
         case HALO_DIAG_SD_ERR_UNMOUNTED:
-          snprintf(sub, sizeof(sub), "%s · Card present, not mounted", tmp);
+          copy_str(sub, sizeof(sub), tmp);
           r.flags |= RF_DIS;
           break;
         case HALO_DIAG_SD_ERR_STATVFS:
-          snprintf(sub, sizeof(sub), "%s · Mounted, space unavailable", tmp);
+          copy_str(sub, sizeof(sub), tmp);
           r.flags |= RF_DIS;
           break;
         default:
-          snprintf(sub, sizeof(sub), "%s · SD status unavailable", tmp);
+          copy_str(sub, sizeof(sub), tmp);
           r.flags |= RF_DIS;
           break;
       }
@@ -4349,7 +4352,13 @@ void refresh_diag(const Ui2App &app) {
   }
   v.flags |= VF_DIAG_AVAIL;
   v.rows_n = 12;
-  for (int i = 0; i < 12; i++) diag_row_fill(app, i, v.rows[i]);
+  for (int i = 0; i < 12; i++) {
+    diag_row_fill(app, i, v.rows[i]);
+    // Diagnostics rows use the full card width (x16..347) for their long
+    // regular-20 values ("1394 frames · 1079 drawn, 315 clean" = 332 px).
+    v.rows[i].title_x = 16;
+    v.rows[i].max_w = 332;
+  }
 }
 
 void draw_diagnostics(Ui2App &app, Ui2Page &page) {

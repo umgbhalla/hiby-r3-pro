@@ -365,39 +365,41 @@ bool ui2_tile_pic(const char *name, int x, int y, int w, int h) {
 // Text styles
 // ---------------------------------------------------------------------------
 static const Ui2TextSpec kStyles[UI2_TS_COUNT] = {
-    /* BAR */        {"bold17", 0x000000u, 0, 0x000000u, 0, 0},
-    /* BAR_DARK */   {"bold17", 0xFFFFFFu, 1, 0x000000u, 204, 0},
-    /* LABEL */      {"bold17", 0xFFFFFFu, 1, 0x000000u, 255, 0},
-    /* ROW */        {"bold20", 0x000000u, 0, 0x000000u, 0, 0},
-    /* ROW_SEL */    {"bold20", 0xFFFFFFu, -1, 0x000000u, 115, 0},
-    /* ROW_BLUE */   {"bold20", 0x2466BEu, 0, 0x000000u, 0, 0},
-    /* ROW_DARK */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 179, 0},
-    /* ROW_OFF */    {"bold20", 0x80858Cu, 0, 0x000000u, 0, 0},
-    /* SUB */        {"reg17", 0x62666Cu, 0, 0x000000u, 0, 0},
-    /* DUR */        {"reg17", 0x62666Cu, 0, 0x000000u, 0, 1},
-    /* SUB_SEL */    {"reg17", 0xFFFFFFu, -1, 0x000000u, 89, 0},
-    /* SUB_DARK */   {"reg17", 0xB4B9C0u, 1, 0x000000u, 179, 0},
-    /* DUR_DARK */   {"reg17", 0xB4B9C0u, 1, 0x000000u, 179, 1},
-    /* HEAD */       {"bold14", 0x3E495Bu, 1, 0xFFFFFFu, 191, 0},
-    /* NOTE */       {"reg15", 0x3E495Bu, 1, 0xFFFFFFu, 191, 0},
-    /* BUTTON */     {"bold17", 0xFFFFFFu, -1, 0x000000u, 179, 0},
-    /* BUTTON_DARK*/ {"bold17", 0x23272Cu, 1, 0xFFFFFFu, 179, 0},
-    /* KEY */        {"bold20", 0x20242Au, 1, 0xFFFFFFu, 204, 0},
-    /* SWITCH_ON */  {"bold14", 0xFFFFFFu, -1, 0x000000u, 115, 0},
-    /* SWITCH_OFF */ {"bold14", 0x595E65u, 0, 0x000000u, 0, 0},
-    /* DIALOG */     {"bold17", 0xFFFFFFu, -1, 0x000000u, 179, 0},
-    /* DIALOG_S */   {"reg15", 0xFFFFFFu, -1, 0x000000u, 179, 0},
-    /* NP_TITLE */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 204, 0},
-    /* NP_SUB */     {"reg17", 0xE2E5EAu, 1, 0x000000u, 204, 0},
-    /* NP_TIME */    {"bold14", 0xFFFFFFu, 1, 0x000000u, 204, 1},
-    /* LYRIC */      {"bold20", 0x9EA3AAu, 1, 0x000000u, 204, 0},
-    /* LYRIC_ON */   {"bold20", 0xFFFFFFu, 1, 0x000000u, 230, 0},
-    /* EMPTY */      {"bold20", 0x56647Au, 0, 0x000000u, 0, 0},
-    /* EMPTY_S */    {"reg15", 0x56637Au, 0, 0x000000u, 0, 0},
-    /* SCALE */      {"bold14", 0xB4B9C0u, 1, 0x000000u, 204, 0},
-    /* TILE */       {"bold64", 0xFFFFFFu, 1, 0x000000u, 204, 0},
-    /* HUGE */       {"bold40", 0xFFFFFFu, 1, 0x000000u, 230, 0},
-    /* CLOCK */      {"reg76", 0xFFFFFFu, 1, 0x000000u, 179, 0},
+    /* BAR */         {"bold19", 0x000000u, 0, 0x000000u, 0, 0},
+    /* BAR_DARK */    {"bold19", 0xFFFFFFu, 1, 0x000000u, 255, 0},
+    /* BAR_DARK_NP */ {"bold19", 0xFFFFFFu, -1, 0x000000u, 153, 0},
+    /* LABEL */       {"bold19", 0xFFFFFFu, 1, 0x000000u, 255, 0},
+    /* ROW */         {"bold22", 0x000000u, 0, 0x000000u, 0, 0},
+    /* ROW_SEL */     {"bold22", 0xFFFFFFu, -1, 0x000000u, 115, 0},
+    /* ROW_BLUE */    {"bold22", 0x236CC4u, 0, 0x000000u, 0, 0},
+    /* ROW_DARK */    {"bold22", 0xFFFFFFu, 1, 0x000000u, 179, 0},
+    /* ROW_OFF */     {"bold22", 0xB2B4B7u, 0, 0x000000u, 0, 0},
+    /* SUB */         {"reg20", 0x777777u, 0, 0x000000u, 0, 0},
+    /* SUB_SETTINGS */{"reg20", 0x666970u, 0, 0x000000u, 0, 0},
+    /* DUR */         {"reg20", 0x777777u, 0, 0x000000u, 0, 1},
+    /* SUB_SEL */     {"reg20", 0xFFFFFFu, -1, 0x000000u, 89, 0},
+    /* SUB_DARK */    {"reg20", 0xB4B9C0u, 1, 0x000000u, 179, 0},
+    /* DUR_DARK */    {"reg20", 0xB4B9C0u, 1, 0x000000u, 179, 1},
+    /* HEAD */        {"bold19", 0x556574u, 0, 0x000000u, 0, 0},
+    /* NOTE */        {"reg16", 0x5E6B7Eu, 0, 0x000000u, 0, 0},
+    /* BUTTON */      {"bold19", 0xFFFFFFu, -1, 0x000000u, 255, 0},
+    /* BUTTON_DARK*/  {"bold19", 0x23272Cu, 1, 0xFFFFFFu, 179, 0},
+    /* KEY */         {"bold22", 0x20242Au, 1, 0xFFFFFFu, 204, 0},
+    /* SWITCH_ON */   {"bold16", 0xFFFFFFu, -1, 0x000000u, 115, 0},
+    /* SWITCH_OFF */  {"bold16", 0x595E65u, 0, 0x000000u, 0, 0},
+    /* DIALOG */      {"bold19", 0xFFFFFFu, -1, 0x000000u, 255, 0},
+    /* DIALOG_S */    {"reg16", 0xFFFFFFu, -1, 0x000000u, 255, 0},
+    /* NP_TITLE */    {"bold19", 0xFFFFFFu, -1, 0x000000u, 255, 0},
+    /* NP_SUB */      {"bold16", 0xA9A9A9u, -1, 0x000000u, 255, 0},
+    /* NP_TIME */     {"bold16", 0xFFFFFFu, -1, 0x000000u, 153, 1},
+    /* LYRIC */       {"bold22", 0x9EA3AAu, 1, 0x000000u, 204, 0},
+    /* LYRIC_ON */    {"bold22", 0xFFFFFFu, 1, 0x000000u, 230, 0},
+    /* EMPTY */       {"bold19", 0x707F91u, 0, 0x000000u, 0, 0},
+    /* EMPTY_S */     {"reg16", 0x5E6B7Eu, 0, 0x000000u, 0, 0},
+    /* SCALE */       {"bold16", 0xB4B9C0u, 1, 0x000000u, 204, 0},
+    /* TILE */        {"bold64", 0xFFFFFFu, 1, 0x000000u, 204, 0},
+    /* HUGE */        {"bold40", 0xFFFFFFu, 1, 0x000000u, 230, 0},
+    /* CLOCK */       {"reg76", 0xFFFFFFu, 1, 0x000000u, 179, 0},
 };
 
 const Ui2TextSpec *ui2_text_spec(Ui2TextStyle st) {
@@ -669,21 +671,38 @@ int ui2_battery_tracker_update(Ui2BatteryTracker *t, int pct) {
   return t->bucket;
 }
 
-void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket) {
-  if (!band_hits_y(y, y + 15)) return;
-  char name[32];
+static int normalize_battery_bucket(int bucket) {
   switch (bucket) {
-    case 10: case 20: case 40: case 60: case 80: case 100: break;
-    default: bucket = 0; break;
+    case 10: case 20: case 40: case 60: case 80: case 100: return bucket;
+    default: return 0;
   }
-  snprintf(name, sizeof name, "battery_%s_%d", dark ? "dark" : "light", bucket);
-  ui2_pic_draw_name(name, x, y);
+}
+
+void ui2_battery_draw_bucket_state(int x, int y, bool dark, int bucket, bool charging) {
+  if (!band_hits_y(y, y + 15)) return;
+  char name[40], plain[32];
+  bucket = normalize_battery_bucket(bucket);
+  if (charging)
+    snprintf(name, sizeof name, "battery_%s_charge_%d", dark ? "dark" : "light", bucket);
+  else
+    snprintf(name, sizeof name, "battery_%s_%d", dark ? "dark" : "light", bucket);
+  if (ui2_pic_draw_name(name, x, y) || !charging) return;
+  snprintf(plain, sizeof plain, "battery_%s_%d", dark ? "dark" : "light", bucket);
+  ui2_pic_draw_name(plain, x, y);
+}
+
+void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket) {
+  ui2_battery_draw_bucket_state(x, y, dark, bucket, false);
+}
+
+void ui2_battery_draw_state(int x, int y, bool dark, int pct, bool charging) {
+  if (pct < 0) return;
+  ui2_battery_draw_bucket_state(x, y, dark, ui2_battery_bucket(pct), charging);
 }
 
 void ui2_battery_draw(int x, int y, bool dark, int pct) {
   if (pct < 0) return;
-  if (!band_hits_y(y, y + 15)) return;
-  ui2_battery_draw_bucket(x, y, dark, ui2_battery_bucket(pct));
+  ui2_battery_draw_state(x, y, dark, pct, false);
 }
 
 void ui2_bar_draw(const Ui2BarSpec &s) {
@@ -692,34 +711,35 @@ void ui2_bar_draw(const Ui2BarSpec &s) {
   const char *sfx = dark ? "dark" : "light";
   if (s.draw_fill) ui2_tile_pic(dark ? "bar_dark" : "bar_light", 0, 0, UI2_W, UI2_BAR_H);
   int x = UI2_BAR_SIGN_X0;
-  char nm[32];
-  if (s.show_charge) {
-    snprintf(nm, sizeof nm, "stat_bolt_%s", sfx);
-    ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
-    x -= UI2_BAR_SIGN_STEP;
-  }
-  if (s.show_play) {
-    snprintf(nm, sizeof nm, "stat_play_%s", sfx);
+  char nm[40], fallback[32];
+  if (s.show_play || s.show_pause) {
+    if (s.show_play) snprintf(nm, sizeof nm, "stat_play_%s", sfx);
+    else snprintf(nm, sizeof nm, "stat_pause_%s", sfx);
     ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
     x -= UI2_BAR_SIGN_STEP;
   }
   if (s.show_bt) {
-    snprintf(nm, sizeof nm, "stat_bluetooth_%s", sfx);
-    ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y);
+    if (s.bt_connected) snprintf(nm, sizeof nm, "stat_bluetooth_connected_%s", sfx);
+    else snprintf(nm, sizeof nm, "stat_bluetooth_%s", sfx);
+    if (!ui2_pic_draw_name(nm, x, UI2_BAR_ICON_Y) && s.bt_connected) {
+      snprintf(fallback, sizeof fallback, "stat_bluetooth_%s", sfx);
+      ui2_pic_draw_name(fallback, x, UI2_BAR_ICON_Y);
+    }
     x -= UI2_BAR_SIGN_STEP;
   }
   if (s.show_battery && s.battery_pct >= 0)
-    ui2_battery_draw(UI2_BAR_BATTERY_X, UI2_BAR_ICON_Y, dark, s.battery_pct);
+    ui2_battery_draw_bucket_state(UI2_BAR_BATTERY_X, UI2_BAR_ICON_Y, dark, s.battery_pct, s.show_charge);
   if (s.show_back) {
     snprintf(nm, sizeof nm, "bar_back_%s", sfx);
     ui2_pic_draw_name(nm, UI2_BAR_BACK_X, UI2_BAR_ICON_Y);
   }
+  const Ui2TextStyle dark_st = s.dark_above ? UI2_TS_BAR_DARK_NP : UI2_TS_BAR_DARK;
   if (s.title) {
     const int tx = s.show_back ? UI2_BAR_TITLE_X_BACK : UI2_BAR_TITLE_X;
     const int maxw = imax(0, x + 10 - tx);
-    ui2_text_style(dark ? UI2_TS_BAR_DARK : UI2_TS_BAR, s.title, tx, UI2_BAR_TEXT_BASELINE, 0, maxw);
+    ui2_text_style(dark ? dark_st : UI2_TS_BAR, s.title, tx, UI2_BAR_TEXT_BASELINE, 0, maxw);
   } else if (s.time) {
-    ui2_text_style(UI2_TS_BAR_DARK, s.time, UI2_BAR_TIME_X, UI2_BAR_TEXT_BASELINE, 1, 0);
+    ui2_text_style(dark_st, s.time, UI2_BAR_TIME_X, UI2_BAR_TEXT_BASELINE, 1, 0);
   }
 }
 
@@ -799,7 +819,7 @@ void ui2_row_draw(const Ui2RowSpec &r) {
                                                               : (r.selected ? UI2_TS_ROW_SEL : UI2_TS_ROW));
   const Ui2TextStyle ss = (Ui2TextStyle)(r.sub_style >= 0 ? r.sub_style
                                                             : (r.selected ? UI2_TS_SUB_SEL : UI2_TS_SUB));
-  if (r.title) ui2_text_style(ts, r.title, r.title_x, r.y + (r.sub ? 27 : 39), 0, maxw);
+  if (r.title) ui2_text_style(ts, r.title, r.title_x, r.y + (r.sub ? 27 : 40), 0, maxw);
   if (r.sub) ui2_text_style(ss, r.sub, r.title_x, r.y + 50, 0, maxw);
   if (r.arrow) ui2_row_arrow(r.arrow_x, r.y + 22, r.selected);
   if (r.playing) ui2_pic_draw_name(r.playing, r.playing_x, r.y + 20);

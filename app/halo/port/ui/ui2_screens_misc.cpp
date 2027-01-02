@@ -128,14 +128,14 @@ void charging_draw(Ui2App &app, Ui2Page &) {
     }
   }
 
-  if (band_hits_text(242, 39, 49)) {
+  if (band_hits_text(242, 40, 46)) {
     char buf[16];
     snprintf(buf, sizeof(buf), "%d %%", pct);
     ui2_text_style(UI2_TS_HUGE, buf, 180, 242, 1, 348);
   }
-  if (band_hits_text(356, 20, 25))
+  if (band_hits_text(356, 19, 22))
     ui2_text_style(UI2_TS_NP_TITLE, "Charging", 180, 356, 1, 348);
-  if (band_hits_text(380, 17, 22))
+  if (band_hits_text(380, 16, 18))
     ui2_text_style(UI2_TS_NP_SUB, "Music keeps playing", 180, 380, 1, 348);
 }
 
@@ -156,11 +156,11 @@ void battery_empty_enter(Ui2App &, Ui2Page &) {}
 void battery_empty_draw(Ui2App &, Ui2Page &) {
   full_bg();
   if (band_hits_y(84, 84 + 256 - 1)) ui2_pic_draw_name("charge_empty", 52, 84);
-  if (band_hits_text(250, 20, 25))
+  if (band_hits_text(250, 19, 22))
     ui2_text_style(UI2_TS_NP_TITLE, "Empty", 180, 250, 1, 160);
-  if (band_hits_text(356, 20, 25))
+  if (band_hits_text(356, 19, 22))
     ui2_text_style(UI2_TS_NP_TITLE, "Switching off", 180, 356, 1, 348);
-  if (band_hits_text(380, 17, 22))
+  if (band_hits_text(380, 16, 18))
     ui2_text_style(UI2_TS_NP_SUB, "Your place in the song is kept", 180, 380, 1, 348);
 }
 
@@ -248,11 +248,11 @@ void empty_library_draw(Ui2App &, Ui2Page &page) {
   const EmptyPriv *st = ui2_priv<EmptyPriv>(page);
   ui2_page_empty(32, 448);
   if (band_hits_y(58, 58 + 204 - 1)) ui2_pic_draw_name("press_note", 78, 58);
-  if (band_hits_text(312, 20, 25))
+  if (band_hits_text(312, 19, 22))
     ui2_text_style(UI2_TS_EMPTY, "No Music", 180, 312, 1, 348);
-  if (band_hits_text(336, 15, 19))
+  if (band_hits_text(336, 16, 18))
     ui2_text_style(UI2_TS_EMPTY_S, "Copy songs to the memory card,", 180, 336, 1, 348);
-  if (band_hits_text(355, 15, 19))
+  if (band_hits_text(355, 16, 18))
     ui2_text_style(UI2_TS_EMPTY_S, "then scan it.", 180, 355, 1, 348);
   if (band_hits_y(392, 392 + 48 - 1))
     ui2_button_draw(UI2_BTN_SLATE, 80, 392, 200, "Scan Now", st->pressed, 48);
@@ -296,9 +296,9 @@ void empty_scanning_draw(Ui2App &app, Ui2Page &page) {
   const EmptyPriv *st = ui2_priv<EmptyPriv>(page);
   ui2_page_empty(32, 448);
   if (band_hits_y(58, 58 + 204 - 1)) ui2_pic_draw_name("press_note", 78, 58);
-  if (band_hits_text(312, 20, 25))
+  if (band_hits_text(312, 19, 22))
     ui2_text_style(UI2_TS_EMPTY, "Scanning", 180, 312, 1, 348);
-  if (band_hits_text(336, 15, 19)) {
+  if (band_hits_text(336, 16, 18)) {
     char num[24];
     char line[64];
     format_count(num, sizeof(num), app.scan.tracks);
@@ -321,11 +321,11 @@ void empty_no_card_draw(Ui2App &, Ui2Page &) {
   if (!band_hits_y(32, kH - 1)) return;  // page content starts under the 32 px bar
   ui2_page_empty(32, 448);
   if (band_hits_y(74, 74 + 176 - 1)) ui2_pic_draw_name("press_card", 92, 74);
-  if (band_hits_text(312, 20, 25))
+  if (band_hits_text(312, 19, 22))
     ui2_text_style(UI2_TS_EMPTY, "No Memory Card", 180, 312, 1, 348);
-  if (band_hits_text(336, 15, 19))
+  if (band_hits_text(336, 16, 18))
     ui2_text_style(UI2_TS_EMPTY_S, "Put in a card with music.", 180, 336, 1, 348);
-  if (band_hits_text(355, 15, 19))
+  if (band_hits_text(355, 16, 18))
     ui2_text_style(UI2_TS_EMPTY_S, "It is read by itself.", 180, 355, 1, 348);
 }
 
@@ -375,7 +375,7 @@ void lock_draw(Ui2App &app, Ui2Page &page) {
   // wall_graphite is the dark full-page backdrop when no blurred page exists.
   full_bg();
 
-  if (band_hits_text(92, 74, 93)) {
+  if (band_hits_text(92, 76, 87)) {
     const char *clock = app.clock_buf[0] ? app.clock_buf : "9:41";
     ui2_text_style(UI2_TS_CLOCK, clock, 180, 92, 1, 300);
   }
@@ -399,22 +399,24 @@ void lock_draw(Ui2App &app, Ui2Page &page) {
     }
   }
 
-  if (band_hits_text(400, 20, 25)) {
+  if (band_hits_text(400, 19, 22)) {
     const char *title = (app.has_track && app.tr.title[0]) ? app.tr.title : "Amber Hour";
     ui2_text_style(UI2_TS_NP_TITLE, title, 180, 400, 1, 336);
   }
-  if (band_hits_text(422, 17, 22)) {
+  if (band_hits_text(422, 16, 18)) {
     const char *artist = (app.has_track && app.tr.artist[0]) ? app.tr.artist : "Copper & Pine";
     ui2_text_style(UI2_TS_NP_SUB, artist, 180, 422, 1, 336);
   }
-  if (band_hits_text(462, 14, 18))
+  if (band_hits_text(462, 16, 18))
     ui2_text_style(UI2_TS_NP_TIME, "Swipe to open", 180, 462, 1, 348);
 
   if (band_hits_y(8, 8 + 16 - 1)) {
     const int pct = battery_percent(app, 80);
     int bucket = ui2_battery_bucket(pct);
     if (!app.diag.battery_percent_ok && app.services.battery < 0) bucket = 80;
-    ui2_battery_draw_bucket(324, 8, true, bucket);
+    const bool charging = (app.diag.battery_charging_ok && app.diag.battery_charging) ||
+                          app.services.charging != 0;
+    ui2_battery_draw_bucket_state(324, 8, true, bucket, charging);
   }
 }
 

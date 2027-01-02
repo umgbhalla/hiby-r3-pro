@@ -40,7 +40,7 @@
 #define UI2_BAR_TITLE_X 12
 #define UI2_BAR_TITLE_X_BACK 28
 #define UI2_BAR_TIME_X 180
-#define UI2_BAR_TEXT_BASELINE 22
+#define UI2_BAR_TEXT_BASELINE 23
 #define UI2_BAR_ICON_Y 8
 #define UI2_BAR_SIGN_X0 304
 #define UI2_BAR_SIGN_STEP 18
@@ -48,7 +48,7 @@
 
 #define UI2_COL_BLACK 0x000000u
 #define UI2_COL_WHITE 0xFFFFFFu
-#define UI2_COL_BLUE 0x2466BEu
+#define UI2_COL_BLUE 0x236CC4u
 #define UI2_COL_DIVIDER 0xD6D8DBu
 #define UI2_COL_TRACK_SCROLL 0x8A9098u
 #define UI2_COL_QUEUE_LINE 0x0B0C0Du
@@ -105,39 +105,41 @@ bool ui2_crop_draw(const char *name, int sx, int sy, int w, int h, int dx, int d
 // Text styles (UI2-SPEC.md v2 section 2)
 // ---------------------------------------------------------------------------
 enum Ui2TextStyle {
-  UI2_TS_BAR = 0,     // Bold 17 000000, no shadow
-  UI2_TS_BAR_DARK,    // Bold 17 FFFFFF, black 80% below
-  UI2_TS_LABEL,       // Bold 17 FFFFFF, black 100% below
-  UI2_TS_ROW,         // Bold 20 000000
-  UI2_TS_ROW_SEL,     // Bold 20 FFFFFF, black 45% above
-  UI2_TS_ROW_BLUE,    // Bold 20 2466BE
-  UI2_TS_ROW_DARK,    // Bold 20 FFFFFF, black 70% below
-  UI2_TS_ROW_OFF,     // Bold 20 80858C
-  UI2_TS_SUB,         // Regular 17 62666C
-  UI2_TS_DUR,         // Regular 17 62666C, equal-width digits
-  UI2_TS_SUB_SEL,     // Regular 17 FFFFFF, black 35% above
-  UI2_TS_SUB_DARK,    // Regular 17 B4B9C0, black 70% below
-  UI2_TS_DUR_DARK,    // Regular 17 B4B9C0, black 70% below, equal-width digits
-  UI2_TS_HEAD,        // Bold 14 3E495B, white 75% below
-  UI2_TS_NOTE,        // Regular 15 3E495B, white 75% below
-  UI2_TS_BUTTON,      // Bold 17 FFFFFF, black 70% above
-  UI2_TS_BUTTON_DARK, // Bold 17 23272C, white 70% below
-  UI2_TS_KEY,         // Bold 20 20242A, white 80% below
-  UI2_TS_SWITCH_ON,   // Bold 14 FFFFFF, black 45% above
-  UI2_TS_SWITCH_OFF,  // Bold 14 595E65
-  UI2_TS_DIALOG,      // Bold 17 FFFFFF, black 70% above
-  UI2_TS_DIALOG_S,    // Regular 15 FFFFFF, black 70% above
-  UI2_TS_NP_TITLE,    // Bold 20 FFFFFF, black 80% below
-  UI2_TS_NP_SUB,      // Regular 17 E2E5EA, black 80% below
-  UI2_TS_NP_TIME,     // Bold 14 FFFFFF, black 80% below, equal-width digits
-  UI2_TS_LYRIC,       // Bold 20 9EA3AA, black 80% below
-  UI2_TS_LYRIC_ON,    // Bold 20 FFFFFF, black 90% below
-  UI2_TS_EMPTY,       // Bold 20 56647A
-  UI2_TS_EMPTY_S,     // Regular 15 56637A
-  UI2_TS_SCALE,       // Bold 14 B4B9C0, black 80% below (equalizer scale)
-  UI2_TS_TILE,        // Bold 64 FFFFFF, black 80% below
-  UI2_TS_HUGE,        // Bold 40 FFFFFF, black 90% below
-  UI2_TS_CLOCK,       // Regular 76 FFFFFF, black 70% below
+  UI2_TS_BAR = 0,        // Bold 19 000000, no shadow
+  UI2_TS_BAR_DARK,       // Bold 19 FFFFFF, black 100% below (Home/default dark bar)
+  UI2_TS_BAR_DARK_NP,    // Bold 19 FFFFFF, black 60% above (Now Playing/Queue dark bar)
+  UI2_TS_LABEL,          // Bold 19 FFFFFF, black 100% below
+  UI2_TS_ROW,            // Bold 22 000000
+  UI2_TS_ROW_SEL,        // Bold 22 FFFFFF, black 45% above
+  UI2_TS_ROW_BLUE,       // Bold 22 236CC4
+  UI2_TS_ROW_DARK,       // Bold 22 FFFFFF, black 70% below
+  UI2_TS_ROW_OFF,        // Bold 22 B2B4B7
+  UI2_TS_SUB,            // Regular 20 777777 (music lists)
+  UI2_TS_SUB_SETTINGS,   // Regular 20 666970 (Settings, Bluetooth, Wi-Fi)
+  UI2_TS_DUR,            // Regular 20 777777, equal-width digits
+  UI2_TS_SUB_SEL,        // Regular 20 FFFFFF, black 35% above
+  UI2_TS_SUB_DARK,       // Regular 20 B4B9C0, black 70% below
+  UI2_TS_DUR_DARK,       // Regular 20 B4B9C0, black 70% below, equal-width digits
+  UI2_TS_HEAD,           // Bold 19 556574, no line
+  UI2_TS_NOTE,           // Regular 16 5E6B7E, no line
+  UI2_TS_BUTTON,         // Bold 19 FFFFFF, black 100% above
+  UI2_TS_BUTTON_DARK,    // Bold 19 23272C, white 70% below
+  UI2_TS_KEY,            // Bold 22 20242A, white 80% below
+  UI2_TS_SWITCH_ON,      // Bold 16 FFFFFF, black 45% above
+  UI2_TS_SWITCH_OFF,     // Bold 16 595E65
+  UI2_TS_DIALOG,         // Bold 19 FFFFFF, black 100% above
+  UI2_TS_DIALOG_S,       // Regular 16 FFFFFF, black 100% above
+  UI2_TS_NP_TITLE,       // Bold 19 FFFFFF, black 100% above
+  UI2_TS_NP_SUB,         // Bold 16 A9A9A9, black 100% above
+  UI2_TS_NP_TIME,        // Bold 16 FFFFFF, black 60% above, equal-width digits
+  UI2_TS_LYRIC,          // Bold 22 9EA3AA, black 80% below
+  UI2_TS_LYRIC_ON,       // Bold 22 FFFFFF, black 90% below
+  UI2_TS_EMPTY,          // Bold 19 707F91
+  UI2_TS_EMPTY_S,        // Regular 16 5E6B7E
+  UI2_TS_SCALE,          // Bold 16 B4B9C0, black 80% below (equalizer scale)
+  UI2_TS_TILE,           // Bold 64 FFFFFF, black 80% below
+  UI2_TS_HUGE,           // Bold 40 FFFFFF, black 90% below
+  UI2_TS_CLOCK,          // Regular 76 FFFFFF, black 70% below
   UI2_TS_COUNT
 };
 #define UI2_TS_TINY UI2_TS_SCALE  // old name in the step-1 brief
@@ -184,26 +186,34 @@ int ui2_battery_tracker_update(Ui2BatteryTracker *t, int pct);
 // uses battery_dark_*. pct < 0 draws nothing.
 void ui2_battery_draw(int x, int y, bool dark, int pct);
 void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket);
+// Round 13 r-icons: charging draws battery_<light|dark>_charge_<bucket>
+// (dark bolt inside the level) with fallback to the non-charging picture.
+void ui2_battery_draw_bucket_state(int x, int y, bool dark, int bucket, bool charging);
+void ui2_battery_draw_state(int x, int y, bool dark, int pct, bool charging);
 
 enum Ui2BarMode { UI2_BAR_LIGHT = 0, UI2_BAR_DARK = 1 };
 
 struct Ui2BarSpec {
   int mode = UI2_BAR_LIGHT;
   // Title: style bar (light) / bar_dark (dark) at x 28 with back sign, 12
-  // without, baseline 22. If title is null, `time` is drawn centred at 180,22
-  // style bar_dark (dark bar, Home uses draw_fill=false and no back sign).
+  // without, baseline 23. If title is null, `time` is drawn centred at 180,23
+  // style bar_dark (dark bar; Home uses draw_fill=false and no back sign).
   const char *title = nullptr;
   const char *time = nullptr;
+  bool dark_above = false;   // dark bar time/title uses black 60% above (Now Playing/Queue)
   bool draw_fill = true;     // false on Home: bar lies on the wallpaper
   bool show_back = false;    // bar_back_* at 8,8
   bool show_play = false;    // stat_play_* while music plays
+  bool show_pause = false;   // stat_pause_* while music is paused (no play sign)
   bool show_bt = false;      // stat_bluetooth_* while on
-  bool show_charge = false;  // stat_bolt_* while charging
+  bool bt_connected = false; // stat_bluetooth_connected_* when connected
+  bool show_charge = false;  // charging battery (bolt inside) instead of stat_bolt_*
   bool show_battery = true;
   int battery_pct = 100;     // -1 hides; known bucket drawn at 324,8
 };
-// Signs sit at x 304, 286, 268 (y 8), order from the right: bolt, play, bluetooth;
-// a missing sign leaves no gap. Battery at 324,8.
+// Signs sit at x 304, 286, 268 (y 8), order from the right: play/pause,
+// bluetooth; a missing sign leaves no gap. Charging is drawn inside the
+// battery at 324,8 (no separate bolt sign). Battery at 324,8.
 void ui2_bar_draw(const Ui2BarSpec &s);
 // bar_shadow strip (8x6 repeated across 360 px) at (0, y), default y=32.
 void ui2_bar_shadow(int y = UI2_BAR_H);
@@ -231,7 +241,7 @@ void ui2_row_selected(int y, float fade = 1.0f, bool strip = false);
 void ui2_row_arrow(int x, int y, bool selected = false);
 
 // Generic list row: background + 1 or 2 lines + arrow + optional playing mark.
-// One line baseline y+39; two lines y+27 and y+50 (UI2-SPEC.md v2).
+// One line baseline y+40; two lines y+27 and y+50 (r-fonts base lines).
 struct Ui2RowSpec {
   int y = 0;
   const char *title = nullptr;

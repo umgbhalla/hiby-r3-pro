@@ -1,31 +1,39 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pillow==12.0.0", "freetype-py==2.5.1"]
+# dependencies = ["freetype-py==2.5.1"]
 # ///
-"""ui2_fonts.py - bake UI2 Inter fonts into HaloFont C arrays.
+"""ui2_fonts.py - bake the UI2 TeX Gyre Heros fonts into HaloFont C arrays.
 
     uv run --script app/halo/port/tools/ui2_fonts.py [--out DIR]
 
-Reads the Inter Optical-Size-20 faces in app/halo/port/assets/fonts/ (OFL 1.1,
-LICENSE-Inter.txt) and writes ui2_fonts.h / ui2_fonts.cpp.  Glyphs use the same
-4-bit HaloMask format, FreeType autohint settings, and trimming as
-assets/tools/halo_assets.py, without +tnum (equal-width digit cells are done at
-draw time).  Deterministic: fixed input fonts and code point lists only.
+Reads the cut `ui-heros` faces in app/halo/port/assets/fonts/ (derived from
+TeX Gyre Heros 2.004 under the GUST Font License / LPPL 1.3c or later; see
+GUST-FONT-LICENSE.txt, LPPL-1.3c.txt and FONT-CHANGES.md) and writes
+ui2_fonts.h / ui2_fonts.cpp.  Glyphs use the same 4-bit HaloMask format and
+trimming as assets/tools/halo_assets.py, without +tnum (equal-width digit cells
+are done at draw time).
+
+Rules from docs/design/ui3/r-fonts.md + look-check.md:
+  - FreeType FT_LOAD_NO_HINTING: no hinting and no autohint;
+  - no kerning and no pair table: advance = font width * size, rounded to a
+    whole pixel; no gamma and no thickening;
+  - line box = 1.15 * size, ascent = 1.00 * size (r-fonts + look-check row 7);
+  - deterministic: fixed input fonts and code point lists only.
 """
 import argparse
+import math
 import os
 import sys
 
 import freetype as ft
-from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FONTS = os.path.abspath(os.path.join(HERE, "..", "assets", "fonts"))
 DEFAULT_OUT = os.path.abspath(os.path.join(HERE, "..", "ui"))
 
-BOLD = os.path.join(FONTS, "Inter-Opsz20-Bold.ttf")
-REG = os.path.join(FONTS, "Inter-Opsz20-Regular.ttf")
+BOLD = os.path.join(FONTS, "ui-heros-Bold.otf")
+REG = os.path.join(FONTS, "ui-heros-Regular.otf")
 
 ASCII = "".join(chr(c) for c in range(0x20, 0x7F))
 LATIN1 = "".join(chr(c) for c in range(0xA0, 0x100))
@@ -33,12 +41,11 @@ EXTRA = "–—−…•·€£¥°±×÷’‘“”«»©®™←→↑↓"
 
 # (lookup name, file, pixel size, characters)
 FONTS_SPEC = [
-    ("bold12", BOLD, 12, ASCII + LATIN1 + EXTRA),
-    ("bold14", BOLD, 14, ASCII + LATIN1 + EXTRA),
-    ("bold17", BOLD, 17, ASCII + LATIN1 + EXTRA),
-    ("bold20", BOLD, 20, ASCII + LATIN1 + EXTRA),
-    ("reg15", REG, 15, ASCII + LATIN1 + EXTRA),
-    ("reg17", REG, 17, ASCII + LATIN1 + EXTRA),
+    ("bold22", BOLD, 22, ASCII + LATIN1 + EXTRA),
+    ("bold19", BOLD, 19, ASCII + LATIN1 + EXTRA),
+    ("bold16", BOLD, 16, ASCII + LATIN1 + EXTRA),
+    ("reg20", REG, 20, ASCII + LATIN1 + EXTRA),
+    ("reg16", REG, 16, ASCII + LATIN1 + EXTRA),
     ("bold40", BOLD, 40, "0123456789% .:-+"),
     ("bold64", BOLD, 64, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ#?& .-"),
     ("reg76", REG, 76, "0123456789: .-"),
@@ -47,6 +54,16 @@ FONTS_SPEC = [
 
 def q4(a):
     return max(0, min(15, (a * 15 + 127) // 255))
+
+
+def round_px(x):
+    """Round half up (C lround-like) to a whole pixel."""
+    return int(math.floor(x + 0.5))
+
+
+def line_metrics(size):
+    """Line box 1.15 * size, whole pixels; ascent 1.00 * size (r-fonts)."""
+    return round_px(size * 1.15), size
 
 
 def trim(mask, w, h):
@@ -95,34 +112,30 @@ def pack4(rows, w, h):
     return bits, ext
 
 
-def render(face, pil_font, ascent, ch):
-    """Return (gray list, w, h, ox, oy, adv) for one character."""
-    if face is not None:
-        face.load_char(ch, ft.FT_LOAD_RENDER | ft.FT_LOAD_FORCE_AUTOHINT | ft.FT_LOAD_TARGET_NORMAL)
-        g = face.glyph
-        bm = g.bitmap
-        if bm.rows and bm.width:
-            buf = bytes(bm.buffer)
-            pitch = bm.pitch
-            w, h = bm.width, bm.rows
-            mask = [buf[y * pitch + x] for y in range(h) for x in range(w)]
-        else:
-            w = h = 1
-            mask = [0]
-        return mask, w, h, int(g.bitmap_left), ascent - int(g.bitmap_top), int(round(g.advance.x / 64))
-    x0, y0, x1, y1 = pil_font.getbbox(ch, anchor="ls")
-    w, h = max(1, x1 - x0), max(1, y1 - y0)
-    img = Image.new("L", (w, h), 0)
-    ImageDraw.Draw(img).text((-x0, -y0), ch, font=pil_font, fill=255, anchor="ls")
-    mask = list(img.getdata())
-    return mask, w, h, x0, ascent + y0, int(round(pil_font.getlength(ch)))
+def render(face, ascent, cp):
+    """Return (gray list, w, h, ox, oy, adv) for one code point, unhinted."""
+    face.load_char(chr(cp), ft.FT_LOAD_RENDER | ft.FT_LOAD_NO_HINTING)
+    g = face.glyph
+    bm = g.bitmap
+    if bm.rows and bm.width:
+        buf = bytes(bm.buffer)
+        pitch = bm.pitch
+        w, h = bm.width, bm.rows
+        mask = [buf[y * pitch + x] for y in range(h) for x in range(w)]
+    else:
+        w = h = 1
+        mask = [0]
+    adv = round_px(g.advance.x / 64.0)
+    return mask, w, h, int(g.bitmap_left), ascent - int(g.bitmap_top), adv
 
 
 class Out:
     def __init__(self):
         self.h, self.c = [], []
         self.h.append("// Generated by app/halo/port/tools/ui2_fonts.py - do not edit by hand.")
-        self.h.append("// Inter (OFL 1.1, see assets/fonts/LICENSE-Inter.txt), optical size 20, no +tnum.")
+        self.h.append("// ui-heros (cut of TeX Gyre Heros 2.004, GUST Font License / LPPL 1.3c+; see")
+        self.h.append("// assets/fonts/GUST-FONT-LICENSE.txt, LPPL-1.3c.txt, FONT-CHANGES.md).")
+        self.h.append("// Unhinted, no autohint, no kerning, no gamma; whole-pixel advances; line box 1.15 * size.")
         self.h.append("#pragma once")
         self.h.append("#include <Halo.h>")
         self.h.append("")
@@ -138,28 +151,23 @@ class Out:
         self.c.append("static const uint8_t %s[] = {\n%s\n};" % (name, "\n".join(lines)))
 
 
-def do_font(out, name, path, size, chars, pre):
-    preview = []
-    pil_font = ImageFont.truetype(path, size)
-    ascent, descent = pil_font.getmetrics()
-    line = ascent + descent
+def do_font(out, name, path, size, chars):
     face = ft.Face(path)
     face.set_pixel_sizes(0, size)
+    line, ascent = line_metrics(size)
     codes = sorted(set(ord(c) for c in chars))
     bits, ext, glyphs, missing = [], [], [], []
     for cp in codes:
         ch = chr(cp)
-        mask, w, h, x0, y0, adv = render(face, pil_font, ascent, ch)
+        mask, w, h, x0, y0, adv = render(face, ascent, cp)
         if ch != " " and not any(mask):
             missing.append(ch)
             continue
         rows, tx, ty, tw, th = trim(mask, w, h)
         b, e = pack4(rows, tw, th)
-        codes_ok = cp
-        glyphs.append([codes_ok, tw, th, x0 + tx, y0 + ty, adv, len(bits), len(ext)])
+        glyphs.append([cp, tw, th, x0 + tx, y0 + ty, adv, len(bits), len(ext)])
         bits.extend(b)
         ext.extend(e)
-        preview.append((tw, th, rows))
     prefix = "f_" + name
     out.arr_u8(prefix + "_bits", bits)
     out.arr_u8(prefix + "_ext", ext)
@@ -171,8 +179,8 @@ def do_font(out, name, path, size, chars, pre):
     out.c.append("static const HaloMask %s_glyphs[] = {\n%s\n};" % (prefix, "\n".join(rows_c)))
     out.c.append("const HaloFont ui2_font_%s = {%d, %d, %d, %d, %s_codes, %s_glyphs};" %
                  (name, size, line, ascent, len(glyphs), prefix, prefix))
-    out.h.append("extern const HaloFont ui2_font_%s;  // %s %d px, %d glyphs, line %d, ascent %d" %
-                 (name, os.path.basename(path), size, len(glyphs), line, ascent))
+    out.h.append("extern const HaloFont ui2_font_%s;  // ui-heros %d px, %d glyphs, line %d, ascent %d" %
+                 (name, size, len(glyphs), line, ascent))
     # Data bytes for the 32-bit device layout: bits + ext + codes(4B) + glyphs(20B) + font header(16B).
     nbytes = len(bits) + len(ext) + len(glyphs) * (4 + 20) + 16
     if missing:
@@ -182,7 +190,7 @@ def do_font(out, name, path, size, chars, pre):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Bake UI2 Inter fonts into ui2_fonts.h/.cpp")
+    ap = argparse.ArgumentParser(description="Bake UI2 TeX Gyre Heros fonts into ui2_fonts.h/.cpp")
     ap.add_argument("--out", default=DEFAULT_OUT, help="output dir for ui2_fonts.h/.cpp")
     ap.add_argument("--bold", default=BOLD)
     ap.add_argument("--regular", default=REG)
@@ -190,8 +198,8 @@ def main():
     if not os.path.isdir(a.out):
         sys.exit("ui2_fonts: output directory not found: %s" % a.out)
     out = Out()
-    out.h.append("// Fonts are baked at optical size 20; lookup by name returns nullptr if unknown:")
-    out.h.append("//   bold12 bold14 bold17 bold20 reg15 reg17 bold40 bold64 reg76")
+    out.h.append("// Lookup by name returns nullptr if unknown:")
+    out.h.append("//   " + " ".join(s[0] for s in FONTS_SPEC))
     out.h.append("const HaloFont *ui2_font(const char *name);")
     out.h.append("")
     out.h.append("#ifdef __cplusplus")
@@ -204,7 +212,7 @@ def main():
     stats = []
     for name, path, size, chars in FONTS_SPEC:
         p = a.bold if path == BOLD else a.regular
-        stats.append(do_font(out, name, p, size, chars, None))
+        stats.append(do_font(out, name, p, size, chars))
     out.c.append("")
     out.c.append("const HaloFont *ui2_font(const char *name) {")
     out.c.append("  if (!name) return nullptr;")

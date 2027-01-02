@@ -1,6 +1,6 @@
-// Host self-check for generated Halo assets (no device, no Halo core link needed).
+// Host self-check for generated legacy Halo icon masks (no device, no Halo core link needed).
 // Build: c++ -std=gnu++17 -I app/halo/port/assets -I <staged Halo> -I app/halo/proposal/halo-shim \
-//        app/halo/port/assets/verify_assets.cpp app/halo/port/assets/halo_assets.cpp -o /private/tmp/verify_assets
+//        app/halo/port/assets/verify_assets.cpp.in app/halo/port/assets/halo_assets.cpp -o /private/tmp/verify_assets
 #include "halo_assets.h"
 #include <cstdio>
 #include <cstring>
@@ -34,40 +34,6 @@ static void check(bool ok, const char *what) {
 }
 
 int main() {
-    const HaloFont *fonts[] = {&inter_28, &inter_23, &inter_23_sb, &inter_18, &inter_64};
-    const char *names[] = {"inter_28", "inter_23", "inter_23_sb", "inter_18", "inter_64"};
-    for (int fi = 0; fi < 5; fi++) {
-        const HaloFont &f = *fonts[fi];
-        check(f.size > 0 && f.line >= f.size && f.ascent > 0 && f.count > 0, names[fi]);
-        for (int i = 0; i < f.count; i++) {
-            const HaloMask &g = f.glyphs[i];
-            if (i && f.codes[i - 1] >= f.codes[i]) { std::printf("FAIL %s codes not ascending at %d\n", names[fi], i); failures++; break; }
-            if (g.w <= 0 || g.h <= 0 || !g.bits || !g.ext) { std::printf("FAIL %s bad glyph %u\n", names[fi], f.codes[i]); failures++; break; }
-        }
-        int adv0 = -1;
-        bool eq = true;
-        for (uint32_t d = '0'; d <= '9'; d++) {
-            const HaloMask *g = find_glyph(f, d);
-            if (!g) { eq = false; break; }
-            if (adv0 < 0) adv0 = g->adv;
-            else if (g->adv != adv0) eq = false;
-        }
-        check(eq, "equal-width digits");
-        // Sample string width (no kerning/rounding aside from stored adv)
-        const char *sample = fi == 0 ? "Now Playing" : "0:00 - 3:45";
-        int w = 0, n = 0;
-        for (const char *s = sample; *s; s++) {
-            const HaloMask *g = find_glyph(f, (unsigned char)*s);
-            if (g) { w += g->adv; n++; }
-        }
-        std::printf("%-12s size=%2d line=%2d ascent=%2d glyphs=%3d digit_adv=%2d width(\"%s\")=%d (%d chars)\n",
-                    names[fi], f.size, f.line, f.ascent, f.count, adv0, sample, w, n);
-    }
-    check(gl_r_title.size == inter_28.size && gl_r_title.codes == inter_28.codes &&
-          gl_r_title.glyphs == inter_28.glyphs && gl_r_title.count == inter_28.count, "alias data gl_r_title");
-    check(gl_r_t32.codes == inter_23.codes && gl_r_t28.codes == inter_18.codes, "alias data gl_r_t*");
-    check(gl_r_n64.codes == inter_64.codes && gl_r_n24.codes == inter_18.codes, "alias data gl_r_n*");
-
     struct { const char *name; const HaloMask *m; } icons[] = {
         {"ic_play", &ic_play}, {"ic_pause", &ic_pause}, {"ic_prev", &ic_prev}, {"ic_next", &ic_next},
         {"ic_shuffle", &ic_shuffle}, {"ic_repeat", &ic_repeat}, {"ic_back", &ic_back},

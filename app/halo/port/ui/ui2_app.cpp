@@ -1150,8 +1150,8 @@ static void fallback_draw(Ui2App &app, Ui2Page &page) {
   // Black page with the screen name centered (module pending).
   ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0x101418);
   if (!band_hits_y(190, 265)) return;
-  const HaloFont *f17 = ui2_font("bold17");
-  const HaloFont *f15 = ui2_font("reg15");
+  const HaloFont *f17 = ui2_font("bold19");
+  const HaloFont *f15 = ui2_font("reg16");
   char msg[96];
   const char *nm = ui2_screen_name(page.screen);
   snprintf(msg, sizeof(msg), "%s", nm ? nm : "Screen");
@@ -1980,9 +1980,10 @@ static int battery_bucket_impl(int pct, int cur) {
 
 
 
-// The bar play sign means music is playing (or a track is loading to play).
-// ui2_art2 has no pause status sprite (UI2-SPEC v2 section 6), so paused shows
-// nothing; a missing sign leaves no gap in the bar and its zone becomes title.
+// Round 9: the bar play sign means playing (or loading); round 13 r-icons adds
+// pause bars: paused (local or external live) shows stat_pause_* in the same
+// slot, stopped shows nothing and a missing sign leaves no gap. Pausing still
+// does not turn the right-hand bar zone into the Now Playing shortcut.
 static bool live_playing(const Ui2App &app) {
   return app.live.kind != HUI_LIVE_NONE && app.live.playing != 0;
 }
@@ -1993,6 +1994,13 @@ static bool bar_shows_play(const Ui2App &app, uint32_t flags) {
     return true;
   // External live source (AirPlay/DLNA/USB DAC) plays without a track id.
   return live_playing(app);
+}
+
+static bool bar_shows_pause(const Ui2App &app, uint32_t flags) {
+  if (flags & UI2_BARF_NO_PLAY) return false;
+  if (bar_shows_play(app, flags)) return false;
+  if (app.has_track && app.pb.state == HUI_ENG_PAUSED) return true;
+  return app.live.kind != HUI_LIVE_NONE && !live_playing(app);
 }
 
 void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
@@ -2006,16 +2014,22 @@ void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
   const bool charging = (app.diag.battery_charging_ok && app.diag.battery_charging) ||
                         app.services.charging != 0 || page.screen == UI2_SCR_CHARGING;
   const bool play = bar_shows_play(app, flags);
+  const bool pause = bar_shows_pause(app, flags);
   const bool bt = !(flags & UI2_BARF_NO_BT) &&
                   ((app.services.bt != HUI_LINK_OFF && app.services.bt != HUI_LINK_UNAVAILABLE) ||
                    app.bt_setting_on);
   const int bucket = app.battery_bucket;
   Ui2BarSpec s;
   s.mode = dark ? UI2_BAR_DARK : UI2_BAR_LIGHT;
+  // Round 13 r-fonts: dark bar black line above on Now Playing/Queue (60%),
+  // below on Home/others (100%).
+  s.dark_above = page.screen == UI2_SCR_NOW_PLAYING || page.screen == UI2_SCR_QUEUE;
   s.draw_fill = !no_fill;
   s.show_back = has_back;
   s.show_play = play;
+  s.show_pause = pause;
   s.show_bt = bt;
+  s.bt_connected = app.services.bt == HUI_LINK_CONNECTED;
   s.show_charge = charging;
   s.show_battery = true;
   s.battery_pct = bucket < 0 ? 0 : bucket;
@@ -2092,7 +2106,7 @@ static void render_kept_chrome(Ui2App &app, int slot, Ui2Page &page, bool with_b
 static void draw_toast_overlay(Ui2App &app) {
   if (!app.toast_showing || app.toast_anim <= 0.0f) return;
   if (!band_hits_y(388, 467)) return;  // toast picture box 388..467 (shadow margin included)
-  const HaloFont *f17 = ui2_font("bold17");
+  const HaloFont *f17 = ui2_font("bold19");
   if (!f17) return;
   const int ga = (int)(clampf(app.toast_anim, 0.0f, 1.0f) * 255.0f);
   // One line fits the standard toast; a long event text wraps to two lines
@@ -2112,29 +2126,55 @@ static void draw_toast_overlay(Ui2App &app) {
     if (ui2_text_style_width(UI2_TS_BUTTON, tmp) <= max_tw) {
       copy_str(l1, sizeof(l1), tmp);
     } else {
-      size_t maxfit = 0;
-      for (size_t i = 1; i <= len; i++) {
+      // Prefer a word break where both lines fit the two-line toast (new
+      // wider Heros letters can make the greedy first line leave an
+      // overflowing remainder); fall back to the greedy break for text that
+      // truly cannot fit in two lines (the second line is then ellipsized).
+      size_t best = 0;
+      size_t rem_fit = 0;
+      for (size_t i = 1; i < len; i++) {
+        if (tmp[i] != ' ') continue;
         char save = tmp[i];
         tmp[i] = 0;
-        int w = ui2_text_style_width(UI2_TS_BUTTON, tmp);
+        int w1 = ui2_text_style_width(UI2_TS_BUTTON, tmp);
         tmp[i] = save;
-        if (w <= max_tw) maxfit = i;
-      }
-      if (maxfit < 1) maxfit = 1;
-      size_t cut = maxfit;
-      for (size_t i = maxfit; i > 0; i--) {
-        if (tmp[i - 1] == ' ') {
-          cut = i - 1;
-          break;
+        if (w1 > max_tw) continue;
+        int w2 = ui2_text_style_width(UI2_TS_BUTTON, tmp + i + 1);
+        if (w2 <= max_tw) {
+          best = i;
+          rem_fit = i + 1;
         }
       }
-      if (cut < 1) cut = maxfit;
+      size_t cut = 0;
+      if (best > 0) {
+        cut = best;
+        while (rem_fit < len && tmp[rem_fit] == ' ') rem_fit++;
+      } else {
+        size_t maxfit = 0;
+        for (size_t i = 1; i <= len; i++) {
+          char save = tmp[i];
+          tmp[i] = 0;
+          int w = ui2_text_style_width(UI2_TS_BUTTON, tmp);
+          tmp[i] = save;
+          if (w <= max_tw) maxfit = i;
+        }
+        if (maxfit < 1) maxfit = 1;
+        cut = maxfit;
+        for (size_t i = maxfit; i > 0; i--) {
+          if (tmp[i - 1] == ' ') {
+            cut = i - 1;
+            break;
+          }
+        }
+        if (cut < 1) cut = maxfit;
+        rem_fit = cut;
+      }
       size_t c1 = cut;
       while (c1 > 0 && tmp[c1 - 1] == ' ') c1--;
       if (c1 > sizeof(l1) - 1) c1 = sizeof(l1) - 1;
       memcpy(l1, tmp, c1);
       l1[c1] = 0;
-      size_t p = cut;
+      size_t p = rem_fit;
       while (p < len && tmp[p] == ' ') p++;
       size_t rem = len - p;
       if (rem > sizeof(l2) - 1) rem = sizeof(l2) - 1;
@@ -2467,12 +2507,12 @@ static void draw_keyboard(Ui2App &app) {
       icon = app.kb_icon;
     const int text_x = icon ? 46 : 18;
     const int text_max = icon ? 196 : 224;
-    const HaloFont *f17 = ui2_font("bold17");
+    const HaloFont *f17 = ui2_font("bold19");
     if (app.kb_text[0]) {
       int w = ui2_text_style(UI2_TS_ROW, app.kb_text, text_x, 65, 0, text_max);
       int cx = text_x + w + 2;
       if (cx > 250) cx = 250;
-      ui2_fill(cx, 48, cx + 1, 68, 0x2466BE);
+      ui2_fill(cx, 48, cx + 1, 68, UI2_COL_BLUE);
     } else if (f17) {
       ui2_text(*f17, app.kb_title[0] ? app.kb_title : "Search", text_x, 65 - f17->ascent, 0x8A8F96,
                UI2_TEXT_PLAIN, 0, 0, -1, (float)text_max);
@@ -2488,11 +2528,11 @@ static void draw_keyboard(Ui2App &app) {
     const bool has_hint = hint && hint[0];
     if (has_head && has_hint) {
       ui2_text_style(UI2_TS_ROW, head, 180, 172, 1, 320);
-      ui2_text_style(UI2_TS_SUB, hint, 180, 204, 1, 320);
+      ui2_text_style(UI2_TS_SUB_SETTINGS, hint, 180, 204, 1, 320);
     } else if (has_head) {
       ui2_text_style(UI2_TS_ROW, head, 180, 190, 1, 320);
     } else if (has_hint) {
-      ui2_text_style(UI2_TS_SUB, hint, 180, 190, 1, 320);
+      ui2_text_style(UI2_TS_SUB_SETTINGS, hint, 180, 190, 1, 320);
     }
   }
   // Keyboard background gradient 276..480 and keys.

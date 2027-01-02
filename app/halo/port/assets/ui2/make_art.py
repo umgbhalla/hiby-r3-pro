@@ -14,14 +14,16 @@ How it works: everything is a formula evaluated at 4 x the final size, then aver
 linear light with the colour multiplied by alpha. No random state except fixed seeds, no clock:
 the same versions give the same bytes.
 
-Rights: all shapes, colours and pictures are made here. The light model follows the measured
-numbers in docs/design/ui2/NANO7-SPEC.md, but no Apple picture, font or icon is read or needed.
+Rights: all shapes, colours and pictures are made here. The icon light model follows the measured
+recipes in docs/design/ui3/r-icons.md (body/glass tables, layer order) with the size fixes of
+docs/design/ui3/look-check.md section 3 rows 1..13; no Apple picture, font or icon is read or needed.
 Tools: numpy (BSD), Pillow (MIT-CMU), resvg-py (MIT, resvg is Apache-2.0 or MIT). The labels on the
-contact sheets use the Inter font of this repo (OFL 1.1); no letter is part of any picture.
+contact sheets use ui-heros (TeX Gyre Heros, GUST Font License 1.0); no letter is part of any picture.
 """
 import argparse
 import io
 import json
+import math
 import os
 import sys
 
@@ -134,6 +136,19 @@ def down(c, a, ss=SS):
     return np.dstack([to_srgb(col), al]).astype(F)
 
 
+def down_premul(c, a, ss=SS):
+    """ss x ss average of already premultiplied coded colour and alpha, as the r-icons script.
+
+    Plain average of coded values (not linear light): white on black averages to 128, not 188.
+    Returns float RGBA 0..1 (straight colour, alpha).
+    """
+    h, w = a.shape[0] // ss, a.shape[1] // ss
+    box = lambda v: v.reshape(h, ss, w, ss, -1).mean((1, 3))
+    al = box(a)[..., 0]
+    col = box(c * a[..., None]) / np.maximum(al, 1e-6)[..., None]
+    return np.dstack([np.where(al[..., None] > 0, col, 0), al]).astype(F)
+
+
 def grid(w, h, ss=SS):
     """Pixel coordinates (in final pixels) of every sample."""
     y, x = np.mgrid[0:h * ss, 0:w * ss].astype(F)
@@ -159,6 +174,7 @@ def vgrad(y, stops):
 
 
 _mask_cache = {}
+_mask_tables = {}
 
 
 def glyph(name, size, w, h, cx, cy, grow=0., table=None):
@@ -170,6 +186,33 @@ def glyph(name, size, w, h, cx, cy, grow=0., table=None):
         png = bytes(resvg_py.svg_to_bytes(svg_string=s, width=n, height=n))
         m = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"), F)[..., 3] / 255
         if grow:  # thicken thin parts for small sizes
+            b = blur(np.pad(m, 8), grow * SS)
+            m = np.maximum(smooth(.5 - .32, .5, b)[8:-8, 8:-8], m)
+        _mask_cache[key] = m
+    m = _mask_cache[key]
+    n = m.shape[0]
+    out = np.zeros((h * SS, w * SS), F)
+    x0, y0 = int(round(cx * SS - n / 2)), int(round(cy * SS - n / 2))
+    sx, sy = max(0, -x0), max(0, -y0)
+    ex, ey = min(n, w * SS - x0), min(n, h * SS - y0)
+    out[y0 + sy:y0 + ey, x0 + sx:x0 + ex] = m[sy:ey, sx:ex]
+    return out
+
+
+def r_mask(name, size, w, h, cx, cy, table=None, grow=0.):
+    """Mask for the r-icons centered frame (100 units = disc or sign width, (0,0) centre).
+
+    'size' is pixels per 100 units.  Returns a float mask on a w x h field at SS.
+    """
+    tab = table or glyphs.ICONS
+    _mask_tables[id(tab)] = tab
+    key = (name, round(float(size), 4), round(float(grow), 4), id(tab))
+    if key not in _mask_cache:
+        n = int(round(size * 1.3 * SS))
+        s = glyphs.svg_centered(tab[name](), 15)
+        png = bytes(resvg_py.svg_to_bytes(svg_string=s, width=n, height=n))
+        m = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"), F)[..., 3] / 255
+        if grow:
             b = blur(np.pad(m, 8), grow * SS)
             m = np.maximum(smooth(.5 - .32, .5, b)[8:-8, 8:-8], m)
         _mask_cache[key] = m
@@ -224,125 +267,167 @@ def blend888(dst, pic, x, y, mul=1.):
     d[:] = d + (p[..., :3] * mul - d) * p[..., 3:]
 
 
-# --- glass icon -------------------------------------------------------------------------------------
-# dark side, sides, middle, bottom glow. The hue moves on purpose: see NANO7-SPEC.md 3.2.
+# --- glass icon: r-icons.md section 10 recipe (look-check.md section 3 corrections) ---------------
+# BODY: colour at glow distance t for a disc 88 units wide (interpolated straight in coded values).
+T = (31, 41, 51, 56, 61, 66)
+_BODY_HEX = dict(
+    orange="F7C400 F5B306 EB9006 E27B02 D36400 C55000",
+    blue="0AACF8 1B9DF7 267AF0 2666E8 2251DD 1B3CD0",
+    violet="C970F2 BC5CEA A741DA 9332CC 8026BE 6D1BAE",
+    light="3CE1FA 35D4FB 25B7F4 1EA3F0 188EE9 1179DF",
+    red="EA655B E2483C CD2B20 BC2116 A9130A 980B04",
+    sky="3EC0F3 2CB2EC 0F95E0 0585D6 0170C8 005FBA",
+    slate="6D84A1 637996 4F637D 455970 3C4D63 334357",
+    black="334249 2F3B3F 262E30 20272A 1C2325 181F22",
+    brown="A65A38 A05837 8C4B31 7F442D 6F3925 602C1C",
+    white="F1F1F1 EEEEEE E4E4E4 DADADA CFCFCF C4C4C4",
+)
+BODY = {k: np.stack([hexrgb(c) for c in v.split()]) for k, v in _BODY_HEX.items()}
+
+# UP: glass colour above the gloss line, 6 heights v (rows) x 3 side distances u = 0, 20, 38.
+UV = (-42, -38, -32, -22, -12, -2)
+_UP_HEX = dict(
+    orange="EFE1CE E0CAC2 D1B3B7 ECD4BD E0C2B2 D1ABA7 E9C3A6 E0B69B D09E90 EBB482 DFA175 CF886A F0AC59 E1924C CF7541 F5A52D E58621 D26916",
+    blue="95C6DE 7FADD0 6B94C1 8CBBDF 78A6D2 638DC3 7DACE1 6D9CD6 5981C7 6F9EE9 5F89DC 4A6ECC 6797F3 547AE3 3E5DD2 5B90FC 486EEB 324FD9",
+    red="EFC4C4 DEB7BA CCACB1 E9B3B3 DBA7A9 C89CA0 E19A99 D6908F C38587 DA756F CD6C68 B96261 D85045 C84A42 B1403C D83121 C32A1E AD2118",
+    violet="DBACE7 C695D7 B17EC6 D4A1E4 C28CD6 AC75C5 CA91E0 BC7FD5 A568C3 C37FE0 B06CD2 9854BF BF70E2 A75AD0 8C42BC BD5FE4 A048CF 842FBB",
+    light="A4CFE6 8DB9DA 78A1CD 98CAE7 83B7DC 6E9FD0 86C4E9 75B4E0 609CD3 73C1F1 60AEE7 4B95D9 62C4FA 4EABEE 3990DF 4EC7FF 3BAAF4 268EE6",
+    slate="A0B0C9 8D9AB5 7B85A1 96A5BF 8492AF 727D9B 8596B1 7887A4 667290 7386A2 667794 55627E 697E99 5B6D87 485770 627A93 51667D 3E5066",
+    white="F9F9F9 EEEEEE E4E4E4 F3F3F3 EAEAEA E0E0E0 ECECEC E5E5E5 DBDBDB E5E5E5 DFDFDF D4D4D4 E6E6E6 DDDDDD D2D2D2 EBEBEB E1E1E1 D5D5D5",
+    brown="DEB1A5 CC9A92 BA8481 D6A79B C6918A B47C78 CC988C BE867D AB716C BE887B AE776C 9C625B B07E6D 9E6B5C 8B554A A3755E 8E5F4B 7B4939",
+    sky="86B7DF 799CCD 6E81BC 7AB2E0 6C98CF 627EBE 67AAE1 5994D1 5079C0 48A4E4 408ED5 3873C4 2DA6EA 298EDB 2272C9 16ABEF 1191E0 0B75CE",
+    black="95A5BF 8898B2 7C8CA5 8999B1 7C8EA5 718299 77889C 6C7E92 617286 607080 576676 4C5B6A 4C5963 44505B 3A454F 373F44 323B3F 282F33",
+)
+UP = {k: np.stack([hexrgb(c) for c in v.split()]).reshape(6, 3, 3) for k, v in _UP_HEX.items()}
+
+
+def upper(fam, u, v):
+    i = np.clip(np.interp(v, UV, range(6)), 0, 4.999)
+    j = np.clip(np.interp(u * u, (0, 400, 1444), range(3)), 0, 1.999)   # by u squared: no crease in the middle
+    a, b = i.astype(int), j.astype(int)
+    p, q = (i - a)[..., None], (j - b)[..., None]
+    t = UP[fam]
+    return (t[a, b] * (1 - q) + t[a, b + 1] * q) * (1 - p) + (t[a + 1, b] * (1 - q) + t[a + 1, b + 1] * q) * p
+
+
+RIMA, RIMW = (0, 15, 30, 45, 60, 75, 90), (.05, .07, .14, .18, .30, .45, .62)
+
+# Home colour families: only orange, blue, violet, light, red, sky, slate, black, brown, white.
 PAIRS = {
-    "music":         ("C04A00", "E07000", "F49C0C", "FFCC1C"),
-    "artists":       ("6420B4", "8430CC", "AA4EE8", "D884FF"),
-    "albums":        ("1A48D0", "2060E4", "2C8CF8", "30BCFF"),
-    "songs":         ("BC1068", "D42680", "F0569E", "FF98C8"),
-    "playlists":     ("147428", "2A922C", "56B832", "A4DC42"),
-    "search":        ("38506E", "4A6686", "6885A6", "90B0CC"),
-    "folders":       ("0872BE", "1090D8", "2EB4F0", "70E2FF"),
-    "genres":        ("6A3012", "884418", "B06C2C", "DEA65A"),
-    "album_artists": ("3A2EA4", "4C42BC", "6C66DC", "A0A0FC"),
-    "favourites":    ("AC0C14", "C81C1C", "E6403A", "FF8468"),
-    "recently":      ("007068", "0C8C82", "22B6A2", "68E8C6"),
-    "queue":         ("A87000", "C48C04", "E2B40E", "FAE44C"),
-    "settings":      ("3A4048", "4A5059", "5E646C", "8E959D"),
-    "equalizer":     ("16191D", "22272C", "363E45", "586670"),
-    "diagnostics":   ("063A2A", "0C523A", "16785A", "3ABC86"),
-    "storage":       ("766044", "8E7652", "B09A70", "DAC89C"),
-    "sleep":         ("101848", "18246A", "2A3E98", "4C70CC"),
-    "about":         ("A9AEB4", "C6CACE", "DFE2E4", "F6F7F8"),
-    "now_playing":   ("7A0A30", "9C103C", "C6244E", "F25678"),
-    "bluetooth":     ("0E2CA4", "1440C4", "2064E8", "3C96FF"),
-    "wifi":          ("0A8446", "12A056", "32C86E", "88EE96"),
-    "usb":           ("566606", "6E820A", "98AA1A", "CAD84A"),
+    "music": "orange", "now_playing": "blue", "playlists": "violet", "folders": "light",
+    "equalizer": "slate", "settings": "black", "favourites": "red", "recently": "white",
+    "search": "violet", "bluetooth": "blue", "wifi": "sky", "usb": "slate",
+    "lock": "black", "cover_flow": "light", "clock": "white", "songs": "orange",
+    "albums": "orange", "artists": "orange", "genres": "orange", "album_artists": "orange",
+    "queue": "blue", "diagnostics": "slate", "storage": "brown", "sleep": "black",
+    "about": "white", "spare": "brown",
 }
 TITLES = dict(music="Music", artists="Artists", albums="Albums", songs="Songs", playlists="Playlists",
               search="Search", folders="Folders", genres="Genres", album_artists="Album Artists",
               favourites="Favourites", recently="Recently", queue="Queue", settings="Settings",
               equalizer="Equalizer", diagnostics="Diagnostics", storage="Storage", sleep="Sleep", about="About",
-              now_playing="Now Playing", bluetooth="Bluetooth", wifi="Wi-Fi", usb="USB")
-PAIRS2 = {                                 # big discs of the charging page, no symbol
+              now_playing="Now Playing", bluetooth="Bluetooth", wifi="Wi-Fi", usb="USB",
+              lock="Lock", cover_flow="Cover Flow", clock="Clock", spare="Spare")
+PAIRS2 = {                                 # big discs of the charging page, no symbol (unchanged legacy look)
     "charge_empty":  ("0C0E11", "171A1E", "282D33", "4A5560"),
     "charge_full":   ("125A0C", "1F7A16", "34A022", "A0EC64"),
 }
-DARK_INK = {"about"}                       # pearl disc, dark symbol
-GLOSS = dict(settings=.74)                 # a grey body has no colour to hold a white symbol: less white on top
-GSIZE = dict(music=.66, songs=.65, artists=.66, albums=.66, playlists=.60, search=.58, folders=.60, genres=.68,
-             album_artists=.62, favourites=.58, recently=.60, queue=.58, settings=.64, equalizer=.58,
-             diagnostics=.66, storage=.56, sleep=.56, about=.54, now_playing=.58, bluetooth=.60, wifi=.60, usb=.60)
-GSHIFT = dict(music=(-.01, .0), songs=(-.035, 0), now_playing=(-.015, .0), wifi=(0, -.005), favourites=(0, .01),
-              artists=(-.0, 0), sleep=(0, 0), playlists=(0, .0), recently=(.01, 0))
 
 
 def glass_icon(name, D, pic, ox, oy):
-    """Disc of D final pixels at (ox, oy) inside a pic x pic picture, shadow included."""
+    """Disc of D final pixels at (ox, oy) inside a pic x pic picture, shadow included.
+
+    Layers in order (r-icons.md section 5): shadow r41 +7 sigma7 33% black; body BODY glow;
+    UP glass above the hard gloss line (u^2 mixing); sign shadow; sign; rim light; 1.05 px
+    pure body outline.  Averaged 4 x 4 in coded values.
+    """
+    if name in PAIRS2:
+        return charge_disc(name, D, pic, ox, oy)
+    fam = PAIRS[name]
+    k = D / 88.
+    R = D / 2
+    cx, cy = ox + R, oy + R
     X, Y = grid(pic, pic)
-    k = D / 88.                                    # measured numbers are for a disc of 88
-    small = D < 64
+    dx, dy = X - cx, Y - cy
+    u, v = dx / k, dy / k
+    r = np.hypot(u, v)
+    dep = (44 - r) * k                         # real pixels inside the edge
+    t = np.hypot(u, .6 * (v - 90))
+    col = np.stack([np.interp(t, T, BODY[fam][:, i]) for i in range(3)], -1).astype(F)
+    pearl = fam == "white"
+    pure = col.copy()
+    m = r_mask(name, D, pic, pic, cx, cy)
+
+    sh = (blur(shift(m, int(round(.9 * k * SS))), .9 * k * SS) * .30
+          + blur(m, 1.6 * k * SS) * .14)       # short soft sign shadow
+    top = np.clip((1.5 - 6 * (u / 42) ** 2 - v) * k * SS / 1.5 + .5, 0, 1)[..., None]
+    col = col * (1 - top) + upper(fam, u, v) * top
+    if not pearl:
+        col *= (1 - sh * (1 - m))[..., None]
+    if pearl:
+        if name == "clock":                    # look-check row 10: numerals 2A2C2F
+            ink = np.ones(col.shape, F) * hexrgb("2A2C2F")
+        else:
+            ink = np.stack([np.interp(v, (-44, 1.4, 1.5, 40), q)
+                            for q in zip(hexrgb("3C3F43"), hexrgb("2A2C2F"), hexrgb("17181A"), hexrgb("303337"))], -1)
+        col += (1 - col) * (blur(shift(m, max(1, int(k * SS))), .4 * SS) * (1 - m) * .9)[..., None]
+    else:
+        ink = np.stack([np.interp(v, (-30, -4, 1.4, 1.5, 12, 26), q)
+                        for q in zip(*map(hexrgb, ("FFFFFF", "F7FAFE", "F2F7FD", "E4E8EE", "F2F4F7", "FFFFFF")))], -1)
+    col += (ink - col) * m[..., None]
+
+    ang = np.degrees(np.arcsin(np.clip(-v / np.maximum(r, 1e-6), -1, 1)))
+    wid = (np.clip((dep - 1.0) / .3, 0, 1)
+           * np.clip((np.interp(ang, (0, 55, 90), (2.2, 2.3, 3.4)) - dep)
+                     / np.interp(ang, (50, 90), (.5, 1.4)), 0, 1))
+    col += (1 - col) * (np.interp(ang, RIMA, RIMW) * (ang > -4) * wid * 1.5)[..., None]
+    edge = np.clip((1.05 - dep) / .3, 0, 1)[..., None]                      # 1.05 px outline: body without gloss
+    col = col * (1 - edge) + pure * np.interp(ang, (-90, -20, 90), (.76, .90, .90))[..., None] * (.88 if pearl else 1) * edge
+
+    disc = np.clip(.5 + dep * SS, 0, 1)
+    s = blur(np.clip(.5 + (41 - np.hypot(u, v - 7)) * k * SS, 0, 1), 7 * k * SS) * .33   # the only drop shadow
+    al = disc + s * (1 - disc)
+    c = col * disc[..., None]                  # shadow is black: premultiplied
+    return down_premul(c, al)
+
+
+def charge_disc(name, D, pic, ox, oy):
+    """The two big discs of the charging page (battery, not an app icon): kept as before."""
+    X, Y = grid(pic, pic)
+    k = D / 88.
     R = D / 2
     cx, cy = ox + R, oy + R
     dx, dy = X - cx, Y - cy
     r = np.hypot(dx, dy)
-    dep = R - r                                    # depth inside the edge, px
-    up = -dy / np.maximum(r, 1e-3)                 # 1 at the top, -1 at the bottom
-    u, v = dx / k, dy / k                          # nano units from the centre
-
-    # glow: one flattened radial gradient centred far below the disc
+    dep = R - r
+    up = -dy / np.maximum(r, 1e-3)
+    u, v = dx / k, dy / k
     t = np.hypot(u, .6 * (v - 90))
-    c3, c2, c1, c0 = PAIRS.get(name) or PAIRS2[name]
+    c3, c2, c1, c0 = PAIRS2[name]
     col = ramp([(32, c0), (45, c1), (56, c2), (67, c3)], t)
-    # light that passes the glass and lands on the colour behind the gloss
     col = lerp(col, hexrgb(c1), .50 * np.exp(-((u / 28) ** 2 + ((v + 14) / 22) ** 2)) * smooth(16, -6, v))
-    # the body turns away from us near the edge
     side = smooth(12, 46, np.abs(u)) * np.exp(-((v - 4) / 24) ** 2)
-    col *= (1 - (.10 if name in DARK_INK else .17) * side)[..., None]
-    # light gathered by the ball along its lower lip
+    col *= (1 - .17 * side)[..., None]
     lip = np.exp(-((dep - 2.6 * k) / (2. * k)) ** 2) * smooth(-.55, -1., up)
     col = lerp(col, np.minimum(hexrgb(c0) * 1.06 + .05, 1), .32 * lip)
 
-    # gloss: white, fading down, cut off by one hard curve
     ycut = 1.5 - 6 * (u / 42) ** 2
-    gl = (np.clip(.67 - .0154 * (v + 38), .10, .72) - .03 * smooth(20, 44, np.abs(u))) * GLOSS.get(name, 1.)
+    gl = np.clip(.67 - .0154 * (v + 38), .10, .72) - .03 * smooth(20, 44, np.abs(u))
     gl += .16 * np.exp(-np.maximum(dep, 0) / (2.4 * k)) * smooth(.5, 1., up)
     gcov = smooth(.35, -.35, (v - ycut) * k)
     gl = np.clip(gl, 0, 1) * gcov
-    # a thin brighter line where the reflection ends
     gl += .07 * np.exp(-((v - ycut + .9) / 1.0) ** 2) * gcov
-
-    # glyph, pressed slightly into the ball
-    if name in glyphs.ICONS:
-        gs = GSIZE[name] * D * (1.06 if small else 1)
-        sx, sy = GSHIFT.get(name, (0, 0))
-        m = glyph(name, gs, pic, pic, cx + sx * D, cy + sy * D, grow=.42 if small else 0)
-    else:
-        m = np.zeros_like(X)
-    drop = blur(shift(m, int(round(1.1 * k * SS))), 1.0 * max(k, .7) * SS)
-    halo = blur(m, 2.6 * k * SS)
-    dark = name in DARK_INK
-    if not dark:
-        col *= (1 - np.clip(.34 * drop + .12 * halo, 0, 1) * (1 - m))[..., None]
     col = lerp(col, (1, 1, 1), gl)
-    if not dark:                                   # the shadow also shows through the gloss a little
-        col *= (1 - .15 * drop * (1 - m))[..., None]
-        ink = vgrad(v, [(-44, "FFFFFF"), (-20, "FFFFFF"), (1.4, "F2F6FB"), (1.5, "E3E7ED"), (14, "F1F3F6"), (28, "FFFFFF")])
-        under = np.clip(m - shift(m, -max(1, int(.9 * k * SS))), 0, 1)     # lower edges turn from the light
-        ink = ink * (1 - .16 * blur(under, .25 * SS))[..., None]
-    else:
-        ink = vgrad(v, [(-44, "5B6A7C"), (1.4, "3D4A5A"), (1.5, "2C3745"), (30, "47566A")])
-        top = np.clip(m - shift(m, max(1, int(1.1 * k * SS))), 0, 1)
-        ink = ink * (1 - .45 * blur(top, .4 * SS))[..., None]
-        lit = np.clip(shift(m, int(1.1 * k * SS)) - m, 0, 1)
-        col = lerp(col, (1, 1, 1), .8 * blur(lit, .25 * SS))
-    col = lerp(col, ink, m)
 
-    # edge: a dark line outside, a light rim just inside
     rim = np.interp(up, [-1, -.35, 0, .5, .87, 1], [.10, .02, .15, .18, .60, .90]).astype(F)
     wr = smooth(.7, 1.15, dep) * smooth(2.7 * max(k, .8), 1.7, dep)
     col = lerp(col, (1, 1, 1), rim * wr)
     col *= (1 - np.interp(up, [-1, 0, 1], [.14, .30, .34]) * smooth(1.25, .55, dep))[..., None]
 
-    # soft drop shadow plus a tighter contact shadow
     def sh(rad, off, sig, op):
         f = cov(np.hypot(dx, dy - off * k) - rad * k)
         return blur(f, sig * k * SS) * op
-    if small or D > 150:                           # tighter: 32 alpha steps would show a wide one as rings
-        s1, s2 = sh(42, 5, 3.4, .26), sh(43, 2.4, 1.8, .26)
-    else:
-        s1, s2 = sh(41, 7, 7, .33), sh(42.5, 2.2, 2.2, .30)
+    s1, s2 = sh(42, 5, 3.4, .26), sh(43, 2.4, 1.8, .26)
     s = 1 - (1 - s1) * (1 - s2)
     c, a = over(col, cov(r - R), np.zeros_like(col), s)
     return down(c, a)
@@ -560,27 +645,20 @@ def panels():
 
 
 # --- sliders, switch, battery ------------------------------------------------------------------------
-def knob(D, pic, oy=3):
-    """Brushed steel ball knob seen from the front."""
+def knob(D, pic, oy=None):
+    """Turned metal knob: light wedges around the centre, dark rim, short shadow (r-icons knob())."""
     x, y = grid(pic, pic)
-    R = D / 2
-    cx, cy = pic / 2, oy + R
+    cx, cy = pic / 2, (pic / 2 - 1) if oy is None else oy + D / 2
     dx, dy = x - cx, y - cy
     r = np.hypot(dx, dy)
-    dep = R - r
-    v = dy / R
-    c = vgrad(v, [(-1, "FFFFFF"), (-.1, "D6D9DD"), (1, "8E949B")])
-    ang = np.arctan2(dy, dx)
-    sheen = .5 + .5 * np.cos(2 * ang + .0)              # two bright fans left and right, as turned metal
-    c = lerp(c, (1, 1, 1), .20 * sheen ** 3 * smooth(0, R * .5, r))
-    c = lerp(c, (0, 0, 0), .10 * (.5 - .5 * np.cos(2 * ang)) ** 3 * smooth(0, R * .5, r))
-    dish = np.hypot(dx, dy) - R * .56                    # shallow dish in the middle
-    c = lerp(c, vgrad(-v, [(-.6, "FFFFFF"), (.6, "B4B9BE")]), .55 * smooth(.6, -.6, dish))
-    c = lerp(c, (1, 1, 1), .85 * smooth(2.4, 1.4, dep) * smooth(.6, 1.1, dep) * smooth(.2, -.8, v))
-    c = lerp(c, hexrgb("54585E"), smooth(1.1, .5, dep))
-    f = cov(np.hypot(dx, dy - 2) - R * .98)
-    s = blur(f, 1.9 * SS) * .55
-    return down(*over(c, cov(r - R), np.zeros_like(c), s.astype(F)))
+    a = np.arctan2(dy, dx)
+    l = 205 + 34 * np.cos(2 * (a - math.pi / 2)) ** 3 + 10 * np.cos(6 * a + .6) - 14 * (dy / (D / 2))
+    l = l * (1 - .35 * np.clip((r - D / 2 + 1.3) / .6, 0, 1)) + 30 * np.exp(-((r - D / 2 + 2.3) / .6) ** 2) * (dy < 0)
+    d = np.clip((D / 2 - r) * SS + .5, 0, 1)
+    s = blur(np.clip((D / 2 - np.hypot(dx, dy - 2)) * SS + .5, 0, 1), 1.6 * SS) * .55
+    al = d + s * (1 - d)
+    col = np.repeat((np.clip(l, 0, 255) / 255.)[..., None], 3, 2).astype(F)
+    return down_premul(col * d[..., None], al)
 
 
 def track(w, h, pad, stops, line, lip):
@@ -609,9 +687,6 @@ def switch(on):
     c = c * (1 - ks)[..., None]
     kd = sdbox(x, y, x0, 1, x0 + 20, h - 1, 6)
     kc = vgrad(y, [(1, "FFFFFF"), (2, "D2D4D6"), (17, "E4E6E8"), (33, "FBFBFB")])
-    for gx in (7, 10, 13):                                # three grip lines
-        kc = lerp(kc, (0, 0, 0), .24 * cov(np.abs(x - x0 - gx) - .5) * (y > 11) * (y < 23))
-        kc = lerp(kc, (1, 1, 1), .9 * cov(np.abs(x - x0 - gx - 1) - .5) * (y > 11) * (y < 23))
     kc = lerp(kc, hexrgb("7E8388"), 1 - cov(kd + 1))
     c = lerp(c, kc, cov(kd))
     c = lerp(c, hexrgb("274B8C" if on else "8B9096"), 1 - cov(di))
@@ -619,14 +694,21 @@ def switch(on):
     return down(*over(c, cov(d), np.ones_like(c), lip.astype(F)))
 
 
-def battery(level, style):
-    """28 x 16 picture. style: light bar (green glass), dark (white), low (red)."""
+def svg_alpha(svg, w, h):
+    """Render an SVG at SS resolution into its coverage mask (w x h final pixels at SS)."""
+    png = bytes(resvg_py.svg_to_bytes(svg_string=svg, width=w * SS, height=h * SS))
+    m = np.asarray(Image.open(io.BytesIO(png)).convert("RGBA"), F)[..., 3] / 255
+    return m.reshape(h * SS, w * SS)
+
+
+def battery(level, style, charge=False):
+    """28 x 16 picture. style: light bar (green glass), dark (white), low (red). Square corners."""
     x, y = grid(28, 16)
     dark = style != "light"
     line = hexrgb("FFFFFF" if dark else "5C6064")
-    d = sdbox(x, y, 1, 2, 24, 14, 2.5)
+    d = sdbox(x, y, 1, 2, 24, 14, 0)
     frame = cov(d) * (1 - cov(d + 1))
-    nub = cov(sdbox(x, y, 24, 5.5, 26, 10.5, 1))
+    nub = cov(sdbox(x, y, 24, 5.5, 26, 10.5, 0))
     c = np.zeros(x.shape + (3,), F) + line
     a = np.maximum(frame, nub)
     well = cov(d + 1)
@@ -638,11 +720,17 @@ def battery(level, style):
         st = ([(4, "FFB4A8"), (8, "F0685A"), (8, "D02A1C"), (12, "E8503C")] if red else
               [(4, "FFFFFF"), (8, "F2F4F6"), (8, "D4D8DC"), (12, "ECEEF0")] if dark else
               [(4, "D6F7BE"), (8, "94DB6A"), (8, "4E9C2C"), (12, "62B83A")])
-        f = cov(sdbox(x, y, 3, 4, 3 + n, 12, min(1, n / 2)))
+        f = cov(sdbox(x, y, 3, 4, 3 + n, 12, 0))
         c, a = over(vgrad(y, st), f, c, a)
     if not dark:
-        lip = cov(sdbox(x, y - 1, 1, 2, 24, 14, 2.5)) * .6
+        lip = cov(sdbox(x, y - 1, 1, 2, 24, 14, 0)) * .6
         c, a = over(c, a, np.ones_like(c), lip.astype(F))
+    if charge:
+        # dark bolt INSIDE the level (r-icons section 6), own polygon
+        bolt = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 16" fill="#fff">'
+                '<path d="M14.2 3.6 L10.2 8.2 H12.7 L11.8 12.4 L16.0 7.6 H13.4Z"/></svg>')
+        bm = svg_alpha(bolt, 28, 16)
+        c, a = over(np.ones_like(c) * hexrgb("2A2C2F"), bm.astype(F), c, a)
     return down(c, a.astype(F))
 
 
@@ -659,6 +747,8 @@ def controls_art():
     for lv in (0, 10, 20, 40, 60, 80, 100):
         o["battery_light_%d" % lv] = battery(lv, "light")
         o["battery_dark_%d" % lv] = battery(lv, "dark")
+        o["battery_light_charge_%d" % lv] = battery(lv, "light", True)
+        o["battery_dark_charge_%d" % lv] = battery(lv, "dark", True)
     for nm, al in (("dot_on", 1.), ("dot_off", .45)):
         x, y = grid(12, 12)
         f = cov(np.hypot(x - 6, y - 5.5) - 4)
@@ -679,12 +769,18 @@ def inked(m, size, style):
     x, y = grid(w, h)
     v = (y - h / 2) / (size / 2)
     st = dict(white=[(-1, "FFFFFF"), (0, "F7F8FA"), (0, "DDE1E6"), (1, "F4F6F8")],
-              blue=[(-1, "D8F4FF"), (0, "7CCBFF"), (0, "36A4FA"), (1, "6CC6FF")],
+              blue=[(-1, "8FB6F6"), (0, "7FAAF2"), (0, "4B7AE8"), (1, "2A62D8")],
               red=[(-1, "FFC0B4"), (0, "FF6E62"), (0, "EE3A34"), (1, "FF7464")],
               grey=[(-1, "6A7078"), (1, "868C94")], sel=[(-1, "FFFFFF"), (1, "FFFFFF")],
-              check=[(-1, "2C62BC"), (1, "3C84E4")], stat=[(-1, "464B53"), (1, "4E535B")], press=[(-1, "C7D0DB"), (1, "B2BDCA")])[style]
+              check=[(-1, "2C62BC"), (1, "3C84E4")], stat=[(-1, "464B53"), (1, "4E535B")],
+              press=[(-1, "C7D0DB"), (1, "B2BDCA")], mark=[(-1, "1E1E1E"), (1, "262626")])[style]
     c = vgrad(v, st)
     z = np.zeros_like(c)
+
+    def fin(top, ta, bot, ba):
+        tc, ac = over(top, ta, bot, ba)
+        return down_premul(tc * ac[..., None], ac.astype(F))
+
     if style in ("white", "blue", "red"):
         k = size / 40
         low = np.clip(m - shift(m, -max(1, int(.8 * SS))), 0, 1)
@@ -693,25 +789,110 @@ def inked(m, size, style):
         if style != "white":
             glow = blur(m, 2.6 * SS) * .55
             c2, a2 = over(np.ones_like(c) * hexrgb("2C94FF" if style == "blue" else "FF3020"), glow.astype(F), z, s.astype(F))
-            return down(*over(c, m, c2, a2))
-        return down(*over(c, m, z, s.astype(F)))
+            return fin(c, m.astype(F), c2, a2)
+        return fin(c, m.astype(F), z, s.astype(F))
     if style == "press":                                   # pressed into light paper
         top = np.clip(m - shift(m, int(1.2 * SS)), 0, 1)
         c = lerp(c, hexrgb("7C8998"), .75 * blur(top, .5 * SS))
         lip = shift(m, int(1.2 * SS))
-        return down(*over(c, m, np.ones_like(c), lip * .95))
+        return fin(c, m.astype(F), np.ones_like(c), lip * .95)
     if style == "sel":
-        return down(*over(c, m, z, shift(m, -SS) * .45))
-    return down(*over(c, m, np.ones_like(c), shift(m, SS) * {"grey": .9, "stat": .75}.get(style, 0)))
+        return fin(c, m.astype(F), z, shift(m, -SS) * .45)
+    if style == "mark":
+        return fin(c, m.astype(F), z, shift(m, SS) * .40)
+    if style == "grey":
+        return fin(c, m.astype(F), np.ones_like(c), shift(m, SS) * .9)
+    return fin(c, m.astype(F), np.ones_like(c), shift(m, SS) * (.75 if style == "stat" else 0))
+
+
+def small_mask(m, style):
+    """Render an r-icons small pixel-frame mask in white, blue (on), steel or flat list style.
+
+    Coded 4x4 average.  Gradient follows the sign's own ink box (not the picture box).
+    """
+    h, w = m.shape[0] // SS, m.shape[1] // SS
+    x, y = grid(w, h)
+    rows = np.nonzero(m.max(1) > .5)[0]
+    lo, hi = (rows[0] / SS, (rows[-1] + 1) / SS) if len(rows) else (0., h * 1.)
+    span = max(hi - lo, 1e-6)
+    q = np.clip((y - lo) / span, 0, 1)
+    z = np.zeros_like(m)
+    px = (y - lo) * span
+    if style == "steel":
+        # look-check row 12: 1 px FFFFFF on top, E6E6E6 -> B8B8B8, hard step at half to
+        # 8F8F8F, then A9A9A9; hard step at 0.495/0.505
+        t1 = min(1.0, 1.0 / span)
+        mid = (int(round(span)) // 2) / span          # hard step on a whole pixel row at half height
+        stops = [(0.0, "FFFFFF"), (t1, "FFFFFF"), (t1, "E6E6E6"), (mid, "B8B8B8"),
+                 (mid, "8F8F8F"), (1.0, "A9A9A9")]
+        c = vgrad(q, stops)
+        return down_premul(c * m[..., None], m.astype(F))
+    if style in ("white", "sel"):
+        c = vgrad(q, [(0, "FFFFFF"), (1, "F4F6F8")])
+        shadow = shift(m, SS) * .45
+        a = m + shadow * (1 - m)
+        return down_premul(c * m[..., None], a.astype(F))
+    if style == "blue":
+        c = vgrad(q, [(0, "7FAAF2"), (1, "2A62D8")])
+        shadow = shift(m, SS) * .45
+        a = m + shadow * (1 - m)
+        return down_premul(c * m[..., None], a.astype(F))
+    if style == "list":
+        c = vgrad(q, [(0, "9399A2"), (1, "747A82")])
+        return down_premul(c * m[..., None], m.astype(F))
+    raise ValueError(style)
+
+
+def r_sign(name, style, w, h, table=None, size=100.):
+    """Sign in the r-icons pixel frame, centered in a w x h picture."""
+    m = r_mask(name, size, w, h, w / 2, h / 2, table=table)
+    return small_mask(m, style)
+
+
+def sign_style(c, m, style):
+    """Status / mark styles from a 16 x 16 or free mask in coded values."""
+    rows = np.nonzero(m.max(1) > .5)[0]
+    lo, hi = (rows[0] / SS, (rows[-1] + 1) / SS) if len(rows) else (0., m.shape[0] / SS)
+    span = max(hi - lo, 1e-6)
+    hh, ww = m.shape[0] // SS, m.shape[1] // SS
+    x, y = grid(ww, hh)
+    q = np.clip((y - lo) / span, 0, 1)
+    z = np.zeros_like(m)
+    if style == "stat_blue":                     # blue glass play/pause on the silver bar
+        c = vgrad(q, [(0, "7699DB"), (.5, "447FE7"), (1, "315EB1")])
+        lip = shift(m, SS) * .85                  # 1 px white below
+        return down_premul(c * m[..., None], (m + lip * (1 - m)).astype(F))
+    if style == "stat_white":
+        c = vgrad(q, [(0, "FFFFFF"), (1, "F2F5F8")])
+        return down_premul(c * m[..., None], m.astype(F))
+    if style == "stat_grey":
+        c = vgrad(q, [(0, "9AA0A8"), (1, "7E858E")])
+        return down_premul(c * m[..., None], m.astype(F))
+    if style == "stat_connected":
+        c = vgrad(q, [(0, "8FD8FF"), (1, "3A9BF2")])
+        return down_premul(c * m[..., None], m.astype(F))
+    if style == "stat_darkbolt":
+        c = np.ones_like(m)[..., None] * hexrgb("464B53")
+        return down_premul(c * m[..., None], m.astype(F))
+    return c
+
+
+def status_sign(name, style):
+    m = svg_alpha(glyphs.status_svg(name), 16, 16)
+    return sign_style(None, m, style)
 
 
 def symbols():
     o = {}
-    for n, s, p in (("play", 44, 56), ("pause", 42, 56), ("next", 42, 56), ("previous", 42, 56)):
-        o["sym_" + n] = symbol(n, s, p, "white")
-    for n in ("shuffle", "repeat", "repeat_one", "list", "lyrics", "heart"):
-        o["sym_" + n] = symbol(n, 28, 40, "white")
-        o["sym_%s_on" % n] = symbol(n, 28, 40, "red" if n == "heart" else "blue")
+    # transport: steel, exact look-check row 1 sizes, pictures stay 56 x 56
+    for n in ("play", "pause", "next", "previous"):
+        o["sym_" + n] = r_sign(n, "steel", 56, 56, table=glyphs.SMALL)
+    # controls on Now Playing: white / cyan blue on state; heart_on is blue (not red)
+    for n in ("shuffle", "repeat", "repeat_one", "list", "heart"):
+        o["sym_" + n] = r_sign(n, "white", 40, 40, table=glyphs.SMALL)
+        o["sym_%s_on" % n] = r_sign(n, "blue", 40, 40, table=glyphs.SMALL)
+    o["sym_lyrics"] = symbol("lyrics", 28, 40, "white")
+    o["sym_lyrics_on"] = symbol("lyrics", 28, 40, "blue")
     for n in ("speaker_mute", "speaker_0", "speaker_1", "speaker_2", "speaker_3"):
         o["sym_" + n] = symbol(n, 24, 32, "white")
         o["big_" + n] = symbol(n, 76, 92, "white")
@@ -720,29 +901,68 @@ def symbols():
     o["chevron_sel"] = symbol("chevron", 15, 16, "sel", 20)
     o["check_blue"] = symbol("check", 17, 24, "check")
     o["check_sel"] = symbol("check", 17, 24, "sel")
-    for n in glyphs.STATUS:
-        m = np.asarray(Image.open(io.BytesIO(bytes(resvg_py.svg_to_bytes(
-            svg_string=glyphs.status_svg(n), width=16 * SS, height=16 * SS)))).convert("RGBA"), F)[..., 3] / 255
-        o["stat_%s_dark" % n] = inked(m, 14, "sel")
-        o["stat_%s_light" % n] = inked(m, 14, "stat")
-    o["press_note"] = press_icon("music", 196, 204)
-    o["press_card"] = press_icon("storage", 168, 176)
+    # title-bar status: blue glass play/pause on silver, white on dark, two Bluetooth states
+    for n in ("play", "pause"):
+        o["stat_%s_light" % n] = status_sign(n, "stat_blue")
+        o["stat_%s_dark" % n] = status_sign(n, "stat_white")
+    o["stat_bluetooth_light"] = status_sign("bluetooth", "stat_grey")
+    o["stat_bluetooth_connected_light"] = status_sign("bluetooth", "stat_connected")
+    o["stat_bluetooth_dark"] = status_sign("bluetooth", "stat_white")
+    o["stat_bluetooth_connected_dark"] = status_sign("bluetooth", "stat_white")
+    o["stat_bolt_light"] = status_sign("bolt", "stat_darkbolt")
+    o["stat_bolt_dark"] = status_sign("bolt", "stat_white")
+    o["stat_wifi_light"] = status_sign("wifi", "stat_grey")
+    o["stat_wifi_dark"] = status_sign("wifi", "stat_white")
+    o["press_note"] = press_icon("music", 300, 204)
+    o["press_card"] = press_icon("storage", 250, 176)
     return o
 
 
 def press_icon(name, size, pic):
-    global _mask_cache
-    glyphs.CONTROLS.setdefault("_" + name, glyphs.ICONS[name])
-    return symbol("_" + name, size, pic, "press")
+    """Embossed big sign for the empty pages (new sharp icon geometry at a similar size)."""
+    m = r_mask(name, size, pic, pic, pic / 2, pic / 2)
+    return inked_bbox(m, "press")
+
+
+def inked_bbox(m, style):
+    """Style a mask using its own ink box (white/blue/steel/list and press)."""
+    if style in ("white", "blue", "sel", "list", "steel"):
+        return small_mask(m, style)
+    h, w = m.shape[0] // SS, m.shape[1] // SS
+    x, y = grid(w, h)
+    rows = np.nonzero(m.max(1) > .5)[0]
+    lo, hi = (rows[0] / SS, (rows[-1] + 1) / SS) if len(rows) else (0., h * 1.)
+    span = max(hi - lo, 1e-6)
+    q = np.clip((y - lo) / span, 0, 1)
+    if style == "press":
+        c = vgrad(q, [(-0.1, "C7D0DB"), (1, "B2BDCA")])
+        top = np.clip(m - shift(m, int(1.2 * SS)), 0, 1)
+        c = lerp(c, hexrgb("7C8998"), .75 * blur(top, .5 * SS))
+        lip = shift(m, int(1.2 * SS))
+        c, a = over(c, m.astype(F), np.ones_like(c), lip * .95)
+        return down_coded_premul(c, a)
+    raise ValueError(style)
+
+
+def down_coded_premul(c, a):
+    return down_premul(c * a[..., None], a.astype(F))
 
 
 def list_symbols():
-    """Flat grey and white list symbols for every section, 30 px."""
+    """Flat blue-grey list signs (top 9399A2 -> bottom 747A82) with the r-icons shapes."""
     o = {}
     for n in glyphs.ICONS:
-        glyphs.CONTROLS.setdefault("_" + n, glyphs.ICONS[n])
-        o["list_" + n] = symbol("_" + n, 30, 36, "grey")
-        o["list_%s_sel" % n] = symbol("_" + n, 30, 36, "sel")
+        if n == "now_playing":
+            # look-check/r-icons section 6: Now Playing row has no sign at the left.
+            # Keep the old names as transparent 36 x 36 pictures until the UI removes the draw.
+            o["list_" + n] = np.zeros((36, 36, 4), F)
+            o["list_%s_sel" % n] = np.zeros((36, 36, 4), F)
+            continue
+        fn = glyphs.settings_small if n == "settings" else glyphs.ICONS[n]
+        tbl = {n: fn}
+        m = r_mask(n, 50., 36, 36, 18, 18, table=tbl)
+        o["list_" + n] = small_mask(m, "list")
+        o["list_%s_sel" % n] = small_mask(m, "sel")
     return o
 
 
@@ -854,8 +1074,14 @@ if __name__ == "__main__":
     ap.add_argument("out")
     ap.add_argument("--only", default="")
     ap.add_argument("--no-sheet", action="store_true")
-    ap.add_argument("--font", default=os.path.join(HERE, "..", "fonts", "Inter-SemiBold.ttf"))
+    ap.add_argument("--font", default=None)
     a = ap.parse_args()
+    if not a.font:
+        for fn in ("ui-heros-Bold.otf",):
+            p = os.path.join(HERE, "..", "fonts", fn)
+            if os.path.exists(p):
+                a.font = p
+                break
     pics, meta = build(set(filter(None, a.only.split(","))))
     save(pics, meta, a.out)
     if not a.no_sheet:

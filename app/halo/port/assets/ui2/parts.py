@@ -119,8 +119,8 @@ def pictures():
 
     def put(k, p, **m):
         o[k] = (p, m)
-    put("list_shuffle", M.symbol("shuffle", 28, 36, "grey"))
-    put("mark_playing", M.symbol("speaker_2", 20, 24, "check"))
+    put("list_shuffle", M.r_sign("shuffle", "list", 36, 36, table=M.glyphs.SMALL, size=85.))
+    put("mark_playing", M.symbol("speaker_2", 20, 24, "mark"))
     put("mark_playing_dark", M.symbol("speaker_2", 20, 24, "blue"))
     put("mark_playing_sel", M.symbol("speaker_2", 20, 24, "sel"))
     put("toast_check", M.symbol("check", 22, 32, "white"))

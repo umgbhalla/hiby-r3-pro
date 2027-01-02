@@ -57,7 +57,11 @@ STYLE = {
 def kern_table(path):
     """kern(left, right) in parts of the font size, read from the font's own pair table."""
     f = TTFont(path)
+    if "GPOS" not in f:
+        return lambda a, b: 0.
     gpos = f["GPOS"].table
+    if gpos.FeatureList is None or gpos.LookupList is None:
+        return lambda a, b: 0.
     use = {i for r in gpos.FeatureList.FeatureRecord if r.FeatureTag == "kern" for i in r.Feature.LookupListIndex}
     subs = [getattr(t, "ExtSubTable", t) for i in sorted(use) for t in gpos.LookupList.Lookup[i].SubTable]
     subs = [t for t in subs if t.LookupType == 2]
@@ -319,11 +323,14 @@ class Screen:
             if fill:
                 s.tile("bar_" + sfx, 0, 0, W, BAR)
             x = 304
-            for n, on in (("bolt", charge), ("play", play), ("bluetooth", bt)):
+            for n, on in (("play", play), ("bluetooth", bt)):
                 if on:
                     s.pic("stat_%s_%s" % (n, sfx), x, 8)
                     x -= 18
-            s.pic("battery_%s_%d" % (sfx, batt), 324, 8)
+            if charge:
+                s.pic("battery_%s_charge_%d" % (sfx, batt), 324, 8)
+            else:
+                s.pic("battery_%s_%d" % (sfx, batt), 324, 8)
             if back:
                 s.pic("bar_back_" + sfx, 8, 8)
             if title:

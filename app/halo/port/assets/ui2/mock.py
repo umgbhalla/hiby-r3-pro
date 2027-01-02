@@ -15,7 +15,8 @@ ART_DIR is what make_art.py wrote (png/, png565/ and manifest.json). Writes
 The run fails if a text leaves the screen, if touch areas overlap, or if one is under 44 px.
 
 The screens are in mock_screens.py, the drawing rules in mock_base.py. Names, songs and covers are
-invented. No Apple picture, font or icon is read. Font: Inter (OFL 1.1), see cut_fonts.py.
+invented. No Apple picture, font or icon is read. Font: ui-heros (cut TeX Gyre Heros
+2.004, GUST Font License / LPPL 1.3c+; see ../fonts/FONT-CHANGES.md).
 """
 import argparse
 import json
@@ -37,10 +38,10 @@ from mock_screens import SCREENS  # noqa: E402
 NARROW = ("Band", "Letter", "Key", "Shift", "Delete", "Back sign", "Title bar", "Play sign")     # may be under 44 px, see the spec
 GROUPED = ("Row", "Band", "Arrow", "Key", "Minus", "Grip")
 # pictures no mockup shows, but its rules ask for
-STATES = (r"battery_(dark|light)_\d+|stat_(play|bluetooth|bolt)_\w+|sym_\w+|big_speaker_\w+|switch_\w+|busy_\d+|btn_(black|navy|red|slate|small)(_down)?|"
+STATES = (r"battery_(dark|light)_(charge_)?\d+|stat_(play|pause|bluetooth|bolt)_\w+|sym_\w+|big_speaker_\w+|switch_\w+|busy_\d+|btn_(black|navy|red|slate|small)(_down)?|"
           r"tool_\w+|key_\w+|card_selected|sign_\w+|cover_\d+|check_sel|mark_playing_sel|row_arrow_sel|bar_back_\w+|press_\w+|"
-          r"list_(now_playing|playlists|artists|albums|songs|genres|folders|album_artists|favourites|recently)(_sel)?")
-NOT_SHIPPED = r"sym_(list_on|speaker_(mute|1|2))$|stat_(wifi|pause)_|np_|cover_shadow$"
+          r"list_(now_playing|playlists|artists|albums|songs|genres|folders|album_artists|favourites|recently|settings)(_sel)?")
+NOT_SHIPPED = r"sym_(list_on|speaker_(mute|1|2))$|stat_wifi_|np_|cover_shadow$"
 BIG = r"wall_|cover_(312|120)$|charge_"                       # stored compressed, unpacked when needed
 
 
@@ -190,7 +191,8 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--spec", help="UI2-SPEC.md: put the tables between its two markers")
     a = ap.parse_args()
-    Screen.bold, Screen.regular = a.bold or first("Inter-Opsz20-Bold.ttf", "Inter-Bold.ttf", "Inter-SemiBold.ttf"), a.regular or first("Inter-Opsz20-Regular.ttf", "Inter-Regular.ttf")
+    Screen.bold, Screen.regular = (a.bold or first("ui-heros-Bold.otf"),
+                                   a.regular or first("ui-heros-Regular.otf"))
     os.makedirs(a.out, exist_ok=True)
     Screen.meta = json.load(open(os.path.join(a.art, "manifest.json")))
     for n in Screen.meta:

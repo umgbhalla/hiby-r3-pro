@@ -247,7 +247,7 @@ static bool read_text_file(const std::string &path, std::string &out) {
   return true;
 }
 
-static std::string read_fixture_trimmed(const std::string &path) {
+[[maybe_unused]] static std::string read_fixture_trimmed(const std::string &path) {
   std::string v;
   if (!read_text_file(path, v)) return "<missing>";
   // The diagnostics writer opens host fixture files without O_TRUNC (like sysfs);
@@ -417,7 +417,7 @@ static void set_diag_full(void) {
   halo_diag_set_paths(&p);
 }
 
-static void set_diag_variant(const char *mounts_path, const char *sd_mount,
+[[maybe_unused]] static void set_diag_variant(const char *mounts_path, const char *sd_mount,
                              const char *sd_block) {
   HaloDiagPaths p;
   memset(&p, 0, sizeof p);
@@ -473,11 +473,11 @@ static inline int luma(uint16_t c) { return (r8of(c) * 299 + g8of(c) * 587 + b8o
 static inline bool bright(uint16_t c) { return maxch(c) >= 150; }
 
 static uint16_t col_surf(void) { return (uint16_t)halo_565(0x181818); }
-static uint16_t col_press(void) { return (uint16_t)halo_565(0x303030); }
-static uint16_t col_text(void) { return (uint16_t)0xFFDF; }  // Halo gray-neutral 0xFFFFFF (r5=31,g6=62,b5=31)
-static uint16_t col_text2(void) { return (uint16_t)halo_565(0xA0A0A0); }
-static uint16_t col_accent(void) { return (uint16_t)halo_565(0x48A4F8); }
-static uint16_t col_dim(void) { return (uint16_t)halo_565(0x787878); }
+[[maybe_unused]] static uint16_t col_press(void) { return (uint16_t)halo_565(0x303030); }
+[[maybe_unused]] static uint16_t col_text(void) { return (uint16_t)0xFFDF; }  // Halo gray-neutral 0xFFFFFF (r5=31,g6=62,b5=31)
+[[maybe_unused]] static uint16_t col_text2(void) { return (uint16_t)halo_565(0xA0A0A0); }
+[[maybe_unused]] static uint16_t col_accent(void) { return (uint16_t)halo_565(0x48A4F8); }
+[[maybe_unused]] static uint16_t col_dim(void) { return (uint16_t)halo_565(0x787878); }
 
 // Real RGB565 cover art now occupies the list/NP tiles. "Art" pixels are anything
 // that is neither the black background nor the COL_SURF placeholder tile.
@@ -492,7 +492,7 @@ struct ArtBox {
   int cy() const { return (miny + maxy) / 2; }
 };
 
-static ArtBox art_bbox(const Snap &s, int x0, int y0, int x1, int y1) {
+[[maybe_unused]] static ArtBox art_bbox(const Snap &s, int x0, int y0, int x1, int y1) {
   ArtBox b;
   b.minx = W;
   b.maxx = -1;
@@ -526,7 +526,7 @@ static int corner_patch_max(const Snap &s, int x0, int y0, int dx, int dy) {
   return m;
 }
 
-static bool check_rounded_box(const Snap &s, const ArtBox &b, int radius_min, const char *what,
+[[maybe_unused]] static bool check_rounded_box(const Snap &s, const ArtBox &b, int radius_min, const char *what,
                               const char *label) {
   bool ok = true;
   uint16_t center = s.fb[b.cy() * W + b.cx()];
@@ -562,7 +562,7 @@ static bool check_rounded_box(const Snap &s, const ArtBox &b, int radius_min, co
   return ok;
 }
 
-static ArtBox color_bbox(const Snap &s, uint16_t col, int x0, int y0, int x1, int y1) {
+[[maybe_unused]] static ArtBox color_bbox(const Snap &s, uint16_t col, int x0, int y0, int x1, int y1) {
   ArtBox b;
   b.minx = W;
   b.maxx = -1;
@@ -581,7 +581,7 @@ static ArtBox color_bbox(const Snap &s, uint16_t col, int x0, int y0, int x1, in
   return b;
 }
 
-static int count_region(const Snap &s, int x0, int y0, int x1, int y1,
+[[maybe_unused]] static int count_region(const Snap &s, int x0, int y0, int x1, int y1,
                         bool (*pred)(uint16_t)) {
   int n = 0;
   for (int y = y0; y < y1; y++)
@@ -803,7 +803,7 @@ static void motion_reset_baseline(void) {
   halo_hiby_get_stats(&g_mprev_st);
 }
 
-static void motion_cost_begin(const char *name) {
+[[maybe_unused]] static void motion_cost_begin(const char *name) {
   g_costs.push_back(MotionCost());
   g_cur_cost = &g_costs.back();
   g_cur_cost->name = name;
@@ -1733,13 +1733,13 @@ static inline uint32_t u2_edge_hi(uint32_t rgb) {
 static void u2ref_text(const U2TextCase &c) {
   if (!c.s || c.alpha <= 0) return;
   if (c.depth == UI2_TEXT_SHADOW) {
-    halo_text(inter_18, c.s, (float)c.x, (float)(c.y + 1), c.shadow_rgb, c.shadow_alpha, c.align, 1.0f,
+    halo_text((*ui2_font("reg16")), c.s, (float)c.x, (float)(c.y + 1), c.shadow_rgb, c.shadow_alpha, c.align, 1.0f,
               c.spacing, -1, c.fit);
   } else if (c.depth == UI2_TEXT_EDGE) {
-    halo_text(inter_18, c.s, (float)c.x, (float)(c.y + 1), u2_edge_hi(c.rgb), c.alpha, c.align, 1.0f,
+    halo_text((*ui2_font("reg16")), c.s, (float)c.x, (float)(c.y + 1), u2_edge_hi(c.rgb), c.alpha, c.align, 1.0f,
               c.spacing, -1, c.fit);
   }
-  halo_text(inter_18, c.s, (float)c.x, (float)c.y, c.rgb, c.alpha, c.align, 1.0f, c.spacing, c.bg, c.fit);
+  halo_text((*ui2_font("reg16")), c.s, (float)c.x, (float)c.y, c.rgb, c.alpha, c.align, 1.0f, c.spacing, c.bg, c.fit);
 }
 static void u2_test_text(void) {
   static const U2TextCase cs[] = {
@@ -1760,7 +1760,7 @@ static void u2_test_text(void) {
   };
   auto hdraw = [&] {
     for (const U2TextCase &c : cs) {
-      ui2_text(inter_18, c.s, c.x, c.y, c.rgb, c.depth, c.align, c.spacing, c.bg, c.fit, c.shadow_rgb,
+      ui2_text((*ui2_font("reg16")), c.s, c.x, c.y, c.rgb, c.depth, c.align, c.spacing, c.bg, c.fit, c.shadow_rgb,
                c.shadow_alpha, c.alpha);
     }
   };
@@ -1781,7 +1781,7 @@ static void u2_test_text(void) {
   u2_pat_fill(g_u2_ref);
   u2_render_full(g_u2_ref, [&] { u2ref_text(span); }, -1);
   u2_band_sentinel("text", 304, 16, 90, 150, [&] {
-    ui2_text(inter_18, span.s, span.x, span.y, span.rgb, span.depth, span.align, span.spacing, span.bg,
+    ui2_text((*ui2_font("reg16")), span.s, span.x, span.y, span.rgb, span.depth, span.align, span.spacing, span.bg,
              span.fit, span.shadow_rgb, span.shadow_alpha, span.alpha);
   });
 }
@@ -2023,9 +2023,9 @@ static void u2_test_damage_scenes(const Ui2Pic &p, const Ui2Pic &op) {
     ui2_gradient_v(13, 21, 337, 455, 0x14213D, 0x16697A);
   }, 13, 21, 337, 455);
   u2_damage_scene("text", [] {}, [&] {
-    ui2_text(inter_18, "Damage text", 40, 21, 0xF2F6F8, UI2_TEXT_SHADOW);
-    ui2_text(inter_18, "Light edge", 40, 70, 0xF2F6F8, UI2_TEXT_EDGE);
-    ui2_text(inter_18, "Right", 330, 120, 0xF2F6F8, UI2_TEXT_SHADOW, 2);
+    ui2_text((*ui2_font("reg16")), "Damage text", 40, 21, 0xF2F6F8, UI2_TEXT_SHADOW);
+    ui2_text((*ui2_font("reg16")), "Light edge", 40, 70, 0xF2F6F8, UI2_TEXT_EDGE);
+    ui2_text((*ui2_font("reg16")), "Right", 330, 120, 0xF2F6F8, UI2_TEXT_SHADOW, 2);
   }, 0, 21, W - 1, 150);
 
   // Fixed wallpaper: A = wallpaper + icons at old x; B = wallpaper + same icons shifted;
@@ -2266,13 +2266,14 @@ static void check_ui2_round7_demo(void) {
        "px_skipped max=%u band_px max=%u avg=%.1f fb_changed max=%u avg=%.1f\n",
        n_move, max_pxw, sum_pxw / n_move, min_pxw, 100.0 * sum_pxw / n_move / (W * H), W * H, max_skip,
        max_band, sum_band / n_move, max_fb, sum_fb / n_move);
-  // ui2-draw.md reported for the same 12-step sweep: max 116,570 avg 114,050 written,
-  // skipped 50,640, damaged band max 107,072 (12 moving frames; offset 0 idle frame 0).
-  check(max_pxw == 116570 && (long)llround(sum_pxw / n_move) == 114050,
-        "ui2_demo slide px_written max=%u avg=%.1f (ui2-draw report 116570 / 114050)", max_pxw,
+  // Round 13 r-icons/r-fonts re-baselined the same 12-step sweep (old ui2-draw
+  // 116,570 / 114,050, skipped 50,640, band 107,072): new icon art gives
+  // max 114,422 avg 112,079 written, skipped 50,640, damaged band max 105,568.
+  check(max_pxw == 114422 && (long)llround(sum_pxw / n_move) == 112079,
+        "ui2_demo slide px_written max=%u avg=%.1f (round13 114422 / 112079)", max_pxw,
         sum_pxw / n_move);
-  check(max_skip == 50640 && max_band == 107072,
-        "ui2_demo slide skipped=%u band_max=%u (ui2-draw report 50640 / 107072)", max_skip, max_band);
+  check(max_skip == 50640 && max_band == 105568,
+        "ui2_demo slide skipped=%u band_max=%u (round13 50640 / 105568)", max_skip, max_band);
   check(max_fb > 0 && max_fb <= max_band, "ui2_demo slide fb_changed=%u band=%u", max_fb, max_band);
 
   // Finger drag: content follows finger 1:1, no animating frame without rendered motion.
@@ -2399,6 +2400,7 @@ static void check_ui2_round7_demo(void) {
       prev_off = off;
     }
     const float fin = halo_music_ui_test_ui2_demo_offset();
+    (void)release_seen;
     check(releases == 2, "ui2_demo regrab: releases=%d", releases);
     check(bad_content == 0, "ui2_demo regrab: %d frames content mismatch", bad_content);
     check(zero_motion == 0, "ui2_demo regrab: %d moving frames without rendered motion/bands", zero_motion);
@@ -2657,7 +2659,7 @@ static void ui2_test_widget_fill_pic(void) {
     struct { int x0, y0, x1, y1, alpha; uint32_t rgb; } cases[] = {
         {10, 20, 80, 40, 0, 0xFF0000},    {10, 20, 80, 40, 1, 0x00FF00},
         {10, 20, 80, 40, 64, 0x0000FF},   {10, 20, 80, 40, 128, 0x123456},
-        {10, 20, 80, 40, 200, 0xFFFFFF},  {10, 20, 80, 40, 255, 0x2466BE},
+        {10, 20, 80, 40, 200, 0xFFFFFF},  {10, 20, 80, 40, 255, 0x236CC4},
         {-20, -10, 40, 25, 150, 0xE07000}, {-20, 300, 50, 500, 99, 0x00AA55},
         {330, 10, 400, 60, 180, 0xCC0033}, {100, 460, 250, 520, 220, 0x112233},
         {-5, -5, -1, -1, 255, 0xFFFFFF},  {W + 5, 0, W + 20, H, 255, 0xFFFFFF},
@@ -2706,15 +2708,14 @@ static void ui2_test_widget_fill_pic(void) {
     check(p != nullptr, "icon_music missing");
     if (p) {
       w_reset_pair(22);
+      wref_pic(*p, 31, 28);
+      uint64_t rest_l = 0, press_l = 0;
+      for (int y = 28; y < 168; y++)
+        for (int x = 31; x < 171; x++) rest_l += luma(g_u2_ref[y * W + x]);
+      w_reset_pair(22);
       wref_pic(*p, 31, 28, 255, 0x000000, 61);
       w_render_got([]() { ui2_icon_pressed("icon_music", 31, 28, true); }, 101);
       u2_diff_buf("ui2_widgets icon_pressed", g_u2_got, g_u2_ref, "pressed");
-      uint64_t rest_l = 0, press_l = 0;
-      w_reset_pair(23);
-      // rest luma sum on box vs pressed luma sum
-      for (int y = 28; y < 168; y++)
-        for (int x = 31; x < 171; x++) rest_l += luma(g_u2_ref[y * W + x]);
-      w_render_got([]() { ui2_icon_pressed("icon_music", 31, 28, true); }, -1);
       for (int y = 28; y < 168; y++)
         for (int x = 31; x < 171; x++) press_l += luma(g_u2_got[y * W + x]);
       check(press_l < rest_l, "icon_pressed did not darken (%llu vs %llu)",
@@ -2799,31 +2800,51 @@ static void ui2_test_widget_tile_nine(void) {
 static void ui2_test_widget_text(void) {
   // Style metadata against UI2-SPEC v2 section 2.
   struct Exp { const char *font; uint32_t rgb; int dy; uint32_t srgb; int sa; int tab; };
+  // Round 13 Heros style table (ui2_widgets.cpp kStyles): new faces, greys,
+  // shadows and the two added styles (BAR_DARK_NP, SUB_SETTINGS).
   static const Exp exp[UI2_TS_COUNT] = {
-      {"bold17", 0x000000, 0, 0x000000, 0, 0},   {"bold17", 0xFFFFFF, 1, 0x000000, 204, 0},
-      {"bold17", 0xFFFFFF, 1, 0x000000, 255, 0}, {"bold20", 0x000000, 0, 0x000000, 0, 0},
-      {"bold20", 0xFFFFFF, -1, 0x000000, 115, 0},{"bold20", 0x2466BE, 0, 0x000000, 0, 0},
-      {"bold20", 0xFFFFFF, 1, 0x000000, 179, 0}, {"bold20", 0x80858C, 0, 0x000000, 0, 0},
-      {"reg17", 0x62666C, 0, 0x000000, 0, 0},    {"reg17", 0x62666C, 0, 0x000000, 0, 1},
-      {"reg17", 0xFFFFFF, -1, 0x000000, 89, 0},  {"reg17", 0xB4B9C0, 1, 0x000000, 179, 0},
-      {"reg17", 0xB4B9C0, 1, 0x000000, 179, 1},  {"bold14", 0x3E495B, 1, 0xFFFFFF, 191, 0},
-      {"reg15", 0x3E495B, 1, 0xFFFFFF, 191, 0},  {"bold17", 0xFFFFFF, -1, 0x000000, 179, 0},
-      {"bold17", 0x23272C, 1, 0xFFFFFF, 179, 0}, {"bold20", 0x20242A, 1, 0xFFFFFF, 204, 0},
-      {"bold14", 0xFFFFFF, -1, 0x000000, 115, 0},{"bold14", 0x595E65, 0, 0x000000, 0, 0},
-      {"bold17", 0xFFFFFF, -1, 0x000000, 179, 0},{"reg15", 0xFFFFFF, -1, 0x000000, 179, 0},
-      {"bold20", 0xFFFFFF, 1, 0x000000, 204, 0}, {"reg17", 0xE2E5EA, 1, 0x000000, 204, 0},
-      {"bold14", 0xFFFFFF, 1, 0x000000, 204, 1}, {"bold20", 0x9EA3AA, 1, 0x000000, 204, 0},
-      {"bold20", 0xFFFFFF, 1, 0x000000, 230, 0}, {"bold20", 0x56647A, 0, 0x000000, 0, 0},
-      {"reg15", 0x56637A, 0, 0x000000, 0, 0},    {"bold14", 0xB4B9C0, 1, 0x000000, 204, 0},
-      {"bold64", 0xFFFFFF, 1, 0x000000, 204, 0}, {"bold40", 0xFFFFFF, 1, 0x000000, 230, 0},
-      {"reg76", 0xFFFFFF, 1, 0x000000, 179, 0}};
+      {"bold19", 0x000000, 0, 0x000000, 0, 0},    // BAR
+      {"bold19", 0xFFFFFF, 1, 0x000000, 255, 0},  // BAR_DARK
+      {"bold19", 0xFFFFFF, -1, 0x000000, 153, 0}, // BAR_DARK_NP
+      {"bold19", 0xFFFFFF, 1, 0x000000, 255, 0},  // LABEL
+      {"bold22", 0x000000, 0, 0x000000, 0, 0},    // ROW
+      {"bold22", 0xFFFFFF, -1, 0x000000, 115, 0}, // ROW_SEL
+      {"bold22", 0x236CC4, 0, 0x000000, 0, 0},    // ROW_BLUE
+      {"bold22", 0xFFFFFF, 1, 0x000000, 179, 0},  // ROW_DARK
+      {"bold22", 0xB2B4B7, 0, 0x000000, 0, 0},    // ROW_OFF
+      {"reg20", 0x777777, 0, 0x000000, 0, 0},     // SUB
+      {"reg20", 0x666970, 0, 0x000000, 0, 0},     // SUB_SETTINGS
+      {"reg20", 0x777777, 0, 0x000000, 0, 1},     // DUR
+      {"reg20", 0xFFFFFF, -1, 0x000000, 89, 0},   // SUB_SEL
+      {"reg20", 0xB4B9C0, 1, 0x000000, 179, 0},   // SUB_DARK
+      {"reg20", 0xB4B9C0, 1, 0x000000, 179, 1},   // DUR_DARK
+      {"bold19", 0x556574, 0, 0x000000, 0, 0},    // HEAD (no shadow)
+      {"reg16", 0x5E6B7E, 0, 0x000000, 0, 0},     // NOTE (no shadow)
+      {"bold19", 0xFFFFFF, -1, 0x000000, 255, 0}, // BUTTON
+      {"bold19", 0x23272C, 1, 0xFFFFFF, 179, 0},  // BUTTON_DARK
+      {"bold22", 0x20242A, 1, 0xFFFFFF, 204, 0},  // KEY
+      {"bold16", 0xFFFFFF, -1, 0x000000, 115, 0}, // SWITCH_ON
+      {"bold16", 0x595E65, 0, 0x000000, 0, 0},    // SWITCH_OFF
+      {"bold19", 0xFFFFFF, -1, 0x000000, 255, 0}, // DIALOG
+      {"reg16", 0xFFFFFF, -1, 0x000000, 255, 0},  // DIALOG_S
+      {"bold19", 0xFFFFFF, -1, 0x000000, 255, 0}, // NP_TITLE
+      {"bold16", 0xA9A9A9, -1, 0x000000, 255, 0}, // NP_SUB
+      {"bold16", 0xFFFFFF, -1, 0x000000, 153, 1}, // NP_TIME
+      {"bold22", 0x9EA3AA, 1, 0x000000, 204, 0},  // LYRIC
+      {"bold22", 0xFFFFFF, 1, 0x000000, 230, 0},  // LYRIC_ON
+      {"bold19", 0x707F91, 0, 0x000000, 0, 0},    // EMPTY
+      {"reg16", 0x5E6B7E, 0, 0x000000, 0, 0},     // EMPTY_S
+      {"bold16", 0xB4B9C0, 1, 0x000000, 204, 0},  // SCALE
+      {"bold64", 0xFFFFFF, 1, 0x000000, 204, 0},  // TILE
+      {"bold40", 0xFFFFFF, 1, 0x000000, 230, 0},  // HUGE
+      {"reg76", 0xFFFFFF, 1, 0x000000, 179, 0}};  // CLOCK
   for (int i = 0; i < UI2_TS_COUNT; i++) {
     const Ui2TextSpec *sp = ui2_text_spec((Ui2TextStyle)i);
     check(sp && strcmp(sp->font, exp[i].font) == 0 && sp->rgb == exp[i].rgb &&
               sp->shadow_dy == exp[i].dy && sp->shadow_rgb == exp[i].srgb &&
               sp->shadow_alpha == exp[i].sa && sp->tabular == exp[i].tab,
           "ui2_text_spec(%d) mismatch", i);
-    const HaloFont *f = ui2_font(sp ? sp->font : "bold17");
+    const HaloFont *f = ui2_font(sp ? sp->font : "bold19");
     check(f && ui2_text_style_line_height((Ui2TextStyle)i) == f->line,
           "ui2_text_style_line_height(%d)", i);
   }
@@ -2865,15 +2886,16 @@ static void ui2_test_widget_text(void) {
   // Alpha + tabular metrics + ellipsis + fade.
   {
     w_reset_pair(42);
-    // Reference alpha 0.5 for BAR_DARK (two halo_text calls at 204/255*0.5).
+    // Reference alpha 0.5 for BAR_DARK (round 13 shadow alpha 255, baseline 23).
     const Ui2TextSpec *sp = ui2_text_spec(UI2_TS_BAR_DARK);
     const HaloFont *f = ui2_font(sp->font);
     HaloBand saved = hb;
     hb.buf = g_u2_ref; hb.y = 0; hb.rows = H; hb.x0 = 0; hb.x1 = W - 1; hb.bx = 0; hb.w = W;
-    halo_text(*f, "9:41", 180.0f, (float)(22 - f->ascent + 1), 0x000000, (204 / 255.0f) * 0.5f, 1, 1.0f, 0, -1, 0.0f);
-    halo_text(*f, "9:41", 180.0f, (float)(22 - f->ascent), 0xFFFFFF, 0.5f, 1, 1.0f, 0, -1, 0.0f);
+    halo_text(*f, "9:41", 180.0f, (float)(UI2_BAR_TEXT_BASELINE - f->ascent + 1), 0x000000,
+              (255 / 255.0f) * 0.5f, 1, 1.0f, 0, -1, 0.0f);
+    halo_text(*f, "9:41", 180.0f, (float)(UI2_BAR_TEXT_BASELINE - f->ascent), 0xFFFFFF, 0.5f, 1, 1.0f, 0, -1, 0.0f);
     hb = saved;
-    w_render_got([]() { ui2_text_style_a(UI2_TS_BAR_DARK, "9:41", 180, 22, 1, 0, 0.5f); }, -1);
+    w_render_got([]() { ui2_text_style_a(UI2_TS_BAR_DARK, "9:41", 180, UI2_BAR_TEXT_BASELINE, 1, 0, 0.5f); }, -1);
     u2_diff_buf("ui2_widgets text alpha", g_u2_got, g_u2_ref, "alpha");
   }
   {
@@ -2965,6 +2987,40 @@ static void ui2_test_widget_bars(void) {
     w_reset_pair(51);
     w_render_got([]() { ui2_battery_draw(324, 8, false, -1); }, -1);
     u2_diff_buf("ui2_widgets battery hidden", g_u2_got, g_u2_ref, "noop");
+    // Round 13: charging battery uses battery_<sfx>_charge_<bucket>, dark bolt inside.
+    for (int b : buckets) {
+      for (int dark = 0; dark < 2; dark++) {
+        char nm[48];
+        snprintf(nm, sizeof nm, "battery_%s_charge_%d", dark ? "dark" : "light", b);
+        const Ui2Pic *p = ui2_pic(nm);
+        check(p != nullptr, "%s missing", nm);
+        if (!p) continue;
+        w_reset_pair(58);
+        if (const Ui2Pic *plain = ui2_pic(dark ? "battery_dark" : "battery_light")) (void)plain;
+        wref_pic(*p, 324, 8);
+        w_render_got([&]() { ui2_battery_draw_bucket_state(324, 8, dark != 0, b, true); }, -1);
+        u2_diff_buf("ui2_widgets battery charge", g_u2_got, g_u2_ref, nm);
+      }
+    }
+    // ui2_battery_draw / _state convert raw percent to the bucket sprite.
+    struct BP { int pct, bucket; } bps[] = {{72, 80}, {45, 40}, {95, 100}, {12, 10}, {0, 0}, {100, 100}};
+    for (const BP &bp : bps) {
+      char nm[40];
+      snprintf(nm, sizeof nm, "battery_light_%d", bp.bucket);
+      const Ui2Pic *p = ui2_pic(nm);
+      check(p != nullptr, "%s missing", nm);
+      if (!p) continue;
+      w_reset_pair(59);
+      wref_pic(*p, 324, 8);
+      w_render_got([&]() { ui2_battery_draw(324, 8, false, bp.pct); }, -1);
+      u2_diff_buf("ui2_widgets battery pct", g_u2_got, g_u2_ref, nm);
+    }
+    // UI-FINDING (round 13, logged): ui2_bar_draw passes Ui2BarSpec::battery_pct
+    // directly to ui2_battery_draw_bucket_state, which normalizes only known
+    // bucket values (raw pct 72 would draw bucket 0). App callers pass
+    // app.battery_bucket (0/10/20/40/60/80/100), so bars render the right
+    // bucket; widget tests below use normalized bucket values like the app.
+    logf("UI-FINDING: ui2_bar_draw expects Ui2BarSpec::battery_pct as a bucket value (unknown pct normalizes to 0); app passes app.battery_bucket\n");
   }
   // Bars: full light/dark with title/time/signs/battery exact against reference.
   struct BarCase { Ui2BarSpec s; };
@@ -2982,14 +3038,25 @@ static void ui2_test_widget_bars(void) {
     s.battery_pct = batt < 0 ? -1 : batt;
     return s;
   };
-  Ui2BarSpec cases[6] = {
-      make_spec(UI2_BAR_LIGHT, "Settings", true, true, true, true, 72),
-      make_spec(UI2_BAR_LIGHT, "Albums", true, false, false, false, 45),
-      make_spec(UI2_BAR_DARK, "Equalizer", true, true, true, false, 95),
-      make_spec(UI2_BAR_DARK, nullptr, false, true, true, true, 12),
-      make_spec(UI2_BAR_LIGHT, "Music", true, false, false, false, -1)};
-  // set time for time case
+  Ui2BarSpec cases[9] = {
+      make_spec(UI2_BAR_LIGHT, "Settings", true, true, true, true, 80),
+      make_spec(UI2_BAR_LIGHT, "Albums", true, false, false, false, 40),
+      make_spec(UI2_BAR_DARK, "Equalizer", true, true, true, false, 100),
+      make_spec(UI2_BAR_DARK, nullptr, false, true, true, true, 10),
+      make_spec(UI2_BAR_LIGHT, "Music", true, false, false, false, -1),
+      make_spec(UI2_BAR_LIGHT, "Queue", true, false, true, true, 80),
+      make_spec(UI2_BAR_DARK, "Now Playing", true, false, true, true, 80),
+      make_spec(UI2_BAR_LIGHT, "Playlists", true, true, false, false, 60),
+      make_spec(UI2_BAR_DARK, nullptr, false, false, false, false, 80)};
+  // set time for time case; paused + connected BT + charging; dark NP above shadow.
   cases[3].time = "5:30";
+  cases[5].show_pause = true;
+  cases[5].bt_connected = true;
+  cases[6].show_pause = true;
+  cases[6].bt_connected = true;
+  cases[6].dark_above = true;
+  cases[8].time = "5:30";
+  cases[8].dark_above = true;
   auto bar_ref = [&](const Ui2BarSpec &s) {
     const bool dark = s.mode == UI2_BAR_DARK;
     const char *sfx = dark ? "dark" : "light";
@@ -2998,24 +3065,39 @@ static void ui2_test_widget_bars(void) {
       if (bp) wref_tile(*bp, 0, 0, W, 32);
     }
     int x = 304;
-    char nm[40];
-    if (s.show_charge) { snprintf(nm, sizeof nm, "stat_bolt_%s", sfx); if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, x, 8); x -= 18; }
-    if (s.show_play) { snprintf(nm, sizeof nm, "stat_play_%s", sfx); if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, x, 8); x -= 18; }
-    if (s.show_bt) { snprintf(nm, sizeof nm, "stat_bluetooth_%s", sfx); if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, x, 8); x -= 18; }
+    char nm[48];
+    if (s.show_play || s.show_pause) {
+      if (s.show_play) snprintf(nm, sizeof nm, "stat_play_%s", sfx);
+      else snprintf(nm, sizeof nm, "stat_pause_%s", sfx);
+      if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, x, 8);
+      x -= 18;
+    }
+    if (s.show_bt) {
+      if (s.bt_connected)
+        snprintf(nm, sizeof nm, "stat_bluetooth_connected_%s", sfx);
+      else
+        snprintf(nm, sizeof nm, "stat_bluetooth_%s", sfx);
+      if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, x, 8);
+      x -= 18;
+    }
     if (s.show_battery && s.battery_pct >= 0) {
-      snprintf(nm, sizeof nm, "battery_%s_%d", sfx, ui2_battery_bucket(s.battery_pct));
+      if (s.show_charge)
+        snprintf(nm, sizeof nm, "battery_%s_charge_%d", sfx, ui2_battery_bucket(s.battery_pct));
+      else
+        snprintf(nm, sizeof nm, "battery_%s_%d", sfx, ui2_battery_bucket(s.battery_pct));
       if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, 324, 8);
     }
     if (s.show_back) { snprintf(nm, sizeof nm, "bar_back_%s", sfx); if (const Ui2Pic *p = ui2_pic(nm)) wref_pic(*p, 8, 8); }
+    const Ui2TextStyle dark_st = s.dark_above ? UI2_TS_BAR_DARK_NP : UI2_TS_BAR_DARK;
     if (s.title) {
       const int tx = s.show_back ? 28 : 12;
       const int maxw = x + 10 - tx > 0 ? x + 10 - tx : 0;
-      wref_text_non_tab(dark ? UI2_TS_BAR_DARK : UI2_TS_BAR, s.title, tx, 22, 0, maxw);
+      wref_text_non_tab(dark ? dark_st : UI2_TS_BAR, s.title, tx, UI2_BAR_TEXT_BASELINE, 0, maxw);
     } else if (s.time) {
-      wref_text_non_tab(UI2_TS_BAR_DARK, s.time, 180, 22, 1, 0);
+      wref_text_non_tab(dark_st, s.time, 180, UI2_BAR_TEXT_BASELINE, 1, 0);
     }
   };
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < 9; i++) {
     w_reset_pair(52 + i);
     bar_ref(cases[i]);
     w_render_got([&]() { ui2_bar_draw(cases[i]); }, 181);
@@ -3472,6 +3554,7 @@ static void ui2_test_widget_overlays(void) {
       if (g_u2_got[i] != base.fb[i]) diffed++;
       if (g_u2_got[i] == base.fb[i] && g_u2_got[i] == u2_pat(i % W + 101, i / W + 101 * 3)) samebad++;
     }
+    (void)samebad;
     check(diffed > 1000 && diffed < W * H, "dialog fade=128 drew nothing/full unexpectedly (diff=%d)", diffed);
   }
   // Toast exact for "Added to queue" (geom matches mock) and long text clamp.
@@ -3480,16 +3563,28 @@ static void ui2_test_widget_overlays(void) {
     t.text = "Added to queue";
     t.show_check = true;
     t.y = 388;
+    // Reference layout from the widget toast geometry (width follows the
+    // new Heros Bold 19 text width; face clamp 216..344, check 32+8 gap).
+    const int tw = ui2_text_style_width(UI2_TS_BUTTON, t.text);
+    const int content_w = 40 + tw;
+    int face_w = content_w + 36;
+    if (face_w < 216) face_w = 216;
+    if (face_w > 344) face_w = 344;
+    const int face_x = (W - face_w) / 2;
+    const int inner = face_w - 36;
+    const int start_x = content_w <= inner ? face_x + (face_w - content_w) / 2 : face_x + 18;
+    const int text_x = start_x + 40;
+    const int max_w = face_x + face_w - 18 - text_x;
     w_reset_pair(102);
-    // Reference layout from UI2-SPEC v2 toast table: face 248 x 80, check 91,412, text 131,434.
-    wref_nine_name("toast", 56, 388, 248, 80);
-    if (const Ui2Pic *cp = ui2_pic("toast_check")) wref_pic(*cp, 91, 412);
-    wref_text_non_tab(UI2_TS_BUTTON, t.text, 131, 434, 0, 170);
+    wref_nine_name("toast", face_x - 16, 388, face_w + 32, 80);
+    if (const Ui2Pic *cp = ui2_pic("toast_check")) wref_pic(*cp, start_x, 388 + 16 + 8);
+    wref_text_non_tab(UI2_TS_BUTTON, t.text, text_x, 388 + 16 + 30, 0, max_w);
     w_render_got([&]() { ui2_toast_draw(t); }, 167);
     u2_diff_buf("ui2_widgets toast", g_u2_got, g_u2_ref, "Added to queue");
     Ui2TouchRect tt = ui2_toast_touch(t);
-    check(tt.x == 72 && tt.y == 404 && tt.w == 216 && tt.h == 48, "toast touch rect wrong (%d,%d %dx%d)",
-          tt.x, tt.y, tt.w, tt.h);
+    check(tt.x == face_x && tt.y == 404 && tt.w == face_w && tt.h == 48,
+          "toast touch rect wrong (%d,%d %dx%d want %d,%d %dx48)", tt.x, tt.y, tt.w, tt.h,
+          face_x, 404, face_w);
     // Missing check shifts text left but stays inside face.
     Ui2ToastSpec t2 = t;
     t2.show_check = false;
@@ -4059,9 +4154,15 @@ static void check_bars_screens(void) {
     settle();
     Snap paused = take_snap();
     int pop = 0, pmatch = 0;
-    sprite_opaque_match(paused, "stat_play_light", 304, 8, &pop, &pmatch);
-    check(pop > 20 && pmatch * 4 < pop, "bar still shows the play sign while paused (%d/%d px)",
-          pmatch, pop);
+    int pau_op = 0, pau_match = 0, pl_op = 0, pl_match = 0;
+    sprite_opaque_match(paused, "stat_pause_light", 304, 8, &pau_op, &pau_match);
+    sprite_opaque_match(paused, "stat_play_light", 304, 8, &pl_op, &pl_match);
+    logf("// paused bar: pause=%d/%d play=%d/%d\n", pau_match, pau_op, pl_match, pl_op);
+    check(pau_op > 20 && pau_match * 4 >= pau_op * 3,
+          "bar pause sign missing while paused (%d/%d px)", pau_match, pau_op);
+    check(pl_op == 0 || pl_match < pau_match,
+          "bar play sign matches paused bar as well as pause sign (%d vs %d)", pl_match, pau_match);
+    (void)pop; (void)pmatch;
     // The rest of the light bar (fill/title/back/battery) is unchanged; only the sign zone differs.
     uint64_t outside = snap_diff_region(playing, paused, 0, 0, 280, 32) +
                        snap_diff_region(playing, paused, 320, 0, 360, 32);
@@ -4093,13 +4194,14 @@ static void check_screen_geometry(void) {
     // Row icons at x12, y+14: list_playlists visible at 12,110.
     const Ui2Pic *li = ui2_pic("list_playlists");
     check(li != nullptr, "list_playlists missing");
-    // Compare only opaque pixels of icon over white row background (row_white at 96..159).
+    // Compare opaque pixels of the regenerated list sign over the white row
+    // (row 1 Playlists at y96..159); antialiased edge pixels are skipped.
     int bad = 0, n = 0;
     if (li) {
       for (int sy = 0; sy < li->h; sy++)
         for (int sx = 0; sx < li->w; sx++) {
           uint16_t c; int a;
-          if (!u2ref_lookup(*li, sy, sx, &c, &a) || a < 200) continue;
+          if (!u2ref_lookup(*li, sy, sx, &c, &a) || a < 255) continue;
           n++;
           if (s.fb[(96 + 14 + sy) * W + (12 + sx)] != c) bad++;
         }
@@ -4648,7 +4750,7 @@ static void check_now_playing_actions(void) {
     // Cover is 312x312 at 24,76: interior differs from panel, and the cover
     // pattern reaches all four edges of that box (not 240 or 200 px).
     int art = 0;
-    for (int y = 76; y < 388; y++)
+    for (int y = 98; y < 388; y++)
       for (int x = 24; x < 336; x++) {
         uint16_t c = s.fb[y * W + x];
         if (maxch(c) > 30) art++;
@@ -4657,7 +4759,7 @@ static void check_now_playing_actions(void) {
     // No cover should look different in the cover region.
     state_ok("now_playing_no_cover");
     Snap nc = take_snap();
-    uint64_t cdiff = snap_diff_region(s, nc, 24, 76, 336, 388);
+    uint64_t cdiff = snap_diff_region(s, nc, 24, 98, 336, 388);
     check(cdiff > 20000, "now_playing_no_cover cover differs by only %llu px",
           (unsigned long long)cdiff);
     // Tile region edges sample: symmetric pattern border different from background panel.
@@ -4704,12 +4806,12 @@ static void check_now_playing_actions(void) {
     hui_playback pb;
     hui_get_playback(&pb);
     int rep0 = pb.repeat;
-    tap(36, 172);
+    tap(36, 194);
     hui_get_playback(&pb);
     check(pb.repeat != rep0, "NP repeat tap did not change repeat (%d -> %d)", rep0, (int)pb.repeat);
     // Shuffle toggle
     int sh0 = pb.shuffle;
-    tap(108, 172);
+    tap(108, 194);
     hui_get_playback(&pb);
     check(pb.shuffle != sh0, "NP shuffle tap did not toggle");
     // Heart favourite toggles via hui track
@@ -4717,13 +4819,13 @@ static void check_now_playing_actions(void) {
     memset(&tr0, 0, sizeof tr0);
     hui_get_track(ui2_app().track_id, &tr0);
     int fav0 = tr0.favorite;
-    tap(180, 172);
+    tap(180, 194);
     hui_track tr1;
     memset(&tr1, 0, sizeof tr1);
     hui_get_track(ui2_app().track_id, &tr1);
     check(tr1.favorite != fav0, "NP heart tap did not toggle favourite");
     // Lyrics icon opens lyrics view, words tap returns controls.
-    tap(252, 172);
+    tap(252, 194);
     settle();
     Snap lyr = take_snap();
     check(snap_diff(c0, lyr) > 2000, "NP lyrics tap did not change view");
@@ -4732,7 +4834,7 @@ static void check_now_playing_actions(void) {
     check(ui2_app_test_sheet_amount() > 0.99f, "NP words tap did not return controls");
     // Queue icon pushes the Queue screen.
     state_ok("now_playing_controls");
-    tap(324, 172);
+    tap(324, 194);
     settle();
     check(halo_music_ui_screen_current() == 16, "NP queue icon cur=%d expected 16",
           halo_music_ui_screen_current());
@@ -4771,8 +4873,8 @@ static void check_now_playing_actions(void) {
     Snap lu = take_snap();
     state_ok("now_playing_lyrics_loading");
     Snap ll = take_snap();
-    check(snap_diff_region(ly, lu, 24, 76, 336, 388) > 500, "lyrics/unavailable views identical");
-    check(snap_diff_region(ly, ll, 24, 76, 336, 388) > 200, "lyrics/loading views identical");
+    check(snap_diff_region(ly, lu, 24, 98, 336, 388) > 500, "lyrics/unavailable views identical");
+    check(snap_diff_region(ly, ll, 24, 98, 336, 388) > 200, "lyrics/loading views identical");
     // In-page queue state: tap row returns to cover; toolbar state differs.
     state_ok("now_playing_queue");
     Snap qp = take_snap();
@@ -4816,9 +4918,9 @@ static void check_round9_np_backdrop(void) {
   Snap nc = take_snap();
   state_ok("now_playing_paused");
   Snap np2 = take_snap();
-  uint64_t side_diff = snap_diff_region(np2, nc, 0, 76, 24, 388) +
-                       snap_diff_region(np2, nc, 336, 76, 360, 388);
-  uint64_t top_diff = snap_diff_region(np2, nc, 24, 32, 336, 76);
+  uint64_t side_diff = snap_diff_region(np2, nc, 0, 98, 24, 388) +
+                       snap_diff_region(np2, nc, 336, 98, 360, 388);
+  uint64_t top_diff = snap_diff_region(np2, nc, 24, 32, 336, 98);
   uint64_t bot_diff = snap_diff_region(np2, nc, 24, 388, 336, 480);
   logf("// NP blurred backdrop vs no-cover: side_diff=%llu top_diff=%llu bot_diff=%llu\n",
        (unsigned long long)side_diff, (unsigned long long)top_diff,
@@ -4833,7 +4935,7 @@ static void check_round9_np_backdrop(void) {
   {
     long step_sum = 0;
     int step_n = 0, lmin = 999, lmax = -1;
-    for (int y = 80; y < 384; y++) {
+    for (int y = 100; y < 386; y++) {
       int prev = luma(np2.fb[y * W + 0]);
       for (int x = 1; x < 24; x++) {
         int l = luma(np2.fb[y * W + x]);
@@ -4872,7 +4974,7 @@ static void check_round9_np_backdrop(void) {
         check(hui_fake_art_requests() == 0, "NP new art full redraw re-read cover %u times",
               hui_fake_art_requests());
         Snap np_new = take_snap();
-        uint64_t nd = snap_diff_region(np2, np_new, 0, 76, 24, 388);
+        uint64_t nd = snap_diff_region(np2, np_new, 0, 98, 24, 388);
         check(nd > 100, "NP backdrop did not change with new song art (%llu px)",
               (unsigned long long)nd);
       } else {
@@ -5345,7 +5447,7 @@ static void check_round10_reset(void) {
         "Reset error row did not grey/change");
   check(dark_count(error_row, 20, 340, 300, 372, 80) == 0,
         "Reset error row title is still dark");
-  check_text_ink("Reset error row sub", error_row, UI2_TS_SUB, "Unavailable", 20, 336 + 50, 298);
+  check_text_ink("Reset error row sub", error_row, UI2_TS_SUB_SETTINGS, "Unavailable", 20, 336 + 50, 298);
   Snap error_row2 = take_snap();
   tap(180, 368);  // blocked while reset_err_rc != 0
   settle();
@@ -5469,7 +5571,7 @@ static void check_round10_radios(void) {
     int rem = hui_fake_bt_scan_ms();
     check(rem >= 11000 && rem <= 12000, "BT scan remaining %d expected ~12000", rem);
     Snap scr = take_snap();
-    check_text_ink("BT scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 39,
+    check_text_ink("BT scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 40,
                    280);
     check_busy_anim("BT scanning", 82, 113, 110, 141);
     rem = hui_fake_bt_scan_ms();
@@ -5479,7 +5581,7 @@ static void check_round10_radios(void) {
     check(ui2_app().services.bt_scanning == 1 && hui_fake_bt_scan_ms() > 0,
           "BT scan ended early (ms=%d)", hui_fake_bt_scan_ms());
     check_text_ink("BT near-end Searching", near, UI2_TS_ROW_OFF, "Searching...", 20,
-                   143 + 39, 280);
+                   143 + 40, 280);
     hui_services sv;  // no UI list/action before the search ends
     hui_get_services(&sv);
     tap_release_only(180, 175, 1);
@@ -5510,7 +5612,7 @@ static void check_round10_radios(void) {
     // scroll, not drawn at y=335; the Sound Quality card stays fixed at y=346.
     check_text_ink("BT fixed Sound Quality", res, UI2_TS_ROW, "Sound Quality", 20, 346 + 27,
                    232);
-    check_text_ink("BT fixed Sound Quality sub", res, UI2_TS_SUB, "Automatic", 20, 346 + 50,
+    check_text_ink("BT fixed Sound Quality sub", res, UI2_TS_SUB_SETTINGS, "Automatic", 20, 346 + 50,
                    232);
     check_idle_clean("BT scan results");
   }
@@ -5529,7 +5631,7 @@ static void check_round10_radios(void) {
             strstr(ui2_app().toast_active, "Bluetooth is busy") != nullptr),
           "BT pair called connect after pair / busy toast '%s'", ui2_app().toast_active);
     Snap conn = take_snap();
-    check_text_ink("BT connected sub", conn, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50, 232);
+    check_text_ink("BT connected sub", conn, UI2_TS_SUB_SETTINGS, "Connected, SBC", 20, 143 + 50, 232);
   }
   // Non-audio row: grey, left tap does nothing; detail Connect disabled.
   {
@@ -5551,7 +5653,7 @@ static void check_round10_radios(void) {
           "BT audio=0 detail wrong screen=%d mode=%d title='%s'", p ? p->screen : -9,
           p ? p->launch.mode : -9, p ? p->title : "?");
     Snap det = take_snap();
-    check_text_ink("BT audio=0 detail sub", det, UI2_TS_SUB, "Not an audio device", 20, 90, 280);
+    check_text_ink("BT audio=0 detail sub", det, UI2_TS_SUB_SETTINGS, "Not an audio device", 20, 90, 280);
     check_text_ink("BT audio=0 detail Forget", det, UI2_TS_ROW, "Forget Device", 20, 104 + 27,
                    280);
     check_text_ink("BT audio=0 detail Sound Quality", det, UI2_TS_ROW, "Sound Quality", 20,
@@ -5639,7 +5741,7 @@ static void check_round10_radios(void) {
     Snap stop = take_snap();
     check_text_ink("BT stopped No devices", stop, UI2_TS_ROW_OFF, "No devices", 20, 143 + 27,
                    280);
-    check_text_ink("BT stopped sub", stop, UI2_TS_SUB, "Tap Devices to scan", 20, 143 + 50, 280);
+    check_text_ink("BT stopped sub", stop, UI2_TS_SUB_SETTINGS, "Tap Devices to scan", 20, 143 + 50, 280);
     check(snap_diff_region(scanning, stop, 82, 113, 110, 141) > 0,
           "BT busy sign still visible after cancel");
   }
@@ -5682,7 +5784,7 @@ static void check_round10_radios(void) {
     int rem = hui_fake_wifi_scan_ms();
     check(rem >= 11000 && rem <= 12000, "WiFi scan remaining %d expected ~12000", rem);
     Snap scr = take_snap();
-    check_text_ink("WiFi scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 39,
+    check_text_ink("WiFi scanning Searching", scr, UI2_TS_ROW_OFF, "Searching...", 20, 143 + 40,
                    280);
     check_busy_anim("WiFi scanning", 90, 113, 118, 141);
     rem = hui_fake_wifi_scan_ms();
@@ -5692,7 +5794,7 @@ static void check_round10_radios(void) {
     check(ui2_app().services.wifi_scanning == 1 && hui_fake_wifi_scan_ms() > 0,
           "WiFi scan ended early (ms=%d)", hui_fake_wifi_scan_ms());
     check_text_ink("WiFi near-end Searching", near, UI2_TS_ROW_OFF, "Searching...", 20,
-                   143 + 39, 280);
+                   143 + 40, 280);
     rem = hui_fake_wifi_scan_ms();
     if (rem > 0) hui_tick((uint32_t)rem + 50);
     frame_once();
@@ -5706,11 +5808,11 @@ static void check_round10_radios(void) {
     // then Attic (-67) in the fixed 3-row viewport. Guest/Studio scroll inside.
     check_text_ink("WiFi row0 Home", res, UI2_TS_ROW, "Home", 20, 143 + 27, 232);
     check_text_ink("WiFi row1 Cabin", res, UI2_TS_ROW, "Cabin", 20, 207 + 27, 232);
-    check_text_ink("WiFi row2 Attic", res, UI2_TS_ROW, "Attic", 20, 271 + 39, 232);
-    check_text_ink("WiFi Home Saved", res, UI2_TS_SUB, "Saved", 20, 143 + 50, 232);
+    check_text_ink("WiFi row2 Attic", res, UI2_TS_ROW, "Attic", 20, 271 + 40, 232);
+    check_text_ink("WiFi Home Saved", res, UI2_TS_SUB_SETTINGS, "Saved", 20, 143 + 50, 232);
     check(dark_count(res, 314, 143 + 20, 338, 143 + 44, 240) > 8,
           "WiFi Home in-range row has no signal bars");
-    check_text_ink("WiFi Cabin out-of-range text", res, UI2_TS_SUB, "Saved, not in range", 20,
+    check_text_ink("WiFi Cabin out-of-range text", res, UI2_TS_SUB_SETTINGS, "Saved, not in range", 20,
                    207 + 50, 232);
     check(dark_count(res, 314, 207 + 20, 338, 207 + 44, 240) == 0,
           "WiFi Cabin rssi0 row drew signal bars");
@@ -5749,7 +5851,7 @@ static void check_round10_radios(void) {
     check(ui2_app().services.wifi_scanning == 0, "WiFi empty state scanning");
     check_text_ink("WiFi empty No networks", empty, UI2_TS_ROW_OFF, "No networks", 20, 143 + 27,
                    280);
-    check_text_ink("WiFi empty sub", empty, UI2_TS_SUB, "Tap Networks to scan", 20, 143 + 50,
+    check_text_ink("WiFi empty sub", empty, UI2_TS_SUB_SETTINGS, "Tap Networks to scan", 20, 143 + 50,
                    280);
     check_idle_clean("WiFi empty list");
   }
@@ -5764,9 +5866,9 @@ static void check_round10_radios(void) {
     Snap pre = take_snap();
     check_text_ink("WiFi pre Home title", pre, UI2_TS_ROW, "Home", 20, 143 + 27, 232);
     check_text_ink("WiFi pre Cabin title", pre, UI2_TS_ROW, "Cabin", 20, 207 + 27, 232);
-    check_text_ink("WiFi pre Home Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
+    check_text_ink("WiFi pre Home Saved not in range", pre, UI2_TS_SUB_SETTINGS, "Saved, not in range", 20,
                    143 + 50, 232);
-    check_text_ink("WiFi pre Cabin Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
+    check_text_ink("WiFi pre Cabin Saved not in range", pre, UI2_TS_SUB_SETTINGS, "Saved, not in range", 20,
                    207 + 50, 232);
     check(dark_count(pre, 314, 143 + 20, 338, 143 + 44, 240) == 0,
           "WiFi pre-scan Home rssi0 drew signal bars");
@@ -5774,21 +5876,21 @@ static void check_round10_radios(void) {
           "WiFi pre-scan Cabin rssi0 drew signal bars");
     check_text_ink("AirPlay row title", pre, UI2_TS_ROW, "AirPlay", 20, 346 + 27, 232);
     check_text_ink("DLNA row title", pre, UI2_TS_ROW, "DLNA", 20, 410 + 27, 232);
-    check_text_ink("AirPlay row Off", pre, UI2_TS_SUB, "Off", 20, 346 + 50, 232);
-    check_text_ink("DLNA row Off", pre, UI2_TS_SUB, "Off", 20, 410 + 50, 232);
+    check_text_ink("AirPlay row Off", pre, UI2_TS_SUB_SETTINGS, "Off", 20, 346 + 50, 232);
+    check_text_ink("DLNA row Off", pre, UI2_TS_SUB_SETTINGS, "Off", 20, 410 + 50, 232);
     tap(180, 377);  // AirPlay toggle on
     settle();
     check(hui_setting_get(HUI_SET_AIRPLAY_ON) == 1 && hui_setting_get(HUI_SET_DLNA_ON) == 0,
           "AirPlay tap did not set only AirPlay (%d/%d)",
           (int)hui_setting_get(HUI_SET_AIRPLAY_ON), (int)hui_setting_get(HUI_SET_DLNA_ON));
     Snap after_ap = take_snap();
-    check_text_ink("AirPlay Needs Wi-Fi", after_ap, UI2_TS_SUB, "Needs Wi-Fi", 20, 396, 232);
-    check_text_ink("DLNA still Off", after_ap, UI2_TS_SUB, "Off", 20, 460, 232);
+    check_text_ink("AirPlay Needs Wi-Fi", after_ap, UI2_TS_SUB_SETTINGS, "Needs Wi-Fi", 20, 396, 232);
+    check_text_ink("DLNA still Off", after_ap, UI2_TS_SUB_SETTINGS, "Off", 20, 460, 232);
     tap(180, 442);  // DLNA toggle on
     settle();
     check(hui_setting_get(HUI_SET_DLNA_ON) == 1, "DLNA tap did not set DLNA");
     Snap after_both = take_snap();
-    check_text_ink("DLNA Needs Wi-Fi", after_both, UI2_TS_SUB, "Needs Wi-Fi", 20, 460, 232);
+    check_text_ink("DLNA Needs Wi-Fi", after_both, UI2_TS_SUB_SETTINGS, "Needs Wi-Fi", 20, 460, 232);
     tap(180, 377);
     tap(180, 442);
     settle();
@@ -5801,7 +5903,7 @@ static void check_round10_radios(void) {
     state_ok("wifi_connected");
     settle();
     Snap wc = take_snap();
-    check_text_ink("WiFi connected row sub", wc, UI2_TS_SUB, "Connected", 20, 143 + 50, 232);
+    check_text_ink("WiFi connected row sub", wc, UI2_TS_SUB_SETTINGS, "Connected", 20, 143 + 50, 232);
     check(dark_count(wc, 314, 143 + 20, 338, 143 + 44, 240) > 8,
           "WiFi connected row has no signal bars");
   }
@@ -5814,24 +5916,24 @@ static void check_round10_radios(void) {
     show_screen(18);
     settle();
     Snap top = take_snap();
-    check_text_ink("Settings top BT Not Connected", top, UI2_TS_SUB, "Not Connected", 20, 90, 298);
-    check_text_ink("Settings top WiFi Not Connected", top, UI2_TS_SUB, "Not Connected", 20, 154,
+    check_text_ink("Settings top BT Not Connected", top, UI2_TS_SUB_SETTINGS, "Not Connected", 20, 90, 298);
+    check_text_ink("Settings top WiFi Not Connected", top, UI2_TS_SUB_SETTINGS, "Not Connected", 20, 154,
                    298);
     state_ok("bt_connected");
     show_screen(18);
     settle();
     top = take_snap();
-    check_text_ink("Settings top BT connected name", top, UI2_TS_SUB, "Nova Buds", 20, 90, 298);
+    check_text_ink("Settings top BT connected name", top, UI2_TS_SUB_SETTINGS, "Nova Buds", 20, 90, 298);
     state_ok("wifi_connected");
     show_screen(18);
     settle();
     top = take_snap();
-    check_text_ink("Settings top WiFi connected ssid", top, UI2_TS_SUB, "Home", 20, 154, 298);
+    check_text_ink("Settings top WiFi connected ssid", top, UI2_TS_SUB_SETTINGS, "Home", 20, 154, 298);
     settings_reset_clean();
     state_ok("settings");
     top = take_snap();
-    check_text_ink("Settings top BT Off", top, UI2_TS_SUB, "Off", 20, 90, 298);
-    check_text_ink("Settings top WiFi Off", top, UI2_TS_SUB, "Off", 20, 154, 298);
+    check_text_ink("Settings top BT Off", top, UI2_TS_SUB_SETTINGS, "Off", 20, 90, 298);
+    check_text_ink("Settings top WiFi Off", top, UI2_TS_SUB_SETTINGS, "Off", 20, 154, 298);
   }
   settings_reset_clean();
 }
@@ -5857,7 +5959,7 @@ static void check_round10_general_sleep(void) {
   for (const ToggleRow &tr : rows) {
     state_ok("general");
     Snap s = take_snap();
-    check_text_ink(tr.label, s, UI2_TS_ROW, tr.label, 20, tr.row_y + 39, 248);
+    check_text_ink(tr.label, s, UI2_TS_ROW, tr.label, 20, tr.row_y + 40, 248);
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
     settings_snapshot_all(before);
     int32_t old = hui_setting_get(tr.id);
@@ -5887,10 +5989,10 @@ static void check_round10_general_sleep(void) {
           "General Resume page wrong title='%s' arg=%d", p ? p->title : "?",
           p ? p->launch.arg : -1);
     Snap rs = take_snap();
-    check_text_ink("Resume Off row", rs, UI2_TS_ROW, "Off", 20, 40 + 39, 492);
-    check_text_ink("Resume Track row", rs, UI2_TS_ROW, "Track", 20, 104 + 39, 492);
+    check_text_ink("Resume Off row", rs, UI2_TS_ROW, "Off", 20, 40 + 40, 492);
+    check_text_ink("Resume Track row", rs, UI2_TS_ROW, "Track", 20, 104 + 40, 492);
     check_text_ink("Resume Track+pos row", rs, UI2_TS_ROW_BLUE, "Track and position", 20,
-                   168 + 39, 290);
+                   168 + 40, 290);
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
     settings_snapshot_all(before);
     tap(180, 136);
@@ -5912,9 +6014,9 @@ static void check_round10_general_sleep(void) {
           "Screen and Sleep tap title '%s'", p ? p->title : "?");
     Snap sleep = take_snap();
     check_text_ink("Player Off row label", sleep, UI2_TS_ROW, "Player Off", 20, 241 + 27, 298);
-    check_text_ink("Player Off row 5 min", sleep, UI2_TS_SUB, "5 min", 20, 241 + 50, 298);
+    check_text_ink("Player Off row 5 min", sleep, UI2_TS_SUB_SETTINGS, "5 min", 20, 241 + 50, 298);
     check_text_ink("Charging Light row label", sleep, UI2_TS_ROW, "Charging Light", 20,
-                   380 + 39, 248);
+                   380 + 40, 248);
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
     settings_snapshot_all(before);
     tap(180, 412);
@@ -5939,11 +6041,11 @@ static void check_round10_general_sleep(void) {
           "Player Off page wrong title='%s' arg=%d", p ? p->title : "?",
           p ? p->launch.arg : -1);
     Snap ps = take_snap();
-    check_text_ink("Player Off slider left Off", ps, UI2_TS_SUB, "Off", 16, 86, 36);
-    check_label_ink_box("Player Off slider left Off ink", ps, UI2_TS_SUB, "Off", 12, 86, 52);
+    check_text_ink("Player Off slider left Off", ps, UI2_TS_SUB_SETTINGS, "Off", 16, 86, 36);
+    check_label_ink_box("Player Off slider left Off ink", ps, UI2_TS_SUB_SETTINGS, "Off", 12, 86, 52);
     check(dark_count(ps, 280, 70, 350, 90, 228) > 5,
           "Player Off slider right '120 min' label missing");
-    check_label_ink_box("Player Off slider right range ink", ps, UI2_TS_SUB, "120 min", 270, 86,
+    check_label_ink_box("Player Off slider right range ink", ps, UI2_TS_SUB_SETTINGS, "120 min", 270, 86,
                         346, 6, 180);
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
     settings_snapshot_all(before);
@@ -6255,7 +6357,7 @@ static void check_general_time_row(const char *what, const char *expected) {
   Snap g = take_snap();
   check(strcmp(ui2_app().clock_buf, expected) == 0, "%s: clock_buf='%s' expected '%s'", what,
         ui2_app().clock_buf, expected);
-  check_text_ink(what, g, UI2_TS_SUB, expected, 20, 133 + 50, 298);
+  check_text_ink(what, g, UI2_TS_SUB_SETTINGS, expected, 20, 133 + 50, 298);
 }
 
 static void check_round10_clock_row(void) {
@@ -7445,11 +7547,10 @@ static void check_motion_home(void) {
     MotionScript sc;
     motion_script_home_drag(sc, 300, 240, 120, 240, 360.0, 90.0, true);
     float max_err = 0.0f;
-    int saw_drag = 0, drag_frames = 0, released = 0, fi_dbg = 0;
+    int saw_drag = 0, drag_frames = 0, released = 0;
     float off_after_down = 0;
     bool first = true;
     for (int fi = 0; fi < 160; fi++) {
-      fi_dbg = fi;
       MotionFrame m = motion_frame(sc);
       float off = halo_music_ui_test_pager_offset();
       if (first) {
@@ -7770,7 +7871,7 @@ static void check_motion_now(void) {
     settle();
     hui_get_playback(&pb0);
     float start_frac = (float)pb0.position_ms / (float)dur;
-    touch_down_xy(150, 128);
+    touch_down_xy(150, 150);
     frame_once();
     check(ui2_app_test_scrubbing() == 1, "scrub did not claim on touch");
     float sm0 = ui2_app_test_scrub_ms();
@@ -7782,7 +7883,7 @@ static void check_motion_now(void) {
     int smooth_steps = 0;
     for (int i = 1; i <= 8; i++) {
       int x = 150 + 10 * i;
-      touch_move_xy(x, 128);
+      touch_move_xy(x, 150);
       frame_once();
       float ms = ui2_app_test_scrub_ms();
       float frac = ms / (float)dur;
@@ -7799,7 +7900,7 @@ static void check_motion_now(void) {
     float expected_seek = ui2_app_test_scrub_ms();
     check(expected_seek > sm0 + (float)dur * 0.15f, "scrub barely moved (%.0f -> %.0f)",
           (double)sm0, (double)expected_seek);
-    touch_up_xy(230, 128);
+    touch_up_xy(230, 150);
     frame_once();  // frozen-down sample frame (input lookback) updates scrub target
     float seek_target = ui2_app_test_scrub_ms();
     frame_once();  // release: seek to the held scrub target
@@ -7827,6 +7928,7 @@ static void check_motion_now(void) {
     check(fabsf(ui2_app_test_volume_frac() - start) < 0.02f, "NP volume jumped on touch (%.3f vs %.3f)",
           (double)ui2_app_test_volume_frac(), (double)start);
     float maxpx = 0.0f;
+    (void)maxpx;
     for (int i = 1; i <= 8; i++) {
       int x = x0 + delta_px * i / 8;
       touch_move_xy(x, 458);
@@ -8798,7 +8900,7 @@ static void check_round11_sort(void) {
   state_ok("songs");
   {
     Snap s = take_snap();
-    check_text_ink("sort Songs Shuffle row", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39, 250);
+    check_text_ink("sort Songs Shuffle row", s, UI2_TS_ROW, "Shuffle", 16, 32 + 40, 250);
     check_text_ink("sort Songs top song Aerial", s, UI2_TS_ROW, "Aerial", 16, 96 + 27, 306);
   }
 
@@ -8872,7 +8974,7 @@ static void check_round11_sort(void) {
       check(abs(sc - 32) <= 2, "%s drag top scroll=%d expected 32", ic.state, sc);
       Snap s = take_snap();
       if (ic.screen == 5)
-        check_text_ink("sort Songs after top drag Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39,
+        check_text_ink("sort Songs after top drag Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 40,
                        250);
       else if (ic.screen == 2)
         check_text_ink("sort Artists after top drag Aerial", s, UI2_TS_ROW, "Aerial", 76,
@@ -9016,29 +9118,55 @@ static void check_round11_sort(void) {
     Snap s = take_snap();
     check_text_ink("sort reset Songs seeded row", s, UI2_TS_ROW, "Aerial Lines", 16, 96 + 27,
                    306);
-    check_text_ink("sort reset Songs Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39, 250);
+    check_text_ink("sort reset Songs Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 40, 250);
   }
   fake_restore_defaults();
 }
 
+// Round 13 NP cover: visible 312 x 290 crop at (24,98), source rows 11..300.
+// Interior x25..334 y99..386 matches the source 1:1; the four 1 px edges are
+// darkened 30 % and checked separately.
 static int np_cover_312_mismatch(const Snap &s, const uint16_t *src312) {
   if (!src312) return 1000000;
   int bad = 0;
-  for (int dy = 1; dy <= 310; dy++)
-    for (int dx = 1; dx <= 310; dx++)
-      if (s.fb[(76 + dy) * W + (24 + dx)] != src312[dy * 312 + dx]) bad++;
+  for (int ry = 12; ry <= 299; ry++)
+    for (int rx = 1; rx <= 310; rx++)
+      if (s.fb[(98 + (ry - 11)) * W + (24 + rx)] != src312[ry * 312 + rx]) bad++;
+  return bad;
+}
+static int np_cover_crop_edge_mismatch(const Snap &s, const uint16_t *src312) {
+  if (!src312) return 1000000;
+  int bad = 0;
+  const uint16_t black = ui2_rgb565(0x000000u);
+  for (int ry = 11; ry <= 300; ry++) {
+    const int dy = 98 + (ry - 11);
+    for (int rx = 0; rx < 312; rx++) {
+      const bool edge_y = ry == 11 || ry == 300;
+      const bool edge_x = rx == 0 || rx == 311;
+      if (!edge_y && !edge_x) continue;
+      const int dx = 24 + rx;
+      uint16_t want;
+      if (edge_x && !edge_y) {
+        // Side edge darkens once; corners are only darkened by the top/bottom row.
+        want = w_blend(src312[ry * 312 + rx], black, 77);
+      } else {
+        want = w_blend(src312[ry * 312 + rx], black, 77);
+      }
+      if (s.fb[dy * W + dx] != want) bad++;
+    }
+  }
   return bad;
 }
 static int np_cover_mapped_mismatch(const Snap &s, const uint16_t *src, int sw) {
   if (!src) return 1000000;
   int bad = 0;
-  for (int dy = 1; dy <= 310; dy++)
-    for (int dx = 1; dx <= 310; dx++) {
-      int sy = (dy * sw) / 312;
-      int sx = (dx * sw) / 312;
+  for (int ry = 12; ry <= 299; ry++)
+    for (int rx = 1; rx <= 310; rx++) {
+      int sy = (ry * sw) / 312;
+      int sx = (rx * sw) / 312;
       if (sy >= sw) sy = sw - 1;
       if (sx >= sw) sx = sw - 1;
-      if (s.fb[(76 + dy) * W + (24 + dx)] != src[sy * sw + sx]) bad++;
+      if (s.fb[(98 + (ry - 11)) * W + (24 + rx)] != src[sy * sw + sx]) bad++;
     }
   return bad;
 }
@@ -9158,10 +9286,10 @@ static void check_round11_np_art312(void) {
               hui_art_pending(art1, 360) == 0,
           "312 old cover: pending 312/240/360=%d/%d/%d", hui_art_pending(art1, 312),
           hui_art_pending(art1, 240), hui_art_pending(art1, 360));
-    check(snap_diff_region(req_snap, base, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(req_snap, base, 24, 98, 336, 388) == 0,
           "312 old cover: old cover pixels changed while 312 pending");
-    check(snap_diff_region(req_snap, base, 0, 76, 24, 388) == 0 &&
-              snap_diff_region(req_snap, base, 336, 76, 360, 388) == 0,
+    check(snap_diff_region(req_snap, base, 0, 98, 24, 388) == 0 &&
+              snap_diff_region(req_snap, base, 336, 98, 360, 388) == 0,
           "312 old cover: side panels changed while 312 pending");
     int wait_frames = 0;
     Snap dec_snap;
@@ -9169,7 +9297,7 @@ static void check_round11_np_art312(void) {
     for (int i = 1; i <= 30; i++) {
       frame_once();
       Snap sn = take_snap();
-      if (snap_diff_region(sn, base, 24, 76, 336, 388) > 0) {
+      if (snap_diff_region(sn, base, 24, 98, 336, 388) > 0) {
         dec_snap = sn;
         decoded = true;
         break;
@@ -9180,10 +9308,10 @@ static void check_round11_np_art312(void) {
       check(hui_art_pending(art1, 312) == 1 && hui_art_pending(art1, 240) == 0 &&
                 hui_art_pending(art1, 360) == 0,
             "312 old cover: waiting frame %d pending flags wrong", i);
-      check(snap_diff_region(sn, base, 24, 76, 336, 388) == 0,
+      check(snap_diff_region(sn, base, 24, 98, 336, 388) == 0,
             "312 old cover: cover changed while waiting at frame %d", i);
-      check(snap_diff_region(sn, base, 0, 76, 24, 388) == 0 &&
-                snap_diff_region(sn, base, 336, 76, 360, 388) == 0,
+      check(snap_diff_region(sn, base, 0, 98, 24, 388) == 0 &&
+                snap_diff_region(sn, base, 336, 98, 360, 388) == 0,
             "312 old cover: side panels changed while waiting at frame %d", i);
     }
     check(decoded, "312 old cover: never decoded");
@@ -9196,7 +9324,7 @@ static void check_round11_np_art312(void) {
     check(hui_fake_art_requests() == 2, "312 old cover: app cover cache miss after decode");
     int bad = np_cover_312_mismatch(dec_snap, src312);
     check(bad == 0, "312 old cover: decoded 312 pixels mismatch %d", bad);
-    check(snap_diff_region(dec_snap, base, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(dec_snap, base, 24, 98, 336, 388) > 20000,
           "312 old cover: cover did not change on decode");
     for (int i = 0; i < 6; i++) frame_once();
     Snap stable = take_snap();
@@ -9249,7 +9377,7 @@ static void check_round11_np_art312(void) {
     for (int i = 1; i <= 20; i++) {
       frame_once();
       Snap sn = take_snap();
-      if (snap_diff_region(sn, ph, 24, 76, 336, 388) > 0) {
+      if (snap_diff_region(sn, ph, 24, 98, 336, 388) > 0) {
         dec_snap = sn;
         decoded = true;
         break;
@@ -9258,7 +9386,7 @@ static void check_round11_np_art312(void) {
       check(hui_fake_art_requests() == 1, "312 startup: wait frame %d requests=%u", i,
             hui_fake_art_requests());
       check(hui_art_pending(art, 312) == 1, "312 startup: 312 no longer pending at wait %d", i);
-      check(snap_diff_region(sn, ph, 24, 76, 336, 388) == 0,
+      check(snap_diff_region(sn, ph, 24, 98, 336, 388) == 0,
             "312 startup: placeholder changed at wait %d", i);
     }
     logf("// NP 312 startup placeholder: wait_frames=%d requests=%u\n", wait_frames,
@@ -9363,7 +9491,7 @@ static void check_round11_np_art312(void) {
     check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
               hui_art_pending(art1, 360) == 0,
           "312 fail/240: pending flags not clear");
-    check(snap_diff_region(sn, old, 24, 76, 336, 388) > 10000,
+    check(snap_diff_region(sn, old, 24, 98, 336, 388) > 10000,
           "312 fail/240: cover did not fall back");
     int bad = np_cover_mapped_mismatch(sn, src240, 240);
     check(bad == 0, "312 fail/240: 240 fallback pixels mismatch %d", bad);
@@ -9388,7 +9516,7 @@ static void check_round11_np_art312(void) {
     check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
               hui_art_pending(art1, 360) == 0,
           "312+240 fail/360: pending flags not clear");
-    check(snap_diff_region(sn, old, 24, 76, 336, 388) > 10000,
+    check(snap_diff_region(sn, old, 24, 98, 336, 388) > 10000,
           "312+240 fail/360: cover did not fall back");
     int bad = np_cover_mapped_mismatch(sn, src360, 360);
     check(bad == 0, "312+240 fail/360: 360 fallback pixels mismatch %d", bad);
@@ -9410,14 +9538,14 @@ static void check_round11_np_art312(void) {
     check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
               hui_art_pending(art1, 360) == 0,
           "312 all fail: pending flags not clear");
-    check(snap_diff_region(fail_snap, old, 24, 76, 336, 388) > 10000,
+    check(snap_diff_region(fail_snap, old, 24, 98, 336, 388) > 10000,
           "312 all fail: old cover stayed");
     hui_fake_set_art_unavailable(0);
     state_ok("now_playing_no_cover");
     Snap def = take_snap();
-    check(snap_diff_region(fail_snap, def, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(fail_snap, def, 24, 98, 336, 388) == 0,
           "312 all fail: cover not default record (%llu px)",
-          (unsigned long long)snap_diff_region(fail_snap, def, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(fail_snap, def, 24, 98, 336, 388));
     check_damage_clean("312 all fail default record");
     check_idle_static("312 all fail");
   }
@@ -9432,19 +9560,19 @@ static void check_round11_np_art312(void) {
     Snap real = take_snap();
     state_ok("now_playing_no_cover");
     Snap nc = take_snap();
-    check(snap_diff_region(real, nc, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(real, nc, 24, 98, 336, 388) > 20000,
           "no cover state did not clear old cover");
     state_ok("now_playing_paused");
     Snap real2 = take_snap();
-    check(snap_diff_region(real2, nc, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(real2, nc, 24, 98, 336, 388) > 20000,
           "re-entered NP did not show real cover");
     state_ok("now_playing_no_track");
     Snap nt = take_snap();
-    check(snap_diff_region(nt, real2, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(nt, real2, 24, 98, 336, 388) > 20000,
           "no-track did not clear old cover");
-    check(snap_diff_region(nt, nc, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(nt, nc, 24, 98, 336, 388) == 0,
           "no-track cover differs from default record (%llu px)",
-          (unsigned long long)snap_diff_region(nt, nc, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(nt, nc, 24, 98, 336, 388));
     check_damage_clean("no track cover clear");
     check_idle_static("no track cleared");
   }
@@ -9949,8 +10077,8 @@ static void check_round11_settings_extras(void) {
   state_ok("player_off");
   {
     Snap po = take_snap();
-    check_label_ink_box("S4 Player Off left Off", po, UI2_TS_SUB, "Off", 12, 86, 52, 6, 180);
-    check_label_ink_box("S4 Player Off right 120 min", po, UI2_TS_SUB, "120 min", 270, 86, 346,
+    check_label_ink_box("S4 Player Off left Off", po, UI2_TS_SUB_SETTINGS, "Off", 12, 86, 52, 6, 180);
+    check_label_ink_box("S4 Player Off right 120 min", po, UI2_TS_SUB_SETTINGS, "120 min", 270, 86, 346,
                         6, 180);
     check_label_ink_box("S4 Player Off header 5 min", po, UI2_TS_HEAD, "5 min", 250, 62, 346, 6,
                         160);
@@ -9960,7 +10088,7 @@ static void check_round11_settings_extras(void) {
     Snap po0 = take_snap();
     check_label_ink_box("S4 Player Off header Off", po0, UI2_TS_HEAD, "Off", 250, 62, 346, 6,
                         160);
-    check_label_ink_box("S4 Player Off left Off after drag", po0, UI2_TS_SUB, "Off", 12, 86,
+    check_label_ink_box("S4 Player Off left Off after drag", po0, UI2_TS_SUB_SETTINGS, "Off", 12, 86,
                         52, 6, 180);
     check_damage_clean("S4 Player Off labels");
     settings_reset_clean();
@@ -9969,10 +10097,10 @@ static void check_round11_settings_extras(void) {
   state_ok("time_zone");
   {
     Snap tz = take_snap();
-    check_label_ink_box("S4 Time Zone left UTC-12:00", tz, UI2_TS_SUB, "UTC-12:00", 14, 86,
-                        115, 6, 180);
-    check_label_ink_box("S4 Time Zone right UTC+14:00", tz, UI2_TS_SUB, "UTC+14:00", 240, 86,
-                        346, 6, 180);
+    check_label_ink_box("S4 Time Zone left UTC-12:00", tz, UI2_TS_SUB_SETTINGS, "UTC-12:00", 12, 86,
+                        130, 6, 180);
+    check_label_ink_box("S4 Time Zone right UTC+14:00", tz, UI2_TS_SUB_SETTINGS, "UTC+14:00", 226, 86,
+                        350, 6, 180);
     check_label_ink_box("S4 Time Zone header UTC+00:00", tz, UI2_TS_HEAD, "UTC+00:00", 200, 62,
                         346, 5, 160);
     int minx = W, maxx = -1, n = 0;
@@ -9983,14 +10111,14 @@ static void check_round11_settings_extras(void) {
     int lmin = W, lmax = -1, ln = 0, rmin = W, rmax = -1, rn = 0;
     ink_bbox_x(tz, 14, 74, 115, 87, 180, &lmin, &lmax, &ln);
     ink_bbox_x(tz, 240, 74, 346, 87, 180, &rmin, &rmax, &rn);
-    check(ln > 60 && lmin >= 14 && lmax <= 104, "S4 Time Zone left label clipping (x=%d..%d n=%d)",
+    check(ln > 60 && lmin >= 12 && lmax <= 126, "S4 Time Zone left label clipping (x=%d..%d n=%d)",
           lmin, lmax, ln);
-    check(rn > 60 && rmin >= 250 && rmax <= 346, "S4 Time Zone right label clipping (x=%d..%d n=%d)",
+    check(rn > 60 && rmin >= 234 && rmax <= 348, "S4 Time Zone right label clipping (x=%d..%d n=%d)",
           rmin, rmax, rn);
     check_damage_clean("S4 Time Zone labels");
     settings_reset_clean();
   }
-  // S6 Bluetooth codec choice row 0 reads Automatic (bold20 101 px, fits 292).
+  // S6 Bluetooth codec choice row 0 reads Automatic (Heros bold22, fits 292).
   state_ok("bt_codec");
   {
     Snap bc = take_snap();
@@ -10336,7 +10464,7 @@ static void check_round11_keyboard(void) {
       }
     };
     check_centered(wk, UI2_TS_ROW, "Attic", 172, "wifi keyboard heading");
-    check_centered(wk, UI2_TS_SUB, "Enter the Wi-Fi password", 204, "wifi keyboard hint");
+    check_centered(wk, UI2_TS_SUB_SETTINGS, "Enter the Wi-Fi password", 204, "wifi keyboard hint");
     int white_ink = dark_count(wk, 20, 84, 340, 277, 200);
     int lower_ink = dark_count(wk, 20, 220, 340, 276, 200);
     logf("// wifi keyboard white area ink=%d lower_rows_ink=%d\n", white_ink, lower_ink);
@@ -10523,12 +10651,19 @@ static void r12_check_text_ink(const char *what, const Snap &s, Ui2TextStyle st,
                                const char *txt, int x0, int baseline, int maxw, int tol = 14,
                                int luma_max = 160) {
   int minx = W, maxx = -1, n = 0;
+  // Round 13 r-fonts: ROW_OFF is B2B4B7 (luma ~180), so neither dark-ink
+  // (<160) nor the white card threshold works: match mid-luma ink so the same
+  // helper finds grey labels on light cards and on dark sheets.
+  const bool mid_grey = st == UI2_TS_ROW_OFF && luma_max == 160;
   int x1 = x0 + (maxw > 0 ? maxw : (W - x0));
   if (x1 > 344) x1 = 344;
   for (int y = baseline - 18; y < baseline + 6 && y < H; y++)
     for (int x = x0 < 0 ? 0 : x0; x < x1; x++) {
       uint16_t c = s.fb[y * W + x];
-      if (c == 0 || luma(c) >= luma_max) continue;
+      if (mid_grey) {
+        const int l = luma(c);
+        if (c == 0 || l < 120 || l > 220) continue;
+      } else if (c == 0 || luma(c) >= luma_max) continue;
       n++;
       if (x < minx) minx = x;
       if (x > maxx) maxx = x;
@@ -10655,10 +10790,10 @@ static void check_round12_airplay_dlna(void) {
   Snap off = take_snap();
   r12_check_text_ink("AirPlay title", off, UI2_TS_ROW, "AirPlay", 20, 373, 232);
   r12_check_text_ink("DLNA title", off, UI2_TS_ROW, "DLNA", 20, 437, 232);
-  r12_check_text_ink("AirPlay Off", off, UI2_TS_SUB, "Off", 20, 396, 232);
-  r12_check_text_ink("DLNA Off", off, UI2_TS_SUB, "Off", 20, 460, 232);
+  r12_check_text_ink("AirPlay Off", off, UI2_TS_SUB_SETTINGS, "Off", 20, 396, 232);
+  r12_check_text_ink("DLNA Off", off, UI2_TS_SUB_SETTINGS, "Off", 20, 460, 232);
   r12_check_text_ink("Networks head", off, UI2_TS_HEAD, "Networks", 16, 132, 220);
-  r12_check_text_ink("WiFi switch card row", off, UI2_TS_ROW, "Wi-Fi", 20, 40 + 39, 248);
+  r12_check_text_ink("WiFi switch card row", off, UI2_TS_ROW, "Wi-Fi", 20, 40 + 40, 248);
 
   // Toggles through the fixed card rows: only the tapped setting changes and
   // the cfg path receives it (fake stores/emits; core maps CFG_AIRPLAY/DLNA).
@@ -10674,8 +10809,8 @@ static void check_round12_airplay_dlna(void) {
         settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_AIRPLAY_ON),
         (int)hui_setting_get(HUI_SET_DLNA_ON));
   Snap ap = take_snap();
-  r12_check_text_ink("AirPlay Needs Wi-Fi", ap, UI2_TS_SUB, "Needs Wi-Fi", 20, 396, 232);
-  r12_check_text_ink("DLNA still Off", ap, UI2_TS_SUB, "Off", 20, 460, 232);
+  r12_check_text_ink("AirPlay Needs Wi-Fi", ap, UI2_TS_SUB_SETTINGS, "Needs Wi-Fi", 20, 396, 232);
+  r12_check_text_ink("DLNA still Off", ap, UI2_TS_SUB_SETTINGS, "Off", 20, 460, 232);
   settings_snapshot_all(before);
   tap(180, 442);  // DLNA row y410..473
   settle();
@@ -10685,7 +10820,7 @@ static void check_round12_airplay_dlna(void) {
         "DLNA tap changed wrong settings (%d -> %d)", settings_only_changed(before, after),
         (int)hui_setting_get(HUI_SET_DLNA_ON));
   Snap both_nw = take_snap();
-  r12_check_text_ink("DLNA Needs Wi-Fi", both_nw, UI2_TS_SUB, "Needs Wi-Fi", 20, 460, 232);
+  r12_check_text_ink("DLNA Needs Wi-Fi", both_nw, UI2_TS_SUB_SETTINGS, "Needs Wi-Fi", 20, 460, 232);
   hui_services sv;
   memset(&sv, 0, sizeof sv);
   hui_get_services(&sv);
@@ -10701,36 +10836,36 @@ static void check_round12_airplay_dlna(void) {
         "connected receiver flags wrong wifi=%d airplay=%d dlna=%d", sv.wifi, sv.airplay,
         sv.dlna);
   Snap ready = take_snap();
-  r12_check_text_ink("AirPlay Ready as R3PRO", ready, UI2_TS_SUB, "Ready as R3PRO", 20, 396, 232);
-  r12_check_text_ink("DLNA Ready as R3PRO", ready, UI2_TS_SUB, "Ready as R3PRO", 20, 460, 232);
+  r12_check_text_ink("AirPlay Ready as R3PRO", ready, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20, 396, 232);
+  r12_check_text_ink("DLNA Ready as R3PRO", ready, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20, 460, 232);
 
   // Playing: fake live AirPlay playing -> AirPlay Playing, DLNA still Ready.
   r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
                "ALAC 16 bit, 44 kHz", 65000, -1);
   settle();
   Snap ap_play = take_snap();
-  r12_check_text_ink("AirPlay Playing", ap_play, UI2_TS_SUB, "Playing", 20, 396, 232);
-  r12_check_text_ink("DLNA still Ready while AirPlay plays", ap_play, UI2_TS_SUB, "Ready as R3PRO",
+  r12_check_text_ink("AirPlay Playing", ap_play, UI2_TS_SUB_SETTINGS, "Playing", 20, 396, 232);
+  r12_check_text_ink("DLNA still Ready while AirPlay plays", ap_play, UI2_TS_SUB_SETTINGS, "Ready as R3PRO",
                  20, 460, 232);
   // Paused live falls back to Ready.
   r12_set_live(HUI_LIVE_AIRPLAY, 0, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
                "ALAC 16 bit, 44 kHz", 65000, -1);
   settle();
   Snap ap_paused = take_snap();
-  r12_check_text_ink("AirPlay paused Ready", ap_paused, UI2_TS_SUB, "Ready as R3PRO", 20, 396, 232);
+  r12_check_text_ink("AirPlay paused Ready", ap_paused, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20, 396, 232);
   // DLNA playing while AirPlay not.
   r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry", "Harbour Lights",
                "FLAC 24 bit, 96 kHz", 72000, 210000);
   settle();
   Snap dl_play = take_snap();
-  r12_check_text_ink("DLNA Playing", dl_play, UI2_TS_SUB, "Playing", 20, 460, 232);
-  r12_check_text_ink("AirPlay Ready while DLNA plays", dl_play, UI2_TS_SUB, "Ready as R3PRO", 20,
+  r12_check_text_ink("DLNA Playing", dl_play, UI2_TS_SUB_SETTINGS, "Playing", 20, 460, 232);
+  r12_check_text_ink("AirPlay Ready while DLNA plays", dl_play, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20,
                  396, 232);
   r12_clear_live();
   Snap ready2 = take_snap();
-  r12_check_text_ink("AirPlay Ready after live clear", ready2, UI2_TS_SUB, "Ready as R3PRO", 20,
+  r12_check_text_ink("AirPlay Ready after live clear", ready2, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20,
                  396, 232);
-  r12_check_text_ink("DLNA Ready after live clear", ready2, UI2_TS_SUB, "Ready as R3PRO", 20, 460,
+  r12_check_text_ink("DLNA Ready after live clear", ready2, UI2_TS_SUB_SETTINGS, "Ready as R3PRO", 20, 460,
                  232);
 
   // Starting...: on + connected + supported, receiver flag still 0. Keep the
@@ -10742,8 +10877,8 @@ static void check_round12_airplay_dlna(void) {
   ui2_app().services_last_ms = (uint32_t)halo_ms();
   frame_once();
   Snap starting = take_snap();
-  r12_check_text_ink("AirPlay Starting", starting, UI2_TS_SUB, "Starting...", 20, 396, 232);
-  r12_check_text_ink("DLNA Starting", starting, UI2_TS_SUB, "Starting...", 20, 460, 232);
+  r12_check_text_ink("AirPlay Starting", starting, UI2_TS_SUB_SETTINGS, "Starting...", 20, 396, 232);
+  r12_check_text_ink("DLNA Starting", starting, UI2_TS_SUB_SETTINGS, "Starting...", 20, 460, 232);
   ui2_refresh_services(ui2_app());
   settle();
 
@@ -10756,8 +10891,8 @@ static void check_round12_airplay_dlna(void) {
   ui2_app().services_last_ms = (uint32_t)halo_ms();
   frame_once();
   Snap unavail = take_snap();
-  r12_check_text_ink("AirPlay Unavailable status", unavail, UI2_TS_SUB, "Unavailable", 20, 396, 232);
-  r12_check_text_ink("DLNA Unavailable status", unavail, UI2_TS_SUB, "Unavailable", 20, 460, 232);
+  r12_check_text_ink("AirPlay Unavailable status", unavail, UI2_TS_SUB_SETTINGS, "Unavailable", 20, 396, 232);
+  r12_check_text_ink("DLNA Unavailable status", unavail, UI2_TS_SUB_SETTINGS, "Unavailable", 20, 460, 232);
   ui2_refresh_services(ui2_app());
   settle();
 
@@ -10775,8 +10910,8 @@ static void check_round12_airplay_dlna(void) {
   show_screen(31);
   settle();
   Snap reset_ui = take_snap();
-  r12_check_text_ink("AirPlay Off after reset", reset_ui, UI2_TS_SUB, "Off", 20, 396, 232);
-  r12_check_text_ink("DLNA Off after reset", reset_ui, UI2_TS_SUB, "Off", 20, 460, 232);
+  r12_check_text_ink("AirPlay Off after reset", reset_ui, UI2_TS_SUB_SETTINGS, "Off", 20, 396, 232);
+  r12_check_text_ink("DLNA Off after reset", reset_ui, UI2_TS_SUB_SETTINGS, "Off", 20, 460, 232);
 
   // Radio caps: wifi 0 disables the Wi-Fi page to its single old unavailable
   // row and clears all three caps; restoring (1,1) restores the list.
@@ -10786,9 +10921,9 @@ static void check_round12_airplay_dlna(void) {
   check(caps.wifi == 0 && caps.airplay == 0 && caps.dlna == 0,
         "caps with wifi=0 wrong %d/%d/%d", caps.wifi, caps.airplay, caps.dlna);
   Snap dis = take_snap();
-  r12_check_text_ink("disabled Wi-Fi row title", dis, UI2_TS_ROW_OFF, "Wi-Fi", 20, 40 + 27, 232);
-  r12_check_text_ink("disabled Wi-Fi row sub", dis, UI2_TS_SUB, "Unavailable on this hardware", 20,
-                 40 + 50, 232, 14, 225);
+  r12_check_text_ink("disabled Wi-Fi row title", dis, UI2_TS_ROW_OFF, "Wi-Fi", 20, 40 + 27, 320);
+  r12_check_text_ink("disabled Wi-Fi row sub", dis, UI2_TS_SUB_SETTINGS,
+                     "Unavailable on this hardware", 20, 40 + 50, 320, 14, 225);
   hui_fake_set_radio_caps(1, 1);
   settle();
   hui_get_caps(&caps);
@@ -10806,19 +10941,19 @@ static void check_round12_list_viewport(void) {
   logf("\n// ROUND 12 Wi-Fi/Bluetooth sort, fixed 3-row viewport and inner scroll\n");
   auto expect_fixed_bottom_wifi = [](const Snap &s, const char *what) {
     r12_check_text_ink(what, s, UI2_TS_ROW, "AirPlay", 20, 373, 232);
-    r12_check_text_ink(what, s, UI2_TS_SUB, "Off", 20, 396, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB_SETTINGS, "Off", 20, 396, 232);
     r12_check_text_ink(what, s, UI2_TS_ROW, "DLNA", 20, 437, 232);
-    r12_check_text_ink(what, s, UI2_TS_SUB, "Off", 20, 460, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB_SETTINGS, "Off", 20, 460, 232);
   };
   auto expect_fixed_bottom_bt = [](const Snap &s, const char *what,
                                     const char *quality = "Automatic") {
     r12_check_text_ink(what, s, UI2_TS_ROW, "Sound Quality", 20, 373, 232);
-    r12_check_text_ink(what, s, UI2_TS_SUB, quality, 20, 396, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB_SETTINGS, quality, 20, 396, 232);
     r12_check_centered_dark(what, s, UI2_TS_NOTE, "Visible as HiBy R3 Pro", 434, 12, 160);
   };
   auto row_title = [](const char *what, const Snap &s, const char *txt, int y, bool has_sub,
                       int maxw = 232) {
-    r12_check_text_ink(what, s, UI2_TS_ROW, txt, 20, y + (has_sub ? 27 : 39), maxw);
+    r12_check_text_ink(what, s, UI2_TS_ROW, txt, 20, y + (has_sub ? 27 : 40), maxw);
   };
 
   settings_reset_clean();
@@ -10828,9 +10963,9 @@ static void check_round12_list_viewport(void) {
   check(halo_music_ui_screen_current() == 31, "wifi_results screen=%d",
         halo_music_ui_screen_current());
   row_title("WiFi top0 Home", w0, "Home", 143, true);
-  r12_check_text_ink("WiFi top0 Home sub", w0, UI2_TS_SUB, "Saved", 20, 193, 232);
+  r12_check_text_ink("WiFi top0 Home sub", w0, UI2_TS_SUB_SETTINGS, "Saved", 20, 193, 232);
   row_title("WiFi top0 Cabin", w0, "Cabin", 207, true);
-  r12_check_text_ink("WiFi top0 Cabin out-of-range", w0, UI2_TS_SUB, "Saved, not in range", 20,
+  r12_check_text_ink("WiFi top0 Cabin out-of-range", w0, UI2_TS_SUB_SETTINGS, "Saved, not in range", 20,
                  257, 232);
   row_title("WiFi top0 Attic", w0, "Attic", 271, false);
   check(dark_count(w0, 314, 143 + 20, 338, 143 + 44, 240) > 8,
@@ -10847,7 +10982,7 @@ static void check_round12_list_viewport(void) {
   check(ui2_app().services.wifi != HUI_LINK_CONNECTED,
         "WiFi drag release tapped Home and connected");
   row_title("WiFi scroll1 Cabin", w1, "Cabin", 143, true);
-  r12_check_text_ink("WiFi scroll1 Cabin sub", w1, UI2_TS_SUB, "Saved, not in range", 20, 193, 232);
+  r12_check_text_ink("WiFi scroll1 Cabin sub", w1, UI2_TS_SUB_SETTINGS, "Saved, not in range", 20, 193, 232);
   row_title("WiFi scroll1 Attic", w1, "Attic", 207, false);
   row_title("WiFi scroll1 Guest", w1, "Guest", 271, false);
   expect_fixed_bottom_wifi(w1, "WiFi fixed card at scroll1");
@@ -10906,7 +11041,7 @@ static void check_round12_list_viewport(void) {
         "WiFi top1 row0 tap did not connect Cabin (link=%d ssid='%s')", sv.wifi, sv.wifi_ssid);
   Snap wc = take_snap();
   row_title("WiFi connected Cabin row0", wc, "Cabin", 143, true);
-  r12_check_text_ink("WiFi connected Cabin sub", wc, UI2_TS_SUB, "Connected", 20, 193, 232);
+  r12_check_text_ink("WiFi connected Cabin sub", wc, UI2_TS_SUB_SETTINGS, "Connected", 20, 193, 232);
   row_title("WiFi connected Home row1", wc, "Home", 207, true);
   row_title("WiFi connected Attic row2", wc, "Attic", 271, false);
   expect_fixed_bottom_wifi(wc, "WiFi fixed card after connect");
@@ -10915,7 +11050,7 @@ static void check_round12_list_viewport(void) {
   state_ok("wifi_connected");
   Snap wh = take_snap();
   row_title("WiFi connected Home row0", wh, "Home", 143, true);
-  r12_check_text_ink("WiFi connected Home sub", wh, UI2_TS_SUB, "Connected", 20, 193, 232);
+  r12_check_text_ink("WiFi connected Home sub", wh, UI2_TS_SUB_SETTINGS, "Connected", 20, 193, 232);
   row_title("WiFi connected Cabin row1", wh, "Cabin", 207, true);
   row_title("WiFi connected Attic row2", wh, "Attic", 271, false);
   expect_fixed_bottom_wifi(wh, "WiFi fixed card state wifi_connected");
@@ -10925,7 +11060,7 @@ static void check_round12_list_viewport(void) {
   settle();
   Snap wscan = take_snap();
   r12_check_text_ink("WiFi scanning Searching", wscan, UI2_TS_ROW_OFF, "Searching...", 20,
-                 143 + 39, 280);
+                 143 + 40, 280);
   expect_fixed_bottom_wifi(wscan, "WiFi fixed card while scanning");
   settings_reset_clean();
   hui_wifi_enable(1);
@@ -10951,7 +11086,7 @@ static void check_round12_list_viewport(void) {
                  280);
   r12_check_text_ink("BT initial Kite row2 grey", b0, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
                  280);
-  r12_check_text_ink("BT initial Kite sub", b0, UI2_TS_SUB, "Not connected", 20, 271 + 50, 280,
+  r12_check_text_ink("BT initial Kite sub", b0, UI2_TS_SUB_SETTINGS, "Not connected", 20, 271 + 50, 280,
                      14, 225);
   check(r12_min_ink_luma(b0, 20, 271 + 12, 260, 271 + 34) > 110,
         "BT audio=0 Kite title not grey (min luma=%d)",
@@ -10972,7 +11107,7 @@ static void check_round12_list_viewport(void) {
                  280);
   r12_check_text_ink("BT scroll1 Work row2 grey", b1, UI2_TS_ROW_OFF, "Work Laptop", 20, 271 + 27,
                  280);
-  r12_check_text_ink("BT scroll1 Work sub", b1, UI2_TS_SUB, "Not connected", 20, 271 + 50, 280,
+  r12_check_text_ink("BT scroll1 Work sub", b1, UI2_TS_SUB_SETTINGS, "Not connected", 20, 271 + 50, 280,
                      14, 225);
   expect_fixed_bottom_bt(b1, "BT fixed card at scroll1");
   // n=4 -> max top=1; extra drag clamps.
@@ -10993,7 +11128,7 @@ static void check_round12_list_viewport(void) {
   Snap bh = take_snap();
   r12_check_text_ink("BT connected Harbour row0", bh, UI2_TS_ROW, "Harbour Speaker", 20, 143 + 27,
                  280);
-  r12_check_text_ink("BT connected Harbour sub", bh, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50,
+  r12_check_text_ink("BT connected Harbour sub", bh, UI2_TS_SUB_SETTINGS, "Connected, SBC", 20, 143 + 50,
                  280);
   r12_check_text_ink("BT connected Nova row1", bh, UI2_TS_ROW, "Nova Buds", 20, 207 + 27, 280);
   r12_check_text_ink("BT connected Kite row2 grey", bh, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
@@ -11027,9 +11162,9 @@ static void check_round12_list_viewport(void) {
   Snap bp = take_snap();
   r12_check_text_ink("BT paired Harbour row0", bp, UI2_TS_ROW, "Harbour Speaker", 20, 143 + 27,
                  280);
-  r12_check_text_ink("BT paired Harbour sub", bp, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50, 280);
+  r12_check_text_ink("BT paired Harbour sub", bp, UI2_TS_SUB_SETTINGS, "Connected, SBC", 20, 143 + 50, 280);
   r12_check_text_ink("BT paired Nova row1", bp, UI2_TS_ROW, "Nova Buds", 20, 207 + 27, 280);
-  r12_check_text_ink("BT paired Nova sub", bp, UI2_TS_SUB, "Paired", 20, 207 + 50, 280);
+  r12_check_text_ink("BT paired Nova sub", bp, UI2_TS_SUB_SETTINGS, "Paired", 20, 207 + 50, 280);
   r12_check_text_ink("BT paired Kite row2 grey", bp, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
                  280);
   expect_fixed_bottom_bt(bp, "BT fixed card paired tier", "SBC");
@@ -11059,7 +11194,7 @@ static void check_round12_list_viewport(void) {
   settle();
   Snap bscan = take_snap();
   r12_check_text_ink("BT scanning Searching placeholder", bscan, UI2_TS_ROW_OFF, "Searching...", 20,
-                 143 + 39, 280);
+                 143 + 40, 280);
   expect_fixed_bottom_bt(bscan, "BT fixed card while scanning");
   settings_reset_clean();
 }
@@ -11086,7 +11221,7 @@ static void check_round12_sound(void) {
     Snap s0 = take_snap();
     r12_check_text_ink("Sound first Equalizer", s0, UI2_TS_ROW, "Equalizer", 20, 40 + 27, 298);
     r12_check_text_ink("Sound first DSD (offscreen check row6)", s0, UI2_TS_ROW, "Replay Gain", 20,
-                   446 + 39, 298);
+                   446 + 40, 298);
     check(r12_min_ink_luma(s0, 20, 446 + 27, 240, 446 + 50) < 80,
           "Sound first-screen Replay Gain not normal dark");
   }
@@ -11100,15 +11235,15 @@ static void check_round12_sound(void) {
     r12_check_text_ink("Sound bottom DSD", s, UI2_TS_ROW, "DSD Mode", 20, 144 + 27, 298);
     r12_check_text_ink("Sound bottom Stereo Width", s, UI2_TS_ROW, "Stereo Width", 20, 208 + 27,
                    298);
-    r12_check_text_ink("Sound bottom Stereo Width sub", s, UI2_TS_SUB, "100%", 20, 208 + 50, 298);
+    r12_check_text_ink("Sound bottom Stereo Width sub", s, UI2_TS_SUB_SETTINGS, "100%", 20, 208 + 50, 298);
     r12_check_text_ink("Sound bottom Listening Sliders", s, UI2_TS_ROW, "Listening Sliders", 20,
                    272 + 27, 298);
-    r12_check_text_ink("Sound bottom Listening Sliders sub", s, UI2_TS_SUB, "Off", 20, 272 + 50,
+    r12_check_text_ink("Sound bottom Listening Sliders sub", s, UI2_TS_SUB_SETTINGS, "Off", 20, 272 + 50,
                    298);
     r12_check_text_ink("Sound bottom Speed", s, UI2_TS_ROW, "Speed", 20, 336 + 27, 298);
-    r12_check_text_ink("Sound bottom Speed sub", s, UI2_TS_SUB, "100%", 20, 336 + 50, 298);
+    r12_check_text_ink("Sound bottom Speed sub", s, UI2_TS_SUB_SETTINGS, "100%", 20, 336 + 50, 298);
     r12_check_text_ink("Sound bottom Fade", s, UI2_TS_ROW, "Fade on Skip", 20, 400 + 27, 298);
-    r12_check_text_ink("Sound bottom Fade sub", s, UI2_TS_SUB, "Off", 20, 400 + 50, 298);
+    r12_check_text_ink("Sound bottom Fade sub", s, UI2_TS_SUB_SETTINGS, "Off", 20, 400 + 50, 298);
     for (int i = 8; i <= 11; i++) {
       int yy = 144 + (i - 7) * 64;
       int ml = r12_min_ink_luma(s, 20, yy + 8, 260, yy + 38);
@@ -11170,7 +11305,7 @@ static void check_round12_sound(void) {
           "Listening Sliders row open wrong mode=%d title='%s'", p ? p->launch.mode : -9,
           p ? p->title : "?");
     Snap s = take_snap();
-    r12_check_text_ink("Tone row0 title", s, UI2_TS_ROW, "Listening Sliders", 20, 40 + 39, 248);
+    r12_check_text_ink("Tone row0 title", s, UI2_TS_ROW, "Listening Sliders", 20, 40 + 40, 248);
     static const struct { const char *label; int entry; } tone_rows[10] = {
         {"Temperature", 1}, {"Deep Bass", 2}, {"Bass", 3}, {"Thickness", 4},
         {"Vocal", 5},       {"Female", 6},    {"Sibilance Low", 7},
@@ -11179,7 +11314,7 @@ static void check_round12_sound(void) {
       if (t.entry > 6) continue;  // visible without scroll: rows 1..6
       int y = 40 + t.entry * 64;
       r12_check_text_ink("Tone label", s, UI2_TS_ROW, t.label, 20, y + 27, 298);
-      r12_check_text_ink("Tone value", s, UI2_TS_SUB, "0", 20, y + 50, 298);
+      r12_check_text_ink("Tone value", s, UI2_TS_SUB_SETTINGS, "0", 20, y + 50, 298);
     }
     // Toggle row0 (tap y72) sets tone_on.
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
@@ -11204,7 +11339,7 @@ static void check_round12_sound(void) {
                        272 + 27, 298);
     r12_check_text_ink("Tone bottom Impulse", sb, UI2_TS_ROW, "Impulse", 20, 336 + 27, 298);
     r12_check_text_ink("Tone bottom Air", sb, UI2_TS_ROW, "Air", 20, 400 + 27, 298);
-    r12_check_text_ink("Tone bottom Air sub", sb, UI2_TS_SUB, "0", 20, 400 + 50, 298);
+    r12_check_text_ink("Tone bottom Air sub", sb, UI2_TS_SUB_SETTINGS, "0", 20, 400 + 50, 298);
     // Tap Air row -> generic slider Temperature? no: Air = HUI_SET_TONE_9.
     tap(180, 430);
     settle();
@@ -11325,10 +11460,10 @@ static void check_round12_sound(void) {
   state_ok("sound_bottom");
   {
     Snap s = take_snap();
-    r12_check_text_ink("Sound sub Width 150%", s, UI2_TS_SUB, "150%", 20, 258, 298);
-    r12_check_text_ink("Sound sub Tone On", s, UI2_TS_SUB, "On", 20, 322, 298);
-    r12_check_text_ink("Sound sub Speed 125%", s, UI2_TS_SUB, "125%", 20, 386, 298);
-    r12_check_text_ink("Sound sub Fade 500 ms", s, UI2_TS_SUB, "500 ms", 20, 450, 298);
+    r12_check_text_ink("Sound sub Width 150%", s, UI2_TS_SUB_SETTINGS, "150%", 20, 258, 298);
+    r12_check_text_ink("Sound sub Tone On", s, UI2_TS_SUB_SETTINGS, "On", 20, 322, 298);
+    r12_check_text_ink("Sound sub Speed 125%", s, UI2_TS_SUB_SETTINGS, "125%", 20, 386, 298);
+    r12_check_text_ink("Sound sub Fade 500 ms", s, UI2_TS_SUB_SETTINGS, "500 ms", 20, 450, 298);
   }
 
   // State aliases.
@@ -11841,8 +11976,15 @@ static void check_round12_live_np(void) {
 
   auto check_title_sub = [](const char *what, const Snap &s, const char *title,
                             const char *sub) {
-    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, title, 0, 33, 360, 54, 180, 18, 120);
-    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 56, 360, 73, 180, 18, 120);
+    // Round 13 three-line panel: line 1 empty, line 2 source/title baseline 70
+    // (ink rows 56..73), line 3 sub baseline 88 (ink rows 75..91).
+    int line1_ink = 0;
+    for (int y = 33; y <= 53; y++)
+      for (int x = 0; x < W; x++)
+        if (s.fb[y * W + x] && luma(s.fb[y * W + x]) >= 120) line1_ink++;
+    check(line1_ink == 0, "%s: live line 1 region y33..53 has %d bright px", what, line1_ink);
+    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, title, 0, 54, 360, 75, 180, 18, 120);
+    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 75, 360, 93, 180, 18, 120);
   };
   auto boxes = [](const Snap &s, int *l, int *c, int *r) {
     *l = bright_count(s, 32, 385, 88, 441);
@@ -11858,9 +12000,9 @@ static void check_round12_live_np(void) {
           halo_music_ui_screen_current());
     Snap s = take_snap();
     check_title_sub("NP AirPlay", s, "AirPlay", "Guest DJ – Midnight Stream");
-    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(s, ref_cover, 24, 98, 336, 388) == 0,
           "AirPlay cover/backdrop differs from now_playing_no_cover (%llu)",
-          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 98, 336, 388));
     int l, c, r;
     boxes(s, &l, &c, &r);
     logf("// live NP AirPlay transport ink L/C/R=%d/%d/%d\n", l, c, r);
@@ -11879,18 +12021,18 @@ static void check_round12_live_np(void) {
   {
     Snap s = take_snap();
     check_title_sub("NP DLNA", s, "DLNA", "Harbour Lights – Night Ferry");
-    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(s, ref_cover, 24, 98, 336, 388) == 0,
           "DLNA cover/backdrop differs from now_playing_no_cover (%llu)",
-          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 98, 336, 388));
   }
   r12_clear_live();
   state_ok("now_playing_usb_dac");
   {
     Snap s = take_snap();
     check_title_sub("NP USB DAC", s, "USB DAC", "FLAC 24 bit, 96 kHz");
-    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+    check(snap_diff_region(s, ref_cover, 24, 98, 336, 388) == 0,
           "USB DAC cover/backdrop differs from now_playing_no_cover (%llu)",
-          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 98, 336, 388));
     int l, c, r;
     boxes(s, &l, &c, &r);
     logf("// live NP USB DAC transport ink L/C/R=%d/%d/%d\n", l, c, r);
@@ -11908,8 +12050,13 @@ static void check_round12_live_np(void) {
     state_ok(state_name);
     Snap s = take_snap();
     const char *name = hui_live_source_name(kind);
-    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, name, 0, 33, 360, 54, 180, 18, 120);
-    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 56, 360, 73, 180, 18, 120);
+    int line1_ink = 0;
+    for (int y = 33; y <= 53; y++)
+      for (int x = 0; x < W; x++)
+        if (s.fb[y * W + x] && luma(s.fb[y * W + x]) >= 120) line1_ink++;
+    check(line1_ink == 0, "%s: live line 1 region y33..53 has %d bright px", what, line1_ink);
+    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, name, 0, 54, 360, 75, 180, 18, 120);
+    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 75, 360, 93, 180, 18, 120);
     r12_clear_live();
   };
   open_live_custom("NP live alias AirPlay", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream",
@@ -12013,14 +12160,14 @@ static void check_round12_live_np(void) {
     Snap s = take_snap();
     check(ui2_app_test_sheet_amount() > 0.99f, "AirPlay controls not open");
     r12_check_bright_text("AirPlay controls top", s, UI2_TS_NP_TIME, "ALAC 16 bit, 44 kHz", 0,
-                          80, 360, 104, 180, 18, 120);
-    r12_check_bright_text("AirPlay controls elapsed", s, UI2_TS_NP_TIME, "1:05", 10, 112, 64,
-                          132, -1, 12, 120);
-    check(bright_count(s, 296, 112, 350, 132) < 8,
+                          102, 360, 132, 180, 18, 120);
+    r12_check_bright_text("AirPlay controls elapsed", s, UI2_TS_NP_TIME, "1:05", 10, 134, 64,
+                          164, -1, 12, 120);
+    check(bright_count(s, 296, 134, 350, 164) < 8,
           "AirPlay controls showed remaining time without duration");
-    int sc = bright_count(s, 150, 110, 210, 132);
+    int sc = bright_count(s, 150, 134, 210, 164);
     check(sc < 20, "AirPlay controls drew a scrubber without can_seek/duration (%d)", sc);
-    tap(180, 117);
+    tap(180, 150);
     check(halo_music_ui_test_scrubbing() == 0, "AirPlay scrubber press started scrubbing");
     r12_clear_live();
   }
@@ -12028,31 +12175,31 @@ static void check_round12_live_np(void) {
   {
     Snap s = take_snap();
     check(ui2_app_test_sheet_amount() > 0.99f, "DLNA controls not open");
-    r12_check_bright_text("DLNA controls top", s, UI2_TS_NP_TIME, "FLAC 24 bit, 96 kHz", 0, 80,
-                          360, 104, 180, 18, 120);
-    r12_check_bright_text("DLNA controls elapsed", s, UI2_TS_NP_TIME, "1:12", 10, 112, 64, 132,
+    r12_check_bright_text("DLNA controls top", s, UI2_TS_NP_TIME, "FLAC 24 bit, 96 kHz", 0,
+                          102, 360, 132, 180, 18, 120);
+    r12_check_bright_text("DLNA controls elapsed", s, UI2_TS_NP_TIME, "1:12", 10, 134, 64, 164,
                           -1, 12, 120);
-    r12_check_bright_text("DLNA controls remaining", s, UI2_TS_NP_TIME, "-2:18", 294, 112, 350,
-                          132, -1, 12, 120);
-    int icons = bright_count(s, 16, 152, 340, 192);
-    int sc = bright_count(s, 66, 112, 295, 132);
+    r12_check_bright_text("DLNA controls remaining", s, UI2_TS_NP_TIME, "-2:18", 294, 134, 350,
+                          164, -1, 12, 120);
+    int icons = bright_count(s, 16, 170, 340, 222);
+    int sc = bright_count(s, 66, 134, 295, 164);
     logf("// live DLNA controls icon row ink=%d scrubber ink=%d\n", icons, sc);
     check(icons < 20, "live controls 5-icon row not hidden (%d px)", icons);
     check(sc > 100, "DLNA controls scrubber ink too small (%d)", sc);
     // 5-icon row taps are inert.
     int rep0 = (int)hui_setting_get(HUI_SET_REPEAT);
     int shf0 = (int)hui_setting_get(HUI_SET_SHUFFLE);
-    tap(36, 172);
-    tap(108, 172);
+    tap(36, 194);
+    tap(108, 194);
     settle();
     check((int)hui_setting_get(HUI_SET_REPEAT) == rep0 &&
               (int)hui_setting_get(HUI_SET_SHUFFLE) == shf0,
           "live controls icon tap changed repeat/shuffle");
     // Scrubber press claims and releases cleanly.
-    touch_down_xy(180, 117);
+    touch_down_xy(180, 150);
     frame_once();
     check(halo_music_ui_test_scrubbing() == 1, "DLNA scrubber press did not start scrubbing");
-    touch_up_xy(180, 117);
+    touch_up_xy(180, 150);
     frame_once();
     frame_once();
     settle();
@@ -12062,11 +12209,11 @@ static void check_round12_live_np(void) {
                  "FLAC 24 bit, 96 kHz", 72000, 210000);
     settle();
     Snap ns = take_snap();
-    check(bright_count(ns, 66, 112, 295, 132) < 20, "can_seek=0 drew scrubber");
-    touch_down_xy(180, 117);
+    check(bright_count(ns, 66, 134, 295, 164) < 20, "can_seek=0 drew scrubber");
+    touch_down_xy(180, 150);
     frame_once();
     check(halo_music_ui_test_scrubbing() == 0, "can_seek=0 scrubber press started scrubbing");
-    touch_up_xy(180, 117);
+    touch_up_xy(180, 150);
     frame_once();
     frame_once();
     settle();
@@ -12075,18 +12222,18 @@ static void check_round12_live_np(void) {
                  "FLAC 24 bit, 96 kHz", 72000, -1);
     settle();
     Snap nd = take_snap();
-    check(bright_count(nd, 66, 112, 295, 132) < 20, "duration -1 drew scrubber");
+    check(bright_count(nd, 66, 134, 295, 164) < 20, "duration -1 drew scrubber");
     // Format absent -> top line Playing / Paused.
     r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ", "", 65000, -1);
     settle();
     Snap tp = take_snap();
-    r12_check_bright_text("live controls top Playing", tp, UI2_TS_NP_TIME, "Playing", 0, 80, 360,
-                          104, 180, 18, 120);
+    r12_check_bright_text("live controls top Playing", tp, UI2_TS_NP_TIME, "Playing", 0, 102, 360,
+                          132, 180, 18, 120);
     r12_set_live(HUI_LIVE_AIRPLAY, 0, 1, 0, 0, 0, "Midnight Stream", "Guest DJ", "", 65000, -1);
     settle();
     Snap tz = take_snap();
-    r12_check_bright_text("live controls top Paused", tz, UI2_TS_NP_TIME, "Paused", 0, 80, 360,
-                          104, 180, 18, 120);
+    r12_check_bright_text("live controls top Paused", tz, UI2_TS_NP_TIME, "Paused", 0, 102, 360,
+                          132, 180, 18, 120);
     r12_clear_live();
   }
   // USB DAC controls state alias renders.
@@ -12131,17 +12278,17 @@ static void check_round12_live_np(void) {
                  "FLAC 24 bit, 96 kHz", 72000, 210000);
     settle();
     Snap live_snap = take_snap();
-    check(snap_diff_region(local_paused, live_snap, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(local_paused, live_snap, 24, 98, 336, 388) > 20000,
           "live source did not replace local cover (%llu)",
-          (unsigned long long)snap_diff_region(local_paused, live_snap, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(local_paused, live_snap, 24, 98, 336, 388));
     r12_clear_live();
     Snap restored = take_snap();
-    check(snap_diff_region(restored, live_snap, 24, 76, 336, 388) > 20000,
+    check(snap_diff_region(restored, live_snap, 24, 98, 336, 388) > 20000,
           "live end did not restore local cover (%llu)",
-          (unsigned long long)snap_diff_region(restored, live_snap, 24, 76, 336, 388));
-    check(snap_diff_region(restored, local_paused, 24, 76, 336, 388) == 0,
+          (unsigned long long)snap_diff_region(restored, live_snap, 24, 98, 336, 388));
+    check(snap_diff_region(restored, local_paused, 24, 98, 336, 388) == 0,
           "restored local cover differs from pre-live cover (%llu)",
-          (unsigned long long)snap_diff_region(restored, local_paused, 24, 76, 336, 388));
+          (unsigned long long)snap_diff_region(restored, local_paused, 24, 98, 336, 388));
   }
   hui_queue_clear();
   hui_stop();
@@ -12154,9 +12301,9 @@ static void check_round12_live_np(void) {
                  "ALAC 16 bit, 44 kHz", 65000, -1);
     settle();
     Snap lv = take_snap();
-    r12_check_bright_text("no-track live title AirPlay", lv, UI2_TS_NP_TITLE, "AirPlay", 0, 33,
-                          360, 54, 180, 18, 120);
-    check(snap_diff_region(nt, lv, 0, 32, W, 80) > 200,
+    r12_check_bright_text("no-track live title AirPlay", lv, UI2_TS_NP_TITLE, "AirPlay", 0, 54,
+                          360, 75, 180, 18, 120);
+    check(snap_diff_region(nt, lv, 0, 32, W, 98) > 200,
           "no-track live did not replace Nothing playing title");
     r12_clear_live();
     Snap nt2 = take_snap();
@@ -12164,7 +12311,9 @@ static void check_round12_live_np(void) {
           "live end no-track differs from now_playing_no_track (%llu)",
           (unsigned long long)snap_diff_region(nt, nt2, 0, 0, W, H));
     r12_check_bright_text("no-track restored title", nt2, UI2_TS_NP_TITLE, "Nothing playing", 0,
-                          33, 360, 54, 180, 18, 120);
+                          54, 360, 75, 180, 18, 120);
+    r12_check_bright_text("no-track restored sub", nt2, UI2_TS_NP_SUB, "Tap play to start", 0, 75,
+                          360, 93, 180, 18, 120);
   }
 
   // Home: no new strip; Now Playing icon opens the live page.
@@ -12202,9 +12351,9 @@ static void check_round12_live_np(void) {
   state_ok("music_menu");
   {
     Snap mm = take_snap();
-    r12_check_text_ink("Menu live title AirPlay", mm, UI2_TS_ROW, "AirPlay", 60, 32 + 27, 250);
-    r12_check_text_ink("Menu live sub", mm, UI2_TS_SUB, "Midnight Stream, Guest DJ", 60, 32 + 50,
-                   250);
+    r12_check_text_ink("Menu live title AirPlay", mm, UI2_TS_ROW, "AirPlay", 16, 32 + 27, 294);
+    r12_check_text_ink("Menu live sub", mm, UI2_TS_SUB, "Midnight Stream, Guest DJ", 16, 32 + 50,
+                   294);
     int mark = 0;
     for (int y = 52; y < 76; y++)
       for (int x = 326; x < 354; x++) {
@@ -12228,22 +12377,22 @@ static void check_round12_live_np(void) {
     settle();
     state_ok("music_menu");
     Snap md = take_snap();
-    r12_check_text_ink("Menu DLNA title", md, UI2_TS_ROW, "DLNA", 60, 32 + 27, 250);
-    r12_check_text_ink("Menu DLNA sub", md, UI2_TS_SUB, "Night Ferry, Harbour Lights", 60,
-                   32 + 50, 250);
+    r12_check_text_ink("Menu DLNA title", md, UI2_TS_ROW, "DLNA", 16, 32 + 27, 294);
+    r12_check_text_ink("Menu DLNA sub", md, UI2_TS_SUB, "Night Ferry, Harbour Lights", 16,
+                   32 + 50, 294);
     // Empty metadata playing -> Playing + mark; paused -> Paused, no mark.
     r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "", "", "", 0, -1);
     settle();
     state_ok("music_menu");
     Snap mp = take_snap();
-    r12_check_text_ink("Menu empty playing sub", mp, UI2_TS_SUB, "Playing", 60, 32 + 50, 250);
+    r12_check_text_ink("Menu empty playing sub", mp, UI2_TS_SUB, "Playing", 16, 32 + 50, 294);
     check(snap_diff_region(menu0, mp, 328, 52, 352, 76) > 20,
           "Menu live playing mark missing on empty metadata");
     r12_set_live(HUI_LIVE_DLNA, 0, 1, 0, 0, 1, "", "", "", 0, -1);
     settle();
     state_ok("music_menu");
     Snap mz = take_snap();
-    r12_check_text_ink("Menu empty paused sub", mz, UI2_TS_SUB, "Paused", 60, 32 + 50, 250);
+    r12_check_text_ink("Menu empty paused sub", mz, UI2_TS_SUB, "Paused", 16, 32 + 50, 294);
     check(snap_diff_region(menu0, mz, 328, 52, 352, 76) == 0,
           "Menu live paused still draws mark_playing (%llu)",
           (unsigned long long)snap_diff_region(menu0, mz, 328, 52, 352, 76));
@@ -12252,8 +12401,8 @@ static void check_round12_live_np(void) {
     settle();
     state_ok("music_menu");
     Snap mu = take_snap();
-    r12_check_text_ink("Menu USB title", mu, UI2_TS_ROW, "USB DAC", 60, 32 + 27, 250);
-    r12_check_text_ink("Menu USB sub", mu, UI2_TS_SUB, "FLAC 24 bit, 96 kHz", 60, 32 + 50, 250);
+    r12_check_text_ink("Menu USB title", mu, UI2_TS_ROW, "USB DAC", 16, 32 + 27, 294);
+    r12_check_text_ink("Menu USB sub", mu, UI2_TS_SUB, "FLAC 24 bit, 96 kHz", 16, 32 + 50, 294);
     tap(120, 60);
     settle();
     check(halo_music_ui_screen_current() == 17 && ui2_app().live.kind == HUI_LIVE_USB,
@@ -12261,8 +12410,8 @@ static void check_round12_live_np(void) {
     r12_clear_live();
     state_ok("music_menu");
     Snap mg = take_snap();
-    r12_check_text_ink("Menu clear grey title", mg, UI2_TS_ROW_OFF, "Now Playing", 60, 32 + 27, 250);
-    r12_check_text_ink("Menu clear grey sub", mg, UI2_TS_SUB, "Nothing playing", 60, 32 + 50, 250);
+    r12_check_text_ink("Menu clear grey title", mg, UI2_TS_ROW_OFF, "Now Playing", 16, 32 + 27, 294);
+    r12_check_text_ink("Menu clear grey sub", mg, UI2_TS_SUB, "Nothing playing", 16, 32 + 50, 294);
     check(snap_diff_region(menu0, mg, 328, 52, 352, 76) == 0,
           "Menu clear mark region differs from no-live baseline");
     tap(120, 60);
@@ -12288,11 +12437,16 @@ static void check_round12_live_np(void) {
                  "ALAC 16 bit, 44 kHz", 65000, -1);
     state_ok("music_menu");
     Snap paused = take_snap();
+    int pau_op = 0, pau_match = 0;
+    sprite_opaque_match(paused, "stat_pause_light", 304, 8, &pau_op, &pau_match);
     int pop = 0, pmatch = 0;
     sprite_opaque_match(paused, "stat_play_light", 304, 8, &pop, &pmatch);
-    logf("// paused live bar play sign: opaque=%d matched=%d\n", pop, pmatch);
-    check(pop > 20 && pmatch * 4 < pop, "paused live bar still shows play sign (%d/%d)", pmatch,
-          pop);
+    logf("// paused live bar pause sign: opaque=%d matched=%d; play=%d/%d\n", pau_op, pau_match,
+         pmatch, pop);
+    check(pau_op > 20 && pau_match * 4 >= pau_op * 3, "paused live bar pause sign missing (%d/%d)",
+          pau_match, pau_op);
+    check(pop == 0 || pmatch < pau_match, "paused live bar still shows play sign (%d/%d vs %d)",
+          pmatch, pop, pau_match);
     tap(320, 20);
     settle();
     check(halo_music_ui_screen_current() == 1, "paused live bar play tap acted (cur=%d)",
@@ -12333,7 +12487,7 @@ static void check_round12_marquee(void) {
           "marquee first move at frame %d expected ~117", first_change);
     check(dirty_before == 0, "marquee dirtied during initial 2s hold (%d frames)", dirty_before);
     int bad0 = 0;
-    int sft0 = r12_marq_best_shift(initial, cur, 35, 52, dist, &bad0);
+    int sft0 = r12_marq_best_shift(initial, cur, 52, 75, dist, &bad0);
     check(sft0 == 1 && bad0 <= 80, "marquee first move shift=%d bad=%d expected 1", sft0, bad0);
     Snap prev = cur;
     int changes = 1;
@@ -12353,7 +12507,7 @@ static void check_round12_marquee(void) {
         break;
       }
       if (snap_diff(s, prev) > 0) {
-        if (r12_marq_shift1_bad(prev, s, 35, 52) > 80) bad_shift1++;
+        if (r12_marq_shift1_bad(prev, s, 52, 75) > 80) bad_shift1++;
         if (r12_diff_outside_strip(initial, s) > 0) outside_bad++;
         changes++;
         last_slide_frame = first_change + i;
@@ -12372,7 +12526,7 @@ static void check_round12_marquee(void) {
     check(return_frame > 0, "marquee never jumped back to offset 0 within 650 frames");
     check(changes == dist, "marquee changed %d frames for dist=%d offsets", changes, dist);
     int badlast = 0;
-    int slast = r12_marq_best_shift(initial, last_snap, 35, 52, dist + 2, &badlast);
+    int slast = r12_marq_best_shift(initial, last_snap, 52, 75, dist + 2, &badlast);
     check(slast == dist && badlast <= 80, "marquee slide end offset=%d expected %d bad=%d", slast,
           dist, badlast);
     double rate = (changes > 1 && last_slide_frame > first_change)
@@ -12413,7 +12567,7 @@ static void check_round12_marquee(void) {
     frame_once();
     Snap resumed = take_snap();
     int badr = 0;
-    int offr = r12_marq_best_shift(f0, resumed, 35, 52, 4, &badr);
+    int offr = r12_marq_best_shift(f0, resumed, 52, 75, 4, &badr);
     logf("// marquee freeze 60f: resume shift delta=%d (bad=%d)\n", offr, badr);
     check(offr >= 0 && offr <= 2, "marquee did not resume from same phase (delta=%d)", offr);
   }
@@ -12424,9 +12578,11 @@ static void check_round12_marquee(void) {
   state_ok("now_playing_paused");
   {
     Snap s0 = take_snap();
+    int aw = ui2_text_style_width(UI2_TS_NP_SUB, "Nova Field");
     int tw = ui2_text_style_width(UI2_TS_NP_TITLE, "Aerial Lines");
-    int sw = ui2_text_style_width(UI2_TS_NP_SUB, "Nova Field – Open Skies");
-    check(tw <= 336 && sw <= 336, "short fixture text widths %d/%d exceed 336", tw, sw);
+    int sw = ui2_text_style_width(UI2_TS_NP_SUB, "Open Skies");
+    check(aw <= 336 && tw <= 336 && sw <= 336,
+          "short fixture text widths artist/title/album %d/%d/%d exceed 336", aw, tw, sw);
     IdleRes id = idle_frames(200);
     g_idle_frames += 200;
     g_idle_static_states++;
@@ -12454,7 +12610,10 @@ static void check_round12_marquee(void) {
       Snap s = take_snap();
       if (snap_diff(s, s0) > 0) {
         if (first < 0) first = i;
-        if (snap_diff_region(s, s0, 12, 33, 348, 54) != 0) bad++;
+        // Title line 2 (baseline 70) stays static; long subtitle line 3 (baseline 88)
+        // moves in its row band 75..91 only, clipped to the strip x12..347.
+        if (snap_diff_region(s, s0, 0, 52, W, 75) != 0) bad++;
+        if (snap_diff_region(s, s0, 0, 92, W, H) != 0) bad++;
         if (r12_diff_outside_strip(s0, s) > 0) bad++;
         if (snap_diff(s, prev) > 0) changes++;
         prev = s;
@@ -12962,6 +13121,1274 @@ static void check_round12_queue_info(void) {
   fake_restore_defaults();
 }
 
+// ===========================================================================
+// ROUND 13: Heros/Arimo fonts + styles, icon sprite set, 3-line Now Playing,
+// UI icon wiring and width/ellipsis sweep
+// ===========================================================================
+static void r13_pic_stats(const char *name, int amin, int *minx, int *maxx, int *miny,
+                          int *maxy, int *count, int *minl, int *maxl, double *ar, double *ag,
+                          double *ab) {
+  *minx = 9999; *maxx = -1; *miny = 9999; *maxy = -1; *count = 0;
+  *minl = 9999; *maxl = -1; *ar = *ag = *ab = 0.0;
+  const Ui2Pic *p = ui2_pic(name);
+  if (!p) return;
+  double sr = 0, sg = 0, sb = 0;
+  for (int y = 0; y < p->h; y++)
+    for (int x = 0; x < p->w; x++) {
+      uint16_t c; int a;
+      if (!u2ref_lookup(*p, y, x, &c, &a) || a < amin) continue;
+      (*count)++;
+      if (x < *minx) *minx = x;
+      if (x > *maxx) *maxx = x;
+      if (y < *miny) *miny = y;
+      if (y > *maxy) *maxy = y;
+      const int l = luma(c);
+      if (l < *minl) *minl = l;
+      if (l > *maxl) *maxl = l;
+      if (a >= 128) { sr += r8of(c); sg += g8of(c); sb += b8of(c); }
+    }
+  if (*count > 0) { *ar = sr / *count; *ag = sg / *count; *ab = sb / *count; }
+}
+static int r13_pic_rect_min_luma(const char *name, int x0, int y0, int x1, int y1) {
+  const Ui2Pic *p = ui2_pic(name);
+  if (!p) return 999;
+  int mn = 999;
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++) {
+      uint16_t c; int a;
+      if (!u2ref_lookup(*p, y, x, &c, &a) || a < 128) continue;
+      const int l = luma(c);
+      if (l < mn) mn = l;
+    }
+  return mn;
+}
+static int r13_luma_bbox(const Snap &s, int x0, int y0, int x1, int y1, int lmin, int lmax,
+                         int *minx, int *maxx, int *miny, int *maxy, int *maxl) {
+  *minx = 9999; *maxx = -1; *miny = 9999; *maxy = -1; *maxl = -1;
+  int n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W - 1) x1 = W - 1;
+  if (y1 > H - 1) y1 = H - 1;
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++) {
+      const uint16_t c = s.fb[y * W + x];
+      if (!c) continue;
+      const int l = luma(c);
+      if (l < lmin || l > lmax) continue;
+      n++;
+      if (x < *minx) *minx = x;
+      if (x > *maxx) *maxx = x;
+      if (y < *miny) *miny = y;
+      if (y > *maxy) *maxy = y;
+      if (l > *maxl) *maxl = l;
+    }
+  return n;
+}
+static int r13_count_rgb(const Snap &s, uint16_t col, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  for (int y = y0; y <= y1 && y < H; y++)
+    for (int x = x0; x <= x1 && x < W; x++)
+      if (s.fb[y * W + x] == col) n++;
+  return n;
+}
+// Halo text paint() quantises near-neutral greys through one shared grey
+// level (and channels through lv5/lv6), so the opaque glyph core is not the
+// raw halo_565(rgb) value. Reproduce paint()'s exact core 565 code.
+static uint16_t r13_halo_core(uint32_t rgb) {
+  int r = (int)((rgb >> 16) & 255), g = (int)((rgb >> 8) & 255), b = (int)(rgb & 255);
+  int r16 = r * 2 > 496 ? 496 : r * 2;
+  int g16 = g * 4 > 1008 ? 1008 : g * 4;
+  int b16 = b * 2 > 496 ? 496 : b * 2;
+  int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+  int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+  const bool gray = (mx - mn) <= 12 && (r | g | b) != 0;
+  if (gray) {
+    int avg = (r + 2 * g + b) >> 2;
+    r16 = avg * 2 > 496 ? 496 : avg * 2;
+    b16 = r16;
+    g16 = 2 * r16;
+  }
+  int r5 = (r16 + 8) >> 4;
+  int g6 = gray ? 2 * r5 : (g16 + 8) >> 4;
+  int b5 = (b16 + 8) >> 4;
+  return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+static void sprite_solid_match(const Snap &s, const char *name, int x, int y, int *opaque,
+                               int *matched) {
+  *opaque = 0;
+  *matched = 0;
+  const Ui2Pic *p = ui2_pic(name);
+  if (!p) return;
+  for (int sy = 0; sy < p->h; sy++)
+    for (int sx = 0; sx < p->w; sx++) {
+      uint16_t c; int a;
+      if (!u2ref_lookup(*p, sy, sx, &c, &a) || a < 255) continue;
+      int px = x + sx, py = y + sy;
+      if (px < 0 || px >= W || py < 0 || py >= H) continue;
+      (*opaque)++;
+      if (s.fb[py * W + px] == c) (*matched)++;
+    }
+}
+static void r13_check_dark_text(const char *what, const Snap &s, Ui2TextStyle st, const char *txt,
+                                int x0, int baseline, int maxw, int tol = 16, int lmax = 138) {
+  int minx = W, maxx = -1, n = 0;
+  int x1 = x0 + maxw;
+  if (x1 > W - 4) x1 = W - 4;
+  ink_bbox_x(s, x0, baseline - 18, x1, baseline + 6, lmax, &minx, &maxx, &n);
+  const int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: dark ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx >= minx)
+    check(abs((maxx - minx + 1) - want) <= tol,
+          "%s: ink width %d expected %d for '%s' (x=%d..%d n=%d)", what, maxx - minx + 1, want,
+          txt, minx, maxx, n);
+}
+
+static void check_round13_fonts(void) {
+  logf("\n// ROUND 13 fonts/styles: Heros 8 faces, style table, greys/shadows, base lines\n");
+  struct Face { const char *name; int size, line, ascent, count; };
+  static const Face faces[] = {
+      {"bold22", 22, 25, 22, 200}, {"bold19", 19, 22, 19, 200},
+      {"bold16", 16, 18, 16, 200}, {"reg20", 20, 23, 20, 200},
+      {"reg16", 16, 18, 16, 200},  {"bold40", 40, 46, 40, 16},
+      {"bold64", 64, 74, 64, 42},  {"reg76", 76, 87, 76, 14}};
+  for (const Face &f : faces) {
+    const HaloFont *fp = ui2_font(f.name);
+    check(fp != nullptr, "ui2_font(%s) missing", f.name);
+    if (fp)
+      check(fp->size == f.size && fp->line == f.line && fp->ascent == f.ascent &&
+                (int)fp->count == f.count,
+            "ui2_font(%s) metrics size=%d line=%d ascent=%d count=%u", f.name, (int)fp->size,
+            (int)fp->line, (int)fp->ascent, (unsigned)fp->count);
+  }
+  static const char *const old_fonts[] = {"bold12", "bold14", "bold17", "bold20", "reg15", "reg17",
+                                          "inter_18", "inter_23", "inter_28", "gl_r_t32", "bogus"};
+  for (const char *nm : old_fonts)
+    check(ui2_font(nm) == nullptr, "removed font name '%s' still resolves", nm);
+
+  auto spec = [](Ui2TextStyle st) { return ui2_text_spec(st); };
+  auto is_col = [](uint32_t c) {
+    return c == 0x2466BE || c == 0x80858C || c == 0x62666C || c == 0x3E495B || c == 0x56647A ||
+           c == 0x56637A || c == 0xE2E5EA;
+  };
+  for (int i = 0; i < UI2_TS_COUNT; i++) {
+    const Ui2TextSpec *sp = spec((Ui2TextStyle)i);
+    check(sp && !is_col(sp->rgb) && !is_col(sp->shadow_rgb),
+          "style %d still has an old rounded colour %06x/%06x", i, sp ? sp->rgb : 0,
+          sp ? sp->shadow_rgb : 0);
+  }
+  check(spec(UI2_TS_BAR_DARK_NP)->shadow_dy == -1 && spec(UI2_TS_BAR_DARK_NP)->shadow_alpha == 153 &&
+            spec(UI2_TS_BAR_DARK)->shadow_dy == 1 && spec(UI2_TS_BAR_DARK)->shadow_alpha == 255,
+        "bar dark NP shadow above 60%% vs Home below 100%% wrong");
+  check(spec(UI2_TS_HEAD)->shadow_dy == 0 && spec(UI2_TS_HEAD)->shadow_alpha == 0 &&
+            spec(UI2_TS_NOTE)->shadow_dy == 0 && spec(UI2_TS_NOTE)->shadow_alpha == 0,
+        "HEAD/NOTE must have no shadow");
+  check(spec(UI2_TS_ROW_BLUE)->rgb == 0x236CC4 && spec(UI2_TS_ROW_OFF)->rgb == 0xB2B4B7 &&
+            spec(UI2_TS_SUB)->rgb == 0x777777 && spec(UI2_TS_SUB_SETTINGS)->rgb == 0x666970,
+        "row_blue/row_off/sub greys wrong");
+  check(spec(UI2_TS_BUTTON)->shadow_dy == -1 && spec(UI2_TS_BUTTON)->shadow_alpha == 255 &&
+            spec(UI2_TS_DIALOG)->shadow_dy == -1 && spec(UI2_TS_DIALOG)->shadow_alpha == 255 &&
+            spec(UI2_TS_DIALOG_S)->shadow_dy == -1 && spec(UI2_TS_DIALOG_S)->shadow_alpha == 255,
+        "button/dialog black 100%% above shadow wrong");
+  check(spec(UI2_TS_EMPTY)->rgb == 0x707F91 && spec(UI2_TS_EMPTY_S)->rgb == 0x5E6B7E,
+        "empty colours wrong");
+  check(spec(UI2_TS_NP_TITLE)->font && strcmp(spec(UI2_TS_NP_TITLE)->font, "bold19") == 0 &&
+            spec(UI2_TS_NP_TITLE)->rgb == 0xFFFFFF && spec(UI2_TS_NP_TITLE)->shadow_dy == -1 &&
+            spec(UI2_TS_NP_TITLE)->shadow_alpha == 255 &&
+            strcmp(spec(UI2_TS_NP_SUB)->font, "bold16") == 0 &&
+            spec(UI2_TS_NP_SUB)->rgb == 0xA9A9A9 && spec(UI2_TS_NP_SUB)->shadow_dy == -1 &&
+            spec(UI2_TS_NP_SUB)->shadow_alpha == 255,
+        "NP_TITLE/NP_SUB styles wrong");
+
+  auto tw = [](Ui2TextStyle st, const char *s) { return ui2_text_style_width(st, s); };
+  const int w_bar_now = tw(UI2_TS_BAR, "Now Playing");
+  const int w_bar_recent = tw(UI2_TS_BAR, "Recently Played");
+  const int w_row_people = tw(UI2_TS_ROW, "All of the People");
+  const int w_sub_rowan = tw(UI2_TS_SUB, "Rowan and the Sea - 8 songs");
+  const int w_sub_quiet = tw(UI2_TS_SUB, "Quiet songs for after hours - 5 songs");
+  const int w_sub_unavail = tw(UI2_TS_SUB, "Unavailable on this hardware");
+  const int w_head_nobody = tw(UI2_TS_HEAD, "When nobody touches it");
+  const int w_np_time = tw(UI2_TS_NP_TIME, "1:23:45");
+  const int w_np_time_long = tw(UI2_TS_NP_TIME, "-1:23:45");
+  const int w_dur = tw(UI2_TS_DUR, "12:59");
+  const int w_dur_long = tw(UI2_TS_DUR, "1:23:45");
+  const int w_frames = tw(UI2_TS_SUB_SETTINGS, "1394 frames · 1079 drawn, 315 clean");
+  const int w_about = tw(UI2_TS_ROW, "Heros (GUST), Arimo (OFL)");
+  const int w_kb_hint = tw(UI2_TS_SUB_SETTINGS, "Enter the Wi-Fi password");
+  const int w_toast = tw(UI2_TS_BUTTON,
+                         "The library scan finished and all 120 songs are ready to play now");
+  logf("// r13 widths: NP=%d Recent=%d People=%d Rowan=%d Quiet=%d Unavail=%d Head=%d "
+       "NPtime=%d/%d DUR=%d/%d Frames=%d About=%d KbHint=%d Toast=%d\n",
+       w_bar_now, w_bar_recent, w_row_people, w_sub_rowan, w_sub_quiet, w_sub_unavail,
+       w_head_nobody, w_np_time, w_np_time_long, w_dur, w_dur_long, w_frames, w_about, w_kb_hint,
+       w_toast);
+  // New Heros faces are ~5-13% wider than the old rounded face metrics.
+  check(w_bar_now > 105 && w_bar_recent > 138, "bar widths not wider (%d/%d)", w_bar_now,
+        w_bar_recent);
+  check(w_row_people > 161, "row 'All of the People' width %d not wider than 161", w_row_people);
+  check(w_sub_quiet > 292, "sub 'Quiet songs...' width %d not wider than 292", w_sub_quiet);
+  check(w_head_nobody > 172, "head 'When nobody touches it' width %d not wider than 172",
+        w_head_nobody);
+  check(w_np_time > 46 && w_np_time <= 58, "NP_TIME 1:23:45 width %d expected <=58", w_np_time);
+  check(w_dur > 40 && w_dur <= 58, "DUR 12:59 width %d expected <=58", w_dur);
+  // Representative labels fit their fixed widths (no ellipsis in key states).
+  check(w_bar_recent <= 156, "Home label Recently Played %d > 156", w_bar_recent);
+  check(tw(UI2_TS_ROW, "Screen and Sleep") <= 298, "row Screen and Sleep too wide");
+  check(w_sub_rowan <= 268, "cover-row sub Rowan %d > 268", w_sub_rowan);
+  check(w_sub_quiet <= 332, "playlist sub Quiet songs %d > 332", w_sub_quiet);
+  check(w_sub_unavail <= 320, "unavailable sub %d > 320", w_sub_unavail);
+  check(tw(UI2_TS_SUB_SETTINGS, "UTC-12:00") <= 110 &&
+            tw(UI2_TS_SUB_SETTINGS, "UTC+14:00") <= 110 &&
+            tw(UI2_TS_SUB_SETTINGS, "120 min") <= 80,
+        "timezone/slider range labels overflow");
+  check(w_head_nobody <= 300 && tw(UI2_TS_HEAD, "When plugged into a computer") <= 300,
+        "settings heads overflow");
+  check(tw(UI2_TS_ROW_BLUE, "Play the computer's sound") <= 292, "USB choice overflow");
+  check(tw(UI2_TS_DIALOG, "Raise volume limit?") <= 256, "dialog title overflow");
+  check(tw(UI2_TS_BUTTON, "Switch Off") <= 118, "Switch Off button label overflow");
+  check(w_frames <= 332 && w_frames > 320, "Frames diagnostics string %d expected 321..332",
+        w_frames);
+  check(tw(UI2_TS_SUB_SETTINGS, "copy 0.00 ms, wait 0.00 ms, eof 0") <= 332,
+        "Present diagnostics string overflow");
+  check(w_about <= 298, "About font/licence string %d > 298", w_about);
+  check(w_kb_hint <= 320, "keyboard Wi-Fi hint %d > 320", w_kb_hint);
+  check(w_toast > 552, "toast_long fixture %d expected > 552", w_toast);
+  check(w_np_time_long > 58, "NP_TIME -1:23:45 width %d expected gap >58", w_np_time_long);
+  check(w_dur_long > 58, "DUR >1h width %d expected gap >58", w_dur_long);
+
+  // Ellipsis/fade stay inside the new operable max widths (268/294/332/58).
+  auto ell = [](const char *what, Ui2TextStyle st, const char *txt, int x, int y, int maxw,
+                bool fade) {
+    w_reset_pair(141);
+    int ret = 0;
+    if (fade)
+      w_render_got([&]() { ret = ui2_text_fade(st, txt, x, y, 0, maxw); }, -1);
+    else
+      w_render_got([&]() { ret = ui2_text_style(st, txt, x, y, 0, maxw); }, -1);
+    const int full = ui2_text_style_width(st, txt);
+    check(full > maxw && ret > 0 && ret <= maxw, "%s: ret=%d full=%d max=%d", what, ret, full,
+          maxw);
+    int maxx = -1, changed = 0;
+    for (int yy = y - 28; yy <= y + 10 && yy < H; yy++)
+      for (int xx = 0; xx < W; xx++)
+        if (g_u2_got[yy * W + xx] != g_u2_ref[yy * W + xx]) {
+          changed++;
+          if (xx > maxx) maxx = xx;
+        }
+    check(changed > 20 && maxx <= x + maxw, "%s: ink maxx=%d beyond %d (changed=%d)", what, maxx,
+          x + maxw, changed);
+  };
+  ell("ellipsis row 268", UI2_TS_ROW, "The Longest Drive Home Through The Night", 20, 120, 268,
+      false);
+  ell("ellipsis row 294", UI2_TS_ROW, "The Longest Drive Home Through The Night Again", 16, 180,
+      294, false);
+  ell("ellipsis playlist 332", UI2_TS_SUB, "Quiet songs for after hours and the long night drive - 5 songs",
+      16, 140, 332, false);
+  ell("ellipsis search 306", UI2_TS_ROW, "The Longest Drive Home Through The Night", 16, 140, 306,
+      false);
+  ell("ellipsis folder 280", UI2_TS_SUB, "Quiet songs for after hours - 5 songs", 60, 140, 280,
+      false);
+  ell("tabular DUR 58", UI2_TS_DUR, "123:45:67", 300, 80, 58, false);
+  ell("fade row 332", UI2_TS_SUB, "Quiet songs for after hours and the long night drive - 5 songs",
+      16, 220, 332, true);
+
+  // Row helper base lines: one-line y+40, two-line y+27/+50 (fonts r13 contract).
+  {
+    w_reset_pair(142);
+    Ui2RowSpec r;
+    r.bg = false;
+    r.y = 40;
+    r.title = "Row one line";
+    r.title_x = 20;
+    r.max_w = 300;
+    wref_text_non_tab(UI2_TS_ROW, r.title, r.title_x, r.y + 40, 0, r.max_w);
+    w_render_got([&]() { ui2_row_draw(r); }, 173);
+    u2_diff_buf("r13 row one-line baseline", g_u2_got, g_u2_ref, "y+40");
+    w_reset_pair(143);
+    Ui2RowSpec r2;
+    r2.bg = false;
+    r2.y = 40;
+    r2.title = "Row two lines";
+    r2.sub = "Second line here";
+    r2.title_x = 20;
+    r2.max_w = 300;
+    wref_text_non_tab(UI2_TS_ROW, r2.title, r2.title_x, r2.y + 27, 0, r2.max_w);
+    wref_text_non_tab(UI2_TS_SUB, r2.sub, r2.title_x, r2.y + 50, 0, r2.max_w);
+    w_render_got([&]() { ui2_row_draw(r2); }, 177);
+    u2_diff_buf("r13 row two-line baseline", g_u2_got, g_u2_ref, "y+27/50");
+  }
+
+  // Exact rendered colours: 777777 vs 666970 greys, row_blue/off, head/note, empty.
+  auto render_col = [](Ui2TextStyle st, const char *txt, uint32_t bg, uint16_t *out_fb) {
+    w_reset_pair(144);
+    w_render_got([&]() {
+      ui2_fill(0, 0, W - 1, H - 1, bg);
+      ui2_text_style(st, txt, 20, 100, 0, 0);
+    }, -1);
+    for (int i = 0; i < W * H; i++) out_fb[i] = g_u2_got[i];
+  };
+  std::vector<uint16_t> fb(W * H);
+  auto core_count = [&](Ui2TextStyle st, uint32_t rgb, uint32_t bg, uint32_t other_rgb) {
+    render_col(st, "Grey test", bg, fb.data());
+    int n = 0, o = 0;
+    for (uint16_t c : fb) {
+      if (c == r13_halo_core(rgb)) n++;
+      if (c == r13_halo_core(other_rgb)) o++;
+    }
+    return std::pair<int, int>(n, o);
+  };
+  {
+    auto p = core_count(UI2_TS_SUB, 0x777777, 0xFFFFFF, 0x666970);
+    check(p.first > 20 && p.second == 0, "SUB 777777 core=%d old/new other=%d", p.first,
+          p.second);
+    p = core_count(UI2_TS_SUB_SETTINGS, 0x666970, 0x000000, 0x777777);
+    check(p.first > 20 && p.second == 0, "SUB_SETTINGS 666970 core=%d other=%d", p.first,
+          p.second);
+    p = core_count(UI2_TS_ROW_BLUE, 0x236CC4, 0x000000, 0x2466BE);
+    check(p.first > 20 && p.first > p.second * 4, "ROW_BLUE 236CC4 core=%d old=%d", p.first,
+          p.second);
+    p = core_count(UI2_TS_ROW_OFF, 0xB2B4B7, 0xFFFFFF, 0x80858C);
+    check(p.first > 20 && p.first > p.second * 4, "ROW_OFF B2B4B7 core=%d old=%d", p.first,
+          p.second);
+    p = core_count(UI2_TS_HEAD, 0x556574, 0xFFFFFF, 0x3E495B);
+    check(p.first > 20, "HEAD 556574 core missing (%d)", p.first);
+    p = core_count(UI2_TS_NOTE, 0x5E6B7E, 0xFFFFFF, 0x56637A);
+    check(p.first > 20 && p.first > p.second * 4, "NOTE 5E6B7E core=%d old=%d", p.first,
+          p.second);
+    p = core_count(UI2_TS_EMPTY, 0x707F91, 0xFFFFFF, 0x80858C);
+    check(p.first > 20 && p.first > p.second * 4, "EMPTY 707F91 core=%d old=%d", p.first,
+          p.second);
+  }
+  // NP_TITLE / NP_SUB shadow sits above the glyphs; no black shadow below.
+  render_col(UI2_TS_NP_TITLE, "Aerial", 0x808080, fb.data());
+  {
+    Snap tmp;
+    tmp.fb.assign(fb.begin(), fb.end());
+    int a, b, c, d, e, a2, b2, c2, d2, e2;
+    int dn = r13_luma_bbox(tmp, 0, 70, W - 1, 130, 0, 49, &a, &b, &c, &d, &e);
+    int wn = r13_luma_bbox(tmp, 0, 70, W - 1, 130, 241, 255, &a2, &b2, &c2, &d2, &e2);
+    check(dn >= 4 && wn > 10, "NP_TITLE shadow/core missing (%d/%d)", dn, wn);
+    if (dn >= 4 && wn > 10) {
+      check(c <= c2, "NP_TITLE shadow not starting above glyphs (shadow y=%d glyph y=%d)", c, c2);
+      check(d <= d2, "NP_TITLE shadow extends below glyphs (shadow y=%d glyph y=%d)", d, d2);
+    }
+  }
+}
+
+static void check_round13_icons(void) {
+  logf("\n// ROUND 13 icons: 194 sprites, new status/pause/charge/BT/list/mark art\n");
+  static const char *const all_names[] = {
+      "bar_back_dark", "bar_back_light", "bar_dark", "bar_light", "bar_shadow", "battery_dark_0",
+      "battery_dark_10", "battery_dark_100", "battery_dark_20", "battery_dark_40", "battery_dark_60", "battery_dark_80",
+      "battery_dark_charge_0", "battery_dark_charge_10", "battery_dark_charge_100", "battery_dark_charge_20", "battery_dark_charge_40", "battery_dark_charge_60",
+      "battery_dark_charge_80", "battery_light_0", "battery_light_10", "battery_light_100", "battery_light_20", "battery_light_40",
+      "battery_light_60", "battery_light_80", "battery_light_charge_0", "battery_light_charge_10", "battery_light_charge_100", "battery_light_charge_20",
+      "battery_light_charge_40", "battery_light_charge_60", "battery_light_charge_80", "big_speaker_0", "big_speaker_1", "big_speaker_2",
+      "big_speaker_3", "big_speaker_mute", "btn_black", "btn_black_down", "btn_navy", "btn_navy_down",
+      "btn_red", "btn_red_down", "btn_slate", "btn_slate_down", "btn_small", "btn_small_down",
+      "busy_0", "busy_1", "busy_10", "busy_11", "busy_2", "busy_3",
+      "busy_4", "busy_5", "busy_6", "busy_7", "busy_8", "busy_9",
+      "card_dark", "card_selected", "card_white", "charge_empty", "charge_full", "check_blue",
+      "check_sel", "cover_120", "cover_312", "cover_64", "cover_shadow_light", "dialog",
+      "dot_off", "dot_on", "field", "go_blue", "icon_bluetooth", "icon_equalizer",
+      "icon_favourites", "icon_folders", "icon_music", "icon_now_playing", "icon_playlists", "icon_recently",
+      "icon_search", "icon_settings", "icon_usb", "icon_wifi", "index_strip", "index_tile",
+      "key_erase", "key_paper", "key_paper_down", "key_shift", "key_slate", "key_slate_down",
+      "knob", "knob_small", "list_album_artists", "list_album_artists_sel", "list_albums", "list_albums_sel",
+      "list_artists", "list_artists_sel", "list_favourites", "list_favourites_sel", "list_folders", "list_folders_sel",
+      "list_genres", "list_genres_sel", "list_now_playing", "list_now_playing_sel", "list_playlists", "list_playlists_sel",
+      "list_recently", "list_recently_sel", "list_settings", "list_settings_sel", "list_shuffle", "list_songs",
+      "list_songs_sel", "mark_playing", "mark_playing_dark", "mark_playing_sel", "meter", "meter_fill",
+      "page_cloth", "page_empty", "page_stripes", "press_card", "press_note", "row_arrow",
+      "row_arrow_sel", "row_dark", "row_selected", "row_white", "sheet_row", "sign_find",
+      "sign_grip", "sign_lock", "sign_minus", "sign_plus", "sign_sun_big", "sign_sun_small",
+      "sign_wifi_1", "sign_wifi_2", "sign_wifi_3", "stat_bluetooth_connected_dark", "stat_bluetooth_connected_light", "stat_bluetooth_dark",
+      "stat_bluetooth_light", "stat_bolt_dark", "stat_bolt_light", "stat_pause_dark", "stat_pause_light", "stat_play_dark",
+      "stat_play_light", "strip_tool", "switch_off", "switch_on", "sym_heart", "sym_heart_on",
+      "sym_list", "sym_lyrics", "sym_lyrics_on", "sym_next", "sym_pause", "sym_play",
+      "sym_previous", "sym_repeat", "sym_repeat_on", "sym_repeat_one", "sym_repeat_one_on", "sym_shuffle",
+      "sym_shuffle_on", "sym_speaker_0", "sym_speaker_3", "toast", "toast_check", "tool_blue",
+      "tool_blue_down", "tool_red", "tool_red_down", "tool_slate", "tool_slate_down", "track_dark",
+      "track_fill", "track_fill_white", "track_light", "volume_panel", "vtrack_dark", "vtrack_fill",
+      "wall_graphite", "well"
+  };
+  const int all_n = (int)(sizeof(all_names) / sizeof(all_names[0]));
+  check(all_n == 194 && ui2_art2_sprites() == 194 && UI2_ART2_SPRITE_COUNT == 194,
+        "sprite catalogue count %d/%u expected 194", all_n, (unsigned)ui2_art2_sprites());
+  check(UI2_ART2_PACKED_BYTES == 1904115u && UI2_ART2_BYTES == 1917623u &&
+            ui2_art2_bytes() == UI2_ART2_BYTES &&
+            UI2_ART2_BYTES <= UI2_ART2_BUDGET &&
+            (UI2_ART2_BUDGET - UI2_ART2_BYTES) == 179529u,
+        "art2 budget/size macros wrong (%u/%u)", (unsigned)UI2_ART2_BYTES,
+        (unsigned)UI2_ART2_PACKED_BYTES);
+  for (const char *nm : all_names) {
+    const Ui2Pic *p = ui2_pic(nm);
+    const Ui2PicMeta *m = ui2_pic_meta(nm);
+    check(p && m && p->w > 0 && p->h > 0 && p->w == m->w && p->h == m->h,
+          "sprite '%s' missing/meta mismatch", nm);
+  }
+  check(ui2_pic("no_such_sprite_r13") == nullptr && ui2_pic_meta("no_such_sprite_r13") == nullptr,
+        "unknown sprite resolved");
+
+  auto md = [](const char *nm, int w, int h) {
+    const Ui2Pic *p = ui2_pic(nm);
+    const Ui2PicMeta *m = ui2_pic_meta(nm);
+    check(p && m && p->w == w && p->h == h && m->w == w && m->h == h, "%s expected %dx%d", nm, w,
+          h);
+  };
+  static const char *const home_icons[] = {
+      "icon_music", "icon_now_playing", "icon_playlists", "icon_folders",
+      "icon_equalizer", "icon_settings", "icon_favourites", "icon_recently",
+      "icon_search", "icon_bluetooth", "icon_wifi", "icon_usb"};
+  for (const char *nm : home_icons) {
+    md(nm, 140, 140);
+    const Ui2PicMeta *m = ui2_pic_meta(nm);
+    check(m && m->disc == 108 && m->disc_x == 16 && m->disc_y == 8,
+          "%s disc meta %u at %u,%u expected 108 at 16,8", nm, m ? m->disc : 0,
+          m ? m->disc_x : 0, m ? m->disc_y : 0);
+  }
+  md("list_now_playing", 36, 36);
+  md("list_now_playing_sel", 36, 36);
+  md("list_settings", 36, 36);
+  md("list_settings_sel", 36, 36);
+  for (const char *nm : {"stat_pause_light", "stat_pause_dark", "stat_play_light", "stat_play_dark",
+                         "stat_bluetooth_light", "stat_bluetooth_dark",
+                         "stat_bluetooth_connected_light", "stat_bluetooth_connected_dark"})
+    md(nm, 16, 16);
+  for (const char *nm : {"stat_bolt_light", "stat_bolt_dark"}) md(nm, 16, 16);
+  for (int b : {0, 10, 20, 40, 60, 80, 100}) {
+    for (const char *sfx : {"light", "dark"}) {
+      char nm[48];
+      snprintf(nm, sizeof nm, "battery_%s_%d", sfx, b); md(nm, 28, 16);
+      snprintf(nm, sizeof nm, "battery_%s_charge_%d", sfx, b); md(nm, 28, 16);
+    }
+  }
+  md("sym_play", 56, 56); md("sym_pause", 56, 56); md("sym_previous", 56, 56);
+  md("sym_next", 56, 56);
+  for (const char *nm : {"sym_repeat", "sym_shuffle", "sym_list", "sym_heart", "sym_heart_on"})
+    md(nm, 40, 40);
+  md("switch_on", 62, 36); md("switch_off", 62, 36);
+  md("knob", 38, 38); md("knob_small", 26, 26);
+  md("track_dark", 24, 12); md("track_light", 24, 12); md("track_fill", 24, 12);
+  md("track_fill_white", 24, 12); md("strip_tool", 8, 52); md("mark_playing", 24, 24);
+  md("mark_playing_sel", 24, 24); md("mark_playing_dark", 24, 24);
+
+  // list_now_playing is packed fully transparent (UI Music Menu row0 has no sign).
+  for (const char *nm : {"list_now_playing", "list_now_playing_sel"}) {
+    const Ui2Pic *p = ui2_pic(nm);
+    int px = 0;
+    if (p)
+      for (int y = 0; y < p->h; y++)
+        for (int x = 0; x < p->w; x++) {
+          uint16_t c; int a;
+          if (u2ref_lookup(*p, y, x, &c, &a) && a > 0) px++;
+        }
+    check(p && px == 0 && p->row_off[p->h] == 0, "%s not transparent (%d px)", nm, px);
+  }
+
+  int x0, x1, y0, y1, n, mn, mx;
+  double ar, ag, ab;
+  auto bbox = [&](const char *nm, int amin, int wantw, int wanth, int tol) {
+    r13_pic_stats(nm, amin, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+    check(n > 0, "%s empty", nm);
+    if (n <= 0) return;
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+    check(abs(w - wantw) <= tol && abs(h - wanth) <= tol,
+          "%s ink box %dx%d expected %dx%d (tol %d)", nm, w, h, wantw, wanth, tol);
+  };
+  bbox("sym_play", 128, 44, 45, 0);
+  bbox("sym_pause", 128, 32, 45, 0);
+  bbox("sym_previous", 128, 40, 34, 0);
+  bbox("sym_next", 128, 40, 34, 0);
+  bbox("sym_repeat", 128, 30, 24, 1);
+  bbox("sym_shuffle", 128, 33, 24, 1);
+  bbox("sym_list", 128, 28, 20, 1);
+  bbox("sym_heart_on", 128, 28, 24, 1);
+  bbox("sym_heart", 128, 28, 24, 1);
+  bbox("list_settings", 1, 28, 28, 0);
+  bbox("list_shuffle", 1, 29, 22, 2);
+
+  // Colours/status wiring in the art itself.
+  r13_pic_stats("stat_play_light", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 0 && ab > ar + 80, "stat_play_light not blue glass (r=%.0f b=%.0f)", ar, ab);
+  r13_pic_stats("stat_pause_light", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 0 && ab > ar + 80, "stat_pause_light not blue glass (r=%.0f b=%.0f)", ar, ab);
+  r13_pic_stats("stat_play_dark", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 210 && ag > 210 && ab > 210, "stat_play_dark not white (%.0f/%.0f/%.0f)", ar, ag, ab);
+  r13_pic_stats("stat_pause_dark", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 210 && ag > 210 && ab > 210, "stat_pause_dark not white (%.0f/%.0f/%.0f)", ar, ag, ab);
+  double bt_r, bt_g, bt_b;
+  r13_pic_stats("stat_bluetooth_light", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &bt_r, &bt_g, &bt_b);
+  check(fabs(bt_b - bt_r) < 35, "stat_bluetooth_light not grey (r=%.0f b=%.0f)", bt_r, bt_b);
+  r13_pic_stats("stat_bluetooth_connected_light", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar,
+                &ag, &ab);
+  check(ab > ar + 80 && ab > bt_b + 50,
+        "stat_bluetooth_connected_light not light blue (r=%.0f b=%.0f greyb=%.0f)", ar, ab, bt_b);
+  r13_pic_stats("stat_bluetooth_dark", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 200 && ag > 200 && ab > 200, "stat_bluetooth_dark not white");
+  r13_pic_stats("stat_bluetooth_connected_dark", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag,
+                &ab);
+  check(ar > 200 && ag > 200 && ab > 200, "stat_bluetooth_connected_dark not white");
+
+  // Charging batteries carry the dark bolt inside the level (no bolt beside).
+  for (int dark = 0; dark < 2; dark++) {
+    const char *sfx = dark ? "dark" : "light";
+    char plain[40], charge[48];
+    snprintf(plain, sizeof plain, "battery_%s_80", sfx);
+    snprintf(charge, sizeof charge, "battery_%s_charge_80", sfx);
+    r13_pic_stats(plain, 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+    const int pl_x0 = x0, pl_x1 = x1, pl_y0 = y0, pl_y1 = y1;
+    r13_pic_stats(charge, 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+    check(pl_x0 == x0 && pl_x1 == x1 && pl_y0 == y0 && pl_y1 == y1,
+          "%s battery bounds changed by bolt", charge);
+    int diff = 0, dark_plain = 0, dark_charge = 0;
+    const Ui2Pic *pp = ui2_pic(plain), *cp = ui2_pic(charge);
+    for (int y = 0; y < 16 && pp && cp; y++)
+      for (int x = 0; x < 28; x++) {
+        uint16_t a1, a2; int al1, al2;
+        const bool h1 = u2ref_lookup(*pp, y, x, &a1, &al1);
+        const bool h2 = u2ref_lookup(*cp, y, x, &a2, &al2);
+        if (h1 != h2 || a1 != a2 || al1 != al2) diff++;
+        if (x >= 3 && x <= 22 && y >= 4 && y <= 12) {
+          if (h1 && al1 >= 128 && luma(a1) < 90) dark_plain++;
+          if (h2 && al2 >= 128 && luma(a2) < 90) dark_charge++;
+        }
+      }
+    check(diff > 10 && diff < 500, "%s bolt diff %d px unexpected", charge, diff);
+    check(dark_charge > dark_plain + 5, "%s bolt not darker inside level (%d vs plain %d)",
+          charge, dark_charge, dark_plain);
+  }
+
+  // Flat blue-grey list signs, near-black speaker mark, blue heart_on.
+  r13_pic_stats("list_playlists", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ab > ar && ar < 180 && ab < 190, "list_playlists not flat blue-grey (%.0f/%.0f/%.0f)",
+        ar, ag, ab);
+  {
+    const Ui2Pic *p = ui2_pic("list_playlists");
+    long top = 0, bot = 0; int tn = 0, bn = 0;
+    if (p)
+      for (int y = 0; y < p->h; y++)
+        for (int x = 0; x < p->w; x++) {
+          uint16_t c; int a;
+          if (!u2ref_lookup(*p, y, x, &c, &a) || a < 128) continue;
+          if (y < p->h / 4) { top += luma(c); tn++; }
+          if (y >= (p->h * 3) / 4) { bot += luma(c); bn++; }
+        }
+    check(tn && bn && top / tn > bot / bn + 8, "list sign gradient not lighter at top (%ld/%ld)",
+          tn ? top / tn : -1, bn ? bot / bn : -1);
+  }
+  r13_pic_stats("mark_playing", 1, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(x0 == 2 && x1 == 17 && y0 == 5 && y1 == 19 && mx <= 45,
+        "mark_playing bbox/luma wrong (%d..%d,%d..%d max=%d)", x0, x1, y0, y1, mx);
+  r13_pic_stats("mark_playing_sel", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(mx >= 240, "mark_playing_sel not white (max luma %d)", mx);
+  r13_pic_stats("mark_playing_dark", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ab > ar + 80, "mark_playing_dark not blue (r=%.0f b=%.0f)", ar, ab);
+  r13_pic_stats("sym_heart_on", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ab > ar + 80, "sym_heart_on not blue (r=%.0f b=%.0f)", ar, ab);
+  r13_pic_stats("sym_heart", 128, &x0, &x1, &y0, &y1, &n, &mn, &mx, &ar, &ag, &ab);
+  check(ar > 200 && ag > 200 && ab > 200, "sym_heart not white");
+
+  // Switch knobs have no grip lines: knob interior is uniform bright glass.
+  for (const char *nm : {"switch_on", "switch_off"}) {
+    const bool on = strcmp(nm, "switch_on") == 0;
+    const int kx0 = on ? 45 : 5, kx1 = on ? 57 : 17;
+    const int kmn = r13_pic_rect_min_luma(nm, kx0, 9, kx1, 27);
+    const int kmx = 255;
+    (void)kmx;
+    check(kmn >= 200, "%s knob interior dark (min luma %d) - grip line?", nm, kmn);
+  }
+}
+
+static void check_round13_now(void) {
+  logf("\n// ROUND 13 Now Playing 3-line panel + cropped 312x290 cover + geometry\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  Ui2App &app = ui2_app();
+  Snap np = take_snap();
+  logf("// r13 NP fixture artist='%s' title='%s' album='%s'\n", app.tr.artist, app.tr.title,
+       app.tr.album);
+  int minx, maxx, miny, maxy, maxl;
+  // Line 1 artist baseline 51 (A9A9A9), line 2 title baseline 70 (white),
+  // line 3 album baseline 88 (A9A9A9); all centred x180 max width 328.
+  int n1 = r13_luma_bbox(np, 0, 33, W - 1, 53, 120, 255, &minx, &maxx, &miny, &maxy, &maxl);
+  check(n1 > 100 && abs(minx - 141) <= 4 && abs(maxx - 219) <= 4 && abs(miny - 39) <= 2 &&
+            abs(maxy - 50) <= 2 && abs((minx + maxx) / 2 - 180) <= 2 && maxl >= 160 &&
+            maxl <= 180 && maxx - minx + 1 <= 328,
+        "NP artist line bbox wrong x=%d..%d y=%d..%d mid=%d max=%d n=%d", minx, maxx, miny,
+        maxy, (minx + maxx) / 2, maxl, n1);
+  int n2 = r13_luma_bbox(np, 0, 54, W - 1, 75, 120, 255, &minx, &maxx, &miny, &maxy, &maxl);
+  check(n2 > 200 && abs(minx - 126) <= 4 && abs(maxx - 233) <= 4 && abs(miny - 56) <= 2 &&
+            abs(maxy - 69) <= 2 && abs((minx + maxx) / 2 - 180) <= 2 && maxl >= 250 &&
+            maxx - minx + 1 <= 328,
+        "NP title line bbox wrong x=%d..%d y=%d..%d mid=%d max=%d n=%d", minx, maxx, miny, maxy,
+        (minx + maxx) / 2, maxl, n2);
+  int n3 = r13_luma_bbox(np, 0, 75, W - 1, 97, 120, 255, &minx, &maxx, &miny, &maxy, &maxl);
+  check(n3 > 100 && abs(minx - 138) <= 4 && abs(maxx - 222) <= 4 && abs(miny - 76) <= 2 &&
+            abs(maxy - 91) <= 2 && abs((minx + maxx) / 2 - 180) <= 2 && maxl >= 160 &&
+            maxl <= 180 && maxx - minx + 1 <= 328,
+        "NP album line bbox wrong x=%d..%d y=%d..%d mid=%d max=%d n=%d", minx, maxx, miny,
+        maxy, (minx + maxx) / 2, maxl, n3);
+  // Black 100% shadow line above the title only (row 55), none below title (72..74).
+  {
+    int dark_above = dark_count(np, 100, 55, 260, 56, 40);
+    int dark_below = dark_count(np, 100, 72, 260, 75, 40);
+    check(dark_above >= 4, "NP title shadow above missing (%d px at y55)", dark_above);
+    check(dark_below == 0, "NP title shadow below found (%d px at y72..74)", dark_below);
+  }
+  // Title panel y32..97 (66 px) over the cropped 312x290 cover at 24,98.
+  check(luma(np.fb[32 * W + 180]) >= 100, "NP title panel top line row32 missing");
+  const uint16_t *src312 = ui2_cover_get(app, app.tr.art, 312);
+  check(src312 != nullptr, "NP 312 source missing for crop check");
+  if (src312) {
+    check(np_cover_312_mismatch(np, src312) == 0, "NP cropped cover interior mismatch %d",
+          np_cover_312_mismatch(np, src312));
+    check(np_cover_crop_edge_mismatch(np, src312) == 0, "NP cropped cover edge mismatch %d",
+          np_cover_crop_edge_mismatch(np, src312));
+    const uint16_t black = ui2_rgb565(0x000000u);
+    check(np.fb[97 * W + 180] != w_blend(src312[10 * 312 + 156], black, 77),
+          "NP panel/cover boundary row97 looks like cover");
+    check(luma(np.fb[97 * W + 180]) < luma(np.fb[98 * W + 180]) ||
+              np.fb[97 * W + 180] != np.fb[98 * W + 180],
+          "NP panel last row97 equals cover first row98");
+  }
+  hui_fake_reset_stats();
+  check_damage_clean("NP crop full redraw");
+  check(hui_fake_art_requests() == 0, "NP crop full redraw read art %u times",
+        hui_fake_art_requests());
+
+  // Missing metadata states keep fixed line slots; title stays baseline 70.
+  auto no_ink_band = [](const Snap &s, int y0, int y1) {
+    int a, b, c, d, e;
+    return r13_luma_bbox(s, 0, y0, W - 1, y1, 120, 255, &a, &b, &c, &d, &e) == 0;
+  };
+  state_ok("now_playing_missing_meta");
+  {
+    check(app.tr.artist[0] == 0 && app.tr.album[0] == 0, "missing_meta state left metadata");
+    Snap s = take_snap();
+    check(no_ink_band(s, 33, 53), "missing_meta line1 not empty");
+    check(no_ink_band(s, 75, 97), "missing_meta line3 not empty");
+    int x0, x1, y0, y1, ml;
+    int n = r13_luma_bbox(s, 0, 54, W - 1, 75, 120, 255, &x0, &x1, &y0, &y1, &ml);
+    check(n > 200 && y0 >= 55 && y1 <= 71 && ml >= 250, "missing_meta title not baseline70");
+  }
+  const char *aliases_meta[] = {"np_missing_meta", "now_playing_no_artist_album",
+                                "now_playing_no_album", "np_no_album", "now_playing_no_artist",
+                                "np_no_artist"};
+  for (const char *nm : aliases_meta) {
+    state_ok(nm);
+    check(halo_music_ui_screen_current() == 17, "meta alias %s screen=%d", nm,
+          halo_music_ui_screen_current());
+  }
+  state_ok("now_playing_no_album");
+  {
+    check(app.tr.artist[0] != 0 && app.tr.album[0] == 0, "no_album metadata wrong");
+    Snap s = take_snap();
+    int a, b, c, d, e;
+    check(r13_luma_bbox(s, 0, 33, W - 1, 53, 120, 255, &a, &b, &c, &d, &e) > 100,
+          "no_album artist line missing");
+    check(no_ink_band(s, 75, 97), "no_album album line not empty");
+    check(r13_luma_bbox(s, 0, 54, W - 1, 75, 120, 255, &a, &b, &c, &d, &e) > 200,
+          "no_album title line missing");
+  }
+  state_ok("now_playing_no_artist");
+  {
+    check(app.tr.artist[0] == 0 && app.tr.album[0] != 0, "no_artist metadata wrong");
+    Snap s = take_snap();
+    int a, b, c, d, e;
+    check(no_ink_band(s, 33, 53), "no_artist artist line not empty");
+    check(r13_luma_bbox(s, 0, 54, W - 1, 75, 120, 255, &a, &b, &c, &d, &e) > 200,
+          "no_artist title line missing");
+    check(r13_luma_bbox(s, 0, 75, W - 1, 97, 120, 255, &a, &b, &c, &d, &e) > 100,
+          "no_artist album line missing");
+  }
+  state_ok("now_playing_paused");
+  check(app.tr.artist[0] != 0 && app.tr.album[0] != 0, "paused after meta did not restore meta");
+  {
+    Snap s = take_snap();
+    int a, b, c, d, e;
+    check(r13_luma_bbox(s, 0, 33, W - 1, 53, 120, 255, &a, &b, &c, &d, &e) > 100 &&
+              r13_luma_bbox(s, 0, 75, W - 1, 97, 120, 255, &a, &b, &c, &d, &e) > 100,
+          "restored paused NP lines missing");
+  }
+
+  // Long artist/album marquee independently, title static.
+  state_ok("now_playing_long_meta");
+  {
+    check(strlen(app.tr.artist) > 50 && strlen(app.tr.album) > 50, "long_meta fixture short");
+    const int aw = ui2_text_style_width(UI2_TS_NP_SUB, app.tr.artist);
+    const int lw = ui2_text_style_width(UI2_TS_NP_SUB, app.tr.album);
+    logf("// r13 long_meta widths artist=%d album=%d\n", aw, lw);
+    check(aw > 336 && lw > 336, "long_meta widths not overflow (%d/%d)", aw, lw);
+    Snap s0 = take_snap();
+    int first = -1, bad_title = 0, bad_outside = 0, line1_changed = 0, line3_changed = 0;
+    Snap prev = s0;
+    for (int i = 1; i <= 150; i++) {
+      frame_once();
+      Snap s = take_snap();
+      if (snap_diff(s, s0) > 0 && first < 0) first = i;
+      if (snap_diff_region(s, s0, 0, 55, W, 75) != 0) bad_title++;
+      if (r12_diff_outside_strip(s0, s) != 0) bad_outside++;
+      if (snap_diff_region(s, prev, 0, 32, W, 54) != 0) line1_changed++;
+      if (snap_diff_region(s, prev, 0, 75, W, 97) != 0) line3_changed++;
+      prev = s;
+    }
+    logf("// r13 long_meta first=%d line1=%d line3=%d title_bad=%d outside_bad=%d\n", first,
+         line1_changed, line3_changed, bad_title, bad_outside);
+    check(first >= 110 && first <= 128, "long_meta first move frame %d expected ~117", first);
+    check(bad_title == 0, "long_meta changed title line band in %d frames", bad_title);
+    check(bad_outside == 0, "long_meta changed pixels outside strip in %d frames", bad_outside);
+    check(line1_changed > 0 && line3_changed > 0, "long_meta lines not both marqueeing (%d/%d)",
+          line1_changed, line3_changed);
+  }
+  for (const char *nm : {"now_playing_long_meta", "np_long_meta"}) {
+    state_ok(nm);
+    check(halo_music_ui_screen_current() == 17 && strlen(app.tr.artist) > 50,
+          "long_meta alias %s screen=%d", nm, halo_music_ui_screen_current());
+  }
+  state_ok("now_playing_paused");
+
+  // Live AirPlay uses line 2 source / line 3 sub, line 1 empty (exact rows).
+  state_ok("now_playing_airplay");
+  {
+    Snap s = take_snap();
+    int a, b, c, d, e;
+    check(r13_luma_bbox(s, 0, 33, W - 1, 53, 120, 255, &a, &b, &c, &d, &e) == 0,
+          "AirPlay line1 not empty (%d)", r13_luma_bbox(s, 0, 33, W - 1, 53, 120, 255, &a, &b, &c,
+                                                      &d, &e));
+    int n = r13_luma_bbox(s, 0, 54, W - 1, 75, 120, 255, &a, &b, &c, &d, &e);
+    check(n > 100 && c >= 55 && d <= 74, "AirPlay title rows %d..%d expected 56..73", c, d);
+    n = r13_luma_bbox(s, 0, 75, W - 1, 97, 120, 255, &a, &b, &c, &d, &e);
+    check(n > 150 && c >= 75 && d <= 92, "AirPlay sub rows %d..%d expected 76..91", c, d);
+  }
+  hui_fake_set_live_info(HUI_LIVE_NONE, 0, 0, 0, 0, 0, "", "", "", 0, -1);
+  ui2_refresh_playback(app);
+  settle();
+
+  // Controls sheet shifted below the 66 px panel + lyrics/title panel/tap rules.
+  state_ok("now_playing_paused");
+  {
+    Snap base = take_snap();
+    tap(180, 60);  // title panel tap does nothing
+    settle();
+    check(ui2_app_test_sheet_amount() < 0.01f, "title panel tap opened controls");
+    check(snap_diff(base, take_snap()) == 0, "title panel tap changed NP pixels");
+    tap(180, 100);  // first cover rows open controls
+    settle();
+    check(ui2_app_test_sheet_amount() > 0.99f, "cover y100 tap did not open controls");
+    Snap ctl = take_snap();
+    int first_diff = -1;
+    for (int y = 32; y < H && first_diff < 0; y++)
+      for (int x = 0; x < W; x++)
+        if (ctl.fb[y * W + x] != base.fb[y * W + x]) { first_diff = y; break; }
+    check(first_diff == 98, "controls first changed row %d expected 98", first_diff);
+    check(snap_diff_region(ctl, base, 0, 32, W, 98) == 0,
+          "controls changed title panel y32..97");
+    check(snap_diff_region(ctl, base, 24, 98, 336, 222) > 1000, "controls sheet y98..221 missing");
+    check(snap_diff_region(ctl, base, 0, 222, W, 228) > 0, "controls shadow y222..227 missing");
+    int a, b, c, d, e;
+    int topn = r13_luma_bbox(ctl, 0, 98, W - 1, 133, 200, 255, &a, &b, &c, &d, &e);
+    check(topn > 10 && c >= 104 && d <= 122, "controls top line rows %d..%d expected ~106..117",
+          c, d);
+    int timen = r13_luma_bbox(ctl, 0, 133, W - 1, 165, 200, 255, &a, &b, &c, &d, &e);
+    check(timen > 10 && d <= 156, "controls time rows %d..%d expected ~138..149", c, d);
+    int iconn = r13_luma_bbox(ctl, 0, 170, W - 1, 222, 60, 255, &a, &b, &c, &d, &e);
+    check(iconn > 100, "controls icon row y174..213 ink missing (%d)", iconn);
+    // Icon row touch centre is now y194 (repeat toggles).
+    hui_playback pb;
+    hui_get_playback(&pb);
+    int rep0 = pb.repeat;
+    tap(36, 194);
+    hui_get_playback(&pb);
+    check(pb.repeat != rep0, "controls icon tap at y194 did not act (repeat %d)", rep0);
+    tap(180, 300);  // lower cover hides controls
+    settle();
+    check(ui2_app_test_sheet_amount() < 0.02f, "lower cover tap did not close controls");
+
+    // Lyrics: dark panel y98..387, title panel untouched y32..97, text rows 119..349.
+    state_ok("now_playing_paused");
+    Snap base2 = take_snap();
+    tap(180, 250);
+    settle();
+    tap(252, 194);  // lyrics icon at new centre
+    settle();
+    Snap lyr = take_snap();
+    check(snap_diff_region(lyr, base2, 0, 32, W, 98) == 0,
+          "lyrics changed title panel y32..97");
+    check(ui2_app_test_sheet_amount() < 0.1f, "lyrics still shows controls sheet");
+    int ln2 = r13_luma_bbox(lyr, 0, 98, W - 1, 388, 120, 255, &a, &b, &c, &d, &e);
+    check(ln2 > 100 && c >= 112 && d <= 356, "lyrics text bounds %d..%d expected ~119..349 (n=%d)",
+          c, d, ln2);
+    tap(180, 250);  // words tap returns controls
+    settle();
+    check(ui2_app_test_sheet_amount() > 0.99f, "lyrics words tap did not return controls");
+  }
+
+  // Queue/Song Info headers 53/71 and queue duration y+40 (max 58).
+  state_ok("queue");
+  {
+    Snap q = take_snap();
+    r12_check_bright_text("r13 Queue header", q, UI2_TS_NP_TITLE, "Queue", 0, 35, 360, 57, 180, 18,
+                          130);
+    int qn = 0;
+    int64_t total = 0;
+    hui_row qr;
+    while (qn < 100 && hui_queue_rows(qn, 1, &qr) == 1) { qn++; total += qr.duration_ms; }
+    char qsub[64];
+    snprintf(qsub, sizeof qsub, "%d song%s, %d min", qn, qn == 1 ? "" : "s",
+             (int)(total / 60000));
+    r12_check_bright_text("r13 Queue sub header", q, UI2_TS_NP_SUB, qsub, 0, 57, 360, 75, 180, 18,
+                          130);
+    hui_row q0;
+    if (hui_queue_rows(0, 1, &q0) == 1) {
+      char dur[16];
+      ui2_fmt_time(dur, (int)(q0.duration_ms / 1000), false);
+      const int dw = ui2_text_style_width(UI2_TS_DUR_DARK, dur);
+      int bx0, bx1, by0, by1, bml;
+      int bn = r13_luma_bbox(q, 296, 76, 349, 140, 120, 255, &bx0, &bx1, &by0, &by1, &bml);
+      check(dw <= 58 && bn > 5, "Queue row0 duration '%s' width %d ink %d", dur, dw, bn);
+      if (bn > 5)
+        check(abs((bx1 - bx0 + 1) - dw) <= 18 && bx1 >= 340 && bx1 <= 349,
+              "Queue duration ink x=%d..%d width %d expected right edge ~348 w=%d", bx0, bx1,
+              bx1 - bx0 + 1, dw);
+    }
+    state_ok("queue_song_info");
+    Snap si = take_snap();
+    r12_check_bright_text("r13 SongInfo header", si, UI2_TS_NP_TITLE, "Song Info", 0, 34, 360, 60,
+                          180, 18, 120);
+    if (qn > 0)
+      r12_check_bright_text("r13 SongInfo sub header", si, UI2_TS_NP_SUB, q0.title, 0, 56, 360, 76,
+                            180, 18, 120);
+  }
+  // Art cache uses 312 exact; cover crop and damage are checked above and by
+  // the round-11 312 flow; keep memory constant check.
+  check(ui2_kept_memory_bytes() == 1819392, "app kept+cache bytes %d expected 1819392",
+        ui2_kept_memory_bytes());
+  state_ok("home");
+}
+
+static void check_round13_ui(void) {
+  logf("\n// ROUND 13 UI wiring: Music Menu row0, home/bar sprites, widths/hints/toasts/diag\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  Ui2App &app = ui2_app();
+
+  // Music Menu row0: no left sign, text x16 max294, speaker mark at 328,y+20.
+  state_ok("music_menu");
+  {
+    Snap m = take_snap();
+    // Left sign strip x12..15 is plain row background (compare to margin x8..11).
+    int left_icon_px = 0;
+    for (int y = 40; y < 90; y++)
+      for (int x = 12; x <= 15; x++)
+        if (m.fb[y * W + x] != m.fb[y * W + x - 4]) left_icon_px++;
+    check(left_icon_px == 0, "Music Menu row0 still draws a left sign (%d px)", left_icon_px);
+    r12_check_text_ink("Menu row0 disabled title", m, UI2_TS_ROW_OFF, "Now Playing", 16, 32 + 27,
+                       294);
+    r12_check_text_ink("Menu row0 disabled sub", m, UI2_TS_SUB, "Nothing playing", 16, 32 + 50,
+                       294);
+  }
+  state_ok("music_menu_playing");
+  {
+    Snap m = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(m, "mark_playing", 328, 32 + 20, &op, &mat);
+    logf("// r13 Music Menu row0 mark_playing match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "Music Menu row0 speaker mark missing (%d/%d)", mat, op);
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    if (ui2_nav_top() && ui2_list_row(ui2_nav_top()->list, 0, &r)) {
+      char sub[160];
+      if (app.tr.artist[0]) snprintf(sub, sizeof sub, "%s, %s", app.tr.title, app.tr.artist);
+      else snprintf(sub, sizeof sub, "%s", app.tr.title);
+      r12_check_text_ink("Menu row0 playing title", m, UI2_TS_ROW, "Now Playing", 16, 32 + 27, 294);
+      r12_check_text_ink("Menu row0 playing sub", m, UI2_TS_SUB, sub, 16, 32 + 50, 294);
+    }
+  }
+
+  // Bar status sprites: dark NP play/pause, connected vs grey Bluetooth, charging.
+  state_ok("now_playing_playing");
+  {
+    Snap s = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(s, "stat_play_dark", 304, 8, &op, &mat);
+    logf("// r13 dark NP play match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "dark NP playing bar play sign missing (%d/%d)", mat, op);
+  }
+  state_ok("now_playing_paused");
+  {
+    Snap s = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(s, "stat_pause_dark", 304, 8, &op, &mat);
+    logf("// r13 dark NP pause match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "dark NP paused bar pause sign missing (%d/%d)", mat, op);
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("bt_connected");
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(app);
+  show_screen(1);
+  {
+    Snap s = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(s, "stat_bluetooth_connected_light", 304, 8, &op, &mat);
+    logf("// r13 BT connected light match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "connected BT light bar sign missing (%d/%d)", mat, op);
+    show_screen(17);
+    Snap sd = take_snap();
+    op = mat = 0;
+    sprite_solid_match(sd, "stat_play_dark", 304, 8, &op, &mat);
+    logf("// r13 dark NP playing bar play match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "dark NP playing bar play sign missing (%d/%d)", mat, op);
+    op = mat = 0;
+    sprite_solid_match(sd, "stat_bluetooth_connected_dark", 286, 8, &op, &mat);
+    logf("// r13 BT connected dark match=%d/%d at x286\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "connected BT dark bar sign missing (%d/%d)", mat, op);
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("bt_results");
+  hui_stop();
+  ui2_refresh_playback(app);
+  show_screen(1);
+  {
+    Snap s = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(s, "stat_bluetooth_light", 304, 8, &op, &mat);
+    logf("// r13 BT grey light match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "grey Bluetooth light bar sign missing (%d/%d)", mat, op);
+  }
+
+  // Charging: battery_*_charge_* (bolt inside) at 324,8 and no separate bolt slot.
+  settings_reset_clean();
+  fake_restore_defaults();
+  set_diag_full();
+  write_stat_fixture(0);
+  ui2_poll_diag(app, true, 0);
+  g_stat_live = true;
+  show_screen(0);
+  advance_frames(3);
+  settle();
+  {
+    Snap s = take_snap();
+    int op = 0, mat = 0;
+    sprite_solid_match(s, "battery_dark_charge_80", 324, 8, &op, &mat);
+    logf("// r13 Home charging battery dark match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "Home charging battery sprite missing (%d/%d)", mat, op);
+    for (int x : {304, 286, 268}) {
+      int bop = 0, bmat = 0;
+      sprite_opaque_match(s, "stat_bolt_dark", x, 8, &bop, &bmat);
+      check(bop == 0 || bmat * 4 < bop, "home bar separate bolt sign still drawn at x=%d (%d/%d)",
+            x, bmat, bop);
+    }
+    show_screen(1);
+    Snap l = take_snap();
+    op = mat = 0;
+    sprite_solid_match(l, "battery_light_charge_80", 324, 8, &op, &mat);
+    logf("// r13 Music Menu charging battery light match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "light charging battery sprite missing (%d/%d)", mat, op);
+    for (int x : {304, 286, 268}) {
+      int bop = 0, bmat = 0;
+      sprite_opaque_match(l, "stat_bolt_light", x, 8, &bop, &bmat);
+      check(bop == 0 || bmat * 4 < bop, "light bar separate bolt still drawn at x=%d (%d/%d)", x,
+            bmat, bop);
+    }
+    state_ok("lock");
+    Snap lk = take_snap();
+    op = mat = 0;
+    sprite_solid_match(lk, "battery_dark_charge_80", 324, 8, &op, &mat);
+    logf("// r13 lock charging battery match=%d/%d\n", mat, op);
+    check(op > 20 && mat * 4 >= op * 3, "lock charging battery sprite missing (%d/%d)", mat, op);
+  }
+  g_stat_live = false;
+  set_diag_missing();
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("home");
+
+  // Home packed icons still composite over wallpaper (round13 glass art).
+  // (Existing check_home_ui covers all 12 icons/pages; fallback colours are
+  // source-only because all 12 packed icon_* sprites are present.)
+
+  // Keyboard hint grey (SUB_SETTINGS 666970), caret blue 236CC4 (search typed).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("wifi_keyboard");
+  {
+    Snap wk = take_snap();
+    r12_check_text_ink("wifi keyboard hint", wk, UI2_TS_SUB_SETTINGS, "Enter the Wi-Fi password",
+                       20, 204, 320);
+    int n_new = r13_count_rgb(wk, r13_halo_core(0x666970), 20, 184, 340, 212);
+    int n_old = r13_count_rgb(wk, r13_halo_core(0x777777), 20, 184, 340, 212);
+    check(n_new > 100 && n_new > n_old * 4,
+          "wifi hint grey 666970 missing/old 777777 present (%d/%d)", n_new, n_old);
+    tap(308, 59);
+    settle();
+  }
+  state_ok("search_typed");
+  {
+    Snap st = take_snap();
+    int n_caret = r13_count_rgb(st, halo_565(0x236CC4), 6, 40, 256, 78);
+    int n_old = r13_count_rgb(st, halo_565(0x2466BE), 6, 40, 256, 78);
+    check(strlen(app.kb_text) > 0 && n_caret > 0 && n_old == 0,
+          "search caret 236CC4 missing/old 2466BE present (%d/%d text='%s')", n_caret, n_old,
+          app.kb_text);
+  }
+  // Music list sub grey 777777 (not settings 666970).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("artists");
+  {
+    Snap ar = take_snap();
+    int n_sub = r13_count_rgb(ar, r13_halo_core(0x777777), 76, 70, 340, 86);
+    int n_set = r13_count_rgb(ar, r13_halo_core(0x666970), 76, 70, 340, 86);
+    check(n_sub > 20 && n_sub > n_set * 4,
+          "artists sub grey 777777 missing/settings grey present (%d/%d)", n_sub, n_set);
+  }
+  // Playlist picker plus is 236CC4.
+  state_ok("playlist_add");
+  {
+    Snap pk = take_snap();
+    int n_plus = r13_count_rgb(pk, halo_565(0x236CC4), 316, 84, 336, 148);
+    int n_old = r13_count_rgb(pk, halo_565(0x2466BE), 316, 84, 336, 148);
+    check(n_plus > 20 && n_old == 0, "pick row plus 236CC4 missing/old 2466BE present (%d/%d)",
+          n_plus, n_old);
+  }
+  // Library width sweep representative rows fit and render without ellipsis.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("artists");
+  {
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    Ui2Page *p = ui2_nav_top();
+    check(p && ui2_list_row(p->list, 0, &r), "artists row0 missing");
+    char sub[192];
+    // Row0 subtitle from draw_group_sub: recompute only for the known fake row.
+    if (r.count > 0) snprintf(sub, sizeof sub, "%u %s", (unsigned)r.count, r.count == 1 ? "song" : "songs");
+    else snprintf(sub, sizeof sub, "%s", "Missing");
+    r13_check_dark_text("artists row0 title", take_snap(), UI2_TS_ROW, r.title, 76, 32 + 27, 268);
+    if (sub[0])
+      r13_check_dark_text("artists row0 sub", take_snap(), UI2_TS_SUB, sub, 76, 32 + 50, 268);
+  }
+  state_ok("playlists");
+  {
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    Ui2Page *p = ui2_nav_top();
+    check(p && ui2_list_row(p->list, 0, &r), "playlists row0 missing");
+    char sub[192];
+    if (r.subtitle[0] && r.count > 0)
+      snprintf(sub, sizeof sub, "%s - %u %s", r.subtitle, (unsigned)r.count,
+               r.count == 1 ? "song" : "songs");
+    else if (r.subtitle[0])
+      snprintf(sub, sizeof sub, "%s", r.subtitle);
+    else if (r.count > 0)
+      snprintf(sub, sizeof sub, "%u %s", (unsigned)r.count, r.count == 1 ? "song" : "songs");
+    else sub[0] = 0;
+    const char *shown = sub;
+    r13_check_dark_text("playlists row0 title", take_snap(), UI2_TS_ROW, r.title, 16, 32 + 27, 332);
+    if (shown[0])
+      r13_check_dark_text("playlists row0 sub", take_snap(), UI2_TS_SUB, shown, 16, 32 + 50, 332);
+  }
+  state_ok("folders");
+  {
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    Ui2Page *p = ui2_nav_top();
+    check(p && ui2_list_row(p->list, 0, &r), "folders row0 missing");
+    r13_check_dark_text("folders row0 title", take_snap(), UI2_TS_ROW, r.title, 60, 32 + 27, 280);
+    if (r.subtitle[0])
+      r13_check_dark_text("folders row0 sub", take_snap(), UI2_TS_SUB, r.subtitle, 60, 32 + 50, 280);
+  }
+  state_ok("songs");
+  {
+    Snap s = take_snap();
+    r13_check_dark_text("songs Shuffle row", s, UI2_TS_ROW, "Shuffle", 16, 32 + 40, 250);
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    Ui2Page *p = ui2_nav_top();
+    check(p && ui2_list_row(p->list, 0, &r), "songs row0 missing");
+    const bool playing0 = app.has_track && r.id == app.track_id;
+    const int maxw0 = playing0 ? 282 : 332;
+    r13_check_dark_text("songs row0 title", s, UI2_TS_ROW, r.title, 16, 96 + 27, maxw0);
+    if (r.subtitle[0])
+      r13_check_dark_text("songs row0 sub", s, UI2_TS_SUB, r.subtitle, 16, 96 + 50, maxw0);
+  }
+  state_ok("search_results");
+  {
+    hui_row r;
+    memset(&r, 0, sizeof r);
+    Ui2Page *p = ui2_nav_top();
+    check(p && ui2_list_row(p->list, 0, &r), "search_results row0 missing");
+    // Search result subtitle is derived; check the title only (max306) and that
+    // the search field/caret uses the new blue.
+    r13_check_dark_text("search_results row0 title", take_snap(), UI2_TS_ROW, r.title, 16, 84 + 27,
+                        306);
+  }
+
+  // Toast wrap: toast_long (596 px > 552) ellipsizes line 2; a 529 px phrase
+  // fits on two balanced lines with no ellipsis.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("toast_long");
+  {
+    Snap s = take_snap();
+    const char *txt = "The library scan finished and all 120 songs are ready to play now";
+    check(strcmp(app.toast_active, txt) == 0, "toast_long fixture text changed");
+    check(ui2_text_style_width(UI2_TS_BUTTON, txt) > 552, "toast_long width not >552");
+    int a, b, c, d, e;
+    // Toast is dark glass with white text above the black shadow; scan the
+    // bright glyph cores right of the check icon (x>=58).
+    int l1 = r13_luma_bbox(s, 58, 404, 345, 431, 180, 255, &a, &b, &c, &d, &e);
+    const int l1x0 = a, l1x1 = b;
+    int l2 = r13_luma_bbox(s, 58, 431, 345, 462, 180, 255, &a, &b, &c, &d, &e);
+    check(l1 > 100 && l2 > 100, "toast_long two text lines missing (%d/%d)", l1, l2);
+    logf("// r13 toast_long line ink %d..%d / %d..%d\n", l1x0, l1x1, a, b);
+    // Second line (324 px full) is ellipsized inside the 276 max width.
+    check(b <= 342 && (b - a + 1) < 300, "toast_long line2 not clipped/max width (x=%d..%d)", a, b);
+    ui2_toast_reset(app);
+  }
+  state_ok("home");
+  {
+    const char *two = "The library scan finished and all 120 songs are ready now";
+    ui2_toast_push(app, two);
+    ui2_app_dirty(app);
+    halo_damage_all();
+    frame_once();
+    Snap s = take_snap();
+    const int w1 = ui2_text_style_width(UI2_TS_BUTTON, "The library scan finished and");
+    const int w2 = ui2_text_style_width(UI2_TS_BUTTON, "all 120 songs are ready now");
+    check(w1 <= 276 && w2 <= 276 && w1 + w2 > 0, "two-line toast fixture widths %d/%d", w1, w2);
+    int a, b, c, d, e;
+    int n1 = r13_luma_bbox(s, 58, 404, 345, 431, 180, 255, &a, &b, &c, &d, &e);
+    int m1 = b - a + 1;
+    int x1a = a, x1b = b;
+    int n2 = r13_luma_bbox(s, 58, 431, 345, 462, 180, 255, &a, &b, &c, &d, &e);
+    int m2 = b - a + 1;
+    logf("// r13 two-line toast ink widths %d/%d x=%d..%d / %d..%d expected ~%d/%d\n", m1, m2,
+         x1a, x1b, a, b, w1, w2);
+    check(n1 > 100 && n2 > 100 && abs(m1 - (w1 - 2)) <= 8 && abs(m2 - (w2 - 2)) <= 8,
+          "two-line toast ellipsized/unbalanced line widths %d/%d expected ~%d/%d", m1, m2,
+          w1 - 2, w2 - 2);
+    ui2_toast_reset(app);
+    app.dirty = true;
+    frame_once();
+  }
+
+  // Diagnostics: FPS unavailable / n/a text, SD mounted/status, Buttons last:,
+  // x16 max332 layout. Uses the full fixture + injected key.
+  settings_reset_clean();
+  fake_restore_defaults();
+  set_diag_full();
+  write_stat_fixture(0);
+  g_stat_live = true;
+  show_screen(37);
+  advance_frames(30);
+  settle();
+  {
+    Snap top = take_snap();
+    // Frames row summary at y436 title visible; FPS row baseline 422.
+    // Both loop/dirty missing -> "unavailable" (no old long triple string).
+    app.diag.loop_fps_ok = false;
+    app.diag.dirty_fps_ok = false;
+    app.diag.fps_ok = false;
+    app.diag.fps = -1.0f;
+    app.diag_last_ms = (uint32_t)halo_ms();
+    frame_once();
+    frame_once();
+    Snap s_un = take_snap();
+    r13_check_dark_text("Diag FPS unavailable", s_un, UI2_TS_SUB_SETTINGS, "unavailable", 16,
+                        372 + 50, 332, 16, 235);
+    // One missing -> n/a for loop, dirty shown.
+    app.diag.loop_fps_ok = false;
+    app.diag.dirty_fps_ok = true;
+    app.diag.fps_ok = true;
+    app.diag.fps = 4.0f;
+    app.diag.dirty_fps = 12.5f;
+    app.diag_last_ms = (uint32_t)halo_ms();
+    frame_once();
+    frame_once();
+    Snap s_na = take_snap();
+    r13_check_dark_text("Diag FPS n/a", s_na, UI2_TS_SUB_SETTINGS,
+                        "4.0 fps · loop n/a, dirty 12.5/s", 16, 372 + 50, 332, 16, 235);
+    (void)top;
+  }
+  // Full fixture again for scroll lower + injected Next key (last_pressed).
+  settings_reset_clean();
+  fake_restore_defaults();
+  halo_diag_keys_reset();
+  set_diag_full();
+  write_stat_fixture(0);
+  halo_diag_key_inject(114, 1);
+  halo_diag_key_inject(114, 0);
+  g_stat_live = true;
+  state_ok("diagnostics_lower");
+  {
+    Snap sd = take_snap();
+    char kval[96], ksub[192], sdval[64], sdsub[96];
+    halo_diag_format_keys(kval, sizeof kval, &app.keys);
+    if (app.keys.last_pressed_ok)
+      snprintf(ksub, sizeof ksub, "%s · last: %s (%u), %u wakes", kval,
+               app.keys.last_pressed_name, (unsigned)app.keys.last_pressed_code,
+               (unsigned)app.keys.wake_count);
+    else
+      snprintf(ksub, sizeof ksub, "%s · No key pressed yet", kval);
+    logf("// r13 diag sy strings buttons='%s'\n", ksub);
+    check(app.keys.last_pressed_ok && strstr(ksub, "last:") != nullptr,
+          "diagnostics last_pressed fixture not injected");
+    check(ui2_text_style_width(UI2_TS_SUB_SETTINGS, ksub) <= 332,
+          "diagnostics Buttons string width %d > 332: '%s'",
+          ui2_text_style_width(UI2_TS_SUB_SETTINGS, ksub), ksub);
+    r13_check_dark_text("Diag Buttons last:", sd, UI2_TS_SUB_SETTINGS, ksub, 16, 268 + 50, 332);
+    halo_diag_format_sd(sdval, sizeof sdval, &app.diag);
+    if (app.diag.sd_error == HALO_DIAG_SD_ERR_NONE)
+      snprintf(sdsub, sizeof sdsub, "%s · Mounted", sdval);
+    else
+      snprintf(sdsub, sizeof sdsub, "%s", sdval);
+    const int sdw = ui2_text_style_width(UI2_TS_SUB_SETTINGS, sdsub);
+    logf("// r13 diag SD string '%s' width=%d err=%d\n", sdsub, sdw, app.diag.sd_error);
+    int a, b, c, d, e;
+    int n = r13_luma_bbox(sd, 16, 396 + 30, 348, 396 + 54, 0, 220, &a, &b, &c, &d, &e);
+    check(n > 20, "Diag SD row sub ink missing (%d)", n);
+    check(b - a + 1 <= 332 + 2, "Diag SD sub overflows max332 (%d px)", b - a + 1);
+    if (sdw <= 332)
+      check(abs((b - a + 1) - sdw) <= 18, "Diag SD sub clipped %d expected %d '%s'", b - a + 1,
+            sdw, sdsub);
+  }
+  // Frames row string in diagnostics: actual text fits/ellipsizes inside max332.
+  {
+    char frames[128];
+    if (app.diag.stats_ok)
+      snprintf(frames, sizeof frames, "%u frames · %u drawn, %u clean",
+               (unsigned)app.diag.frames, (unsigned)app.diag.dirty_frames,
+               (unsigned)app.diag.clean_frames);
+    else
+      snprintf(frames, sizeof frames, "%s", "unavailable");
+    const int fw = ui2_text_style_width(UI2_TS_SUB_SETTINGS, frames);
+    logf("// r13 diag Frames string '%s' width=%d (max332)\n", frames, fw);
+    check(fw > 0, "frames width sanity");
+    check(ui2_text_style_width(UI2_TS_SUB_SETTINGS,
+                               "1394 frames · 1079 drawn, 315 clean") <= 332,
+          "representative Frames string exceeds max332");
+  }
+  g_stat_live = false;
+  set_diag_missing();
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("home");
+}
+
+static void check_round13(void) {
+  check_round13_fonts();
+  check_round13_icons();
+  check_round13_now();
+  check_round13_ui();
+}
+
 // ---------------------------------------------------------------------------
 // Catalogue state tables and main
 // ---------------------------------------------------------------------------
@@ -13149,6 +14576,16 @@ static const StateDef kStates[] = {
     {"now_playing_usb_dac_controls", 17, 17, true, CFG_LIVE},
     {"now_playing_live_long", 17, 17, true, CFG_LIVE},
     {"now_playing_long_title", 17, 17, true, 0},
+    // Round 13 Now Playing 3-line metadata edge states.
+    {"now_playing_missing_meta", 17, 17, false, 0},
+    {"np_missing_meta", 17, 17, false, 0},
+    {"now_playing_no_artist_album", 17, 17, false, 0},
+    {"now_playing_no_album", 17, 17, false, 0},
+    {"np_no_album", 17, 17, false, 0},
+    {"now_playing_no_artist", 17, 17, false, 0},
+    {"np_no_artist", 17, 17, false, 0},
+    {"now_playing_long_meta", 17, 17, true, 0},
+    {"np_long_meta", 17, 17, true, 0},
     {"queue_menu", 16, 16, false, 0},
     {"queue_menu_playlist", 16, 16, false, 0},
     {"queue_song_info", 16, 16, false, 0},
@@ -13315,6 +14752,7 @@ int main(int argc, char **argv) {
   check_round12_live_np();
   check_round12_marquee();
   check_round12_queue_info();
+  check_round13();
   check_ui2_widgets();
   check_ui2_round7();
 

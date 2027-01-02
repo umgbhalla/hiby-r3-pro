@@ -8,7 +8,7 @@
 #include "halo_system.h"
 #include "halo_diagnostics.h"
 #include "halo_music_ui.h"
-#include "halo_assets.h"
+#include "ui2_fonts.h"
 #include "ui2_draw.h"
 #include "ui2_demo.h"
 #include "ui2_art_adapt.h"
@@ -422,6 +422,8 @@ static void test_nine_panel(const Ui2Pic &face, const Ui2Pic &shadow) {
   band_check("panel global alpha", 32, 16, 0, 359);
 }
 
+static const HaloFont &dtext_font() { return *ui2_font("reg16"); }
+
 static void render_text_full(uint16_t *img, bool helper, const char *s, int x, int y, int depth, int align,
                              int32_t bg, int band_x0, int band_x1) {
   for (int r = 0; r < H; r++)
@@ -436,15 +438,15 @@ static void render_text_full(uint16_t *img, bool helper, const char *s, int x, i
     hb.bx = 0;
     hb.w = W;
     if (helper) {
-      ui2_text(inter_18, s, x, y, 0xF2F6F8, depth, align, 0, bg, 0.0f, 0x000000, 0.5f, 1.0f);
+      ui2_text(dtext_font(), s, x, y, 0xF2F6F8, depth, align, 0, bg, 0.0f, 0x000000, 0.5f, 1.0f);
     } else {
       if (depth == UI2_TEXT_SHADOW)
-        halo_text(inter_18, s, (float)x, (float)(y + 1), 0x000000, 0.5f, align, 1.0f, 0, -1, 0);
+        halo_text(dtext_font(), s, (float)x, (float)(y + 1), 0x000000, 0.5f, align, 1.0f, 0, -1, 0);
       else if (depth == UI2_TEXT_EDGE) {
         uint32_t hi = ((0xF2 + 255) / 2 << 16) | ((0xF6 + 255) / 2 << 8) | ((0xF8 + 255) / 2);
-        halo_text(inter_18, s, (float)x, (float)(y + 1), hi, 1.0f, align, 1.0f, 0, -1, 0);
+        halo_text(dtext_font(), s, (float)x, (float)(y + 1), hi, 1.0f, align, 1.0f, 0, -1, 0);
       }
-      halo_text(inter_18, s, (float)x, (float)y, 0xF2F6F8, 1.0f, align, 1.0f, 0, bg, 0);
+      halo_text(dtext_font(), s, (float)x, (float)y, 0xF2F6F8, 1.0f, align, 1.0f, 0, bg, 0);
     }
   }
 }
@@ -486,7 +488,7 @@ static void test_text() {
     hb.x1 = W - 1;
     hb.bx = 0;
     hb.w = W;
-    ui2_text(inter_18, "Span clip text", 100, 300, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f);
+    ui2_text(dtext_font(), "Span clip text", 100, 300, 0xF2F6F8, UI2_TEXT_SHADOW, 0, 0, -1, 0.0f, 0x000000, 0.5f, 1.0f);
   }
   int bad = 0;
   for (int i = 0; i < W * H; i++)
