@@ -809,10 +809,6 @@ static inline uint16_t dim_pixel565(uint16_t c, int x, int y, int level) {
   return HALO_PX((uint16_t)((rr << 11) | (gg << 5) | bb));
 }
 
-static inline uint16_t level_pixel(uint16_t c, int x, int y, int level) {
-  return dim_pixel565(c, x, y, level);
-}
-
 void ui2_kept_dim(Ui2App &app, int dst, int src, int level) {
   (void)app;
   if (dst < 0 || dst >= UI2_KEEP_COUNT || src < 0 || src >= UI2_KEEP_COUNT) return;
@@ -823,6 +819,22 @@ void ui2_kept_dim(Ui2App &app, int dst, int src, int level) {
     uint16_t *dr = d + y * HALO_W;
     for (int x = 0; x < HALO_W; x++) dr[x] = level >= 256 ? sr[x] : dim_pixel565(sr[x], x, y, level);
   }
+}
+
+// dim_pixel565 for one level, all 16 places of the pattern and all channel values: three divisions per pixel were 10 ms a page.
+struct DimTable {
+  int level;
+  uint8_t five[16][32], six[16][64];
+};
+static const DimTable &dim_table(int level) {
+  static DimTable t = {-1, {}, {}};
+  if (t.level == level) return t;
+  t.level = level;
+  for (int p = 0; p < 16; p++) {
+    for (int v = 0; v < 32; v++) t.five[p][v] = (uint8_t)(dim_pixel565((uint16_t)v, p & 3, p >> 2, level) & 31);
+    for (int v = 0; v < 64; v++) t.six[p][v] = (uint8_t)(dim_pixel565((uint16_t)(v << 5), p & 3, p >> 2, level) >> 5 & 63);
+  }
+  return t;
 }
 
 // Blit kept page at (dx,dy) with optional brightness level (0..256).
@@ -843,15 +855,28 @@ static void kept_blit(int slot, int dx, int dy, int level) {
     if (dx < 0 && x1 >= HALO_W + dx) x1 = HALO_W + dx - 1;
     if (x0 > x1) continue;
     if (level >= 256) {
-      memcpy(dr + x0, sr + (x0 - dx), (size_t)(x1 - x0 + 1) * sizeof(uint16_t));
+      ui2_copy_px(dr + x0, sr + (x0 - dx), x1 - x0 + 1);
     } else {
-      for (int x = x0; x <= x1; x++)
-        dr[x] = (uint16_t)level_pixel(sr[x - dx], x, y, level);
+      const DimTable &t = dim_table(level);
+      for (int x = x0; x <= x1; x++) {
+        const uint32_t c = sr[x - dx];
+        const int p = (y & 3) << 2 | (x & 3);
+        dr[x] = (uint16_t)(t.five[p][c >> 11] << 11 | t.six[p][c >> 5 & 63] << 5 | t.five[p][c & 31]);
+      }
     }
   }
 }
 
 void ui2_kept_draw(int slot, int dx, int dy, int level) { kept_blit(slot, dx, dy, level); }
+
+// The same, only for columns x0..x1 of the screen: the rest will be covered.
+static void kept_blit_part(int slot, int dx, int level, int x0, int x1) {
+  const HaloBand saved = hb;
+  if (hb.x0 < x0) hb.x0 = x0;
+  if (hb.x1 > x1) hb.x1 = x1;
+  if (hb.x0 <= hb.x1) kept_blit(slot, dx, 0, level);
+  hb = saved;
+}
 
 void ui2_kept_draw_scaled(int slot, int dst_x, int dst_y, int dst_w, int dst_h) {
   if (slot < 0 || slot >= UI2_KEEP_COUNT || dst_w <= 0 || dst_h <= 0) return;
@@ -864,12 +889,23 @@ void ui2_kept_draw_scaled(int slot, int dst_x, int dst_y, int dst_w, int dst_h) 
   int y1c = y1 > dst_y + dst_h - 1 ? dst_y + dst_h - 1 : y1;
   int x0c = bx0 < dst_x ? dst_x : bx0;
   int x1c = bx1 > dst_x + dst_w - 1 ? dst_x + dst_w - 1 : bx1;
-  if (x0c > x1c) return;
+  if (x0c > x1c || y0c > y1c) return;
+  static uint16_t from[HALO_W];  // source column of each target column: a division per pixel is far too slow
+  static int from_w;
+  if (from_w != dst_w && dst_w <= HALO_W) {
+    from_w = dst_w;
+    for (int i = 0; i < dst_w; i++) from[i] = (uint16_t)(i * HALO_W / dst_w);
+  }
   for (int y = y0c; y <= y1c; y++) {
     int sy = ((y - dst_y) * HALO_H) / dst_h;
     if (sy >= HALO_H) sy = HALO_H - 1;
     const uint16_t *sr = src + sy * HALO_W;
     uint16_t *dr = hb.buf + (y - hb.y) * hb.w - hb.bx;
+    if (dst_w <= HALO_W) {
+      const uint16_t *f = from + (x0c - dst_x);
+      for (int x = x0c; x <= x1c; x++) dr[x] = sr[*f++];
+      continue;
+    }
     for (int x = x0c; x <= x1c; x++) {
       int sx = ((x - dst_x) * HALO_W) / dst_w;
       if (sx >= HALO_W) sx = HALO_W - 1;
@@ -2539,13 +2575,18 @@ static void draw_transition(Ui2App &app) {
   if (mode == UI2_TRANS_PUSH) {
     if (app.trans_zoom) {
       // Home stays bright and still; the new page grows from the screen centre.
-      kept_blit(UI2_KEEP_A, 0, 0, 256);
       int w = (int)lroundf((float)HALO_W * u);
       int h = (int)lroundf((float)HALO_H * u);
       if (w < 1) w = 1;
       if (h < 1) h = 1;
       int x = (HALO_W - w) / 2;
       int y = (HALO_H - h) / 2;
+      if (y <= hb.y && hb.y + hb.rows <= y + h) {
+        kept_blit_part(UI2_KEEP_A, 0, 256, 0, x - 1);
+        kept_blit_part(UI2_KEEP_A, 0, 256, x + w, HALO_W - 1);
+      } else {
+        kept_blit(UI2_KEEP_A, 0, 0, 256);
+      }
       ui2_kept_draw_scaled(UI2_KEEP_B, x, y, w, h);
     } else {
       const int dx = (int)lroundf(u * (float)HALO_W);
@@ -2558,8 +2599,8 @@ static void draw_transition(Ui2App &app) {
       // Home lies still under the child, brightness 0.5 + 0.5 * (dx / W).
       int level = 128 + (int)lroundf(127.0f * u);
       if (level > 255) level = 255;
-      kept_blit(UI2_KEEP_A, 0, 0, level);
       const int dx = (int)lroundf(u * (float)HALO_W);
+      kept_blit_part(UI2_KEEP_A, 0, level, 0, dx - 1);
       kept_blit(UI2_KEEP_B, dx, 0, 256);
     } else {
       const int dx = (int)lroundf(u * (float)HALO_W);
