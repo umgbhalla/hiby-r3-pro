@@ -58,6 +58,16 @@ int     lib_playlist_export(library *l, core_id playlist, const char *m3u_path);
  * On an error the parts before it are done. Worker thread. */
 int     lib_reset(library *l, int what);
 
+/* ---- small covers, ready made ---- 64 x 64 pictures in <dir>/thumbs.bin, at most 1022 of them (8 MB). get: any thread,
+ * well under 1 ms. The rest: one worker thread. sync after lib_open and after every scan, then step while it says 1. */
+typedef struct lib_thumbs lib_thumbs;
+lib_thumbs *lib_thumbs_open(const char *dir);                                     /* NULL: no room or no right to write */
+void lib_thumbs_close(lib_thumbs *t);
+int  lib_thumbs_sync(lib_thumbs *t, library *l, int again);                       /* how many are missing. again: make all anew */
+int  lib_thumbs_step(lib_thumbs *t, library *l);
+int  lib_thumbs_get(lib_thumbs *t, core_id art, uint16_t out[64 * 64]);           /* CORE_ERR_NOENT: not made yet */
+int  lib_thumbs_put(lib_thumbs *t, core_id art, const uint16_t pix[64 * 64]);
+
 /* ---- tags, art, lyrics ---- these read files: worker thread only ---- */
 int lib_read_tags(const char *path, core_tags *out);
 /* Decodes, crops to a square and scales cover art to px by px RGB565 (host byte order).

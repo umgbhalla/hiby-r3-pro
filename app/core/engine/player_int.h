@@ -72,6 +72,9 @@ typedef struct pl_state {
     output    *out;
     engine    *eng;
     library   *lib;
+    lib_thumbs *thumbs;      /* small covers, ready made. NULL: none, every cover is decoded when it is needed */
+    _Atomic uint32_t thumbs_due;   /* 1: the library has changed, 2: make all of them again */
+    _Atomic uint32_t ahead;  /* another song plays: get the cover of the one after it */
     pthread_t  t_ctl, t_work, t_scan, t_live;
     decoder    live_dec;     /* what the helper thread t_live opened: its own until DO_LIVE, then the control thread's */
     int        live_rc, live_busy;

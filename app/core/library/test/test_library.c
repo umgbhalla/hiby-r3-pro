@@ -663,6 +663,68 @@ static void test_ids(void)
     lib_close(l);
 }
 
+static int thumbs_all(lib_thumbs *t, library *l) { int n = 0; while (lib_thumbs_step(t, l) && n < 10000) n++; return n; }
+
+static void test_thumbs(void)
+{
+    char dir[CORE_PATH], file[CORE_PATH + 16];
+    static uint16_t a[64 * 64], b[64 * 64], wrong[64 * 64];
+    const char *roots[] = { music };
+    snprintf(dir, sizeof dir, "%s/thumbs_db", data);
+    snprintf(file, sizeof file, "%s/thumbs.bin", dir);
+    library *l = lib_open(dir, NULL);
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+    lib_thumbs *t = lib_thumbs_open(dir);
+    lib_track k;
+    CHECK(t && lib_get_track(l, song(l, "Monkey"), &k) == CORE_OK && k.art);
+    CHECK(lib_thumbs_get(t, k.art, a) == CORE_ERR_NOENT);
+    int want = lib_thumbs_sync(t, l, 0);
+    CHECK(want > 3 && lib_thumbs_get(t, k.art, a) == CORE_ERR_NOENT);
+    thumbs_all(t, l);
+    CHECK(lib_art(l, k.art, 64, b) == CORE_OK && lib_thumbs_get(t, k.art, a) == CORE_OK && !memcmp(a, b, sizeof a));
+    CHECK(lib_thumbs_get(t, 0xfffffff0u, a) == CORE_ERR_NOENT);
+    lib_thumbs_close(t);
+
+    /* there after a start, and right for every cover */
+    t = lib_thumbs_open(dir);
+    int left = t ? lib_thumbs_sync(t, l, 0) : -1;
+    CHECK(left >= 0 && left < want);                         /* only the covers that cannot be read */
+    lib_list *s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    int same = 0;
+    for (int i = 0; i < lib_list_count(s); i++) {
+        lib_row r;
+        if (lib_list_rows(l, s, i, 1, &r) != 1 || !r.art || lib_art(l, r.art, 64, b) != CORE_OK) continue;
+        CHECK(lib_thumbs_get(t, r.art, a) == CORE_OK && !memcmp(a, b, sizeof a));
+        same++;
+    }
+    CHECK(same >= want - left);
+    lib_list_free(s);
+
+    /* everything again on request: a picture that is no longer right goes */
+    lib_thumbs_sync(t, l, 1);
+    CHECK(lib_thumbs_get(t, k.art, a) == CORE_ERR_NOENT);
+    CHECK(lib_thumbs_put(t, k.art, wrong) == CORE_OK && lib_thumbs_get(t, k.art, a) == CORE_OK && !memcmp(a, wrong, sizeof a));
+    thumbs_all(t, l);
+    lib_thumbs_sync(t, l, 1);
+    thumbs_all(t, l);
+    CHECK(lib_thumbs_get(t, k.art, a) == CORE_OK && lib_art(l, k.art, 64, b) == CORE_OK && !memcmp(a, b, sizeof a));
+
+    /* an empty library knows no cover */
+    CHECK(lib_reset(l, LIB_RESET_INDEX) == CORE_OK && lib_thumbs_sync(t, l, 0) == 0 && lib_thumbs_get(t, k.art, a) == CORE_ERR_NOENT);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK && lib_thumbs_sync(t, l, 0) == left);   /* new ids, same pictures */
+    lib_thumbs_close(t);
+
+    /* a file cut short, and one of nonsense */
+    CHECK(truncate(file, 3 * 8192 + 100) == 0 && (t = lib_thumbs_open(dir)) && lib_thumbs_sync(t, l, 0) == want - 2);
+    lib_thumbs_close(t);
+    FILE *f = fopen(file, "wb");
+    for (int i = 0; f && i < 20000; i++) fputc(i * 7 & 255, f);
+    if (f) fclose(f);
+    CHECK((t = lib_thumbs_open(dir)) && lib_thumbs_sync(t, l, 0) == want);
+    lib_thumbs_close(t);
+    lib_close(l);
+}
+
 static void test_trouble(void)
 {
     char cmd[CORE_PATH * 3];
@@ -878,6 +940,7 @@ int main(int argc, char **argv)
     test_western();
     test_lengths();
     test_ids();
+    test_thumbs();
     test_by_artist();
     test_spelled();
     test_trouble();

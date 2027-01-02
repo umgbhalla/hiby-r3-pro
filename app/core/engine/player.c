@@ -275,6 +275,7 @@ static void on_engine(void *ctx, const eng_event *e)
     case ENG_EV_STATE: pl_event_out(PL_EV_STATE, 0, e->value, NULL); pl_todo(DO_STATE); break;
     case ENG_EV_TRACK:
         lock(); G.played = 1; unlock();
+        atomic_store(&G.ahead, 1);
         pl_event_out(PL_EV_TRACK, e->id, 0, NULL);
         job(JOB_PLAYED, e->id, 0, 0, 0, NULL);
         pl_todo(DO_TRACK | DO_SAVE);
@@ -859,6 +860,7 @@ static void free_all(void)
     free(G.lyr);
     if (G.eng) eng_free(G.eng);
     if (G.out) out_free(G.out);
+    lib_thumbs_close(G.thumbs);
     if (G.lib) lib_close(G.lib);
     for (i = 0; i < 2; i++) if (G.fd[i] >= 0) close(G.fd[i]);
     eng_sig_free(&G.s_ctl);
@@ -914,6 +916,8 @@ int pl_init(const pl_config *c)
     if (r >= 0 && !(G.lib = lib_open(G.dir, &lh))) r = CORE_ERR_NOMEM;
     if (r >= 0 && !(G.eng = eng_new(G.out, &eh))) r = CORE_ERR_NOMEM;
     if (r < 0) { free_all(); cfg_close(); return r; }
+    G.thumbs = lib_thumbs_open(G.dir);
+    atomic_store(&G.thumbs_due, 1);
     eng_set_url_opener(G.eng, svc_http_open, svc_http_close, svc_http_cancel);
     pl_modes();
     apply_dsp();
@@ -1264,6 +1268,25 @@ const uint16_t *pl_art(core_id art, int px)
     if (!G.up || !art || (px != 64 && px != 120 && px != 240 && px != 312 && px != 360)) return NULL;
     lock();
     for (i = 0; i < PL_ARTS && !a; i++) if (G.art[i].state != ART_FREE && G.art[i].art == art && G.art[i].px == px) a = &G.art[i];
+    if (!a && px == 64 && G.thumbs) {       /* there at once, if it was made before */
+        uint16_t *pix;
+        unlock();
+        pix = malloc(64 * 64 * 2);
+        if (pix && lib_thumbs_get(G.thumbs, art, pix) < 0) { free(pix); pix = NULL; }
+        lock();
+        if (pix) {
+            pl_art_trim(64 * 64 * 2);
+            if ((a = art_slot())) {
+                a->art = art;
+                a->px = 64;
+                a->state = ART_READY;
+                a->pix = pix;
+                G.art_bytes += 64 * 64 * 2;
+            } else {
+                free(pix);
+            }
+        }
+    }
     if (!a && (a = art_slot())) {
         a->art = art;
         a->px = (int16_t)px;

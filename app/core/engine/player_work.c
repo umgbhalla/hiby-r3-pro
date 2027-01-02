@@ -275,7 +275,7 @@ static void reset_library(int what)
             eng_set_queue(G.eng, NULL, 0, 0);
         }
         r = lib_reset(G.lib, what);
-        if (what & LIB_RESET_INDEX) { pl_art_forget(); pl_store_save(); }
+        if (what & LIB_RESET_INDEX) { pl_art_forget(); lib_thumbs_sync(G.thumbs, G.lib, 0); pl_store_save(); }
         pthread_mutex_lock(&G.lk);
         again = G.scan_again;
         G.scanning = G.scan_again = 0;
@@ -413,12 +413,42 @@ static int load_art(void)
     size = (size_t)px * (size_t)px * 2;
     pix = malloc(size);
     r = pix ? lib_art(G.lib, id, px, pix) : CORE_ERR_NOMEM;
+    if (r == CORE_OK && px == 64 && G.thumbs) lib_thumbs_put(G.thumbs, id, pix);
     pthread_mutex_lock(&G.lk);
     if (r < 0) { free(pix); a->state = ART_BAD; }
     else { pl_art_trim(size); a->pix = pix; a->state = ART_READY; G.art_bytes += size; }
     pthread_mutex_unlock(&G.lk);
     pl_event_out(PL_EV_ART, id, r < 0 ? r : px, NULL);
     return 1;
+}
+
+/* The big cover of the next song, once the one of this song is there. So it does not come late when the song changes. */
+static int look_ahead(void)
+{
+    eng_status st;
+    core_id next;
+    lib_track t, n;
+    int i, have = 0;
+    if (!atomic_load(&G.ahead)) return 0;
+    eng_get_status(G.eng, &st);
+    if (st.index < 0 || pl_get_track(st.id, &t) < 0) return 0;
+    pthread_mutex_lock(&G.lk);
+    for (i = 0; i < PL_ARTS; i++)
+        if (G.art[i].art == t.art && G.art[i].px == 312 && (G.art[i].state == ART_READY || G.art[i].state == ART_BAD)) have = 1;
+    pthread_mutex_unlock(&G.lk);
+    if (!have && t.art) return 0;          /* nobody looks at it now. The next wish wakes this thread */
+    atomic_store(&G.ahead, 0);
+    if (eng_get_queue(G.eng, st.index + 1, &next, 1) < 1 || pl_get_track(next, &n) < 0 || !n.art || n.art == t.art) return 0;
+    pl_art(n.art, 312);
+    return 1;
+}
+
+static int small_covers(void)
+{
+    uint32_t due;
+    if (!G.thumbs) return 0;
+    if ((due = atomic_exchange(&G.thumbs_due, 0))) { lib_thumbs_sync(G.thumbs, G.lib, due > 1); return 1; }
+    return lib_thumbs_step(G.thumbs, G.lib);
 }
 
 void *pl_worker(void *arg)
@@ -440,7 +470,7 @@ void *pl_worker(void *arg)
         if (have) {
             run_job(&j);
             if (j.list) pl_list_unref(j.list);
-        } else if (!load_art()) {
+        } else if (!load_art() && !look_ahead() && !small_covers()) {
             eng_sig_wait(&G.s_work, -1);
         }
     }
@@ -463,6 +493,8 @@ static void *scan_main(void *arg)
         pthread_mutex_unlock(&G.lk);
         r = lib_scan(G.lib, roots, n, force);
         pl_art_forget();
+        atomic_store(&G.thumbs_due, force && r >= 0 ? 2 : 1);
+        eng_sig_post(&G.s_work);
         pl_event_out(PL_EV_LIBRARY, 0, r < 0 ? r : 0, NULL);
         if (r < 0 && r != CORE_ERR_CANCEL) pl_event_out(PL_EV_NOTICE, 0, r, r == CORE_ERR_NOSPC ? "Too many songs: some are not listed" : core_strerror(r));
         pthread_mutex_lock(&G.lk);
