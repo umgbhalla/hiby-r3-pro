@@ -156,7 +156,7 @@ const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};
-const char *const kOptBtCodec[5] = {"Auto", "SBC", "AAC", "LDAC", "UAT"};
+const char *const kOptBtCodec[5] = {"Automatic", "SBC", "AAC", "LDAC", "UAT"};
 const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
 const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
                                      "Italiano", "Polski", "Русский"};

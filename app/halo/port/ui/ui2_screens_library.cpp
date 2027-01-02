@@ -72,6 +72,7 @@ struct __attribute__((packed)) LibPriv {
   uint8_t kb_done_fired;
   uint8_t force_rail;
   uint8_t force_strip;
+  uint8_t press_nav;         // pressed_row kept for app's push wait/slide; app clears it
   char search_text[64];
   char kb_last[64];
 
@@ -127,6 +128,7 @@ struct __attribute__((packed)) LibPriv {
   int view_total;
   uint32_t prefetch_handle;
   uint32_t prefetch_content;
+  uint32_t prefetch_art;
   int prefetch_total;
   int prefetch_screen;
   float prefetch_scroll;
@@ -1644,8 +1646,8 @@ static void draw_toolbar(LibPriv &pv, const char *left, const char *right, bool 
   ui2_tool_button_draw(right_blue ? UI2_TOOL_BLUE : UI2_TOOL_SLATE, 252, 39, 100, right, pright, 40);
 }
 
-static bool strip_shown(int screen, int virtual_total, const LibPriv &pv) {
-  if (pv.force_strip) return true;
+static bool strip_shown(int screen, int virtual_total, const LibPriv &pv, bool rail_active) {
+  if (pv.force_strip || rail_active) return true;
   if (!(screen == UI2_SCR_ARTISTS || screen == UI2_SCR_ALBUMS ||
         screen == UI2_SCR_ALBUM_ARTISTS || screen == UI2_SCR_SONGS))
     return false;
@@ -1837,7 +1839,7 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   }
   (void)actual;
   const float sc = page.list.list.scroll;
-  const bool strip = strip_shown(screen, total, pv);
+  const bool strip = strip_shown(screen, total, pv, page.rail_active);
   int first = (int)floorf((32.0f - sc) / 64.0f);
   if (first < 0) first = 0;
   for (int v = first; v < total; v++) {
@@ -2208,6 +2210,9 @@ static bool supports_hold(int screen, int v) {
 static void rail_update(Ui2App &app, Ui2Page &page, int screen, float y, int virtual_total) {
   if (virtual_total <= 0) return;
   int row = ui2_index_row_from_y((int)lroundf(y), virtual_total);
+  // The bottom edge of the strip always means the last row, even for lists
+  // taller than the 448 px range (floor(447*rows/448) falls short there).
+  if (y >= 479.0f) row = virtual_total - 1;
   char ch = virtual_row_letter(page, screen, row);
   if (page.rail_row != row || page.rail_char != ch) {
     page.rail_row = row;
@@ -2266,12 +2271,13 @@ static void prefetch_visible_covers(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     if (!pv.view_data_ok || pv.view_actual <= 0) return;
     if (pv.prefetch_screen == screen && pv.prefetch_total == pv.view_actual &&
         pv.prefetch_handle == page.list.handle && pv.prefetch_content == app.content_no &&
-        pv.prefetch_scroll == sc && !pv.test_loading)
+        pv.prefetch_art == pv.album_art && pv.prefetch_scroll == sc && !pv.test_loading)
       return;
     pv.prefetch_screen = screen;
     pv.prefetch_total = pv.view_actual;
     pv.prefetch_handle = page.list.handle;
     pv.prefetch_content = app.content_no;
+    pv.prefetch_art = pv.album_art;
     pv.prefetch_scroll = sc;
     covref_reset();
     const int hdr_y = (int)lroundf(sc) - 156;
@@ -2286,12 +2292,13 @@ static void prefetch_visible_covers(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   if (!pv.view_data_ok || pv.view_total <= 0) return;
   if (pv.prefetch_screen == screen && pv.prefetch_total == pv.view_total &&
       pv.prefetch_handle == page.list.handle && pv.prefetch_content == app.content_no &&
-      pv.prefetch_scroll == sc && !pv.test_loading)
+      pv.prefetch_art == 0 && pv.prefetch_scroll == sc && !pv.test_loading)
     return;
   pv.prefetch_screen = screen;
   pv.prefetch_total = pv.view_total;
   pv.prefetch_handle = page.list.handle;
   pv.prefetch_content = app.content_no;
+  pv.prefetch_art = 0;
   pv.prefetch_scroll = sc;
   covref_reset();
   int first = (int)floorf((32.0f - sc) / 64.0f);
@@ -2319,6 +2326,9 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
   const int screen = page.screen;
 
   if (pv.menu_open) {
+    // Late art can arrive while the menu dims the list underneath; refresh the
+    // cover references so the rows behind the sheet show the real cover too.
+    prefetch_visible_covers(app, page, pv);
     menu_update(app, page, pv);
     return;
   }
@@ -2368,15 +2378,15 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
   const bool data_ok = pv.view_data_ok != 0;
   const int actual = pv.view_actual;
   const int virtual_total = pv.view_total;
-  const bool strip = strip_shown(screen, virtual_total, pv);
+  const bool strip = strip_shown(screen, virtual_total, pv, page.rail_active);
 
   // ---- new touch: work out what was pressed ----
   if (f.pressed && !f.owner) {
     pv.press_v = -1;
     pv.press_btn = BTN_NONE;
     page.pressed_row = -1;
+    pv.press_nav = 0;
     pv.force_rail = 0;
-    pv.force_strip = 0;
 
     if (f.y0 >= 44.0f) {
       const float sc = page.list.list.scroll;
@@ -2541,18 +2551,37 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
     const int v = pv.press_v;
     pv.press_btn = BTN_NONE;
     pv.press_v = -1;
-    page.pressed_row = -1;
     if (btn != BTN_NONE) {
-      if (btn == BTN_GRIP) return;
+      if (btn == BTN_GRIP) {
+        page.pressed_row = -1;
+        return;
+      }
       bool nav = false;
       activate_button(app, page, pv, btn, v, nav);
+      if (nav && ui2_nav_top() != &page) {
+        // The app may hold the page slide up to 80 ms until the new list has its
+        // rows; keep the tapped row blue for the parent draw and the kept slide.
+        // The app clears pressed_row when the push finishes (or is cancelled).
+        if (v >= 0) page.pressed_row = v;
+        pv.press_nav = 1;
+        ui2_app_dirty(app);
+        return;
+      }
+      page.pressed_row = -1;
       ui2_app_dirty(app);
-      if (nav) return;
     } else if (v >= 0) {
       bool nav = false;
       activate_virtual_row(app, page, pv, v, nav);
+      if (nav && ui2_nav_top() != &page) {
+        page.pressed_row = v;
+        pv.press_nav = 1;
+        ui2_app_dirty(app);
+        return;
+      }
+      page.pressed_row = -1;
       ui2_app_dirty(app);
-      if (nav) return;
+    } else {
+      page.pressed_row = -1;
     }
   }
 
@@ -2563,7 +2592,11 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
       pv.press_v = -1;
       ui2_app_dirty(app);
     }
-    if (page.pressed_row != -1) {
+    if (pv.press_nav) {
+      // App owns clearing the parent's pressed row after a navigation tap; it
+      // clears page.pressed_row itself when the push finishes or cancels.
+      if (page.pressed_row == -1) pv.press_nav = 0;
+    } else if (page.pressed_row != -1) {
       page.pressed_row = -1;
       ui2_app_dirty(app);
     }

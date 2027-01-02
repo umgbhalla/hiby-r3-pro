@@ -115,6 +115,9 @@ struct Ui2App {
   char kb_text[64] = {};
   int kb_max = 32;
   char kb_initial[64] = {};
+  char kb_icon[24] = {};         // field icon sprite name ("" none; Search always sign_find)
+  char kb_heading[64] = {};      // non-search white-area heading ("" falls back to kb_title)
+  char kb_hint[128] = {};        // non-search short hint ("" none)
   Ui2KeyboardDone kb_done = nullptr;
   int kb_arm = -1;               // pressed key index
   uint64_t kb_serial = 0;
@@ -133,6 +136,13 @@ struct Ui2App {
   bool trans_finish_pop = false;
   bool trans_kept_ready = false;
   bool transitions_enabled = true;
+
+  // ---- pending push wait for first list rows (round 11) ----
+  // While true, the stack top is the child (enter/update/events run) but draw
+  // shows the parent full with its pressed row; the slide starts when the
+  // child list answers or after kPushWaitMaxMs (80 ms) from push_wait_t0_ms.
+  bool push_wait = false;
+  uint32_t push_wait_t0_ms = 0;
 
   // ---- Home return fly-in ----
   bool home_flyin_active = false;
@@ -255,6 +265,11 @@ void ui2_keyboard_open(Ui2App &app, const char *title, const char *initial, int 
 void ui2_keyboard_close(Ui2App &app);
 bool ui2_keyboard_is_open(const Ui2App &app);
 const char *ui2_keyboard_text(const Ui2App &app);
+// Round 11: non-search keyboard field icon and white-area heading/hint. Call after
+// ui2_keyboard_open (open/close reset them to empty). icon_name "" clears the icon;
+// Wi-Fi password passes "sign_lock". Search keeps its magnifier and ignores these.
+void ui2_keyboard_set_icon(Ui2App &app, const char *icon_name);
+void ui2_keyboard_set_heading(Ui2App &app, const char *heading, const char *hint);
 
 // Lyrics cache helpers shared with the Now Playing module.
 void ui2_lyrics_start(Ui2App &app);
@@ -337,5 +352,24 @@ int ui2_app_test_slider_row(void);
 int ui2_app_test_transition(void);
 float ui2_app_test_transition_t(void);
 int ui2_app_test_kept_bytes(void);
+// Round 11 blank-first-page wait: 1 while a push is waiting for its first rows
+// (the slide has not started yet), 0 otherwise. tap_ms() is halo_ms() at the
+// tapping push (valid while pending); wait_ms() is elapsed ms under the 80 ms cap.
+int ui2_app_test_transition_pending(void);
+int ui2_app_test_push_wait(void);
+uint32_t ui2_app_test_transition_tap_ms(void);
+uint32_t ui2_app_test_transition_wait_ms(void);
 void ui2_app_test_set_transitions(int on);
+
+// Round 11 keyboard geometry hooks (same canonical layout draw + hit testing use).
+// Pages: 0 letters, 1 digits/symbols (123), 2 symbols (#+=).
+// Key codes: 0..127 ASCII key ('A'..'Z' uppercase; letters type lowercase unless
+// SHIFT is latched), 200 SHIFT, 201 erase, 202 page cycle (123 -> #+= -> ABC),
+// 203 space, 204 Done, 205 Cancel. Every drawn clickable key is included.
+// rects(): returns total keys on page (0 on invalid page, 32/33/33 keys), writes
+// up to max entries. key_at(): returns code at (x,y) on page's layout, or -1.
+int ui2_app_test_keyboard_page_count(void);
+int ui2_app_test_keyboard_page(void);
+int ui2_app_test_keyboard_rects(int page, int *x, int *y, int *w, int *h, int *code, int max);
+int ui2_app_test_keyboard_key_at(int page, float x, float y);
 }

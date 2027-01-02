@@ -88,6 +88,19 @@ const FakeTrack kTracks[] = {
 };
 const int kNTracks = (int)(sizeof(kTracks) / sizeof(kTracks[0]));
 
+// Round 11 sort-order test library (fake only, loaded by
+// hui_fake_set_sort_test_tracks(1)).  Titles cover accented Latin, duplicate
+// case, natural numbers, Cyrillic/CJK and punctuation; artist and album mirror
+// the title so Songs, Artists and Albums all exercise the same sort letters.
+const char *const kSortTestTitles[] = {
+    "Aerial",     "APPLE",       "Apple",      "apple",
+    "Ångström",   "Éclair",      "eclair",     "Zebra",
+    "01 Zero",    "1 One",       "2 Track",    "10 Track",
+    "100 Hundred", "Дом",        "Яблоко",     "月光",
+    "!Bang",      "(Intro)",
+};
+const int kNSortTestTitles = (int)(sizeof(kSortTestTitles) / sizeof(kSortTestTitles[0]));
+
 // Active track table: the 56 seeded tracks are copied here on build, and the
 // large-library generator fills up to kMaxTracks rows deterministically.
 struct TrackData {
@@ -199,7 +212,7 @@ struct FakeWifiState {
 // Library configuration persists across hui_init so the hosttest can configure
 // once and reset UI state freely.  Defaults: 0 delay, seeded 56-track library.
 int g_delay_frames;
-int g_lib_mode;          // 0 seeded 56-track, 1 generated, 2 empty
+int g_lib_mode;          // 0 seeded 56-track, 1 generated, 2 empty, 3 sort test
 int g_gen_albums;
 int g_gen_songs;
 int g_power_result = HUI_ERR_UNSUPP;
@@ -301,16 +314,19 @@ uint32_t g_track_info_due;
 const int kArt64Slots = 12;
 const int kArt120Slots = 2;
 const int kArt240Slots = 2;
+const int kArt312Slots = 1;   // Now Playing cover: 312*312*2 = 194688 B fake-only
 const int kArt360Slots = 1;
 uint16_t g_art64_buf[kArt64Slots][64 * 64];
 uint16_t g_art120_buf[kArt120Slots][120 * 120];
 uint16_t g_art240_buf[kArt240Slots][240 * 240];
+uint16_t g_art312_buf[kArt312Slots][312 * 312];
 uint16_t g_art360_buf[kArt360Slots][360 * 360];
 uint32_t g_art64_id[kArt64Slots];
 uint32_t g_art120_id[kArt120Slots];
 uint32_t g_art240_id[kArt240Slots];
+uint32_t g_art312_id[kArt312Slots];
 uint32_t g_art360_id[kArt360Slots];
-int g_art64_hint, g_art120_hint, g_art240_hint, g_art360_hint;
+int g_art64_hint, g_art120_hint, g_art240_hint, g_art312_hint, g_art360_hint;
 PendingArt g_pending_art[kMaxPendingArt];
 uint32_t g_art_requests;
 
@@ -343,7 +359,7 @@ const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};
-const char *const kOptBtCodec[5] = {"Auto", "SBC", "AAC", "LDAC", "UAT"};
+const char *const kOptBtCodec[5] = {"Automatic", "SBC", "AAC", "LDAC", "UAT"};
 const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min", "90 min"};
 const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
                                      "Italiano", "Polski", "Русский"};
@@ -431,12 +447,80 @@ bool contains_ci(const char *hay, const char *needle) {
   return false;
 }
 
+// Port of core lib_text.c lib_utf8_next/lib_fold/lib_natcmp/lib_letter so the
+// fake sorts and labels lists exactly like the engine (A-Z first, numbers and
+// other scripts last as on an iPod).
+uint32_t utf8_next_cp(const char **s) {
+  const uint8_t *p = (const uint8_t *)*s;
+  uint32_t c = *p;
+  int k = 0;
+  if (!c) return 0;
+  if (c >= 0xF0) { c &= 7; k = 3; }
+  else if (c >= 0xE0) { c &= 15; k = 2; }
+  else if (c >= 0xC0) { c &= 31; k = 1; }
+  p++;
+  while (k-- && (*p & 0xC0) == 0x80) c = c << 6 | (*p++ & 63);
+  *s = (const char *)p;
+  return c;
+}
+
+uint32_t fold_cp(uint32_t c) {
+  // U+00C0..U+017F without their accents (same table as core lib_text.c)
+  static const char latin[] =
+      "aaaaaaaceeeeiiiidnooooo\0ouuuuyts"
+      "aaaaaaaceeeeiiiidnooooo\0ouuuuyty"
+      "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkklllllllll"
+      "lnnnnnnnnnoooooooorrrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+  if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+  if (c >= 0xC0 && c <= 0x17F) {
+    uint8_t r = (uint8_t)latin[c - 0xC0];
+    return r ? (uint32_t)r : c;
+  }
+  if (c >= 0x391 && c <= 0x3A9) return c + 32;
+  if (c >= 0x410 && c <= 0x42F) return c + 32;
+  if (c == 0x401 || c == 0x451) return 0x435;               // io sorts as ie
+  if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if (c >= 0xFF01 && c <= 0xFF5E) return fold_cp(c - 0xFEE0);  // full-width
+  if (c == 0x3000) return ' ';
+  return c;
+}
+
+uint32_t peek_fold(const char *s) { return fold_cp(utf8_next_cp(&s)); }
+bool cp_is_digit(uint32_t c) { return c >= '0' && c <= '9'; }
+
+// Skips leading zeros and counts the digits that follow.
+size_t digit_run(const char **s) {
+  while (peek_fold(*s) == '0') (void)utf8_next_cp(s);
+  const char *p = *s;
+  size_t n = 0;
+  while (cp_is_digit(peek_fold(p))) { (void)utf8_next_cp(&p); n++; }
+  return n;
+}
+
+int natcmp_folded(const char *a, const char *b) {
+  const char *a0 = a, *b0 = b;
+  for (;;) {
+    if (cp_is_digit(peek_fold(a)) && cp_is_digit(peek_fold(b))) {
+      size_t na = digit_run(&a), nb = digit_run(&b);
+      if (na != nb) return na < nb ? -1 : 1;
+      for (size_t i = 0; i < na; i++) {
+        uint32_t x = fold_cp(utf8_next_cp(&a)), y = fold_cp(utf8_next_cp(&b));
+        if (x != y) return x < y ? -1 : 1;
+      }
+      continue;
+    }
+    uint32_t ca = fold_cp(utf8_next_cp(&a)), cb = fold_cp(utf8_next_cp(&b));
+    if (ca != cb) return ca < cb ? -1 : 1;
+    if (!ca) break;
+  }
+  int d = strcmp(a0, b0);  // fixed order for names that fold alike
+  return d < 0 ? -1 : d > 0;
+}
+
 uint8_t letter_for(const char *s) {
-  if (!s || !s[0]) return '#';
-  char c = s[0];
-  if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-  if (c >= 'A' && c <= 'Z') return (uint8_t)c;
-  return '#';
+  const char *p = s ? s : "";
+  uint32_t c = fold_cp(utf8_next_cp(&p));
+  return c >= 'a' && c <= 'z' ? (uint8_t)(c - 32) : '#';
 }
 
 uint32_t lcg_next(void) {
@@ -614,6 +698,35 @@ void build_folders_and_recent(void) {
   }
 }
 
+void build_sort_test_library(void) {
+  g_nArtists = g_nAlbums = g_nGenres = g_nFolders = 0;
+  g_nTracks = kNSortTestTitles;
+  for (int i = 0; i < kNSortTestTitles; i++) {
+    const char *title = kSortTestTitles[i];
+    copy_str(g_tracks[i].title, sizeof(g_tracks[i].title), title);
+    copy_str(g_tracks[i].artist, sizeof(g_tracks[i].artist), title);
+    copy_str(g_tracks[i].album, sizeof(g_tracks[i].album), title);
+    g_tracks[i].seconds = (uint16_t)(180 + i);
+    g_track_artist[i] = find_or_add_artist(title);
+    g_track_album[i] = find_or_add_album(title, title, "Sort Test");
+    g_track_genre[i] = find_or_add_genre("Sort Test");
+    g_fav[i] = (i % 2 == 0) ? 1 : 0;
+    if (g_track_artist[i] >= 0) {
+      g_artists[g_track_artist[i]].count++;
+      g_artists[g_track_artist[i]].duration_ms += (uint32_t)g_tracks[i].seconds * 1000u;
+    }
+    if (g_track_album[i] >= 0) {
+      g_albums[g_track_album[i]].count++;
+      g_albums[g_track_album[i]].duration_ms += (uint32_t)g_tracks[i].seconds * 1000u;
+    }
+    if (g_track_genre[i] >= 0) {
+      g_genres[g_track_genre[i]].count++;
+      g_genres[g_track_genre[i]].duration_ms += (uint32_t)g_tracks[i].seconds * 1000u;
+    }
+  }
+  build_folders_and_recent();
+}
+
 void build_default_library(void) {
   g_nArtists = g_nAlbums = g_nGenres = g_nFolders = 0;
   g_nTracks = kNTracks;
@@ -697,6 +810,8 @@ void build_library(void) {
     build_generated_library(g_gen_albums, g_gen_songs);
   else if (g_lib_mode == 2)
     build_generated_library(1, 0);
+  else if (g_lib_mode == 3)
+    build_sort_test_library();
   else
     build_default_library();
 }
@@ -1195,7 +1310,9 @@ int cmp_entries(const void *pa, const void *pb) {
     int c = (int)a.idx - (int)b.idx;
     return g_sort_added_desc ? c : -c;
   }
-  int c = strcmp(entry_sort_title(a), entry_sort_title(b));
+  const char *ta = entry_sort_title(a), *tb = entry_sort_title(b);
+  int la = letter_for(ta) == '#', lb = letter_for(tb) == '#';
+  int c = la != lb ? la - lb : natcmp_folded(ta, tb);
   if (c == 0) c = (int)a.idx - (int)b.idx;
   return g_sort_desc ? -c : c;
 }
@@ -1544,8 +1661,9 @@ void reset_art_cache(void) {
   for (int i = 0; i < kArt64Slots; i++) g_art64_id[i] = 0;
   for (int i = 0; i < kArt120Slots; i++) g_art120_id[i] = 0;
   for (int i = 0; i < kArt240Slots; i++) g_art240_id[i] = 0;
+  for (int i = 0; i < kArt312Slots; i++) g_art312_id[i] = 0;
   for (int i = 0; i < kArt360Slots; i++) g_art360_id[i] = 0;
-  g_art64_hint = g_art120_hint = g_art240_hint = g_art360_hint = 0;
+  g_art64_hint = g_art120_hint = g_art240_hint = g_art312_hint = g_art360_hint = 0;
   memset(g_pending_art, 0, sizeof(g_pending_art));
 }
 
@@ -1613,7 +1731,7 @@ void fill_art(uint16_t *buf, int px, uint32_t art) {
 }
 
 bool art_px_valid(int px) {
-  return px == 64 || px == 120 || px == 240 || px == 360;
+  return px == 64 || px == 120 || px == 240 || px == 312 || px == 360;
 }
 
 uint16_t *art_cache_lookup(uint32_t art, int px, int *slot_out) {
@@ -1624,6 +1742,7 @@ uint16_t *art_cache_lookup(uint32_t art, int px, int *slot_out) {
     case 64:  buf = &g_art64_buf[0][0];  ids = g_art64_id;  count = kArt64Slots;  hint = g_art64_hint; break;
     case 120: buf = &g_art120_buf[0][0]; ids = g_art120_id; count = kArt120Slots; hint = g_art120_hint; break;
     case 240: buf = &g_art240_buf[0][0]; ids = g_art240_id; count = kArt240Slots; hint = g_art240_hint; break;
+    case 312: buf = &g_art312_buf[0][0]; ids = g_art312_id; count = kArt312Slots; hint = g_art312_hint; break;
     case 360: buf = &g_art360_buf[0][0]; ids = g_art360_id; count = kArt360Slots; hint = g_art360_hint; break;
     default: return nullptr;
   }
@@ -1633,6 +1752,7 @@ uint16_t *art_cache_lookup(uint32_t art, int px, int *slot_out) {
   if (px == 64) g_art64_hint = slot;
   else if (px == 120) g_art120_hint = slot;
   else if (px == 240) g_art240_hint = slot;
+  else if (px == 312) g_art312_hint = slot;
   else g_art360_hint = slot;
   fill_art(buf + (size_t)slot * (size_t)px * (size_t)px, px, art);
   ids[slot] = art;
@@ -1649,6 +1769,7 @@ const uint16_t *art_cache_get(uint32_t art, int px) {
     case 64:  buf = &g_art64_buf[0][0];  ids = g_art64_id;  count = kArt64Slots;  break;
     case 120: buf = &g_art120_buf[0][0]; ids = g_art120_id; count = kArt120Slots; break;
     case 240: buf = &g_art240_buf[0][0]; ids = g_art240_id; count = kArt240Slots; break;
+    case 312: buf = &g_art312_buf[0][0]; ids = g_art312_id; count = kArt312Slots; break;
     case 360: buf = &g_art360_buf[0][0]; ids = g_art360_id; count = kArt360Slots; break;
     default: return nullptr;
   }
@@ -1690,16 +1811,15 @@ const uint16_t *fake_art(uint32_t art, int px) {
   if (g_art_unavailable) return nullptr;
   if (g_delay_frames <= 0) {
     int slot = 0;
-    uint16_t *base = art_cache_lookup(art, px, &slot);
-    if (!base) return nullptr;
-    int count = px == 64 ? kArt64Slots : px == 120 ? kArt120Slots : px == 240 ? kArt240Slots : kArt360Slots;
-    (void)count;
+    if (!art_cache_lookup(art, px, &slot)) return nullptr;
     // Recompute slot pointer directly.
     switch (px) {
       case 64:  return g_art64_buf[slot];
       case 120: return g_art120_buf[slot];
       case 240: return g_art240_buf[slot];
-      default:  return g_art360_buf[slot];
+      case 312: return g_art312_buf[slot];
+      case 360: return g_art360_buf[slot];
+      default:  return nullptr;
     }
   }
   const uint16_t *cached = art_cache_get(art, px);
@@ -2235,11 +2355,8 @@ int hui_list_letter(uint32_t list, uint8_t letter) {
   if (list == 0 || list > (uint32_t)kMaxLists || !g_lists[list - 1].used) return -1;
   const ListSlot &s = g_lists[list - 1];
   if (!s.ready) return -1;
-  char c = (char)letter;
-  if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-  uint8_t want = (c >= 'A' && c <= 'Z') ? (uint8_t)c : (uint8_t)'#';
   for (int i = 0; i < s.count; i++) {
-    if (letter_for(entry_sort_title(s.entries[i])) == want) return i;
+    if (letter_for(entry_sort_title(s.entries[i])) == letter) return i;
   }
   return -1;
 }
@@ -2788,6 +2905,7 @@ void hui_fake_set_art_unavailable(int on) {
     for (int i = 0; i < kArt64Slots; i++) g_art64_id[i] = 0;
     for (int i = 0; i < kArt120Slots; i++) g_art120_id[i] = 0;
     for (int i = 0; i < kArt240Slots; i++) g_art240_id[i] = 0;
+    for (int i = 0; i < kArt312Slots; i++) g_art312_id[i] = 0;
     for (int i = 0; i < kArt360Slots; i++) g_art360_id[i] = 0;
   }
 }
@@ -2828,7 +2946,11 @@ void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,
 }
 
 void hui_fake_set_large_library(int albums, int songs) {
-  if (albums <= 0 && songs <= 0) {
+  if (albums == -1 && songs == 0) {
+    g_lib_mode = 3;
+    g_gen_albums = 0;
+    g_gen_songs = 0;
+  } else if (albums <= 0 && songs <= 0) {
     g_lib_mode = 0;
     g_gen_albums = 0;
     g_gen_songs = 0;

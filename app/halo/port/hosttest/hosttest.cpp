@@ -3706,6 +3706,25 @@ static void check_text_ink(const char *what, const Snap &s, Ui2TextStyle st, con
   }
 }
 
+// Ink box for a single-line label on a card/background: rows baseline-12..baseline
+// (keeps clear of card borders/knobs) and checks the pixel width against the
+// shipped font metrics so clipped/ellipsized strings fail.
+static void check_label_ink_box(const char *what, const Snap &s, Ui2TextStyle st, const char *txt,
+                                int x0, int baseline, int x1, int tol = 6, int luma_max = 228) {
+  int minx = W, maxx = -1, n = 0;
+  if (x0 < 0) x0 = 0;
+  if (x1 > W) x1 = W;
+  ink_bbox_x(s, x0, baseline - 12, x1, baseline + 1, luma_max, &minx, &maxx, &n);
+  const int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: label ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx >= minx) {
+    const int got = maxx - minx + 1;
+    check(abs(got - want) <= tol,
+          "%s: label ink width %d expected %d for '%s' (x=%d..%d n=%d)", what, got, want, txt,
+          minx, maxx, n);
+  }
+}
+
 static int row_pixel_diff(const Snap &s, int ya, int yb, int x0, int x1) {
   int n = 0;
   if (ya < 0 || ya >= H || yb < 0 || yb >= H) return 0;
@@ -4314,15 +4333,27 @@ static void check_search_and_keyboard(void) {
   check(strcmp(ui2_keyboard_text(app), "ha") == 0, "keyboard erase '%s' expected 'ha'",
         ui2_keyboard_text(app));
   tap(1 + 3 * 36 + 17, 305);
-  // Space adds a space; 123/ABC toggles symbols; shift swaps case.
+  // Space adds a space; bottom-left page key cycles letters -> 123 -> #+= -> letters
+  // (round 11 3-page keyboard); shift swaps case on the letters page.
   tap(169, 453);
   check(ui2_keyboard_text(app)[3] == ' ', "keyboard space not inserted ('%s')",
         ui2_keyboard_text(app));
+  check(ui2_app_test_keyboard_page() == 0, "keyboard initial page=%d expected 0",
+        ui2_app_test_keyboard_page());
   tap(36, 453);
   Snap sym = take_snap();
-  check(snap_diff(kb, sym) > 2000, "keyboard 123 toggle did not change keys");
+  check(ui2_app_test_keyboard_page() == 1, "keyboard page after first cycle tap=%d expected 1",
+        ui2_app_test_keyboard_page());
+  check(snap_diff(kb, sym) > 2000, "keyboard 123 page did not change keys");
   tap(36, 453);
-  tap(25, 403);
+  Snap sym2 = take_snap();
+  check(ui2_app_test_keyboard_page() == 2, "keyboard page after second cycle tap=%d expected 2",
+        ui2_app_test_keyboard_page());
+  check(snap_diff(sym, sym2) > 500, "keyboard #+= page did not change keys");
+  tap(36, 453);
+  check(ui2_app_test_keyboard_page() == 0, "keyboard page after third cycle tap=%d expected 0",
+        ui2_app_test_keyboard_page());
+  tap(25, 403);  // SHIFT on the letters page
   Snap shifted = take_snap();
   (void)shifted;
   // Done pushes Search Results with the typed query.
@@ -5263,7 +5294,7 @@ static void check_round10_reset(void) {
   check(hui_setting_get(HUI_SET_WIFI_ON) == 0 && ui2_app().services.wifi == HUI_LINK_OFF,
         "Reset Confirm did not refresh services (wifi_on=%d link=%d)",
         (int)hui_setting_get(HUI_SET_WIFI_ON), ui2_app().services.wifi);
-  advance_frames(210);  // let the 3 s toast dismiss before pixel-stable error checks
+  advance_frames(210);  // let the 2 s toast + 100 ms fade dismiss before pixel-stable error checks
   settle();
 
   // Error path: negative reset result keeps the dialog open with a disabled red
@@ -5879,9 +5910,12 @@ static void check_round10_general_sleep(void) {
           "Player Off page wrong title='%s' arg=%d", p ? p->title : "?",
           p ? p->launch.arg : -1);
     Snap ps = take_snap();
-    check_text_ink("Player Off slider left Off", ps, UI2_TS_SUB, "Off", 16, 112, 36);
-    check(dark_count(ps, 318, 90, 350, 118, 228) > 5,
+    check_text_ink("Player Off slider left Off", ps, UI2_TS_SUB, "Off", 16, 86, 36);
+    check_label_ink_box("Player Off slider left Off ink", ps, UI2_TS_SUB, "Off", 12, 86, 52);
+    check(dark_count(ps, 280, 70, 350, 90, 228) > 5,
           "Player Off slider right '120 min' label missing");
+    check_label_ink_box("Player Off slider right range ink", ps, UI2_TS_SUB, "120 min", 270, 86,
+                        346, 6, 180);
     int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
     settings_snapshot_all(before);
     drag(150, 105, 20, 105, 10, true);
@@ -5918,14 +5952,42 @@ static void check_time_wheel_render(const char *what, const Snap &s, bool h24) {
   check(bright_count(s, 28, 193, 108, 221) > 5, "%s: day wheel text missing", what);
   check(bright_count(s, 140, 193, 220, 221) > 5, "%s: month wheel text missing", what);
   check(bright_count(s, 252, 193, 332, 221) > 5, "%s: year wheel text missing", what);
-  check(row_pixel_diff(s, 77, 76, 18, 341) > 100, "%s: time selection band top line missing",
+  // Round 11 S7: measured 53 px glass band, time rows 65..117 with 2 shadow rows
+  // 118..119; date +116 (181..235). Clipped to card interior x18..341.
+  check(row_pixel_diff(s, 65, 64, 18, 341) > 100, "%s: time selection band top line missing",
         what);
-  check(row_pixel_diff(s, 105, 106, 18, 341) > 100, "%s: time selection band bottom missing",
+  check(row_pixel_diff(s, 117, 118, 18, 341) > 100, "%s: time selection band bottom missing",
         what);
-  check(row_pixel_diff(s, 193, 192, 18, 341) > 100, "%s: date selection band top missing",
+  check(row_pixel_diff(s, 181, 180, 18, 341) > 100, "%s: date selection band top missing",
         what);
-  check(row_pixel_diff(s, 221, 222, 18, 341) > 100, "%s: date selection band bottom missing",
+  check(row_pixel_diff(s, 233, 234, 18, 341) > 100, "%s: date selection band bottom missing",
         what);
+  auto px = [&](int x, int y) { return s.fb[y * W + x]; };
+  auto band_colors = [&](int top, const char *panel) {
+    check(px(20, top + 0) == 0xAD75, "%s %s band top line %04x != AD75", what, panel,
+          px(20, top + 0));
+    check(px(20, top + 1) == 0x7BCF, "%s %s band upper gradient start %04x != 7BCF", what, panel,
+          px(20, top + 1));
+    check(px(20, top + 26) == 0x6B4D, "%s %s band upper gradient end %04x != 6B4D", what, panel,
+          px(20, top + 26));
+    check(px(20, top + 27) == 0x4A8A, "%s %s band hard step %04x != 4A8A", what, panel,
+          px(20, top + 27));
+    check(px(20, top + 51) == 0x4A49, "%s %s band lower gradient end %04x != 4A49", what, panel,
+          px(20, top + 51));
+    check(px(20, top + 52) == 0x52AB, "%s %s band bottom line %04x != 52AB", what, panel,
+          px(20, top + 52));
+    check(px(20, top + 53) == 0x2124 && px(20, top + 54) == 0x2124,
+          "%s %s band shadow rows %04x/%04x != 2124", what, panel, px(20, top + 53),
+          px(20, top + 54));
+    check(px(20, top + 1) != px(20, top + 26), "%s %s upper band gradient missing", what,
+          panel);
+    check(px(20, top + 27) != px(20, top + 51), "%s %s lower band gradient missing", what,
+          panel);
+    check(px(17, top + 0) != px(20, top + 0) && px(342, top + 0) != px(20, top + 0),
+          "%s %s band not clipped to x18..341", what, panel);
+  };
+  band_colors(65, "time");
+  band_colors(181, "date");
 }
 
 static void check_round10_time(void) {
@@ -7005,7 +7067,7 @@ static void check_diagnostics_and_misc(void) {
     check(ui2_app().confirm_action == UI2_CONFIRM_NONE, "confirm OK did not close");
   }
   hui_fake_set_power_result(HUI_ERR_UNSUPP);
-  // Toast: visible then auto-dismisses to Home after ~3 s; error/long text rendered.
+  // Toast: visible then auto-dismisses to Home after ~2 s (+100 ms fade); error/long text rendered.
   state_ok("toast_notice");
   {
     Snap with = take_snap();
@@ -7872,6 +7934,2506 @@ static void check_motion_transitions(void) {
         "row menu allowed back swipe");
 }
 
+// ===========================================================================
+// ROUND 11 (#840): blank first page, late covers, sort, 312 art, safe fixes
+// ===========================================================================
+static uint64_t raw_vs_snap_diff(const uint16_t *raw, const Snap &s, int x0, int y0, int x1,
+                                 int y1) {
+  uint64_t n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) n += (raw[y * W + x] != s.fb[y * W + x]);
+  return n;
+}
+static uint64_t raw_vs_raw_diff(const uint16_t *a, const uint16_t *b, int x0, int y0, int x1,
+                                int y1) {
+  uint64_t n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) n += (a[y * W + x] != b[y * W + x]);
+  return n;
+}
+static int raw_blue_count(const uint16_t *fb, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      uint16_t c = fb[y * W + x];
+      if (b8of(c) > r8of(c) + 25 && b8of(c) > g8of(c) + 10) n++;
+    }
+  return n;
+}
+static int snap_blue_count(const Snap &s, int x0, int y0, int x1, int y1) {
+  return raw_blue_count(s.fb.data(), x0, y0, x1, y1);
+}
+static int raw_dark_count(const uint16_t *fb, int x0, int y0, int x1, int y1, int lim) {
+  int n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      uint16_t c = fb[y * W + x];
+      if (c && luma(c) < lim) n++;
+    }
+  return n;
+}
+
+static void r11_tap_frames(int x, int y) {
+  halo_input_set_now_us(g_now_us);
+  halo_input_inject_touch_logical(1, x, y, g_now_us);
+  frame_once();
+  halo_input_set_now_us(g_now_us);
+  halo_input_inject_touch_logical(0, x, y, g_now_us);
+  frame_once();
+  frame_once();
+}
+
+static void check_round11_push_wait(void) {
+  logf("\n// ROUND 11 blank first page: push wait / pressed row / real slide rows\n");
+  fake_restore_defaults();
+  ui2_app_set_transitions(true);
+  state_ok("songs");
+  Snap songs_ref = take_snap();
+  check_text_ink("push Songs ref row0", songs_ref, UI2_TS_ROW, "Aerial Lines", 16, 96 + 27, 306);
+  state_ok("artists");
+  Snap artists_ref = take_snap();
+  check(bright_count(artists_ref, 76, 40, 300, 90) > 40, "artists ref row0 text missing");
+
+  // One fresh Music Menu tap to a child library screen.
+  // Returns final snapshot through *final_out; validates wait/pending/slide.
+  auto run_case = [&](int d, int tap_y, int exp_screen, int exp_row_v,
+                      const Snap &child_ref, bool deadline, const char *tag, Snap *final_out) {
+    state_ok("music_menu");
+    Snap base = take_snap();
+    hui_fake_set_delay_frames(d);
+    r11_tap_frames(180, tap_y);
+    Snap cur = take_snap();
+
+    const int row_y = 32 + exp_row_v * 64;
+    int pending_frames = 0;
+    uint32_t max_wait = 0, tap_ms = 0;
+    Snap first_pending;
+    bool have_first_pending = false;
+    int guard = 0;
+    while (ui2_app_test_transition_pending() && guard < 40) {
+      guard++;
+      if (pending_frames == 0) {
+        tap_ms = ui2_app_test_transition_tap_ms();
+        check(ui2_app_test_push_wait() == 1, "%s: push_wait hook not 1", tag);
+        check(ui2_app_test_transition() == UI2_TRANS_NONE, "%s: transition=%d during wait",
+              tag, ui2_app_test_transition());
+        check(tap_ms > 0, "%s: transition_tap_ms=0 while pending", tag);
+        int depth = ui2_nav_depth();
+        Ui2Page *top = ui2_nav_top();
+        Ui2Page *parent = depth > 0 ? ui2_nav_at(depth - 1) : nullptr;
+        check(depth == 2 && top && top->screen == exp_screen && parent &&
+                  parent->screen == 1 && parent->pressed_row == exp_row_v,
+              "%s: pending stack top=%d parent=%d pressed=%d expected screen=%d row=%d", tag,
+              top ? top->screen : -9, parent ? parent->screen : -9,
+              parent ? parent->pressed_row : -99, exp_screen, exp_row_v);
+        first_pending = cur;
+        have_first_pending = true;
+      }
+      pending_frames++;
+      uint32_t w = ui2_app_test_transition_wait_ms();
+      if (w > max_wait) max_wait = w;
+      check(w == (uint32_t)(halo_ms() - tap_ms), "%s: wait_ms=%u != halo_ms-tap_ms=%u", tag,
+            (unsigned)w, (unsigned)(halo_ms() - tap_ms));
+      check(w < 80u, "%s: pending wait %u ms >= 80", tag, (unsigned)w);
+      uint64_t in_band = snap_diff_region(cur, base, 0, row_y, W, row_y + 64);
+      uint64_t outside = snap_diff_region(cur, base, 0, 0, W, row_y) +
+                         snap_diff_region(cur, base, 0, row_y + 64, W, H);
+      check(in_band > 1000, "%s: parent tapped row %d not highlighted during wait (%llu px)",
+            tag, exp_row_v, (unsigned long long)in_band);
+      check(outside == 0, "%s: parent changed outside row %d during wait (%llu px)", tag,
+            exp_row_v, (unsigned long long)outside);
+      check(snap_blue_count(cur, 0, row_y, W, row_y + 64) > 5000,
+            "%s: parent tapped row %d not blue during wait", tag, exp_row_v);
+      if (pending_frames > 1)
+        check(snap_diff(cur, first_pending) == 0, "%s: parent wait frame %d changed", tag,
+              pending_frames);
+      frame_once();
+      cur = take_snap();
+    }
+
+    if (d == 0) {
+      check(pending_frames == 0, "%s: delay 0 waited %d frames", tag, pending_frames);
+      tap_ms = halo_ms();
+    }
+    if (deadline) {
+      check(pending_frames >= 1, "%s: deadline case never pending", tag);
+      uint32_t elapsed = (uint32_t)(halo_ms() - tap_ms);
+      check(elapsed >= 80u && elapsed <= 100u, "%s: deadline slide started at %u ms", tag,
+            (unsigned)elapsed);
+      check(max_wait < 80u && max_wait >= 50u, "%s: deadline max wait %u ms", tag,
+            (unsigned)max_wait);
+    } else if (d > 0) {
+      check(pending_frames == d, "%s: pending frames=%d expected %d", tag, pending_frames, d);
+      check(max_wait < 80u, "%s: delay %d max wait %u >= 80", tag, d, (unsigned)max_wait);
+    }
+    int guard_slide = 0;
+    int slide_frames = 0;
+    bool first_slide = true;
+    std::vector<uint16_t> deadline_kb;
+    int deadline_loading_ink = -1;
+    while (guard_slide < 60) {
+      guard_slide++;
+      int mode = ui2_app_test_transition();
+      if (mode != UI2_TRANS_PUSH) break;
+      Ui2Page *top = ui2_nav_top();
+      Ui2Page *parent = ui2_nav_at(ui2_nav_depth() - 1);
+      check(ui2_app_test_transition_pending() == 0, "%s: slide frame %d pending=1", tag,
+            slide_frames + 1);
+      check(ui2_app_test_push_wait() == 0, "%s: slide frame %d push_wait=1", tag,
+            slide_frames + 1);
+      check(top && top->screen == exp_screen && parent && parent->screen == 1 &&
+                parent->pressed_row == exp_row_v,
+            "%s: slide frame %d top=%d parent pressed=%d expected %d", tag, slide_frames + 1,
+            top ? top->screen : -9, parent ? parent->pressed_row : -99, exp_row_v);
+      const uint16_t *ka = ui2_kept_pixels(UI2_KEEP_A);
+      const uint16_t *kb = ui2_kept_pixels(UI2_KEEP_B);
+      check(ka && kb, "%s: slide frame %d kept buffers missing", tag, slide_frames + 1);
+      if (ka && kb) {
+        // Parent kept slice: tapped row highlighted, rest unchanged from the menu.
+        check(raw_blue_count(ka, 0, row_y, W, row_y + 64) > 5000,
+              "%s: slide frame %d parent kept row not blue", tag, slide_frames + 1);
+        if (have_first_pending)
+          check(raw_vs_snap_diff(ka, first_pending, 0, 38, W, H) == 0,
+                "%s: slide frame %d parent kept differs from pending parent", tag,
+                slide_frames + 1);
+        uint64_t ko = raw_vs_snap_diff(ka, base, 0, 38, W, row_y) +
+                      raw_vs_snap_diff(ka, base, 0, row_y + 64, W, H);
+        check(ko == 0, "%s: slide frame %d parent kept changed outside row (%llu)", tag,
+              slide_frames + 1, (unsigned long long)ko);
+        if (!deadline) {
+          check(top->list.answered != 0, "%s: slide frame %d child rows unanswered", tag,
+                slide_frames + 1);
+          uint64_t kb_bad = raw_vs_snap_diff(kb, child_ref, 0, 38, W, H);
+          check(kb_bad == 0, "%s: slide frame %d child kept not real rows (%llu px)", tag,
+                slide_frames + 1, (unsigned long long)kb_bad);
+        } else {
+          if (first_slide) {
+            deadline_kb.assign(kb, kb + W * H);
+            deadline_loading_ink = raw_dark_count(kb, 0, 38, W, H, 120);
+            uint64_t kb_diff = raw_vs_snap_diff(kb, child_ref, 0, 38, W, H);
+            check(deadline_loading_ink < 60, "%s: deadline first slide not loading rows (ink=%d)",
+                  tag, deadline_loading_ink);
+            check(kb_diff > 5000, "%s: deadline first slide already real rows (diff=%llu)", tag,
+                  (unsigned long long)kb_diff);
+          } else {
+            check(raw_vs_raw_diff(kb, deadline_kb.data(), 0, 38, W, H) == 0,
+                  "%s: deadline slide frame %d kept child changed", tag, slide_frames + 1);
+          }
+        }
+        // Framebuffer is the sliding kept pages (bar fixed on top rows 0..37).
+        float t = ui2_app_test_transition_t();
+        float e = 1.0f - (1.0f - t) * (1.0f - t);
+        int dx = (int)lroundf(e * (float)W);
+        if (dx < 0) dx = 0;
+        if (dx > W) dx = W;
+        uint64_t blit_bad = 0;
+        for (int y = 38; y < H; y++) {
+          for (int x = 0; x < W; x++) {
+            uint16_t want = (x >= W - dx) ? kb[y * W + (x - (W - dx))] : ka[y * W + (x + dx)];
+            if (cur.fb[y * W + x] != want) blit_bad++;
+          }
+        }
+        check(blit_bad == 0, "%s: slide frame %d framebuffer != kept pages (%llu)", tag,
+              slide_frames + 1, (unsigned long long)blit_bad);
+      }
+      slide_frames++;
+      if (deadline && first_slide)
+        check(top->list.answered == 0, "%s: deadline first slide child answered early", tag);
+      first_slide = false;
+      frame_once();
+      cur = take_snap();
+    }
+    check(slide_frames == 17, "%s: PUSH frames=%d expected 17", tag, slide_frames);
+    check(ui2_app_test_transition() == UI2_TRANS_NONE, "%s: transition still %d after slide",
+          tag, ui2_app_test_transition());
+    check(ui2_app_test_transition_pending() == 0, "%s: still pending after slide", tag);
+    check(halo_music_ui_screen_current() == exp_screen, "%s: final screen=%d expected %d", tag,
+          halo_music_ui_screen_current(), exp_screen);
+    Ui2Page *par = ui2_nav_at(ui2_nav_depth() - 1);
+    check(par && par->pressed_row == -1, "%s: parent pressed_row=%d after finish expected -1",
+          tag, par ? par->pressed_row : -99);
+    check(snap_diff_region(cur, child_ref, 0, 0, W, H) == 0,
+          "%s: final screen differs from immediate reference (%llu px)", tag,
+          (unsigned long long)snap_diff_region(cur, child_ref, 0, 0, W, H));
+    check_damage_clean(tag);
+    if (final_out) *final_out = cur;
+  };
+
+  // Delay 0: immediate push starts on the tap tick, 17 slide frames, real rows.
+  run_case(0, 320, 5, 4, songs_ref, false, "delay0 Songs", nullptr);
+  // Delays 1..4: wait frames stay on parent; every slide frame has real rows.
+  for (int d = 1; d <= 4; d++) {
+    char tag[48];
+    snprintf(tag, sizeof tag, "delay%d Songs", d);
+    run_case(d, 320, 5, 4, songs_ref, false, tag, nullptr);
+  }
+  // Artists via Music Menu row y=192 (virtual row 2).
+  run_case(2, 192, 2, 2, artists_ref, false, "delay2 Artists", nullptr);
+  // Deadline: delay 8 (>80 ms) starts the slide at ~80 ms with loading rows,
+  // then the rows fill in after the slide.
+  {
+    state_ok("music_menu");
+    hui_fake_set_delay_frames(8);
+    r11_tap_frames(180, 320);
+    Snap cur = take_snap();
+    int pending_frames = 0;
+    uint32_t max_wait = 0, tap_ms = 0;
+    while (ui2_app_test_transition_pending() && pending_frames < 20) {
+      if (pending_frames == 0) {
+        tap_ms = ui2_app_test_transition_tap_ms();
+        Ui2Page *top = ui2_nav_top();
+        Ui2Page *parent = ui2_nav_at(ui2_nav_depth() - 1);
+        check(top && top->screen == 5 && parent && parent->pressed_row == 4 &&
+                  ui2_app_test_transition() == UI2_TRANS_NONE,
+              "deadline: pending stack/parent wrong");
+      }
+      pending_frames++;
+      uint32_t w = ui2_app_test_transition_wait_ms();
+      if (w > max_wait) max_wait = w;
+      check(w < 80u, "deadline: wait %u >= 80", (unsigned)w);
+      frame_once();
+      cur = take_snap();
+    }
+    uint32_t elapsed = (uint32_t)(halo_ms() - tap_ms);
+    logf("// push deadline delay8: pending_frames=%d max_wait=%u slide_at=%u ms\n",
+         pending_frames, (unsigned)max_wait, (unsigned)elapsed);
+    check(pending_frames == 5 && max_wait >= 60u && max_wait < 80u &&
+              elapsed >= 80u && elapsed <= 100u,
+          "deadline: pending=%d max_wait=%u elapsed=%u", pending_frames, (unsigned)max_wait,
+          (unsigned)elapsed);
+    check(ui2_app_test_transition() == UI2_TRANS_PUSH, "deadline: slide did not start");
+    Ui2Page *top = ui2_nav_top();
+    check(top && top->list.answered == 0, "deadline: child answered at slide start");
+    const uint16_t *kb = ui2_kept_pixels(UI2_KEEP_B);
+    int load_ink = raw_dark_count(kb, 0, 38, W, H, 120);
+    uint64_t load_diff = raw_vs_snap_diff(kb, songs_ref, 0, 38, W, H);
+    check(load_ink < 60 && load_diff > 5000,
+          "deadline: first slide frame not loading rows (ink=%d diff=%llu)", load_ink,
+          (unsigned long long)load_diff);
+    std::vector<uint16_t> first_kb(kb, kb + W * H);
+    int slide = 0;
+    while (ui2_app_test_transition() == UI2_TRANS_PUSH && slide < 30) {
+      const uint16_t *cur_kb = ui2_kept_pixels(UI2_KEEP_B);
+      check(raw_vs_raw_diff(cur_kb, first_kb.data(), 0, 38, W, H) == 0,
+            "deadline: slide frame %d child changed", slide + 1);
+      slide++;
+      frame_once();
+      cur = take_snap();
+    }
+    check(slide == 17, "deadline: slide frames=%d expected 17", slide);
+    settle();
+    cur = take_snap();
+    check(halo_music_ui_screen_current() == 5, "deadline: final screen=%d",
+          halo_music_ui_screen_current());
+    check(snap_diff(cur, songs_ref) == 0, "deadline: final rows differ from reference (%llu)",
+          (unsigned long long)snap_diff(cur, songs_ref));
+    check(ui2_nav_at(ui2_nav_depth() - 1)->pressed_row == -1,
+          "deadline: parent pressed row not cleared");
+    check_damage_clean("deadline push settled");
+    hui_fake_set_delay_frames(0);
+  }
+
+  // Cancellation paths while a push is waiting (delay 20 > 80 ms deadline).
+  auto check_cancel_idle = [](const char *what) {
+    IdleRes id = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 && id.display_presents == 0,
+          "%s: idle not clean bands=%u dirty=%u presents=%u", what, id.bands, id.dirty_frames,
+          id.presents);
+  };
+  auto start_pending = [&](const char *what) {
+    state_ok("music_menu");
+    Snap base = take_snap();
+    hui_fake_set_delay_frames(20);
+    r11_tap_frames(180, 320);
+    check(ui2_app_test_transition_pending() == 1 && ui2_nav_depth() == 2 &&
+              ui2_nav_top() && ui2_nav_top()->screen == 5,
+          "%s: pending setup failed", what);
+    return base;
+  };
+
+  // Back/pop while waiting: child dropped immediately, parent shown, no late slide.
+  {
+    Snap base = start_pending("pop while pending");
+    ui2_nav_pop(true);
+    check(ui2_app_test_transition_pending() == 0 && ui2_nav_depth() == 1 &&
+              halo_music_ui_screen_current() == 1 && ui2_nav_top()->pressed_row == -1 &&
+              ui2_app_test_transition() == UI2_TRANS_NONE,
+          "pop while pending: state wrong depth=%d cur=%d pressed=%d", ui2_nav_depth(),
+          halo_music_ui_screen_current(), ui2_nav_top() ? ui2_nav_top()->pressed_row : -99);
+    frame_once();
+    Snap back = take_snap();
+    check(snap_diff(back, base) == 0, "pop while pending: parent not restored (%llu px)",
+          (unsigned long long)snap_diff(back, base));
+    advance_frames(20);
+    check(halo_music_ui_screen_current() == 1 && ui2_app_test_transition() == UI2_TRANS_NONE &&
+              ui2_app_test_transition_pending() == 0,
+          "pop while pending: late slide/navigation");
+    check_damage_clean("pop while pending");
+    check_cancel_idle("pop while pending");
+  }
+  // Home while waiting.
+  {
+    start_pending("home while pending");
+    ui2_nav_home(false);
+    check(ui2_app_test_transition_pending() == 0 && ui2_nav_depth() == 0 &&
+              halo_music_ui_screen_current() == 0 && ui2_app_test_transition() == UI2_TRANS_NONE,
+          "home while pending: state wrong depth=%d cur=%d", ui2_nav_depth(),
+          halo_music_ui_screen_current());
+    advance_frames(20);
+    check(halo_music_ui_screen_current() == 0 && ui2_app_test_transition() == UI2_TRANS_NONE &&
+              ui2_app_test_transition_pending() == 0,
+          "home while pending: late slide/navigation");
+    settle();
+    check_damage_clean("home while pending");
+    check_cancel_idle("home while pending");
+  }
+  // New push while waiting: old wait cancelled, old parent pressed cleared, new push proceeds.
+  {
+    start_pending("new push while pending");
+    Ui2Page *old_parent = ui2_nav_at(1);
+    ui2_nav_push(18, nullptr, true);
+    check(ui2_app_test_transition_pending() == 0 && ui2_app_test_push_wait() == 0 &&
+              ui2_nav_depth() == 3 && halo_music_ui_screen_current() == 18 &&
+              ui2_app_test_transition() == UI2_TRANS_PUSH,
+          "new push while pending: pending=%d depth=%d cur=%d mode=%d",
+          ui2_app_test_transition_pending(), ui2_nav_depth(), halo_music_ui_screen_current(),
+          ui2_app_test_transition());
+    check(old_parent->pressed_row == -1, "new push while pending: old parent pressed=%d",
+          old_parent->pressed_row);
+    settle();
+    check(halo_music_ui_screen_current() == 18 && ui2_app_test_transition() == UI2_TRANS_NONE &&
+              ui2_app_test_transition_pending() == 0,
+          "new push while pending: did not settle (cur=%d)", halo_music_ui_screen_current());
+    check(old_parent->pressed_row == -1, "new push: old parent pressed row revived");
+    check_damage_clean("new push while pending");
+    check_cancel_idle("new push while pending");
+  }
+  // Reset (screen_show Home) while waiting.
+  {
+    start_pending("reset while pending");
+    int rc = halo_music_ui_screen_show(0);
+    check(rc == 0 && ui2_app_test_transition_pending() == 0 && ui2_nav_depth() == 0 &&
+              halo_music_ui_screen_current() == 0 && ui2_app_test_transition() == UI2_TRANS_NONE,
+          "reset while pending: rc=%d pending=%d depth=%d cur=%d", rc,
+          ui2_app_test_transition_pending(), ui2_nav_depth(), halo_music_ui_screen_current());
+    advance_frames(20);
+    check(halo_music_ui_screen_current() == 0 && ui2_app_test_transition_pending() == 0 &&
+              ui2_app_test_transition() == UI2_TRANS_NONE,
+          "reset while pending: late slide/navigation");
+    settle();
+    check_damage_clean("reset while pending");
+    check_cancel_idle("reset while pending");
+  }
+  // Turning transitions off while waiting jumps to the child without a slide.
+  {
+    start_pending("transitions off while pending");
+    Ui2Page *parent = ui2_nav_at(1);
+    ui2_app_test_set_transitions(0);
+    check(ui2_app_test_transition_pending() == 0 &&
+              ui2_app_test_transition() == UI2_TRANS_NONE && ui2_nav_depth() == 2 &&
+              halo_music_ui_screen_current() == 5 && parent->pressed_row == -1,
+          "transitions off pending: pending=%d mode=%d cur=%d pressed=%d",
+          ui2_app_test_transition_pending(), ui2_app_test_transition(),
+          halo_music_ui_screen_current(), parent->pressed_row);
+    advance_frames(25);
+    settle();
+    check(halo_music_ui_screen_current() == 5, "transitions off pending: wrong final screen");
+    Snap fin = take_snap();
+    check(snap_diff(fin, songs_ref) == 0,
+          "transitions off pending: rows differ from reference (%llu)",
+          (unsigned long long)snap_diff(fin, songs_ref));
+    check(ui2_nav_at(1)->pressed_row == -1, "transitions off pending: parent pressed kept");
+    check_damage_clean("transitions off pending");
+    check_cancel_idle("transitions off pending");
+    ui2_app_test_set_transitions(1);
+  }
+  // Transitions off from the start: instant child on tap tick, no wait/slide.
+  {
+    ui2_app_test_set_transitions(0);
+    state_ok("music_menu");
+    Snap base = take_snap();
+    hui_fake_set_delay_frames(20);
+    r11_tap_frames(180, 320);
+    Snap tap = take_snap();
+    Ui2Page *parent = ui2_nav_at(1);
+    check(ui2_app_test_transition_pending() == 0 &&
+              ui2_app_test_transition() == UI2_TRANS_NONE && ui2_nav_depth() == 2 &&
+              halo_music_ui_screen_current() == 5 && parent && parent->pressed_row == -1,
+          "transitions off instant: pending=%d mode=%d depth=%d cur=%d pressed=%d",
+          ui2_app_test_transition_pending(), ui2_app_test_transition(), ui2_nav_depth(),
+          halo_music_ui_screen_current(), parent ? parent->pressed_row : -99);
+    check(snap_diff(tap, base) > 1000, "transitions off instant: still drawing parent");
+    advance_frames(25);
+    settle();
+    Snap fin = take_snap();
+    check(snap_diff(fin, songs_ref) == 0,
+          "transitions off instant: rows differ from reference (%llu)",
+          (unsigned long long)snap_diff(fin, songs_ref));
+    check_damage_clean("transitions off instant");
+    check_cancel_idle("transitions off instant");
+    ui2_app_test_set_transitions(1);
+  }
+  // Home -> Playlists zoom still waits and slides with real rows (delay 2).
+  {
+    state_ok("home");
+    hui_fake_set_delay_frames(2);
+    // Home Playlists icon at (100,240).
+    r11_tap_frames(100, 240);
+    int wait_frames = 0;
+    while (ui2_app_test_transition_pending() && wait_frames < 10) {
+      check(ui2_app_test_transition() == UI2_TRANS_NONE, "home->playlists wait mode");
+      wait_frames++;
+      frame_once();
+    }
+    check(wait_frames == 2, "home->playlists wait frames=%d expected 2", wait_frames);
+    check(ui2_app_test_transition() == UI2_TRANS_PUSH, "home->playlists push did not start");
+    int slide = 0;
+    while (ui2_app_test_transition() == UI2_TRANS_PUSH && slide < 40) {
+      slide++;
+      frame_once();
+    }
+    settle();
+    check(halo_music_ui_screen_current() == 10, "home->playlists final screen=%d",
+          halo_music_ui_screen_current());
+    check(slide > 0, "home->playlists slide observed");
+    check_damage_clean("home->playlists settled");
+  }
+  fake_restore_defaults();
+  ui2_app_set_transitions(true);
+}
+
+static int cover_pic_mismatch(const Snap &s, const char *picname, int dx, int dy, int w, int h,
+                              int y_abs_min) {
+  const Ui2Pic *p = ui2_pic(picname);
+  if (!p) return 1000000;
+  int bad = 0;
+  for (int sy = 0; sy < h; sy++) {
+    int fy = dy + sy;
+    if (fy < y_abs_min || fy >= H) continue;
+    for (int sx = 0; sx < w; sx++) {
+      int fx = dx + sx;
+      if (fx < 0 || fx >= W) continue;
+      uint16_t c;
+      int a;
+      if (!u2ref_lookup(*p, sy, sx, &c, &a) || a < 128) continue;
+      if (s.fb[fy * W + fx] != c) bad++;
+    }
+  }
+  return bad;
+}
+
+static int cover_art_mismatch(const Snap &s, const uint16_t *artpx, int artsz, int dx, int dy,
+                              int w, int h, int y_abs_min) {
+  if (!artpx) return 1000000;
+  int bad = 0;
+  for (int sy = 0; sy < h; sy++) {
+    int fy = dy + sy;
+    if (fy < y_abs_min || fy >= H) continue;
+    for (int sx = 0; sx < w; sx++) {
+      int fx = dx + sx;
+      if (fx < 0 || fx >= W) continue;
+      if (s.fb[fy * W + fx] != artpx[sy * artsz + sx]) bad++;
+    }
+  }
+  return bad;
+}
+
+static int cover_nonwhite(const Snap &s, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  for (int y = y0; y < y1 && y < H; y++)
+    for (int x = x0; x < x1 && x < W; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (!(r8of(c) > 240 && g8of(c) > 240 && b8of(c) > 240)) n++;
+    }
+  return n;
+}
+
+static void check_round11_covers(void) {
+  logf("\n// ROUND 11 late covers: default record picture then real art\n");
+  auto clear_art_caches = []() {
+    hui_fake_set_art_unavailable(1);
+    hui_fake_set_art_unavailable(0);
+    ui2_cover_cache_reset();
+  };
+
+  auto check_idle_static = [](const char *what) {
+    IdleRes id = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 && id.display_presents == 0,
+          "%s: idle 10f not clean bands=%u dirty=%u p=%u", what, id.bands, id.dirty_frames,
+          id.presents);
+  };
+
+  // Delayed rows on Albums (y=96 first album row) and Artists (y=32, bar
+  // shadow rows 32..37 excluded): default cover_64 picture pixel-exact until
+  // art arrives, then real art pixels; row cache invalidates on HUI_EV_ART.
+  auto run_row_delay = [&](int screen, int cell_y, int ystart_abs, const char *what) {
+    fake_restore_defaults();
+    state_ok("home");  // drain the library-reset event before timing frames
+    clear_art_caches();
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_screen_show(screen);
+    check(rc == 0, "%s: screen_show rc=%d", what, rc);
+    int answered_at = -1, default_frames = 0, real_at = -1;
+    uint32_t art = 0;
+    const uint16_t *artpx = nullptr;
+    for (int f = 1; f <= 26; f++) {
+      frame_once();
+      Snap s = take_snap();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || !top->list.answered) continue;
+      if (answered_at < 0) answered_at = f;
+      hui_row hr;
+      memset(&hr, 0, sizeof hr);
+      if (!ui2_list_row(top->list, 0, &hr)) continue;
+      if (!art) art = hr.art;
+      int def_bad = cover_pic_mismatch(s, "cover_64", 0, cell_y, 63, 64, ystart_abs);
+      int nw = cover_nonwhite(s, 0, cell_y + (ystart_abs - cell_y), 63, cell_y + 64);
+      check(nw > 1000, "%s: frame %d cover cell blank/white (%d px)", what, f, nw);
+      if (def_bad == 0) {
+        default_frames++;
+        check(real_at < 0, "%s: reverted to default record at frame %d", what, f);
+      } else {
+        if (real_at < 0) {
+          real_at = f;
+          artpx = ui2_cover_get(ui2_app(), art, 64);
+          check(artpx != nullptr, "%s: real art %u unavailable at frame %d", what, (unsigned)art,
+                f);
+        }
+        int art_bad = cover_art_mismatch(s, artpx, 64, 0, cell_y, 63, 64, ystart_abs);
+        check(art_bad == 0, "%s: frame %d real art mismatch %d px", what, f, art_bad);
+      }
+    }
+    logf("// covers %s delay8: answered=%d default_frames=%d real_at=%d art=%u\n", what,
+         answered_at, default_frames, real_at, (unsigned)art);
+    check(answered_at == 8, "%s: rows answered at frame %d expected 8", what, answered_at);
+    check(default_frames == 8 && real_at == 16,
+          "%s: default_frames=%d real_at=%d expected 8/16", what, default_frames, real_at);
+    settle();
+    check_damage_clean(what);
+    check_idle_static(what);
+  };
+  run_row_delay(3, 96, 0, "Albums delayed art");
+  run_row_delay(2, 32, 38, "Artists delayed art");
+
+  // Album page header cover_120 at 16,50: opened with art=0 (metadata resolves
+  // later, prefetch_art key refresh), default record picture then real art.
+  {
+    fake_restore_defaults();
+    state_ok("home");
+    clear_art_caches();
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_test_state("album_page");
+    check(rc == 0, "album header delayed: test_state rc=%d", rc);
+    int answered_at = -1, default_frames = 0, real_at = -1;
+    uint32_t art = 0;
+    const uint16_t *artpx = nullptr;
+    for (int f = 1; f <= 40; f++) {
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || !top->list.answered) continue;
+      if (answered_at < 0) answered_at = f;
+      hui_row hr;
+      memset(&hr, 0, sizeof hr);
+      if (!ui2_list_row(top->list, 0, &hr)) continue;
+      if (!art) art = hr.art;
+      Snap s = take_snap();
+      int nw = cover_nonwhite(s, 16, 50, 136, 170);
+      check(nw > 5000, "album header frame %d blank/white (%d px)", f, nw);
+      int def_bad = cover_pic_mismatch(s, "cover_120", 16, 50, 120, 120, 0);
+      if (def_bad == 0) {
+        default_frames++;
+        check(real_at < 0, "album header reverted to default at frame %d", f);
+      } else {
+        if (real_at < 0) {
+          real_at = f;
+          artpx = ui2_cover_get(ui2_app(), art, 120);
+          check(artpx != nullptr, "album header real art %u unavailable at frame %d",
+                (unsigned)art, f);
+        }
+        int art_bad = cover_art_mismatch(s, artpx, 120, 16, 50, 120, 120, 0);
+        check(art_bad == 0, "album header frame %d real art mismatch %d px", f, art_bad);
+      }
+    }
+    logf("// covers album header delay8: answered=%d default_frames=%d real_at=%d art=%u\n",
+         answered_at, default_frames, real_at, (unsigned)art);
+    check(answered_at == 8 && default_frames == 8 && real_at == 16,
+          "album header default/real timing answered=%d default=%d real=%d", answered_at,
+          default_frames, real_at);
+    settle();
+    check_damage_clean("album header delayed art");
+    check_idle_static("album header delayed art");
+  }
+
+  // Art unavailable: rows and album header stay on the shipped default record
+  // picture every frame (never white/empty, no real art event).
+  {
+    fake_restore_defaults();
+    clear_art_caches();
+    hui_fake_set_art_unavailable(1);
+    int rc = halo_music_ui_screen_show(3);
+    check(rc == 0, "art unavailable Albums rc=%d", rc);
+    int frames = 0;
+    for (int f = 1; f <= 16; f++) {
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || !top->list.answered) continue;
+      frames++;
+      Snap s = take_snap();
+      int bad = cover_pic_mismatch(s, "cover_64", 0, 96, 63, 64, 0);
+      check(bad == 0, "art unavailable Albums frame %d tile mismatch %d", f, bad);
+      check(cover_nonwhite(s, 0, 96, 63, 160) > 1000, "art unavailable Albums frame %d blank",
+            f);
+    }
+    check(frames >= 8, "art unavailable Albums checked %d frames", frames);
+    settle();
+    check_damage_clean("art unavailable albums");
+    rc = halo_music_ui_test_state("album_page");
+    check(rc == 0, "art unavailable album page rc=%d", rc);
+    int hframes = 0;
+    for (int f = 1; f <= 12; f++) {
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || !top->list.answered) continue;
+      hframes++;
+      Snap s = take_snap();
+      int bad = cover_pic_mismatch(s, "cover_120", 16, 50, 120, 120, 0);
+      check(bad == 0, "art unavailable header frame %d mismatch %d", f, bad);
+      check(cover_nonwhite(s, 16, 50, 136, 170) > 5000,
+            "art unavailable header frame %d blank", f);
+    }
+    check(hframes >= 6, "art unavailable album header checked %d frames", hframes);
+    settle();
+    check_damage_clean("art unavailable album header");
+    hui_fake_set_art_unavailable(0);
+    check_idle_static("art unavailable");
+  }
+
+  // Scrolling Albums with 12 albums / 200 songs under delay 8: no visible cover
+  // cell is ever a blank/white square while art is late.
+  {
+    fake_restore_defaults();
+    hui_fake_set_large_library(12, 200);
+    state_ok("home");  // drain the library-change event before timing frames
+    clear_art_caches();
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_screen_show(3);
+    check(rc == 0, "scroll covers rc=%d", rc);
+    for (int f = 1; f <= 8; f++) frame_once();
+    Ui2Page *top = ui2_nav_top();
+    check(top && top->list.answered, "scroll covers rows not answered at frame 8");
+    auto check_cells = [&](const Snap &s, const char *tag) {
+      int sc = (int)lroundf(halo_music_ui_test_list_scroll());
+      int checked = 0;
+      for (int v = 1; v <= 12; v++) {
+        int y = sc + v * 64;
+        if (y < 38 || y + 64 > H) continue;
+        int nw = cover_nonwhite(s, 0, y, 63, y + 64);
+        check(nw > 1000, "%s: blank cover cell v=%d y=%d nw=%d", tag, v, y, nw);
+        checked++;
+      }
+      check(checked > 0, "%s: no visible cover cell checked", tag);
+    };
+    Snap s0 = take_snap();
+    check_cells(s0, "scroll covers before drag");
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_touch_logical(1, 180, 400, g_now_us);
+    frame_once();
+    for (int i = 1; i <= 10; i++) {
+      int y = 400 - 10 * i;
+      halo_input_set_now_us(g_now_us);
+      halo_input_inject_touch_logical(1, 180, y, g_now_us);
+      frame_once();
+      Snap ss = take_snap();
+      check_cells(ss, "scroll covers during drag");
+    }
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_touch_logical(0, 180, 300, g_now_us);
+    frame_once();
+    frame_once();
+    settle();
+    int sc_end = (int)lroundf(halo_music_ui_test_list_scroll());
+    check(sc_end < 32 - 40, "scroll covers did not scroll (%.1f)", (double)sc_end);
+    check_cells(take_snap(), "scroll covers after drag");
+    check_damage_clean("scroll covers");
+    check_idle_static("scroll covers");
+  }
+  fake_restore_defaults();
+}
+
+static void check_round11_sort(void) {
+  logf("\n// ROUND 11 sort order: A-Z first, '#' last, natural + letters + index tile\n");
+  fake_restore_defaults();
+  hui_fake_set_sort_test_tracks(1);
+  static const char *const kAsc[18] = {
+      "Aerial",     "Ångström",    "APPLE",       "Apple",       "apple",
+      "eclair",     "Éclair",      "Zebra",       "!Bang",       "(Intro)",
+      "1 One",      "01 Zero",     "2 Track",     "10 Track",    "100 Hundred",
+      "Дом",        "Яблоко",      "月光"};
+  static const char kLetters[19] = "AAAAAEEZ##########";
+
+  struct SortKind {
+    hui_lib_kind kind;
+    const char *name;
+  } kinds[3] = {{HUI_LIB_SONGS, "Songs"}, {HUI_LIB_ARTISTS, "Artists"},
+                {HUI_LIB_ALBUMS, "Albums"}};
+  for (const SortKind &sk : kinds) {
+    for (int desc = 0; desc < 2; desc++) {
+      hui_query q;
+      memset(&q, 0, sizeof q);
+      q.kind = sk.kind;
+      q.parent_kind = HUI_LIB_SONGS;
+      q.sort = desc ? HUI_SORT_NAME_DOWN : HUI_SORT_NAME;
+      uint32_t h = hui_list_open(&q);
+      check(h != 0, "sort %s %s: list_open failed", sk.name, desc ? "down" : "up");
+      if (!h) continue;
+      check(hui_list_ready(h) == 1, "sort %s %s: list not ready", sk.name,
+            desc ? "down" : "up");
+      int n = hui_list_count(h);
+      check(n == 18, "sort %s %s: count=%d expected 18", sk.name, desc ? "down" : "up", n);
+      hui_row rows[32];
+      memset(rows, 0, sizeof rows);
+      int got = hui_list_rows(h, 0, 32, rows);
+      check(got == 18, "sort %s %s: rows=%d", sk.name, desc ? "down" : "up", got);
+      for (int i = 0; i < got && i < 18; i++) {
+        const char *want = kAsc[desc ? 17 - i : i];
+        char wantl = kLetters[desc ? 17 - i : i];
+        check(strcmp(rows[i].title, want) == 0,
+              "sort %s %s row %d title='%s' expected '%s'", sk.name,
+              desc ? "down" : "up", i, rows[i].title, want);
+        check((char)rows[i].letter == wantl,
+              "sort %s %s row %d letter='%c' expected '%c'", sk.name,
+              desc ? "down" : "up", i, (char)rows[i].letter, wantl);
+      }
+      if (!desc) {
+        check(hui_list_letter(h, 'A') == 0, "sort %s up letter A=%d", sk.name,
+              hui_list_letter(h, 'A'));
+        check(hui_list_letter(h, 'E') == 5, "sort %s up letter E=%d", sk.name,
+              hui_list_letter(h, 'E'));
+        check(hui_list_letter(h, 'Z') == 7, "sort %s up letter Z=%d", sk.name,
+              hui_list_letter(h, 'Z'));
+        check(hui_list_letter(h, '#') == 8, "sort %s up letter #=%d", sk.name,
+              hui_list_letter(h, '#'));
+        check(hui_list_letter(h, 'M') == -1, "sort %s up letter M=%d expected -1", sk.name,
+              hui_list_letter(h, 'M'));
+        check(hui_list_letter(h, 'B') == -1, "sort %s up letter B=%d expected -1", sk.name,
+              hui_list_letter(h, 'B'));
+        check(hui_list_letter(h, 'a') == -1, "sort %s up letter a=%d expected -1", sk.name,
+              hui_list_letter(h, 'a'));
+      } else {
+        check(hui_list_letter(h, '#') == 0, "sort %s down letter #=%d", sk.name,
+              hui_list_letter(h, '#'));
+        check(hui_list_letter(h, 'A') == 13, "sort %s down letter A=%d", sk.name,
+              hui_list_letter(h, 'A'));
+        check(hui_list_letter(h, 'M') == -1, "sort %s down letter M=%d expected -1", sk.name,
+              hui_list_letter(h, 'M'));
+      }
+      hui_list_close(h);
+    }
+  }
+
+  // UI rows follow the same order (top row Aerial) on all three screens.
+  state_ok("artists");
+  {
+    Snap s = take_snap();
+    check_text_ink("sort Artists top Aerial", s, UI2_TS_ROW, "Aerial", 76, 32 + 27, 246);
+  }
+  state_ok("albums");
+  {
+    Snap s = take_snap();
+    check_text_ink("sort Albums All Songs row", s, UI2_TS_ROW, "All Songs", 76, 32 + 27, 240);
+    check_text_ink("sort Albums first album Aerial", s, UI2_TS_ROW, "Aerial", 76, 96 + 27,
+                   246);
+  }
+  state_ok("songs");
+  {
+    Snap s = take_snap();
+    check_text_ink("sort Songs Shuffle row", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39, 250);
+    check_text_ink("sort Songs top song Aerial", s, UI2_TS_ROW, "Aerial", 16, 96 + 27, 306);
+  }
+
+  // Letter tile glyph pixels: white ink on the dark index_tile at 106,182..253,329.
+  auto check_tile = [&](const Snap &s, const char *what, char ch) {
+    int dark = dark_count(s, 110, 186, 250, 326, 80);
+    int ink = bright_count(s, 110, 186, 250, 326);
+    logf("// index tile %s '%c': dark=%d glyph_ink=%d\n", what, ch, dark, ink);
+    check(dark > 5000, "%s: index tile background missing (%d dark)", what, dark);
+    check(ink > 300, "%s: index tile '%c' glyph ink missing (%d)", what, ch, ink);
+  };
+
+  struct IndexCase {
+    const char *state;
+    int screen;
+    char top_char;
+  } idx[3] = {{"artists_index", 2, 'A'}, {"albums_index", 3, 'A'},
+              {"songs_index", 5, 'S'}};
+
+  for (const IndexCase &ic : idx) {
+    auto virtual_total = [&]() {
+      Ui2Page *top = ui2_nav_top();
+      int extra = (ic.screen == 3 || ic.screen == 5) ? 1 : 0;
+      return extra + (top && top->list.handle ? hui_list_count(top->list.handle) : 18);
+    };
+    auto check_last_row_visible = [&](const Snap &s, const char *what) {
+      Ui2Page *top = ui2_nav_top();
+      int total = virtual_total();
+      int sc = (int)lroundf(halo_music_ui_test_list_scroll());
+      int want_sc = H - total * 64;
+      check(abs(sc - want_sc) <= 2, "%s: bottom scroll=%d expected %d", what, sc, want_sc);
+      int y = sc + (total - 1) * 64;
+      check(y >= 400 && y + 64 <= H + 1, "%s: last row y=%d not visible", what, y);
+      hui_row hr;
+      memset(&hr, 0, sizeof hr);
+      check(top && ui2_list_row(top->list, 17, &hr) == 1 && strcmp(hr.title, "月光") == 0 &&
+                hr.letter == '#',
+            "%s: last data row not 月光/# ('%s' letter=%c)", what, hr.title, (char)hr.letter);
+      int ink = dark_count(s, 16, y + 8, 300, y + 56, 200) +
+                bright_count(s, 16, y + 8, 300, y + 56);
+      check(ink > 20, "%s: last row has no visible text ink (%d)", what, ink);
+    };
+
+    // Drag strip to top (y 200 -> 20).
+    state_ok(ic.state);
+    {
+      touch_down_xy(344, 200);
+      frame_once();
+      for (int i = 1; i <= 8; i++) {
+        touch_move_xy(344, 200 + (20 - 200) * i / 8);
+        frame_once();
+      }
+      touch_move_xy(344, 20);
+      frame_once();
+      touch_move_xy(344, 20);
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      check(top && top->rail_active && top->rail_char == ic.top_char,
+            "%s drag top: rail_active=%d char='%c' expected '%c'", ic.state,
+            top ? (int)top->rail_active : -1, top ? top->rail_char : '?', ic.top_char);
+      Snap mid = take_snap();
+      check_tile(mid, ic.state, ic.top_char);
+      touch_up_xy(344, 20);
+      frame_once();
+      frame_once();
+      settle();
+      top = ui2_nav_top();
+      check(top && top->rail_char == ic.top_char, "%s drag top release char='%c'", ic.state,
+            top ? top->rail_char : '?');
+      int sc = (int)lroundf(halo_music_ui_test_list_scroll());
+      check(abs(sc - 32) <= 2, "%s drag top scroll=%d expected 32", ic.state, sc);
+      Snap s = take_snap();
+      if (ic.screen == 5)
+        check_text_ink("sort Songs after top drag Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39,
+                       250);
+      else if (ic.screen == 2)
+        check_text_ink("sort Artists after top drag Aerial", s, UI2_TS_ROW, "Aerial", 76,
+                       32 + 27, 246);
+      else
+        check_text_ink("sort Albums after top drag All Songs", s, UI2_TS_ROW, "All Songs", 76,
+                       32 + 27, 240);
+      check_damage_clean("sort index drag top");
+    }
+    // Tap strip top y45.
+    state_ok(ic.state);
+    {
+      touch_down_xy(344, 45);
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      check(top && top->rail_active && top->rail_char == ic.top_char,
+            "%s tap top: active=%d char='%c' expected '%c'", ic.state,
+            top ? (int)top->rail_active : -1, top ? top->rail_char : '?', ic.top_char);
+      Snap mid = take_snap();
+      check_tile(mid, ic.state, ic.top_char);
+      touch_up_xy(344, 45);
+      frame_once();
+      frame_once();
+      settle();
+      int sc = (int)lroundf(halo_music_ui_test_list_scroll());
+      check(abs(sc - 32) <= 2, "%s tap top scroll=%d", ic.state, sc);
+      check_damage_clean("sort index tap top");
+    }
+    // Drag strip to bottom y=479.
+    state_ok(ic.state);
+    {
+      touch_down_xy(344, 200);
+      frame_once();
+      for (int i = 1; i <= 8; i++) {
+        touch_move_xy(344, 200 + (479 - 200) * i / 8);
+        frame_once();
+      }
+      touch_move_xy(344, 479);
+      frame_once();
+      touch_move_xy(344, 479);
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      check(top && top->rail_active && top->rail_char == '#',
+            "%s drag bottom: active=%d char='%c' expected '#'", ic.state,
+            top ? (int)top->rail_active : -1, top ? top->rail_char : '?');
+      Snap mid = take_snap();
+      check_tile(mid, ic.state, '#');
+      touch_up_xy(344, 479);
+      frame_once();
+      frame_once();
+      settle();
+      top = ui2_nav_top();
+      check(top && top->rail_char == '#', "%s drag bottom release char='%c'", ic.state,
+            top ? top->rail_char : '?');
+      Snap s = take_snap();
+      check_last_row_visible(s, ic.state);
+      check_damage_clean("sort index drag bottom");
+    }
+    // Tap strip bottom y=479.
+    state_ok(ic.state);
+    {
+      touch_down_xy(344, 479);
+      frame_once();
+      Ui2Page *top = ui2_nav_top();
+      check(top && top->rail_active && top->rail_char == '#',
+            "%s tap bottom: active=%d char='%c' expected '#'", ic.state,
+            top ? (int)top->rail_active : -1, top ? top->rail_char : '?');
+      Snap mid = take_snap();
+      check_tile(mid, ic.state, '#');
+      touch_up_xy(344, 479);
+      frame_once();
+      frame_once();
+      settle();
+      top = ui2_nav_top();
+      check(top && top->rail_char == '#', "%s tap bottom release char='%c'", ic.state,
+            top ? top->rail_char : '?');
+      Snap s = take_snap();
+      check_last_row_visible(s, ic.state);
+      check_damage_clean("sort index tap bottom");
+    }
+  }
+
+  // Reset hook restores the seeded 56-track library exactly.
+  hui_fake_set_sort_test_tracks(0);
+  fake_restore_defaults();
+  {
+    hui_query q;
+    memset(&q, 0, sizeof q);
+    q.kind = HUI_LIB_SONGS;
+    q.parent_kind = HUI_LIB_SONGS;
+    q.sort = HUI_SORT_NAME;
+    uint32_t h = hui_list_open(&q);
+    check(h != 0, "sort reset: songs list_open failed");
+    if (h) {
+      int n = hui_list_count(h);
+      hui_row r0, rl, rm;
+      memset(&r0, 0, sizeof r0);
+      memset(&rl, 0, sizeof rl);
+      memset(&rm, 0, sizeof rm);
+      hui_list_rows(h, 0, 1, &r0);
+      hui_list_rows(h, n - 1, 1, &rl);
+      check(n == 56, "sort reset: Songs count=%d expected 56", n);
+      check(strcmp(r0.title, "Aerial Lines") == 0 && r0.letter == 'A',
+            "sort reset: top '%s'/%c expected Aerial Lines/A", r0.title, (char)r0.letter);
+      check(strcmp(rl.title, "Zebra Skies") == 0 && rl.letter == 'Z',
+            "sort reset: last '%s'/%c expected Zebra Skies/Z", rl.title, (char)rl.letter);
+      check(hui_list_letter(h, 'A') == 0, "sort reset: letter A=%d", hui_list_letter(h, 'A'));
+      check(hui_list_letter(h, '#') == -1, "sort reset: letter #=%d expected -1",
+            hui_list_letter(h, '#'));
+      int want_m = -1;
+      int first_m = -1;
+      for (int i = 0; i < n; i++) {
+        if (hui_list_rows(h, i, 1, &rm) == 1 && rm.letter == 'M') {
+          first_m = i;
+          break;
+        }
+      }
+      check(hui_list_letter(h, 'M') == first_m && first_m > 0,
+            "sort reset: letter M=%d expected row %d", hui_list_letter(h, 'M'), first_m);
+      want_m = first_m;
+      (void)want_m;
+      hui_list_close(h);
+    }
+    for (hui_lib_kind k : {HUI_LIB_ARTISTS, HUI_LIB_ALBUMS}) {
+      q.kind = k;
+      uint32_t h2 = hui_list_open(&q);
+      check(h2 != 0, "sort reset: %s list_open failed", k == HUI_LIB_ARTISTS ? "Artists" : "Albums");
+      if (h2) {
+        int n = hui_list_count(h2);
+        check(n == 6, "sort reset: %s count=%d expected 6",
+              k == HUI_LIB_ARTISTS ? "Artists" : "Albums", n);
+        check(hui_list_letter(h2, '#') == -1,
+              "sort reset: %s letter #=%d expected -1",
+              k == HUI_LIB_ARTISTS ? "Artists" : "Albums", hui_list_letter(h2, '#'));
+        hui_list_close(h2);
+      }
+    }
+  }
+  state_ok("songs");
+  {
+    Snap s = take_snap();
+    check_text_ink("sort reset Songs seeded row", s, UI2_TS_ROW, "Aerial Lines", 16, 96 + 27,
+                   306);
+    check_text_ink("sort reset Songs Shuffle", s, UI2_TS_ROW, "Shuffle", 16, 32 + 39, 250);
+  }
+  fake_restore_defaults();
+}
+
+static int np_cover_312_mismatch(const Snap &s, const uint16_t *src312) {
+  if (!src312) return 1000000;
+  int bad = 0;
+  for (int dy = 1; dy <= 310; dy++)
+    for (int dx = 1; dx <= 310; dx++)
+      if (s.fb[(76 + dy) * W + (24 + dx)] != src312[dy * 312 + dx]) bad++;
+  return bad;
+}
+static int np_cover_mapped_mismatch(const Snap &s, const uint16_t *src, int sw) {
+  if (!src) return 1000000;
+  int bad = 0;
+  for (int dy = 1; dy <= 310; dy++)
+    for (int dx = 1; dx <= 310; dx++) {
+      int sy = (dy * sw) / 312;
+      int sx = (dx * sw) / 312;
+      if (sy >= sw) sy = sw - 1;
+      if (sx >= sw) sx = sw - 1;
+      if (s.fb[(76 + dy) * W + (24 + dx)] != src[sy * sw + sx]) bad++;
+    }
+  return bad;
+}
+
+static void check_round11_np_art312(void) {
+  logf("\n// ROUND 11 312 cover art: fake hooks, NP old cover hold, fallback, startup, clear\n");
+  Ui2App &app = ui2_app();
+  auto clear_fake_caches = []() {
+    hui_fake_set_art_unavailable(1);
+    hui_fake_set_art_unavailable(0);
+  };
+  auto check_idle_static = [](const char *what) {
+    IdleRes id = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 && id.display_presents == 0,
+          "%s: idle 10f not clean bands=%u dirty=%u p=%u", what, id.bands, id.dirty_frames,
+          id.presents);
+  };
+  auto choose_new_art = [&]() -> uint32_t {
+    hui_playback pb;
+    hui_get_playback(&pb);
+    uint32_t old_art = app.tr.art;
+    uint32_t art = old_art;
+    for (int i = 0; i < 20 && art == old_art; i++) {
+      hui_next();
+      hui_get_playback(&pb);
+      hui_track tr;
+      memset(&tr, 0, sizeof tr);
+      if (pb.track_id && hui_get_track(pb.track_id, &tr) == HUI_OK) art = tr.art;
+    }
+    check(art != 0 && art != old_art, "312: could not pick new art (old=%u new=%u)",
+          (unsigned)old_art, (unsigned)art);
+    hui_pause();  // keep deterministic idle: new track starts paused, no progress clock
+    return art;
+  };
+
+  // ---- Fake provider 312 immediate / delayed / pending / event / counting ----
+  settings_reset_clean();
+  hui_fake_set_delay_frames(0);
+  hui_fake_set_art_unavailable(0);
+  clear_fake_caches();
+  hui_fake_reset_stats();
+  {
+    const uint16_t *p312 = hui_art(1001, 312);
+    check(p312 != nullptr, "fake 312 immediate returned NULL");
+    check(hui_art_pending(1001, 312) == 0, "fake 312 immediate pending=1");
+    check(hui_fake_art_requests() == 1, "fake 312 immediate requests=%u expected 1",
+          hui_fake_art_requests());
+    const uint16_t *p240 = hui_art(1001, 240);
+    check(p240 != nullptr && hui_fake_art_requests() == 2,
+          "fake 240 after 312 wrong (%p req=%u)", (const void *)p240, hui_fake_art_requests());
+    check(hui_art_pending(1001, 240) == 0, "fake 240 immediate pending");
+  }
+  clear_fake_caches();
+  hui_fake_set_delay_frames(3);
+  hui_fake_reset_stats();
+  {
+    const uint16_t *p = hui_art(1002, 312);
+    check(p == nullptr && hui_art_pending(1002, 312) == 1 && hui_fake_art_requests() == 1,
+          "fake 312 delayed first call wrong (p=%p pending=%d req=%u)", (const void *)p,
+          hui_art_pending(1002, 312), hui_fake_art_requests());
+    const uint16_t *p2 = hui_art(1002, 312);
+    check(p2 == nullptr && hui_art_pending(1002, 312) == 1 && hui_fake_art_requests() == 2,
+          "fake 312 delayed repeat call wrong (pending=%d req=%u)", hui_art_pending(1002, 312),
+          hui_fake_art_requests());
+    bool got312 = false;
+    hui_event ev;
+    for (int t = 0; t < 3; t++) {
+      hui_tick(17);
+      while (hui_poll_event(&ev)) {
+        if (ev.type == HUI_EV_ART && ev.id == 1002 && ev.value == 312) got312 = true;
+      }
+    }
+    check(got312, "fake 312 due tick did not emit HUI_EV_ART value=312");
+    check(hui_art_pending(1002, 312) == 0, "fake 312 pending not cleared at event");
+    check(hui_fake_art_requests() == 2, "fake 312 ticks made unexpected hui_art calls (%u)",
+          hui_fake_art_requests());
+    const uint16_t *pc = hui_art(1002, 312);
+    check(pc != nullptr && hui_fake_art_requests() == 3,
+          "fake 312 cached read failed (p=%p req=%u)", (const void *)pc, hui_fake_art_requests());
+  }
+  clear_fake_caches();
+  hui_fake_reset_stats();
+  hui_fake_set_art_unavailable(1);
+  {
+    const uint16_t *pu = hui_art(1003, 312);
+    check(pu == nullptr && hui_art_pending(1003, 312) == 0 && hui_fake_art_requests() == 1,
+          "fake 312 unavailable wrong (p=%p pending=%d req=%u)", (const void *)pu,
+          hui_art_pending(1003, 312), hui_fake_art_requests());
+  }
+  hui_fake_set_art_unavailable(0);
+  hui_fake_set_delay_frames(0);
+
+  // ---- NP new song with old cover showing: hold old cover, one 312 request ----
+  settings_reset_clean();
+  fake_restore_defaults();
+  clear_fake_caches();
+  ui2_cover_cache_reset();
+  state_ok("now_playing_paused");
+  {
+    Snap base = take_snap();
+    uint32_t art0 = app.tr.art;
+    check(art0 != 0, "312 old cover test: no current art");
+    uint32_t art1 = choose_new_art();
+    check(art1 != art0, "312 old cover test: new art same as old");
+    hui_fake_set_delay_frames(20);
+    hui_fake_reset_stats();
+    frame_once();  // request frame: new track visible, old cover kept
+    Snap req_snap = take_snap();
+    check(app.tr.art == art1, "312 old cover: app art=%u expected %u", (unsigned)app.tr.art,
+          (unsigned)art1);
+    check(hui_fake_art_requests() == 1, "312 old cover: request frame art_requests=%u expected 1",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 1 && hui_art_pending(art1, 240) == 0 &&
+              hui_art_pending(art1, 360) == 0,
+          "312 old cover: pending 312/240/360=%d/%d/%d", hui_art_pending(art1, 312),
+          hui_art_pending(art1, 240), hui_art_pending(art1, 360));
+    check(snap_diff_region(req_snap, base, 24, 76, 336, 388) == 0,
+          "312 old cover: old cover pixels changed while 312 pending");
+    check(snap_diff_region(req_snap, base, 0, 76, 24, 388) == 0 &&
+              snap_diff_region(req_snap, base, 336, 76, 360, 388) == 0,
+          "312 old cover: side panels changed while 312 pending");
+    int wait_frames = 0;
+    Snap dec_snap;
+    bool decoded = false;
+    for (int i = 1; i <= 30; i++) {
+      frame_once();
+      Snap sn = take_snap();
+      if (snap_diff_region(sn, base, 24, 76, 336, 388) > 0) {
+        dec_snap = sn;
+        decoded = true;
+        break;
+      }
+      wait_frames++;
+      check(hui_fake_art_requests() == 1, "312 old cover: waiting frame %d requests=%u", i,
+            hui_fake_art_requests());
+      check(hui_art_pending(art1, 312) == 1 && hui_art_pending(art1, 240) == 0 &&
+                hui_art_pending(art1, 360) == 0,
+            "312 old cover: waiting frame %d pending flags wrong", i);
+      check(snap_diff_region(sn, base, 24, 76, 336, 388) == 0,
+            "312 old cover: cover changed while waiting at frame %d", i);
+      check(snap_diff_region(sn, base, 0, 76, 24, 388) == 0 &&
+                snap_diff_region(sn, base, 336, 76, 360, 388) == 0,
+            "312 old cover: side panels changed while waiting at frame %d", i);
+    }
+    check(decoded, "312 old cover: never decoded");
+    logf("// NP 312 old-cover wait: wait_frames=%d total_snap_requests=%u\n", wait_frames,
+         hui_fake_art_requests());
+    check(hui_fake_art_requests() == 2, "312 old cover: decode frame requests=%u expected 2",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 0, "312 old cover: pending 312 after decode");
+    const uint16_t *src312 = ui2_cover_get(app, art1, 312);
+    check(hui_fake_art_requests() == 2, "312 old cover: app cover cache miss after decode");
+    int bad = np_cover_312_mismatch(dec_snap, src312);
+    check(bad == 0, "312 old cover: decoded 312 pixels mismatch %d", bad);
+    check(snap_diff_region(dec_snap, base, 24, 76, 336, 388) > 20000,
+          "312 old cover: cover did not change on decode");
+    for (int i = 0; i < 6; i++) frame_once();
+    Snap stable = take_snap();
+    uint32_t stable_req = hui_fake_art_requests();
+    check(stable_req == 2, "312 old cover: stable requests=%u expected 2", stable_req);
+    for (int i = 0; i < 10; i++) frame_once();
+    check(hui_fake_art_requests() == stable_req && snap_diff(stable, take_snap()) == 0,
+          "312 old cover: idle frames re-read/changed cover");
+    check_damage_clean("312 old cover decode");
+    check_idle_static("312 old cover decoded");
+  }
+
+  // ---- Startup / no old cover: 240 placeholder via app cache, once upgraded to 312 ----
+  settings_reset_clean();
+  fake_restore_defaults();
+  clear_fake_caches();
+  ui2_cover_cache_reset();
+  state_ok("now_playing_paused");
+  {
+    uint32_t art = app.tr.art;
+    check(art != 0, "312 startup: no art");
+    state_ok("now_playing_no_cover");
+    ui2_cover_cache_reset();
+    clear_fake_caches();
+    hui_fake_set_delay_frames(0);
+    const uint16_t *src240 = ui2_cover_get(app, art, 240);
+    check(src240 != nullptr, "312 startup: preloading 240 failed");
+    // Clear fake caches (keep app 240 cache) and delay 312 only.
+    clear_fake_caches();
+    hui_fake_set_delay_frames(6);
+    hui_fake_reset_stats();
+    int rc = halo_music_ui_test_state("now_playing_paused");
+    check(rc == 0 && app.tr.art == art, "312 startup: open NP rc=%d art=%u/%u", rc,
+          (unsigned)app.tr.art, (unsigned)art);
+    check(hui_fake_art_requests() == 1, "312 startup: enter requests=%u expected 1 (312 only)",
+          hui_fake_art_requests());
+    check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 0 &&
+              hui_art_pending(art, 360) == 0,
+          "312 startup: pending 312/240/360=%d/%d/%d", hui_art_pending(art, 312),
+          hui_art_pending(art, 240), hui_art_pending(art, 360));
+    frame_once();
+    Snap ph = take_snap();
+    check(hui_fake_art_requests() == 1, "312 startup: placeholder frame requests=%u",
+          hui_fake_art_requests());
+    int bad240 = np_cover_mapped_mismatch(ph, src240, 240);
+    check(bad240 == 0, "312 startup: 240 placeholder pixels mismatch %d", bad240);
+    Snap dec_snap;
+    bool decoded = false;
+    int wait_frames = 0;
+    for (int i = 1; i <= 20; i++) {
+      frame_once();
+      Snap sn = take_snap();
+      if (snap_diff_region(sn, ph, 24, 76, 336, 388) > 0) {
+        dec_snap = sn;
+        decoded = true;
+        break;
+      }
+      wait_frames++;
+      check(hui_fake_art_requests() == 1, "312 startup: wait frame %d requests=%u", i,
+            hui_fake_art_requests());
+      check(hui_art_pending(art, 312) == 1, "312 startup: 312 no longer pending at wait %d", i);
+      check(snap_diff_region(sn, ph, 24, 76, 336, 388) == 0,
+            "312 startup: placeholder changed at wait %d", i);
+    }
+    logf("// NP 312 startup placeholder: wait_frames=%d requests=%u\n", wait_frames,
+         hui_fake_art_requests());
+    check(decoded, "312 startup: never upgraded to 312");
+    check(hui_fake_art_requests() == 2, "312 startup: upgrade requests=%u expected 2",
+          hui_fake_art_requests());
+    check(hui_art_pending(art, 312) == 0, "312 startup: pending after upgrade");
+    const uint16_t *src312 = ui2_cover_get(app, art, 312);
+    check(hui_fake_art_requests() == 2, "312 startup: app cache miss at upgrade");
+    int bad312 = np_cover_312_mismatch(dec_snap, src312);
+    check(bad312 == 0, "312 startup: upgraded 312 pixels mismatch %d", bad312);
+    for (int i = 0; i < 6; i++) frame_once();
+    Snap st1 = take_snap();
+    uint32_t r0 = hui_fake_art_requests();
+    for (int i = 0; i < 8; i++) frame_once();
+    check(hui_fake_art_requests() == r0 && snap_diff(st1, take_snap()) == 0,
+          "312 startup: idle frames changed/re-read cover");
+    check_damage_clean("312 startup upgrade");
+    check_idle_static("312 startup upgraded");
+  }
+
+  // ---- Startup stock fake: 312+240 both pending, 312 handled first (240 unused) ----
+  settings_reset_clean();
+  fake_restore_defaults();
+  clear_fake_caches();
+  ui2_cover_cache_reset();
+  state_ok("now_playing_paused");
+  {
+    uint32_t art = app.tr.art;
+    check(art != 0, "312 startup2: no art");
+    state_ok("now_playing_no_cover");
+    ui2_cover_cache_reset();
+    clear_fake_caches();
+    hui_fake_set_delay_frames(5);
+    hui_fake_reset_stats();
+    int rc = halo_music_ui_test_state("now_playing_paused");
+    check(rc == 0 && app.tr.art == art, "312 startup2: open NP rc=%d", rc);
+    check(hui_fake_art_requests() == 2, "312 startup2: enter requests=%u expected 2 (312+240)",
+          hui_fake_art_requests());
+    check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 1 &&
+              hui_art_pending(art, 360) == 0,
+          "312 startup2: pending 312/240/360=%d/%d/%d", hui_art_pending(art, 312),
+          hui_art_pending(art, 240), hui_art_pending(art, 360));
+    Snap dec_snap;
+    bool decoded = false;
+    int wait_frames = 0;
+    for (int i = 1; i <= 20; i++) {
+      frame_once();
+      Snap sn = take_snap();
+      if (i < 5) {
+        wait_frames++;
+        check(hui_fake_art_requests() == 2, "312 startup2: wait frame %d requests=%u", i,
+              hui_fake_art_requests());
+        check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 1,
+              "312 startup2: pending flags at wait %d", i);
+      } else {
+        dec_snap = sn;
+        decoded = true;
+        break;
+      }
+    }
+    check(decoded, "312 startup2: never decoded");
+    logf("// NP 312 startup both-pending: wait_frames=%d requests=%u\n", wait_frames,
+         hui_fake_art_requests());
+    check(hui_fake_art_requests() == 3, "312 startup2: decode requests=%u expected 3 (312 only)",
+          hui_fake_art_requests());
+    const uint16_t *src312 = ui2_cover_get(app, art, 312);
+    check(hui_fake_art_requests() == 3, "312 startup2: 240 fetched despite 312 ready");
+    int bad = np_cover_312_mismatch(dec_snap, src312);
+    check(bad == 0, "312 startup2: 312 pixels mismatch %d", bad);
+    for (int i = 0; i < 4; i++) frame_once();
+    check(hui_fake_art_requests() == 3, "312 startup2: late 240 event caused reads (%u)",
+          hui_fake_art_requests());
+    check_damage_clean("312 startup both pending");
+    check_idle_static("312 startup both pending");
+  }
+
+  // ---- 312 unavailable: fallback 240, then 360, then default record ----
+  auto setup_old_cover = [&]() {
+    settings_reset_clean();
+    fake_restore_defaults();
+    clear_fake_caches();
+    ui2_cover_cache_reset();
+    state_ok("now_playing_paused");
+    return take_snap();
+  };
+  // 312 fails, 240 available in app cache.
+  {
+    Snap old = setup_old_cover();
+    ui2_cover_cache_reset();
+    uint32_t art1 = choose_new_art();
+    hui_fake_set_delay_frames(0);
+    const uint16_t *src240 = ui2_cover_get(app, art1, 240);
+    check(src240 != nullptr, "312 fail/240: preload 240 failed");
+    hui_fake_set_art_unavailable(1);
+    hui_fake_reset_stats();
+    frame_once();
+    Snap sn = take_snap();
+    check(hui_fake_art_requests() == 1, "312 fail/240: requests=%u expected 1",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
+              hui_art_pending(art1, 360) == 0,
+          "312 fail/240: pending flags not clear");
+    check(snap_diff_region(sn, old, 24, 76, 336, 388) > 10000,
+          "312 fail/240: cover did not fall back");
+    int bad = np_cover_mapped_mismatch(sn, src240, 240);
+    check(bad == 0, "312 fail/240: 240 fallback pixels mismatch %d", bad);
+    hui_fake_set_art_unavailable(0);
+    check_damage_clean("312 fail 240 fallback");
+    check_idle_static("312 fail 240 fallback");
+  }
+  // 312+240 fail, 360 available in app cache.
+  {
+    Snap old = setup_old_cover();
+    ui2_cover_cache_reset();
+    uint32_t art1 = choose_new_art();
+    hui_fake_set_delay_frames(0);
+    const uint16_t *src360 = ui2_cover_get(app, art1, 360);
+    check(src360 != nullptr, "312+240 fail/360: preload 360 failed");
+    hui_fake_set_art_unavailable(1);
+    hui_fake_reset_stats();
+    frame_once();
+    Snap sn = take_snap();
+    check(hui_fake_art_requests() == 2, "312+240 fail/360: requests=%u expected 2",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
+              hui_art_pending(art1, 360) == 0,
+          "312+240 fail/360: pending flags not clear");
+    check(snap_diff_region(sn, old, 24, 76, 336, 388) > 10000,
+          "312+240 fail/360: cover did not fall back");
+    int bad = np_cover_mapped_mismatch(sn, src360, 360);
+    check(bad == 0, "312+240 fail/360: 360 fallback pixels mismatch %d", bad);
+    hui_fake_set_art_unavailable(0);
+    check_damage_clean("312 fail 360 fallback");
+    check_idle_static("312 fail 360 fallback");
+  }
+  // All sizes unavailable: 312->240->360 all tried, default record shown.
+  {
+    Snap old = setup_old_cover();
+    ui2_cover_cache_reset();
+    uint32_t art1 = choose_new_art();
+    hui_fake_set_art_unavailable(1);
+    hui_fake_reset_stats();
+    frame_once();
+    Snap fail_snap = take_snap();
+    check(hui_fake_art_requests() == 3, "312 all fail: requests=%u expected 3 (312/240/360)",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
+              hui_art_pending(art1, 360) == 0,
+          "312 all fail: pending flags not clear");
+    check(snap_diff_region(fail_snap, old, 24, 76, 336, 388) > 10000,
+          "312 all fail: old cover stayed");
+    hui_fake_set_art_unavailable(0);
+    state_ok("now_playing_no_cover");
+    Snap def = take_snap();
+    check(snap_diff_region(fail_snap, def, 24, 76, 336, 388) == 0,
+          "312 all fail: cover not default record (%llu px)",
+          (unsigned long long)snap_diff_region(fail_snap, def, 24, 76, 336, 388));
+    check_damage_clean("312 all fail default record");
+    check_idle_static("312 all fail");
+  }
+
+  // ---- No track / no art clears the old cover ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    clear_fake_caches();
+    ui2_cover_cache_reset();
+    state_ok("now_playing_paused");
+    Snap real = take_snap();
+    state_ok("now_playing_no_cover");
+    Snap nc = take_snap();
+    check(snap_diff_region(real, nc, 24, 76, 336, 388) > 20000,
+          "no cover state did not clear old cover");
+    state_ok("now_playing_paused");
+    Snap real2 = take_snap();
+    check(snap_diff_region(real2, nc, 24, 76, 336, 388) > 20000,
+          "re-entered NP did not show real cover");
+    state_ok("now_playing_no_track");
+    Snap nt = take_snap();
+    check(snap_diff_region(nt, real2, 24, 76, 336, 388) > 20000,
+          "no-track did not clear old cover");
+    check(snap_diff_region(nt, nc, 24, 76, 336, 388) == 0,
+          "no-track cover differs from default record (%llu px)",
+          (unsigned long long)snap_diff_region(nt, nc, 24, 76, 336, 388));
+    check_damage_clean("no track cover clear");
+    check_idle_static("no track cleared");
+  }
+  hui_fake_set_art_unavailable(0);
+  hui_fake_set_delay_frames(0);
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("home");
+}
+
+// ---- Round 11 S1 toast 2 s hold / fade / FIFO -----------------------------
+static void check_round11_toast_timing(void) {
+  logf("\n// ROUND 11 S1 toast: 2 s hold, ~100 ms fade, FIFO queue\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("home");
+  Snap home = take_snap();
+  Ui2App &app = ui2_app();
+  ui2_toast_reset(app);
+  ui2_toast_push(app, "First notice");
+  halo_damage_all();
+  check(app.toast_showing && app.toast_anim == 1.0f &&
+            strcmp(app.toast_active, "First notice") == 0 && app.toast_qn == 0,
+        "toast push immediate state wrong (showing=%d anim=%.2f active='%s' qn=%d)",
+        (int)app.toast_showing, (double)app.toast_anim, app.toast_active, app.toast_qn);
+  check(app.toast_until_ms - halo_ms() == 2000u,
+        "toast until-now=%u expected 2000",
+        (unsigned)(app.toast_until_ms - halo_ms()));
+  ui2_toast_push(app, "Second notice");
+  check(app.toast_qn == 1 && strcmp(app.toast_queue[0], "Second notice") == 0 &&
+            strcmp(app.toast_active, "First notice") == 0,
+        "toast queue FIFO state wrong (qn=%d active='%s' q0='%s')", app.toast_qn,
+        app.toast_active, app.toast_queue[0]);
+  uint32_t start_ms = app.toast_until_ms - 2000u;
+  frame_once();
+  Snap with = take_snap();
+  check(snap_diff_region(with, home, 16, 388, 344, 476) > 500,
+        "toast overlay pixels missing right after push");
+  int f1900 = 0;
+  while ((uint32_t)(halo_ms() - start_ms) < 1900u && f1900 < 200) {
+    frame_once();
+    f1900++;
+  }
+  uint32_t elapsed_1900 = (uint32_t)(halo_ms() - start_ms);
+  Snap at1900 = take_snap();
+  check(app.toast_showing && app.toast_anim >= 0.999f &&
+            strcmp(app.toast_active, "First notice") == 0,
+        "toast at ~1.9s: showing=%d anim=%.3f active='%s'", (int)app.toast_showing,
+        (double)app.toast_anim, app.toast_active);
+  check(elapsed_1900 >= 1900u && elapsed_1900 < 1985u,
+        "toast 1.9s probe elapsed=%u out of range", (unsigned)elapsed_1900);
+  check(snap_diff_region(at1900, home, 16, 388, 344, 476) > 500,
+        "toast overlay disappeared before 2 s hold");
+  int fade_wait = 0;
+  while (app.toast_showing && app.toast_anim >= 1.0f && fade_wait < 30) {
+    frame_once();
+    fade_wait++;
+  }
+  uint32_t fade_ms = (uint32_t)(halo_ms() - start_ms);
+  logf("// toast timing: frame1=%u at1900=%ums fade_start=%ums (frames=%d)\n",
+       (unsigned)0, (unsigned)elapsed_1900, (unsigned)fade_ms, fade_wait);
+  check(fade_ms >= 1995u && fade_ms <= 2040u,
+        "toast fade start=%u ms expected ~2000", (unsigned)fade_ms);
+  check(app.toast_showing && app.toast_anim < 1.0f && app.toast_anim > 0.0f,
+        "toast fade did not start visibly (showing=%d anim=%.3f)", (int)app.toast_showing,
+        (double)app.toast_anim);
+  int sw_wait = 0;
+  while (strcmp(app.toast_active, "Second notice") != 0 && sw_wait < 30) {
+    frame_once();
+    sw_wait++;
+  }
+  uint32_t switch_ms = (uint32_t)(halo_ms() - start_ms);
+  logf("// toast timing: fade_start=%u switch=%u ms (waited %d frames)\n", (unsigned)fade_ms,
+       (unsigned)switch_ms, sw_wait);
+  check(strcmp(app.toast_active, "Second notice") == 0 && app.toast_showing,
+        "toast FIFO second did not start (active='%s' showing=%d qn=%d)", app.toast_active,
+        (int)app.toast_showing, app.toast_qn);
+  check(switch_ms >= 2040u && switch_ms <= 2160u,
+        "toast switch at %u ms expected ~2083", (unsigned)switch_ms);
+  check(app.toast_until_ms - halo_ms() == 2000u,
+        "second toast hold=%u expected 2000", (unsigned)(app.toast_until_ms - halo_ms()));
+  uint32_t second_start = halo_ms();
+  int gone_wait = 0;
+  while (app.toast_showing && gone_wait < 200) {
+    frame_once();
+    gone_wait++;
+  }
+  uint32_t second_ms = (uint32_t)(halo_ms() - second_start);
+  logf("// toast timing: second gone after %u ms (%d frames)\n", (unsigned)second_ms,
+       gone_wait);
+  check(!app.toast_showing, "second toast did not dismiss");
+  check(second_ms >= 2040u && second_ms <= 2160u,
+        "second toast gone after %u ms expected ~2083", (unsigned)second_ms);
+  settle();
+  Snap after = take_snap();
+  check(snap_diff_region(after, home, 0, 0, W, H) <= 2,
+        "toast auto-dismiss did not restore Home (%llu px)",
+        (unsigned long long)snap_diff_region(after, home, 0, 0, W, H));
+  check_damage_clean("toast dismissed");
+  IdleRes idle = idle_frames(10);
+  g_idle_frames += 10;
+  g_idle_static_states++;
+  if (idle.dirty_frames) g_idle_static_dirty++;
+  check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0 &&
+            idle.display_presents == 0,
+        "toast dismissed idle not clean (bands=%u dirty=%u)", idle.bands, idle.dirty_frames);
+  // FIFO queue cap 4 and drop-oldest order.
+  ui2_toast_reset(app);
+  ui2_toast_push(app, "T1");
+  ui2_toast_push(app, "T2");
+  ui2_toast_push(app, "T3");
+  ui2_toast_push(app, "T4");
+  ui2_toast_push(app, "T5");
+  ui2_toast_push(app, "T6");
+  check(app.toast_qn == 4 && strcmp(app.toast_queue[0], "T3") == 0 &&
+            strcmp(app.toast_queue[1], "T4") == 0 && strcmp(app.toast_queue[2], "T5") == 0 &&
+            strcmp(app.toast_queue[3], "T6") == 0,
+        "toast queue cap/order wrong (qn=%d '%s','%s','%s','%s')", app.toast_qn,
+        app.toast_queue[0], app.toast_queue[1], app.toast_queue[2], app.toast_queue[3]);
+  ui2_toast_reset(app);
+  halo_damage_all();
+  frame_once();
+  halo_damage_all();
+  frame_once();
+  fake_restore_defaults();
+}
+
+// ---- Round 11 S2 Home dots change only at pager rest ----------------------
+static uint16_t s_dot_ref[2][16 * 40];
+static bool s_dot_ref_ready = false;
+static void home_dot_build_refs(void) {
+  if (s_dot_ref_ready) return;
+  const Ui2Pic *don = ui2_pic("dot_on"), *doff = ui2_pic("dot_off"),
+               *wall = ui2_pic("wall_graphite");
+  if (!don || !doff || !wall) return;
+  for (int page = 0; page < 2; page++) {
+    w_reset_pair(201);
+    for (int q = 0; q < W * H; q++) g_u2_ref[q] = 0;
+    wref_pic(*wall, 0, 0);
+    int on_x = page == 0 ? 166 : 182;
+    int off_x = page == 0 ? 182 : 166;
+    wref_pic(*don, on_x, 461);
+    wref_pic(*doff, off_x, 461);
+    for (int y = 0; y < 16; y++)
+      for (int x = 0; x < 40; x++)
+        s_dot_ref[page][y * 40 + x] = g_u2_ref[(459 + y) * W + (160 + x)];
+  }
+  s_dot_ref_ready = true;
+}
+static int home_dot_bad(const Snap &s, int page) {
+  home_dot_build_refs();
+  int bad = 0;
+  for (int y = 0; y < 16; y++)
+    for (int x = 0; x < 40; x++)
+      if (s.fb[(459 + y) * W + (160 + x)] != s_dot_ref[page][y * 40 + x]) bad++;
+  return bad;
+}
+static int home_dot_page(const Snap &s) {
+  int b0 = home_dot_bad(s, 0);
+  int b1 = home_dot_bad(s, 1);
+  if (b0 <= 4 && b1 > 20) return 0;
+  if (b1 <= 4 && b0 > 20) return 1;
+  return -1;
+}
+
+static void check_round11_home_dots(void) {
+  logf("\n// ROUND 11 S2 Home dots: old dot until pager rests, flip only at snap\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  auto check_idle_home = [](const char *what) {
+    IdleRes id = idle_frames(15);
+    g_idle_frames += 15;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 && id.display_presents == 0,
+          "%s: home idle not clean bands=%u dirty=%u p=%u", what, id.bands, id.dirty_frames,
+          id.presents);
+  };
+  // Slow drag 0 -> 1; dot stays 0 during drag and release spring, flips at rest.
+  state_ok("home");
+  {
+    touch_down_xy(300, 240);
+    frame_once();
+    int drag_checked = 0;
+    for (int i = 1; i <= 20; i++) {
+      touch_move_xy(300 - 9 * i, 240);
+      frame_once();
+      Snap s = take_snap();
+      int dot = home_dot_page(s);
+      check(dot == 0, "Home 0->1 drag frame %d dot=%d expected 0", i, dot);
+      drag_checked++;
+    }
+    for (int i = 0; i < 3; i++) {
+      touch_move_xy(120, 240);
+      frame_once();
+    }
+    touch_up_xy(120, 240);
+    bool saw_release_old = false, flipped = false;
+    int release_frames = 0;
+    for (int i = 0; i < 180; i++) {
+      frame_once();
+      release_frames++;
+      float off = halo_music_ui_test_pager_offset();
+      int pg = halo_music_ui_test_pager_page();
+      Snap s = take_snap();
+      int dot = home_dot_page(s);
+      check(dot == 0 || dot == 1, "Home 0->1 release frame %d dot invalid (%d)", i, dot);
+      bool at_rest = fabsf(off - 1.0f) < 0.0015f;
+      if (pg == 1 && !at_rest) {
+        check(dot == 0, "Home 0->1 dot flipped before pager rest (frame %d off=%.4f)", i,
+              (double)off);
+        saw_release_old = true;
+      }
+      if (dot == 1) {
+        check(pg == 1 && at_rest, "Home 0->1 dot flipped while moving (pg=%d off=%.4f)", pg,
+              (double)off);
+        if (!flipped) {
+          flipped = true;
+          logf("// home dots 0->1: drag_frames=%d release_frames_to_flip=%d off=%.4f\n",
+               drag_checked, release_frames, (double)off);
+        }
+      }
+      if (flipped && fabsf(off - 1.0f) < 0.0015f) break;
+    }
+    check(saw_release_old, "Home 0->1 no release frame with old dot while spring moved");
+    check(flipped, "Home 0->1 dot never flipped at rest");
+    settle();
+    Snap rest = take_snap();
+    check(home_dot_page(rest) == 1, "Home 0->1 final dot not page 1");
+    check(halo_music_ui_test_pager_page() == 1 &&
+              fabsf(halo_music_ui_test_pager_offset() - 1.0f) < 0.002f,
+          "Home 0->1 did not settle page 1");
+    check_damage_clean("home dots 0->1");
+    check_idle_home("home dots 0->1");
+  }
+  // Slow drag 1 -> 0; dot stays 1 during release, flips to 0 at rest.
+  state_ok("home_2");
+  {
+    Snap s2 = take_snap();
+    check(home_dot_page(s2) == 1, "home_2 start dot not page 1");
+    touch_down_xy(60, 240);
+    frame_once();
+    for (int i = 1; i <= 20; i++) {
+      touch_move_xy(60 + 9 * i, 240);
+      frame_once();
+      Snap s = take_snap();
+      int dot = home_dot_page(s);
+      check(dot == 1, "Home 1->0 drag frame %d dot=%d expected 1", i, dot);
+    }
+    for (int i = 0; i < 3; i++) {
+      touch_move_xy(240, 240);
+      frame_once();
+    }
+    touch_up_xy(240, 240);
+    bool saw_release_old = false, flipped = false;
+    int release_frames = 0;
+    for (int i = 0; i < 180; i++) {
+      frame_once();
+      release_frames++;
+      float off = halo_music_ui_test_pager_offset();
+      int pg = halo_music_ui_test_pager_page();
+      Snap s = take_snap();
+      int dot = home_dot_page(s);
+      check(dot == 0 || dot == 1, "Home 1->0 release frame %d dot invalid (%d)", i, dot);
+      bool at_rest = fabsf(off - 0.0f) < 0.0015f;
+      if (pg == 0 && !at_rest) {
+        check(dot == 1, "Home 1->0 dot flipped before pager rest (frame %d off=%.4f)", i,
+              (double)off);
+        saw_release_old = true;
+      }
+      if (dot == 0) {
+        check(pg == 0 && at_rest, "Home 1->0 dot flipped while moving (pg=%d off=%.4f)", pg,
+              (double)off);
+        if (!flipped) {
+          flipped = true;
+          logf("// home dots 1->0: release_frames_to_flip=%d off=%.4f\n", release_frames,
+               (double)off);
+        }
+      }
+      if (flipped && fabsf(off) < 0.0015f) break;
+    }
+    check(saw_release_old, "Home 1->0 no release frame with old dot while spring moved");
+    check(flipped, "Home 1->0 dot never flipped at rest");
+    settle();
+    check(home_dot_page(take_snap()) == 0, "Home 1->0 final dot not page 0");
+    check_damage_clean("home dots 1->0");
+    check_idle_home("home dots 1->0");
+  }
+  // Partial drag (<1/3) snaps back: dot stays page 0 throughout.
+  state_ok("home");
+  {
+    touch_down_xy(300, 240);
+    frame_once();
+    for (int i = 1; i <= 10; i++) {
+      touch_move_xy(300 - 8 * i, 240);
+      frame_once();
+    }
+    for (int i = 0; i < 4; i++) {
+      touch_move_xy(220, 240);
+      frame_once();
+    }
+    touch_up_xy(220, 240);
+    for (int i = 0; i < 120; i++) {
+      frame_once();
+      Snap s = take_snap();
+      int dot = home_dot_page(s);
+      check(dot == 0, "Home partial snap dot=%d expected 0 at frame %d", dot, i);
+      if (fabsf(halo_music_ui_test_pager_offset()) < 0.0015f && i > 5) break;
+    }
+    settle();
+    check(halo_music_ui_test_pager_page() == 0 &&
+              fabsf(halo_music_ui_test_pager_offset()) < 0.002f,
+          "Home partial snap did not rest page 0");
+    check_damage_clean("home partial dots");
+    check_idle_home("home partial dots");
+  }
+  fake_restore_defaults();
+}
+
+// ---- Round 11 S3 back-swipe release duration ------------------------------
+static void check_round11_back_swipe(void) {
+  logf("\n// ROUND 11 S3 back swipe release: rem/450 capped 0.20 s, linear\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  auto run_swipe = [&](int end_x, float want_dur, int want_frames, const char *what) {
+    show_screen(3);
+    check(halo_music_ui_screen_current() == 3, "%s: start page not Albums", what);
+    touch_down_xy(40, 240);
+    frame_once();
+    int steps = 10;
+    for (int i = 1; i <= steps; i++) {
+      int x = 40 + (end_x - 40) * i / steps;
+      touch_move_xy(x, 240);
+      frame_once();
+    }
+    for (int i = 0; i < 4; i++) {
+      touch_move_xy(end_x, 240);
+      frame_once();
+    }
+    float dx_before = ui2_app_test_transition_t();
+    check(fabsf(dx_before - (float)(end_x - 40)) <= 2.0f,
+          "%s: drag dx=%.1f expected %d", what, (double)dx_before, end_x - 40);
+    touch_up_xy(end_x, 240);
+    bool released = false;
+    for (int i = 0; i < 6 && !released; i++) {
+      frame_once();
+      if (ui2_app_test_transition() == UI2_TRANS_POP && !ui2_app().back_drag_active) {
+        released = true;
+      }
+    }
+    check(released, "%s: POP transition not observed at release", what);
+    float dur = ui2_app().trans_dur;
+    float start_dx = ui2_app().trans_start_dx;
+    logf("// back swipe %s: start_dx=%.1f trans_dur=%.4f expected %.4f\n", what,
+         (double)start_dx, (double)dur, (double)want_dur);
+    check(fabsf(start_dx - (float)(end_x - 40)) <= 2.0f,
+          "%s: trans_start_dx=%.1f expected %d", what, (double)start_dx, end_x - 40);
+    check(fabsf(dur - want_dur) <= 0.002f, "%s: trans_dur=%.4f expected %.4f", what,
+          (double)dur, (double)want_dur);
+    int total_frames = 1;  // release frame (already observed POP)
+    float prev_t = ui2_app_test_transition_t();
+    float min_step = 1.0f, max_step = 0.0f;
+    check(prev_t > 0.0f && prev_t < 1.0f, "%s: first POP t=%.4f", what, (double)prev_t);
+    while (ui2_app_test_transition() == UI2_TRANS_POP && total_frames < 40) {
+      frame_once();
+      if (ui2_app_test_transition() == UI2_TRANS_POP) {
+        float t = ui2_app_test_transition_t();
+        check(t > prev_t, "%s: POP t did not advance (%.4f -> %.4f)", what, (double)prev_t,
+              (double)t);
+        float st = t - prev_t;
+        if (st < min_step) min_step = st;
+        if (st > max_step) max_step = st;
+        prev_t = t;
+        total_frames++;
+      } else {
+        total_frames++;
+      }
+    }
+    logf("// back swipe %s: pop_frames=%d min_step=%.4f max_step=%.4f\n", what, total_frames,
+         (double)min_step, (double)max_step);
+    check(abs(total_frames - want_frames) <= 2, "%s: POP frames=%d expected ~%d", what,
+          total_frames, want_frames);
+    if (max_step > 0.0f)
+      check(max_step - min_step < 0.02f, "%s: POP progress not linear (%.4f..%.4f)", what,
+            (double)min_step, (double)max_step);
+    check(ui2_app_test_transition() == UI2_TRANS_NONE,
+          "%s: transition still active after POP", what);
+    settle();
+    check(halo_music_ui_screen_current() == 0, "%s: did not settle Home (cur=%d)", what,
+          halo_music_ui_screen_current());
+    check_damage_clean(what);
+    IdleRes idle = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (idle.dirty_frames) g_idle_static_dirty++;
+    check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0 &&
+              idle.display_presents == 0,
+          "%s: settled idle not clean bands=%u dirty=%u", what, idle.bands, idle.dirty_frames);
+  };
+  run_swipe(340, 60.0f / 450.0f, 8, "60px remainder");
+  run_swipe(300, 0.20f, 13, "100px remainder cap");
+  fake_restore_defaults();
+}
+
+// ---- Round 11 S5 lyrics line-change quad-out ------------------------------
+static int lyrics_shift_bad(const Snap &frame, const Snap &rest, int k) {
+  int bad = 0;
+  for (int y = 180; y <= 340; y++) {
+    int fy = y + k;
+    if (fy < 0 || fy >= H) {
+      bad += 321;
+      continue;
+    }
+    for (int x = 20; x <= 340; x++) {
+      // Compare bright text ink masks: the lyrics panel has a vertical
+      // background gradient, so raw RGB at shifted rows differs slightly.
+      bool a = luma(frame.fb[fy * W + x]) > 120;
+      bool b = luma(rest.fb[y * W + x]) > 120;
+      if (a != b) bad++;
+    }
+  }
+  return bad;
+}
+static void check_round11_lyrics_quadout(void) {
+  logf("\n// ROUND 11 S5 lyrics line change quad-out 42 px / 10 frames\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  hui_fake_set_delay_frames(0);
+  state_ok("now_playing_lyrics");
+  hui_pause();
+  hui_seek(0);
+  settle();
+  // 5 static idle frames before line change.
+  int pre_dirty = 0;
+  for (int i = 0; i < 5; i++) pre_dirty += frame_once() != 0;
+  check(pre_dirty == 0, "lyrics pre-idle bands=%d expected 0", pre_dirty);
+
+  auto run_slide = [&](int64_t seek_ms, const int want[10], int sign, const char *what) {
+    hui_seek(seek_ms);
+    Snap frames[10];
+    int bands[10] = {0};
+    for (int i = 0; i < 10; i++) {
+      bands[i] = frame_once();
+      frames[i] = take_snap();
+    }
+    Snap rest = frames[9];
+    int got[10];
+    int bad_match = 0;
+    for (int i = 0; i < 10; i++) {
+      int best_bad = 1 << 30;
+      int best_k = 0;
+      for (int k = -50; k <= 50; k++) {
+        int bad = lyrics_shift_bad(frames[i], rest, k);
+        if (bad < best_bad) {
+          best_bad = bad;
+          best_k = k;
+        }
+      }
+      got[i] = best_k;
+      check(got[i] == want[i], "%s: frame %d shift=%d expected %d", what, i + 1, got[i],
+            want[i]);
+      if (best_bad > 300) bad_match++;
+    }
+    logf("// lyrics %s shifts: %d %d %d %d %d %d %d %d %d %d (bands %d..%d)\n", what,
+         got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8], got[9],
+         bands[0], bands[9]);
+    check(bad_match == 0, "%s: %d frames not matching settled lyric text", what, bad_match);
+    int dirty_all = 0;
+    for (int i = 0; i < 10; i++) dirty_all += bands[i] != 0;
+    check(dirty_all == 10, "%s: dirty frames=%d expected 10", what, dirty_all);
+    check(frames[9].fb == rest.fb, "%s: settled frame unexpected", what);
+    int post_dirty = 0;
+    for (int i = 0; i < 5; i++) post_dirty += frame_once() != 0;
+    check(post_dirty == 0, "%s: post-completion idle bands=%d expected 0", what, post_dirty);
+    Snap now = take_snap();
+    check(snap_diff(now, rest) == 0, "%s: completion frame differs from settled rest (%llu)",
+          what, (unsigned long long)snap_diff(now, rest));
+    check(sign != 0 || true, "lyrics sign");
+    check_damage_clean(what);
+    IdleRes idle = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (idle.dirty_frames) g_idle_static_dirty++;
+    check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0 &&
+              idle.display_presents == 0,
+          "%s: lyrics rest idle not clean (bands=%u dirty=%u)", what, idle.bands,
+          idle.dirty_frames);
+  };
+  static const int fwd[10] = {34, 27, 21, 15, 11, 7, 4, 2, 0, 0};
+  static const int bwd[10] = {-34, -27, -21, -15, -10, -7, -4, -2, 0, 0};
+  run_slide(12500, fwd, 1, "forward 0->1");
+  run_slide(0, bwd, -1, "backward 1->0");
+  fake_restore_defaults();
+}
+
+// ---- Round 11 S4/S6/S7 extra label/header/codec checks --------------------
+static void check_round11_settings_extras(void) {
+  logf("\n// ROUND 11 S4 labels/header, S6 codec Automatic, S7 Time band colors\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  // Player Off page defaults: range labels baseline 86 + header value.
+  state_ok("player_off");
+  {
+    Snap po = take_snap();
+    check_label_ink_box("S4 Player Off left Off", po, UI2_TS_SUB, "Off", 12, 86, 52, 6, 180);
+    check_label_ink_box("S4 Player Off right 120 min", po, UI2_TS_SUB, "120 min", 270, 86, 346,
+                        6, 180);
+    check_label_ink_box("S4 Player Off header 5 min", po, UI2_TS_HEAD, "5 min", 250, 62, 346, 6,
+                        160);
+    // Slider drag to Off and header updates; labels stay clear of the knob.
+    drag(150, 105, 20, 105, 10, true);
+    settle();
+    Snap po0 = take_snap();
+    check_label_ink_box("S4 Player Off header Off", po0, UI2_TS_HEAD, "Off", 250, 62, 346, 6,
+                        160);
+    check_label_ink_box("S4 Player Off left Off after drag", po0, UI2_TS_SUB, "Off", 12, 86,
+                        52, 6, 180);
+    check_damage_clean("S4 Player Off labels");
+    settings_reset_clean();
+  }
+  // Time Zone: labels at baseline 86, header full UTC+00:00 (max_w 140).
+  state_ok("time_zone");
+  {
+    Snap tz = take_snap();
+    check_label_ink_box("S4 Time Zone left UTC-12:00", tz, UI2_TS_SUB, "UTC-12:00", 14, 86,
+                        115, 6, 180);
+    check_label_ink_box("S4 Time Zone right UTC+14:00", tz, UI2_TS_SUB, "UTC+14:00", 240, 86,
+                        346, 6, 180);
+    check_label_ink_box("S4 Time Zone header UTC+00:00", tz, UI2_TS_HEAD, "UTC+00:00", 200, 62,
+                        346, 5, 160);
+    int minx = W, maxx = -1, n = 0;
+    ink_bbox_x(tz, 200, 50, 346, 63, 160, &minx, &maxx, &n);
+    check(n > 80 && minx <= 264 && maxx >= 339,
+          "S4 Time Zone header not full right-aligned (x=%d..%d n=%d)", minx, maxx, n);
+    // Labels fully inside the card white band and clear of the knob row.
+    int lmin = W, lmax = -1, ln = 0, rmin = W, rmax = -1, rn = 0;
+    ink_bbox_x(tz, 14, 74, 115, 87, 180, &lmin, &lmax, &ln);
+    ink_bbox_x(tz, 240, 74, 346, 87, 180, &rmin, &rmax, &rn);
+    check(ln > 60 && lmin >= 14 && lmax <= 104, "S4 Time Zone left label clipping (x=%d..%d n=%d)",
+          lmin, lmax, ln);
+    check(rn > 60 && rmin >= 250 && rmax <= 346, "S4 Time Zone right label clipping (x=%d..%d n=%d)",
+          rmin, rmax, rn);
+    check_damage_clean("S4 Time Zone labels");
+    settings_reset_clean();
+  }
+  // S6 Bluetooth codec choice row 0 reads Automatic (bold20 101 px, fits 292).
+  state_ok("bt_codec");
+  {
+    Snap bc = take_snap();
+    check_label_ink_box("S6 BT codec row0 Automatic", bc, UI2_TS_ROW_BLUE, "Automatic", 16, 79,
+                        314, 6, 180);
+    int got = 0;
+    int minx = W, maxx = -1, n = 0;
+    ink_bbox_x(bc, 16, 68, 314, 92, 180, &minx, &maxx, &n);
+    got = maxx >= minx ? maxx - minx + 1 : 0;
+    int want_auto = ui2_text_style_width(UI2_TS_ROW_BLUE, "Auto");
+    int want_full = ui2_text_style_width(UI2_TS_ROW_BLUE, "Automatic");
+    check(want_full > 90 && want_full <= 292 && want_full - want_auto > 40,
+          "S6 codec width metrics wrong (Automatic=%d Auto=%d)", want_full, want_auto);
+    check(got >= want_full - 6 && got <= want_full + 6,
+          "S6 codec row0 ink width %d expected ~%d for Automatic", got, want_full);
+    check_damage_clean("S6 codec choice");
+    // Selecting LDAC row changes only bt_codec and the choice list moves check.
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 136);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_BT_CODEC &&
+              hui_setting_get(HUI_SET_BT_CODEC) == 1,
+          "S6 codec row1 choice changed wrong setting (id=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_BT_CODEC));
+    settings_reset_clean();
+  }
+  fake_restore_defaults();
+}
+
+// ---- Round 11 keyboard addendum (#889/#890) -------------------------------
+struct KbRect {
+  int x, y, w, h, code;
+};
+static int kb_get_rects(int page, KbRect *out, int max) {
+  int xs[64], ys[64], ws[64], hs[64], cs[64];
+  if (max > 64) max = 64;
+  int n = ui2_app_test_keyboard_rects(page, xs, ys, ws, hs, cs, max);
+  for (int i = 0; i < n && i < max; i++) {
+    out[i].x = xs[i];
+    out[i].y = ys[i];
+    out[i].w = ws[i];
+    out[i].h = hs[i];
+    out[i].code = cs[i];
+  }
+  return n;
+}
+static bool kb_find_rect(int page, int code, KbRect *out) {
+  KbRect rs[64];
+  int n = kb_get_rects(page, rs, 64);
+  for (int i = 0; i < n; i++)
+    if (rs[i].code == code) {
+      if (out) *out = rs[i];
+      return true;
+    }
+  return false;
+}
+
+static void check_round11_keyboard(void) {
+  logf("\n// ROUND 11 keyboard: 3 pages, no overlaps, lowercase/shift, Wi-Fi password, hints\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  Ui2App &app = ui2_app();
+  const int pages = ui2_app_test_keyboard_page_count();
+  logf("// keyboard pages=%d\n", pages);
+  check(pages == 3, "keyboard page_count=%d expected 3", pages);
+  check(ui2_app_test_keyboard_page() >= 0 && ui2_app_test_keyboard_page() <= 2,
+        "keyboard current page=%d out of range", ui2_app_test_keyboard_page());
+  // Geometry hooks: every page overlap-free, inside the screen, unique codes,
+  // and key_at agrees with each key rectangle.
+  for (int p = 0; p < pages; p++) {
+    KbRect rs[64];
+    int n = kb_get_rects(p, rs, 64);
+    int want_n = p == 0 ? 32 : 33;
+    check(n == want_n, "keyboard page %d rect count=%d expected %d", p, n, want_n);
+    int overlap = 0, outside = 0, dup = 0;
+    for (int i = 0; i < n; i++) {
+      const KbRect &a = rs[i];
+      if (a.w <= 0 || a.h <= 0 || a.x < 0 || a.y < 0 || a.x + a.w > W || a.y + a.h > H)
+        outside++;
+      for (int j = i + 1; j < n; j++) {
+        const KbRect &b = rs[j];
+        bool xov = a.x < b.x + b.w && b.x < a.x + a.w;
+        bool yov = a.y < b.y + b.h && b.y < a.y + a.h;
+        if (xov && yov) {
+          overlap++;
+          if (overlap <= 4)
+            logf("// keyboard overlap p=%d code %d (%d,%d %dx%d) vs code %d (%d,%d %dx%d)\n",
+                 p, a.code, a.x, a.y, a.w, a.h, b.code, b.x, b.y, b.w, b.h);
+        }
+      }
+      for (int j = i + 1; j < n; j++)
+        if (rs[j].code == a.code) dup++;
+    }
+    check(overlap == 0, "keyboard page %d has %d overlapping key pairs", p, overlap);
+    check(outside == 0, "keyboard page %d has %d out-of-bounds keys", p, outside);
+    check(dup == 0, "keyboard page %d has %d duplicate codes", p, dup);
+    int hit_bad = 0;
+    for (int i = 0; i < n; i++) {
+      const KbRect &a = rs[i];
+      int cx = a.x + a.w / 2, cy = a.y + a.h / 2;
+      const int pts[4][2] = {{cx, cy}, {a.x + 1, a.y + 1}, {a.x + a.w - 2, a.y + a.h - 2},
+                             {cx, a.y + a.h - 2}};
+      for (auto &pt : pts) {
+        int code = ui2_app_test_keyboard_key_at(p, (float)pt[0], (float)pt[1]);
+        if (code != a.code) hit_bad++;
+      }
+    }
+    check(hit_bad == 0, "keyboard page %d key_at disagrees with %d rect samples", p, hit_bad);
+    check(ui2_app_test_keyboard_key_at(p, 180.0f, 150.0f) == -1,
+          "keyboard page %d key_at white area not -1", p);
+    logf("// keyboard page %d: keys=%d overlap=0 outside=0 key_at_bad=%d\n", p, n, hit_bad);
+  }
+  check(ui2_app_test_keyboard_rects(-1, nullptr, nullptr, nullptr, nullptr, nullptr, 0) == 0,
+        "keyboard rects invalid page not 0");
+  check(ui2_app_test_keyboard_key_at(99, 10.0f, 10.0f) == -1,
+        "keyboard key_at invalid page not -1");
+
+  // Search keeps the magnifier; setters are ignored pixel-for-pixel.
+  state_ok("search");
+  check(ui2_keyboard_is_open(app), "keyboard addendum: search not open");
+  check(app.kb_icon[0] == 0 && app.kb_heading[0] == 0 && app.kb_hint[0] == 0,
+        "search keyboard default icon/heading/hint not empty");
+  Snap search_snap = take_snap();
+  int sf_op = 0, sf_mat = 0;
+  sprite_opaque_match(search_snap, "sign_find", 16, 45, &sf_op, &sf_mat);
+  logf("// keyboard search sign_find: opaque=%d matched=%d\n", sf_op, sf_mat);
+  check(sf_op > 0 && sf_mat >= sf_op / 2, "search keyboard sign_find magnifier missing (%d/%d)",
+        sf_mat, sf_op);
+  ui2_keyboard_set_icon(app, "sign_lock");
+  ui2_keyboard_set_heading(app, "Test Network", "Enter password");
+  advance_frames(2);
+  Snap search_after_set = take_snap();
+  check(snap_diff(search_snap, search_after_set) == 0,
+        "search keyboard icon/heading setters changed pixels (%llu)",
+        (unsigned long long)snap_diff(search_snap, search_after_set));
+
+
+  // (a) lowercase labels with Shift off, uppercase only while Shift on, lit
+  // Shift while latched, one-shot clears after a letter; typing semantics.
+  state_ok("search");
+  {
+    Snap off = take_snap();
+    KbRect ka, ks;
+    check(kb_find_rect(0, 'A', &ka), "keyboard letters page missing A key");
+    check(kb_find_rect(0, 200, &ks), "keyboard letters page missing Shift key");
+    auto key_ink = [](const Snap &s, const KbRect &r, int *ymin, int *ymax) {
+      *ymin = H;
+      *ymax = -1;
+      int n = 0;
+      for (int y = r.y + 6; y < r.y + r.h - 6; y++)
+        for (int x = r.x + 6; x < r.x + r.w - 6; x++) {
+          uint16_t c = s.fb[y * W + x];
+          if (c && luma(c) < 120) {
+            n++;
+            if (y < *ymin) *ymin = y;
+            if (y > *ymax) *ymax = y;
+          }
+        }
+      return n;
+    };
+    int a_off_y0 = 0, a_off_y1 = 0, a_on_y0 = 0, a_on_y1 = 0;
+    int a_off = key_ink(off, ka, &a_off_y0, &a_off_y1);
+    // Letter key labels change (lowercase -> uppercase) when Shift is latched.
+    tap(ks.x + ks.w / 2, ks.y + ks.h / 2);
+    check(ui2_app_test_keyboard_page() == 0, "keyboard shift tap changed page");
+    Snap on = take_snap();
+    int a_on = key_ink(on, ka, &a_on_y0, &a_on_y1);
+    int letters_diff = 0;
+    for (int y = 280; y < 430; y++)
+      for (int x = 0; x < W; x++)
+        if (off.fb[y * W + x] != on.fb[y * W + x]) letters_diff++;
+    uint64_t shift_diff = snap_diff_region(off, on, ks.x, ks.y, ks.x + ks.w, ks.y + ks.h);
+    logf("// keyboard shift: A ink off=%d (y%d..%d) on=%d (y%d..%d) letters_diff=%d "
+         "shift_diff=%llu\n",
+         a_off, a_off_y0, a_off_y1, a_on, a_on_y0, a_on_y1, letters_diff,
+         (unsigned long long)shift_diff);
+    check(a_on > a_off + 5 && a_on_y0 < a_off_y0,
+          "keyboard Shift on did not draw uppercase A (%d/%d y%d/%d)", a_off, a_on, a_off_y0,
+          a_on_y0);
+    check(letters_diff > 1000, "keyboard Shift changed too few letter label pixels (%d)",
+          letters_diff);
+    check(shift_diff > 500, "keyboard Shift key not visibly lit while latched (%llu)",
+          (unsigned long long)shift_diff);
+    // One-shot: type uppercase A, Shift clears and next letter is lowercase.
+    tap(ka.x + ka.w / 2, ka.y + ka.h / 2);
+    check(strcmp(ui2_keyboard_text(app), "A") == 0,
+          "keyboard Shift+letter text '%s' expected 'A'", ui2_keyboard_text(app));
+    Snap afterA = take_snap();
+    check(snap_diff_region(afterA, off, ks.x, ks.y, ks.x + ks.w, ks.y + ks.h) <= 4,
+          "keyboard Shift stayed lit after one letter");
+    check(snap_diff_region(afterA, off, ka.x, ka.y, ka.x + ka.w, ka.y + ka.h) <= 4,
+          "keyboard letter A label did not return to lowercase after one-shot");
+    KbRect kb;
+    check(kb_find_rect(0, 'B', &kb), "keyboard letters page missing B key");
+    tap(kb.x + kb.w / 2, kb.y + kb.h / 2);
+    check(strcmp(ui2_keyboard_text(app), "Ab") == 0,
+          "keyboard one-shot second letter text '%s' expected 'Ab'", ui2_keyboard_text(app));
+    // Lowercase typing without Shift.
+    state_ok("search");
+    KbRect kh;
+    check(kb_find_rect(0, 'H', &kh), "keyboard missing H key");
+    tap(kh.x + kh.w / 2, kh.y + kh.h / 2);
+    check(strcmp(ui2_keyboard_text(app), "h") == 0,
+          "keyboard unshifted H text '%s' expected 'h'", ui2_keyboard_text(app));
+  }
+
+  // (b) 3-page cycle: letters -> 123 -> #+= -> letters, bottom-left labels
+  // cycle, symbols reachable incl @ . :, Shift cleared by page change.
+  state_ok("search");
+  {
+    Snap p0 = take_snap();
+    KbRect pg0, pr0;
+    check(kb_find_rect(0, 202, &pg0), "keyboard page0 missing page key");
+    int lab0 = dark_count(p0, pg0.x + 6, pg0.y + 8, pg0.x + pg0.w - 6, pg0.y + pg0.h - 6, 150);
+    check(lab0 > 10, "keyboard page0 bottom-left label ink missing (%d)", lab0);
+    tap(pg0.x + pg0.w / 2, pg0.y + pg0.h / 2);
+    check(ui2_app_test_keyboard_page() == 1, "keyboard page cycle 0->1 failed (%d)",
+          ui2_app_test_keyboard_page());
+    Snap p1 = take_snap();
+    KbRect pg1;
+    check(kb_find_rect(1, 202, &pg1), "keyboard page1 missing page key");
+    int lab1 = dark_count(p1, pg1.x + 6, pg1.y + 8, pg1.x + pg1.w - 6, pg1.y + pg1.h - 6, 150);
+    check(lab1 > 10, "keyboard page1 '#+=' label ink missing (%d)", lab1);
+    check(snap_diff_region(p0, p1, pg0.x, pg0.y, pg0.x + pg0.w, pg0.y + pg0.h) > 20,
+          "keyboard bottom-left label did not change 123 -> #+=");
+    check(snap_diff(p0, p1) > 1000, "keyboard page1 keys look like page0");
+    check(!kb_find_rect(1, 200, &pr0), "keyboard page1 still has Shift key");
+    auto tap_cur_code = [&](int code, const char *what) {
+      int cp = ui2_app_test_keyboard_page();
+      KbRect r;
+      bool ok = kb_find_rect(cp, code, &r);
+      check(ok, "keyboard %s: code %d missing on page %d", what, code, cp);
+      if (ok) tap(r.x + r.w / 2, r.y + r.h / 2);
+    };
+    tap_cur_code('@', "typing @");
+    tap_cur_code('.', "typing .");
+    tap_cur_code(':', "typing :");
+    tap_cur_code('1', "typing 1");
+    check(strcmp(ui2_keyboard_text(app), "@.:1") == 0,
+          "keyboard page1 symbols text '%s' expected '@.:1'", ui2_keyboard_text(app));
+    tap(pg1.x + pg1.w / 2, pg1.y + pg1.h / 2);
+    check(ui2_app_test_keyboard_page() == 2, "keyboard page cycle 1->2 failed (%d)",
+          ui2_app_test_keyboard_page());
+    Snap p2 = take_snap();
+    KbRect pg2;
+    check(kb_find_rect(2, 202, &pg2), "keyboard page2 missing page key");
+    int lab2 = dark_count(p2, pg2.x + 6, pg2.y + 8, pg2.x + pg2.w - 6, pg2.y + pg2.h - 6, 150);
+    check(lab2 > 10, "keyboard page2 'ABC' label ink missing (%d)", lab2);
+    check(snap_diff_region(p1, p2, pg1.x, pg1.y, pg1.x + pg1.w, pg1.y + pg1.h) > 20,
+          "keyboard bottom-left label did not change #+= -> ABC");
+    check(!kb_find_rect(2, 200, &pr0), "keyboard page2 still has Shift key");
+    tap_cur_code('?', "typing ?");
+    check(strcmp(ui2_keyboard_text(app), "@.:1?") == 0,
+          "keyboard page2 symbol text '%s' expected '@.:1?'", ui2_keyboard_text(app));
+    check_damage_clean("keyboard page2");
+    tap(pg2.x + pg2.w / 2, pg2.y + pg2.h / 2);
+    check(ui2_app_test_keyboard_page() == 0, "keyboard page cycle 2->0 failed (%d)",
+          ui2_app_test_keyboard_page());
+    tap_cur_code('Z', "typing z after cycle");
+    check(strcmp(ui2_keyboard_text(app), "@.:1?z") == 0,
+          "keyboard typed text after cycle '%s' expected '@.:1?z'", ui2_keyboard_text(app));
+    tap_cur_code(201, "erase after cycle");
+    check(strcmp(ui2_keyboard_text(app), "@.:1?") == 0,
+          "keyboard erase text '%s' expected '@.:1?'", ui2_keyboard_text(app));
+  }
+  // Shift cleared by page cycle.
+  state_ok("search");
+  {
+    Snap off = take_snap();
+    KbRect ks, kpg;
+    check(kb_find_rect(0, 200, &ks) && kb_find_rect(0, 202, &kpg),
+          "keyboard cycle/shift rects missing");
+    tap(ks.x + ks.w / 2, ks.y + ks.h / 2);
+    Snap lit = take_snap();
+    check(snap_diff_region(off, lit, ks.x, ks.y, ks.x + ks.w, ks.y + ks.h) > 500,
+          "keyboard shift not lit before page cycle");
+    for (int i = 0; i < 3; i++) {
+      int cp = ui2_app_test_keyboard_page();
+      KbRect r;
+      check(kb_find_rect(cp, 202, &r), "keyboard cycle page %d missing page key", cp);
+      tap(r.x + r.w / 2, r.y + r.h / 2);
+    }
+    check(ui2_app_test_keyboard_page() == 0, "keyboard cycle back to letters failed");
+    Snap back = take_snap();
+    check(snap_diff_region(back, off, ks.x, ks.y, ks.x + ks.w, ks.y + ks.h) <= 4,
+          "keyboard Shift stayed lit after page cycle");
+    KbRect ka;
+    check(kb_find_rect(0, 'A', &ka), "keyboard A rect missing after cycle");
+    tap(ka.x + ka.w / 2, ka.y + ka.h / 2);
+    check(strcmp(ui2_keyboard_text(app), "a") == 0,
+          "keyboard page cycle did not clear one-shot shift ('%s')", ui2_keyboard_text(app));
+  }
+
+  // (c)/(d) Wi-Fi password keyboard: title = fake SSID, lock icon (not the
+  // search magnifier), heading + hint in white area; restore on Cancel/Done/back.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("wifi_results");
+  Snap wifi_base = take_snap();
+  {
+    Ui2Page *tp = ui2_nav_top();
+    check(tp && strcmp(tp->title, "Wi-Fi") == 0, "wifi_results title '%s' expected Wi-Fi",
+          tp ? tp->title : "?");
+  }
+  state_ok("wifi_keyboard");
+  {
+    check(ui2_keyboard_is_open(app), "wifi password keyboard not open");
+    Ui2Page *tp = ui2_nav_top();
+    check(tp && strcmp(tp->title, "Attic") == 0,
+          "wifi password page title '%s' expected fake Attic", tp ? tp->title : "?");
+    check(strcmp(app.kb_icon, "sign_lock") == 0, "wifi keyboard icon '%s' expected sign_lock",
+          app.kb_icon);
+    check(strcmp(app.kb_heading, "Attic") == 0, "wifi keyboard heading '%s' expected Attic",
+          app.kb_heading);
+    check(strcmp(app.kb_hint, "Enter the Wi-Fi password") == 0,
+          "wifi keyboard hint '%s' expected Enter the Wi-Fi password", app.kb_hint);
+    Snap wk = take_snap();
+    check(snap_diff_region(wifi_base, wk, 0, 0, W, 32) > 100,
+          "wifi password top bar did not show SSID title (%llu px)",
+          (unsigned long long)snap_diff_region(wifi_base, wk, 0, 0, W, 32));
+    int lk_op = 0, lk_mat = 0;
+    sprite_opaque_match(wk, "sign_lock", 16, 45, &lk_op, &lk_mat);
+    logf("// wifi keyboard sign_lock: opaque=%d matched=%d\n", lk_op, lk_mat);
+    check(lk_op > 0 && lk_mat >= lk_op / 2, "wifi password lock icon missing (%d/%d)", lk_mat,
+          lk_op);
+    check(snap_diff_region(wk, search_snap, 12, 42, 45, 72) > 50,
+          "wifi password field still draws the search magnifier");
+    // Heading and hint ink centred in the white area y84..275.
+    auto check_centered = [&](const Snap &s, Ui2TextStyle st, const char *txt, int baseline,
+                              const char *what) {
+      int minx = W, maxx = -1, n = 0;
+      ink_bbox_x(s, 20, baseline - 14, 340, baseline + 6, 228, &minx, &maxx, &n);
+      int want = ui2_text_style_width(st, txt);
+      check(n >= 8 && maxx >= minx, "%s: ink missing for '%s' (n=%d)", what, txt, n);
+      if (maxx >= minx) {
+        int got = maxx - minx + 1;
+        check(abs(got - want) <= 12, "%s: ink width %d expected %d for '%s' (x=%d..%d n=%d)",
+              what, got, want, txt, minx, maxx, n);
+        check(abs((minx + maxx) / 2 - 180) <= 3, "%s: text not centred (%d..%d)", what, minx,
+              maxx);
+      }
+    };
+    check_centered(wk, UI2_TS_ROW, "Attic", 172, "wifi keyboard heading");
+    check_centered(wk, UI2_TS_SUB, "Enter the Wi-Fi password", 204, "wifi keyboard hint");
+    int white_ink = dark_count(wk, 20, 84, 340, 277, 200);
+    int lower_ink = dark_count(wk, 20, 220, 340, 276, 200);
+    logf("// wifi keyboard white area ink=%d lower_rows_ink=%d\n", white_ink, lower_ink);
+    check(white_ink > 1000, "wifi keyboard white-area heading/hint ink too small (%d)",
+          white_ink);
+    check(lower_ink == 0, "wifi keyboard heading/hint overflow into lower white area (%d)",
+          lower_ink);
+    check_damage_clean("wifi password keyboard");
+    // Cancel restores exact wifi_results screen/title/icon/heading/hint.
+    tap(308, 59);
+    settle();
+    check(!ui2_keyboard_is_open(app) && halo_music_ui_screen_current() == 31,
+          "wifi keyboard Cancel did not close (kb=%d cur=%d)", (int)ui2_keyboard_is_open(app),
+          halo_music_ui_screen_current());
+    tp = ui2_nav_top();
+    check(tp && strcmp(tp->title, "Wi-Fi") == 0,
+          "wifi keyboard Cancel title '%s' expected Wi-Fi", tp ? tp->title : "?");
+    check(app.kb_icon[0] == 0 && app.kb_heading[0] == 0 && app.kb_hint[0] == 0,
+          "wifi keyboard Cancel did not clear icon/heading/hint");
+    Snap after_cancel = take_snap();
+    check(snap_diff(after_cancel, wifi_base) == 0,
+          "wifi keyboard Cancel did not restore wifi_results pixels (%llu)",
+          (unsigned long long)snap_diff(after_cancel, wifi_base));
+  }
+  // Row tap on the secured fake network Attic opens the same password keyboard;
+  // Cancel restores exact list pixels.
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("wifi_results");
+    Snap list_snap = take_snap();
+    tap(180, 240);  // row 1 Attic
+    settle();
+    check(ui2_keyboard_is_open(app), "wifi secured row tap did not open password keyboard");
+    Ui2Page *tp = ui2_nav_top();
+    check(tp && strcmp(tp->title, "Attic") == 0 && strcmp(app.kb_heading, "Attic") == 0 &&
+              strcmp(app.kb_icon, "sign_lock") == 0,
+          "wifi secured row tap keyboard wrong title='%s' head='%s' icon='%s'",
+          tp ? tp->title : "?", app.kb_heading, app.kb_icon);
+    tap(308, 59);
+    settle();
+    check(!ui2_keyboard_is_open(app) && halo_music_ui_screen_current() == 31 &&
+              strcmp(ui2_nav_top()->title, "Wi-Fi") == 0 &&
+              snap_diff(take_snap(), list_snap) == 0,
+          "wifi row-tap Cancel did not restore list/title");
+  }
+  // Done types password text, connects fake Attic, restores Wi-Fi UI.
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("wifi_keyboard");
+    check(ui2_keyboard_is_open(app), "wifi Done setup not open");
+    KbRect ka, kdone;
+    check(kb_find_rect(0, 'A', &ka), "wifi keyboard missing A key");
+    tap(ka.x + ka.w / 2, ka.y + ka.h / 2);
+    check(strcmp(ui2_keyboard_text(app), "a") == 0,
+          "wifi password typing '%s' expected lowercase 'a'", ui2_keyboard_text(app));
+    check(kb_find_rect(0, 204, &kdone), "wifi keyboard missing Done key");
+    tap(kdone.x + kdone.w / 2, kdone.y + kdone.h / 2);
+    settle();
+    check(!ui2_keyboard_is_open(app) && halo_music_ui_screen_current() == 31,
+          "wifi Done did not close keyboard (kb=%d cur=%d)", (int)ui2_keyboard_is_open(app),
+          halo_music_ui_screen_current());
+    Ui2Page *tp = ui2_nav_top();
+    check(tp && strcmp(tp->title, "Wi-Fi") == 0,
+          "wifi Done title '%s' expected Wi-Fi", tp ? tp->title : "?");
+    check(app.kb_icon[0] == 0 && app.kb_heading[0] == 0 && app.kb_hint[0] == 0,
+          "wifi Done did not clear icon/heading/hint");
+    hui_services sv;
+    memset(&sv, 0, sizeof sv);
+    hui_get_services(&sv);
+    check(sv.wifi == HUI_LINK_CONNECTED && strcmp(sv.wifi_ssid, "Attic") == 0,
+          "wifi Done did not connect fake Attic (link=%d ssid='%s')", sv.wifi, sv.wifi_ssid);
+    advance_frames(210);  // clear Connecting toast
+    settle();
+  }
+  // Back, leave and reset clear the password keyboard and restore the Wi-Fi title.
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("wifi_keyboard");
+    check(ui2_keyboard_is_open(app), "wifi back setup not open");
+    tap(30, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 0 && !ui2_keyboard_is_open(app) &&
+              app.kb_icon[0] == 0 && app.kb_heading[0] == 0 && app.kb_hint[0] == 0,
+          "wifi keyboard bar back did not close/clear to Home");
+    state_ok("wifi_results");
+    check(strcmp(ui2_nav_top()->title, "Wi-Fi") == 0 && !ui2_keyboard_is_open(app),
+          "wifi title not Wi-Fi after back");
+    state_ok("wifi_keyboard");
+    ui2_nav_back(false);
+    settle();
+    check(halo_music_ui_screen_current() == 0 && !ui2_keyboard_is_open(app) &&
+              app.kb_icon[0] == 0 && app.kb_heading[0] == 0 && app.kb_hint[0] == 0,
+          "wifi keyboard nav_back leave did not clear");
+    state_ok("wifi_keyboard");
+    state_ok("home");
+    check(!ui2_keyboard_is_open(app) && app.kb_icon[0] == 0 && app.kb_heading[0] == 0 &&
+              app.kb_hint[0] == 0,
+          "wifi keyboard reset did not clear keyboard state");
+    state_ok("wifi_results");
+    check(strcmp(ui2_nav_top()->title, "Wi-Fi") == 0,
+          "wifi title not restored after reset");
+  }
+  // Playlist rename keyboard has no search magnifier.
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("playlist_rename");
+    check(ui2_keyboard_is_open(app), "playlist rename keyboard not open");
+    check(app.kb_icon[0] == 0, "playlist rename keyboard has an icon '%s'", app.kb_icon);
+    Snap pr = take_snap();
+    int op = 0, mat = 0;
+    sprite_opaque_match(pr, "sign_find", 16, 45, &op, &mat);
+    logf("// playlist rename sign_find: opaque=%d matched=%d (search matched=%d)\n", op, mat,
+         sf_mat);
+    check(mat < 5 || mat * 4 < sf_mat,
+          "playlist rename keyboard still draws the search magnifier (%d/%d vs search %d)", mat,
+          op, sf_mat);
+  }
+  fake_restore_defaults();
+  settings_reset_clean();
+  state_ok("home");
+}
+
 // ---------------------------------------------------------------------------
 // Catalogue state tables and main
 // ---------------------------------------------------------------------------
@@ -8178,6 +10740,16 @@ int main(int argc, char **argv) {
   check_motion_list();
   check_motion_now();
   check_motion_transitions();
+  check_round11_push_wait();
+  check_round11_covers();
+  check_round11_sort();
+  check_round11_np_art312();
+  check_round11_toast_timing();
+  check_round11_home_dots();
+  check_round11_back_swipe();
+  check_round11_lyrics_quadout();
+  check_round11_settings_extras();
+  check_round11_keyboard();
   check_ui2_widgets();
   check_ui2_round7();
 

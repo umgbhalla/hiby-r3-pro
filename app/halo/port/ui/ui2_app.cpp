@@ -66,12 +66,18 @@ const int kDlgConfirmTouchX = 180;
 const int kLowX = 22, kLowY = 150, kLowW = 316, kLowH = 184;
 const int kLowOkTouchX = 38, kLowOkTouchY = 256, kLowOkTouchW = 284, kLowOkTouchH = 60;
 
+// Round 11 blank first page: a push toward a library list waits at most this
+// long (from the tapping push) for its first rows before sliding with loading rows.
+const uint32_t kPushWaitMaxMs = 80u;
+
 // 4x4 Bayer pattern (same as Halo / ui2_draw.cpp).
 const uint8_t kBayer4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
-// Keyboard overlay symbol/shift state (UI2-owned overlay keyboard).
+// Keyboard overlay page/shift state (UI2-owned overlay keyboard).
+// page: 0 letters, 1 digits/symbols (123), 2 symbols (#+=); shift is one-shot
+// and only exists on the letters page.
 struct KbViewState {
-  bool sym = false;
+  int page = 0;
   bool shift = false;
 };
 KbViewState g_kb;
@@ -367,7 +373,8 @@ void ui2_toast_reset(Ui2App &app) {
 
 static void toast_start(Ui2App &app, const char *text) {
   copy_str(app.toast_active, sizeof(app.toast_active), text);
-  app.toast_until_ms = halo_ms() + 3000u;
+  // UI2-SPEC 8/11: toast stays 2 s, then fades out over 6 frames (~100 ms).
+  app.toast_until_ms = halo_ms() + 2000u;
   app.toast_showing = app.toast_active[0] != 0;
   app.toast_anim = 1.0f;
 }
@@ -747,6 +754,9 @@ void ui2_keyboard_open(Ui2App &app, const char *title, const char *initial, int 
   if ((int)strlen(app.kb_text) > app.kb_max) app.kb_text[app.kb_max] = 0;
   app.kb_done = done;
   app.kb_arm = -1;
+  app.kb_icon[0] = 0;
+  app.kb_heading[0] = 0;
+  app.kb_hint[0] = 0;
   app.kb_open = true;
   app.kb_serial++;
   app.dirty = true;
@@ -758,12 +768,34 @@ void ui2_keyboard_close(Ui2App &app) {
   app.kb_open = false;
   app.kb_arm = -1;
   app.kb_done = nullptr;
+  app.kb_icon[0] = 0;
+  app.kb_heading[0] = 0;
+  app.kb_hint[0] = 0;
   app.dirty = true;
   g_kb = KbViewState{};
 }
 
 bool ui2_keyboard_is_open(const Ui2App &app) { return app.kb_open; }
 const char *ui2_keyboard_text(const Ui2App &app) { return app.kb_text; }
+
+void ui2_keyboard_set_icon(Ui2App &app, const char *icon_name) {
+  char tmp[sizeof(app.kb_icon)];
+  copy_str(tmp, sizeof(tmp), icon_name ? icon_name : "");
+  if (strcmp(tmp, app.kb_icon) == 0) return;
+  copy_str(app.kb_icon, sizeof(app.kb_icon), tmp);
+  app.dirty = true;
+}
+
+void ui2_keyboard_set_heading(Ui2App &app, const char *heading, const char *hint) {
+  char h1[sizeof(app.kb_heading)];
+  char h2[sizeof(app.kb_hint)];
+  copy_str(h1, sizeof(h1), heading ? heading : "");
+  copy_str(h2, sizeof(h2), hint ? hint : "");
+  if (strcmp(h1, app.kb_heading) == 0 && strcmp(h2, app.kb_hint) == 0) return;
+  copy_str(app.kb_heading, sizeof(app.kb_heading), h1);
+  copy_str(app.kb_hint, sizeof(app.kb_hint), h2);
+  app.dirty = true;
+}
 
 // ---------------------------------------------------------------------------
 // Kept pages / cover cache
@@ -1129,14 +1161,40 @@ static void fallback_draw(Ui2App &app, Ui2Page &page) {
 // ---------------------------------------------------------------------------
 // Navigation transitions
 // ---------------------------------------------------------------------------
+// A library page whose query list is still unanswered must not be slid in blank.
+static bool page_rows_pending(const Ui2Page &page) {
+  return page.group == UI2_GROUP_LIBRARY && page.list.open && page.list.handle != 0 &&
+         !page.list.answered;
+}
+
+static void clear_parent_pressed_row(Ui2App &app) {
+  if (app.depth > 0) app.pages[app.depth - 1].pressed_row = -1;
+}
+
+static void cancel_push_wait(Ui2App &app, bool clear_pressed) {
+  if (!app.push_wait) return;
+  app.push_wait = false;
+  app.push_wait_t0_ms = 0;
+  if (clear_pressed) clear_parent_pressed_row(app);
+}
+
 void ui2_nav_finish_transition() {
   Ui2App &app = g_app;
+  if (app.push_wait) {
+    cancel_push_wait(app, true);
+    if (app.trans_mode == UI2_TRANS_NONE) {
+      app.dirty = true;
+      halo_damage_all();
+      return;
+    }
+  }
   if (app.trans_mode == UI2_TRANS_NONE) return;
   const int mode = app.trans_mode;
   app.trans_mode = UI2_TRANS_NONE;
   app.trans_t = 0.0f;
   app.trans_kept_ready = false;
   app.back_drag_active = false;
+  clear_parent_pressed_row(app);
   if (mode == UI2_TRANS_POP && app.trans_finish_pop && app.depth > 0) {
     page_close_ui(app.pages[app.depth]);
     app.pages[app.depth] = Ui2Page{};
@@ -1191,6 +1249,7 @@ int ui2_nav_push(int screen, const Ui2Launch *launch, bool animate) {
   if (screen < 0 || screen >= UI2_SCR_MAX) return -1;
   if (app.depth + 1 >= UI2_MAX_DEPTH) return -1;
   if (app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
+  if (app.push_wait) cancel_push_wait(app, true);
   if (app.kb_open) ui2_keyboard_close(app);
   const int parent_screen = app.depth >= 0 ? app.pages[app.depth].screen : -1;
   const int idx = ++app.depth;
@@ -1209,10 +1268,23 @@ int ui2_nav_push(int screen, const Ui2Launch *launch, bool animate) {
   const Ui2ScreenOps *ops = ops_for_screen(screen);
   if (ops && ops->enter) ops->enter(app, p);
   app.test_home_pressed = -1;
-  if (animate) {
-    start_push_transition(app, parent_screen, screen);
-  } else {
+  if (animate && app.transitions_enabled && page_rows_pending(p)) {
+    // Wait for the first rows (max 80 ms) before sliding; draw stays on the parent.
+    app.push_wait = true;
+    app.push_wait_t0_ms = halo_ms();
     app.trans_mode = UI2_TRANS_NONE;
+    app.trans_t = 0.0f;
+    app.trans_kept_ready = false;
+  } else if (animate) {
+    app.push_wait = false;
+    app.push_wait_t0_ms = 0;
+    start_push_transition(app, parent_screen, screen);
+    if (app.trans_mode == UI2_TRANS_NONE) clear_parent_pressed_row(app);
+  } else {
+    app.push_wait = false;
+    app.push_wait_t0_ms = 0;
+    app.trans_mode = UI2_TRANS_NONE;
+    clear_parent_pressed_row(app);
   }
   app.dirty = true;
   halo_damage_all();
@@ -1240,6 +1312,19 @@ void ui2_nav_pop(bool animate) {
   Ui2App &app = g_app;
   if (app.depth <= 0) return;
   if (app.kb_open) ui2_keyboard_close(app);
+  if (app.push_wait) {
+    // Pop while the child is still waiting: drop it cleanly, parent stays shown.
+    cancel_push_wait(app, true);
+    page_close_ui(app.pages[app.depth]);
+    app.pages[app.depth] = Ui2Page{};
+    app.depth--;
+    app.trans_mode = UI2_TRANS_NONE;
+    app.trans_t = 0.0f;
+    app.trans_kept_ready = false;
+    app.dirty = true;
+    halo_damage_all();
+    return;
+  }
   if (app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
   const bool parent_home = app.depth >= 1 && app.pages[app.depth - 1].screen == UI2_SCR_HOME;
   if (animate && app.transitions_enabled) {
@@ -1261,6 +1346,7 @@ void ui2_nav_back(bool animate) {
 
 void ui2_nav_home(bool animate) {
   Ui2App &app = g_app;
+  if (app.push_wait) cancel_push_wait(app, true);
   if (app.trans_mode != UI2_TRANS_NONE) {
     app.trans_mode = UI2_TRANS_NONE;
     app.trans_kept_ready = false;
@@ -1286,7 +1372,8 @@ void ui2_nav_home(bool animate) {
 
 void ui2_app_set_transitions(bool on) {
   g_app.transitions_enabled = on;
-  if (!on && g_app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
+  if (!on && (g_app.push_wait || g_app.trans_mode != UI2_TRANS_NONE))
+    ui2_nav_finish_transition();
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,10 +1426,16 @@ static void reset_home_state(Ui2App &app) {
   app.kb_open = false;
   app.kb_arm = -1;
   app.kb_done = nullptr;
+  app.kb_icon[0] = 0;
+  app.kb_heading[0] = 0;
+  app.kb_hint[0] = 0;
+  g_kb = KbViewState{};
   app.trans_mode = UI2_TRANS_NONE;
   app.trans_t = 0.0f;
   app.trans_kept_ready = false;
   app.trans_finish_pop = false;
+  app.push_wait = false;
+  app.push_wait_t0_ms = 0;
   app.back_drag_active = false;
   app.home_flyin_active = false;
   app.bar_arm = 0;
@@ -2191,57 +2284,118 @@ static void draw_battery_low(Ui2App &app) {
   draw_dialog_box(d, app.battery_low_arm == 1 ? 0 : -1, false, ga);
 }
 
-// Keyboard overlay geometry (UI2-SPEC v2 search template).
-static const int kKbX[3] = {1, 19, 55};
-static const int kKbRowY[3] = {280, 330, 380};
+// Keyboard overlay geometry (UI2-SPEC v2 search template, 3-page round 11).
+// ONE canonical layout table/function drives drawing, hit testing and test hooks,
+// so geometry can never drift between them. No key rectangles overlap on any page.
+enum {
+  KB_PAGE_LETTERS = 0,
+  KB_PAGE_123 = 1,
+  KB_PAGE_SYMBOLS = 2,
+  KB_PAGE_COUNT = 3
+};
+enum {
+  KB_CODE_SHIFT = 200,
+  KB_CODE_ERASE = 201,
+  KB_CODE_PAGE = 202,
+  KB_CODE_SPACE = 203,
+  KB_CODE_DONE = 204,
+  KB_CODE_CANCEL = 205
+};
+enum KbKeyKind {
+  KB_KIND_KEY = 0,   // paper key, single character label from code
+  KB_KIND_SPACE,     // paper space key
+  KB_KIND_PAGE,      // slate page cycle key (123 / #+= / ABC)
+  KB_KIND_DONE,      // slate Done key
+  KB_KIND_SHIFT,     // slate shift key (letters page only)
+  KB_KIND_ERASE,     // slate erase key
+  KB_KIND_CANCEL     // header tool Cancel key
+};
+struct KbKey {
+  short x, y, w, h;
+  short code;
+  const char *label;
+  uint8_t kind;
+};
+#define KB_MAX_KEYS 40
+static const int kKbRowY[4] = {280, 330, 380, 430};
 static const int kKbPitch = 36;
-static const char *const kKbRows[3] = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
-static const char *const kKbSymRows[3] = {"1234567890", "-_=+()/\\.,?", "!@#$%^&*:"};
+static const int kKbKeyW = 34;
+static const int kKbKeyH = 46;
 
-// Key code: 0..127 = raw key char, 200 shift, 201 erase, 202 sym, 203 space,
-// 204 done, 205 cancel, -1 none. Geometry: row 3 y 380..430 (shift 1..51,
-// erase 309..359), row 4 y 430..480 (sym 1..71, space 73..265, done 267..359).
-static int kb_key_at_impl(const Ui2App &, float x, float y) {
-  if (y >= 280.0f && y < 430.0f) {
-    int r = (int)((y - 280.0f) / 50.0f);
-    if (r < 0) r = 0;
-    if (r > 2) r = 2;
-    const char *row = g_kb.sym ? kKbSymRows[r] : kKbRows[r];
-    int len = (int)strlen(row);
-    int x0 = g_kb.sym ? 1 : kKbX[r];
-    // Erase key overlaps row 3 right side only (row3 y>=380 handled below).
-    if (y >= 380.0f) {
-      if (x >= 1.0f && x < 52.0f) return 200;        // shift / back to letters
-      if (x >= 309.0f && x < 360.0f) return 201;     // erase
-      // Letters in row 2: Z..M keys only up to x=55+6*36+34=305; blank to 309.
+// Fill out (up to max) with every drawn clickable key on page 0..2, including
+// Cancel, Shift, Erase, page key, space and Done. Returns total count (0 invalid).
+static int kb_layout_page(int page, KbKey *out, int max) {
+  if (page < 0 || page >= KB_PAGE_COUNT) return 0;
+  KbKey tmp[KB_MAX_KEYS];
+  int n = 0;
+  auto add = [&](int x, int y, int w, int h, int code, const char *label, KbKeyKind kind) {
+    if (n < KB_MAX_KEYS) {
+      KbKey &k = tmp[n++];
+      k.x = (short)x; k.y = (short)y; k.w = (short)w; k.h = (short)h;
+      k.code = (short)code; k.label = label; k.kind = (uint8_t)kind;
     }
-    if (x < (float)x0 || x >= (float)(x0 + len * kKbPitch)) return -1;
-    int i = (int)((x - (float)x0) / (float)kKbPitch);
-    if (i < 0 || i >= len) return -1;
-    int lx = (int)(x - (float)x0) - i * kKbPitch;
-    if (lx < 0 || lx >= 34) return -1;
-    return (unsigned char)row[i];
+  };
+  const char *rows[3];
+  int x0[3];
+  if (page == KB_PAGE_LETTERS) {
+    rows[0] = "QWERTYUIOP"; rows[1] = "ASDFGHJKL"; rows[2] = "ZXCVBNM";
+    x0[0] = 1; x0[1] = 19; x0[2] = 55;
+  } else if (page == KB_PAGE_123) {
+    rows[0] = "1234567890";
+    rows[1] = "!@#$%^&*()";
+    rows[2] = "-_+=.,:;";
+    x0[0] = x0[1] = x0[2] = 1;
+  } else {
+    rows[0] = "?/\\'\"<>[]{";
+    rows[1] = "}|~`-_+=.,";
+    rows[2] = ":;@#!$%&";
+    x0[0] = x0[1] = x0[2] = 1;
   }
-  if (y >= 430.0f && y < 480.0f) {
-    if (x >= 1.0f && x < 72.0f) return 202;        // 123 / ABC
-    if (x >= 73.0f && x < 265.0f) return 203;      // space
-    if (x >= 267.0f && x < 360.0f) return 204;     // Done
-    return -1;
+  for (int r = 0; r < 3; r++) {
+    const char *row = rows[r];
+    const int len = (int)strlen(row);
+    for (int i = 0; i < len; i++) {
+      const int x = x0[r] + i * kKbPitch;
+      // Symbol pages keep row 2 at 8 keys max (ends x 287) so erase (309..358) is clear.
+      add(x, kKbRowY[r], kKbKeyW, kKbKeyH, (unsigned char)row[i], nullptr, KB_KIND_KEY);
+    }
   }
-  if (y >= 32.0f && y < 84.0f) {
-    if (x >= 256.0f && x < 360.0f) return 205;     // Cancel
+  if (page == KB_PAGE_LETTERS)
+    add(1, 380, 50, kKbKeyH, KB_CODE_SHIFT, nullptr, KB_KIND_SHIFT);
+  add(309, 380, 50, kKbKeyH, KB_CODE_ERASE, nullptr, KB_KIND_ERASE);
+  add(1, 430, 70, kKbKeyH, KB_CODE_PAGE,
+      page == KB_PAGE_LETTERS ? "123" : (page == KB_PAGE_123 ? "#+=" : "ABC"), KB_KIND_PAGE);
+  add(73, 430, 192, kKbKeyH, KB_CODE_SPACE, "space", KB_KIND_SPACE);
+  add(267, 430, 92, kKbKeyH, KB_CODE_DONE, "Done", KB_KIND_DONE);
+  add(262, 39, 92, 40, KB_CODE_CANCEL, "Cancel", KB_KIND_CANCEL);
+  const int copy_n = out ? (max < n ? (max < 0 ? 0 : max) : n) : 0;
+  for (int i = 0; i < copy_n; i++) out[i] = tmp[i];
+  return n;
+}
+
+// Key code: 0..127 raw key char, 200 shift, 201 erase, 202 page cycle, 203 space,
+// 204 done, 205 cancel, -1 none. Shared by hit testing and the test hook.
+static int kb_hit_page(int page, float x, float y) {
+  KbKey keys[KB_MAX_KEYS];
+  const int n = kb_layout_page(page, keys, KB_MAX_KEYS);
+  for (int i = 0; i < n; i++) {
+    const KbKey &k = keys[i];
+    if (x >= (float)k.x && x < (float)(k.x + k.w) && y >= (float)k.y && y < (float)(k.y + k.h))
+      return k.code;
   }
   return -1;
 }
 
+static int kb_key_at_impl(const Ui2App &, float x, float y) { return kb_hit_page(g_kb.page, x, y); }
+
 static void kb_activate(Ui2App &app, int key) {
   if (key < 0) return;
-  if (key == 205) {
+  if (key == KB_CODE_CANCEL) {
     ui2_keyboard_close(app);
     app.dirty = true;
     return;
   }
-  if (key == 204) {
+  if (key == KB_CODE_DONE) {
     Ui2KeyboardDone done = app.kb_done;
     char txt[sizeof(app.kb_text)];
     copy_str(txt, sizeof(txt), app.kb_text);
@@ -2250,17 +2404,18 @@ static void kb_activate(Ui2App &app, int key) {
     if (done) done(app, txt);
     return;
   }
-  if (key == 200) {
-    g_kb.shift = !g_kb.shift;
+  if (key == KB_CODE_SHIFT) {
+    if (g_kb.page == KB_PAGE_LETTERS) g_kb.shift = !g_kb.shift;
     app.dirty = true;
     return;
   }
-  if (key == 202) {
-    g_kb.sym = !g_kb.sym;
+  if (key == KB_CODE_PAGE) {
+    g_kb.page = (g_kb.page + 1) % KB_PAGE_COUNT;
+    g_kb.shift = false;
     app.dirty = true;
     return;
   }
-  if (key == 201) {
+  if (key == KB_CODE_ERASE) {
     size_t len = strlen(app.kb_text);
     if (len > 0) {
       app.kb_text[len - 1] = 0;
@@ -2268,8 +2423,8 @@ static void kb_activate(Ui2App &app, int key) {
     }
     return;
   }
-  if (key == 203) key = ' ';
-  if (!g_kb.sym && key >= 'A' && key <= 'Z') {
+  if (key == KB_CODE_SPACE) key = ' ';
+  if (g_kb.page == KB_PAGE_LETTERS && key >= 'A' && key <= 'Z') {
     key = g_kb.shift ? key : (key - 'A' + 'a');
     g_kb.shift = false;
   }
@@ -2295,19 +2450,42 @@ static void draw_keyboard(Ui2App &app) {
     ui2_tile_pic("strip_tool", 0, 32, 360, 52);
     // Text field (UI2-SPEC v2 search template: field 6,37 250x42; text baseline 65).
     ui2_field_draw(6, 37, 250, 42);
+    // Search keeps the magnifier; other pages use the icon set by the caller
+    // (e.g. sign_lock for Wi-Fi) or no icon at all, shifting the text left.
+    const char *icon = nullptr;
+    if (search_page)
+      icon = "sign_find";
+    else if (app.kb_icon[0])
+      icon = app.kb_icon;
+    const int text_x = icon ? 46 : 18;
+    const int text_max = icon ? 196 : 224;
     const HaloFont *f17 = ui2_font("bold17");
     if (app.kb_text[0]) {
-      int w = ui2_text_style(UI2_TS_ROW, app.kb_text, 46, 65, 0, 196);
-      int cx = 46 + w + 2;
+      int w = ui2_text_style(UI2_TS_ROW, app.kb_text, text_x, 65, 0, text_max);
+      int cx = text_x + w + 2;
       if (cx > 250) cx = 250;
       ui2_fill(cx, 48, cx + 1, 68, 0x2466BE);
     } else if (f17) {
-      ui2_text(*f17, app.kb_title[0] ? app.kb_title : "Search", 46, 65 - f17->ascent, 0x8A8F96,
-               UI2_TEXT_PLAIN, 0, 0, -1, 196.0f);
+      ui2_text(*f17, app.kb_title[0] ? app.kb_title : "Search", text_x, 65 - f17->ascent, 0x8A8F96,
+               UI2_TEXT_PLAIN, 0, 0, -1, (float)text_max);
     }
     ui2_tool_button_draw(UI2_TOOL_SLATE, 262, 39, 92, "Cancel", false, 40);
-    // Search field icon.
-    ui2_pic_draw_name("sign_find", 16, 45);
+    if (icon) ui2_pic_draw_name(icon, 16, 45);
+  }
+  // Non-search white area y84..275: heading (network name) + short hint.
+  if (!search_page && by1 >= 84 && by0 <= 275) {
+    const char *head = app.kb_heading[0] ? app.kb_heading : app.kb_title;
+    const char *hint = app.kb_hint;
+    const bool has_head = head && head[0];
+    const bool has_hint = hint && hint[0];
+    if (has_head && has_hint) {
+      ui2_text_style(UI2_TS_ROW, head, 180, 172, 1, 320);
+      ui2_text_style(UI2_TS_SUB, hint, 180, 204, 1, 320);
+    } else if (has_head) {
+      ui2_text_style(UI2_TS_ROW, head, 180, 190, 1, 320);
+    } else if (has_hint) {
+      ui2_text_style(UI2_TS_SUB, hint, 180, 190, 1, 320);
+    }
   }
   // Keyboard background gradient 276..480 and keys.
   if (by1 < 276) return;
@@ -2315,40 +2493,51 @@ static void draw_keyboard(Ui2App &app) {
   ui2_fill(0, 276, HALO_W - 1, 276, 0x5E6A7A);
   ui2_fill(0, 277, HALO_W - 1, 277, 0xFFFFFF);
 
-  const char *const *rows = g_kb.sym ? kKbSymRows : kKbRows;
-  for (int r = 0; r < 3; r++) {
-    const int row_y = kKbRowY[r];
-    if (by1 < row_y || by0 > row_y + 45) continue;
-    const char *row = rows[r];
-    int len = (int)strlen(row);
-    int x0 = g_kb.sym ? 1 : kKbX[r];
-    for (int i = 0; i < len; i++) {
-      int x = x0 + kKbPitch * i;
-      int y = row_y;
-      int key = (unsigned char)row[i];
-      bool pressed = app.kb_arm == key;
-      ui2_key_draw(UI2_KEY_PAPER, x, y, 34, 46, pressed);
-      // UI2-SPEC v2 search keyboard keys show uppercase letters (Q W E ...).
-      // Typing semantics stay lowercase with shift off (kb_activate).
-      char label[2] = {row[i], 0};
-      ui2_text_style(UI2_TS_KEY, label, x + 17, y + 29, 1, 34);
+  KbKey keys[KB_MAX_KEYS];
+  const int n = kb_layout_page(g_kb.page, keys, KB_MAX_KEYS);
+  for (int idx = 0; idx < n; idx++) {
+    const KbKey &k = keys[idx];
+    const bool pressed = app.kb_arm == k.code;
+    switch (k.kind) {
+      case KB_KIND_CANCEL:
+        ui2_tool_button_draw(UI2_TOOL_SLATE, k.x, k.y, k.w, "Cancel", false, k.h);
+        break;
+      case KB_KIND_SHIFT: {
+        // Lit (blue key_slate_down) while SHIFT is latched, not only under a finger.
+        const bool lit = pressed || g_kb.shift;
+        ui2_key_draw(UI2_KEY_SLATE, k.x, k.y, k.w, k.h, lit);
+        ui2_pic_draw_name("key_shift", k.x + (k.w - 28) / 2, k.y + 8);
+        break;
+      }
+      case KB_KIND_ERASE:
+        ui2_key_draw(UI2_KEY_SLATE, k.x, k.y, k.w, k.h, pressed);
+        ui2_pic_draw_name("key_erase", k.x + (k.w - 28) / 2, k.y + 8);
+        break;
+      case KB_KIND_PAGE:
+        ui2_key_draw(UI2_KEY_SLATE, k.x, k.y, k.w, k.h, pressed);
+        ui2_text_style(UI2_TS_BUTTON, k.label, k.x + k.w / 2, k.y + 28, 1, k.w - 8);
+        break;
+      case KB_KIND_SPACE:
+        ui2_key_draw(UI2_KEY_PAPER, k.x, k.y, k.w, k.h, pressed);
+        ui2_text_style(UI2_TS_BUTTON_DARK, "space", k.x + k.w / 2, k.y + 28, 1, k.w - 12);
+        break;
+      case KB_KIND_DONE:
+        ui2_key_draw(UI2_KEY_SLATE, k.x, k.y, k.w, k.h, pressed);
+        ui2_text_style(UI2_TS_BUTTON, "Done", k.x + k.w / 2, k.y + 28, 1, k.w - 8);
+        break;
+      default: {  // KB_KIND_KEY: paper key with one-character label
+        ui2_key_draw(UI2_KEY_PAPER, k.x, k.y, k.w, k.h, pressed);
+        char label[2];
+        char ch = (char)k.code;
+        // Letters show lowercase normally and capitals only while SHIFT is on.
+        if (g_kb.page == KB_PAGE_LETTERS && ch >= 'A' && ch <= 'Z')
+          ch = g_kb.shift ? ch : (char)(ch - 'A' + 'a');
+        label[0] = ch;
+        label[1] = 0;
+        ui2_text_style(UI2_TS_KEY, label, k.x + k.w / 2, k.y + 29, 1, k.w);
+        break;
+      }
     }
-  }
-  // Row 3: shift + erase (y 380..425).
-  if (by1 >= 380 && by0 <= 425) {
-    ui2_key_draw(UI2_KEY_SLATE, 1, 380, 50, 46, app.kb_arm == 200);
-    ui2_key_draw(UI2_KEY_SLATE, 309, 380, 50, 46, app.kb_arm == 201);
-    ui2_pic_draw_name("key_shift", 1 + 25 - 14, 388);
-    ui2_pic_draw_name("key_erase", 309 + 25 - 14, 388);
-  }
-  // Row 4: 123 / ABC, space, Done (y 430..475).
-  if (by1 >= 430 && by0 <= 475) {
-    ui2_key_draw(UI2_KEY_SLATE, 1, 430, 70, 46, app.kb_arm == 202);
-    ui2_text_style(UI2_TS_BUTTON, g_kb.sym ? "ABC" : "123", 1 + 35, 458, 1, 62);
-    ui2_key_draw(UI2_KEY_PAPER, 73, 430, 192, 46, app.kb_arm == 203);
-    ui2_text_style(UI2_TS_BUTTON_DARK, "space", 73 + 96, 458, 1, 180);
-    ui2_key_draw(UI2_KEY_SLATE, 267, 430, 92, 46, app.kb_arm == 204);
-    ui2_text_style(UI2_TS_BUTTON, "Done", 267 + 46, 458, 1, 84);
   }
 }
 
@@ -2559,7 +2748,11 @@ static void back_gesture_update(Ui2App &app) {
       app.trans_start_dx = dx;
       app.trans_t = 0.0f;
       app.trans_finish_pop = go_back;
-      app.trans_dur = 0.20f * fmaxf(0.2f, fabsf((go_back ? (float)HALO_W : 0.0f) - dx) / (float)HALO_W);
+      // Speed-based release completion capped at 200 ms (UI2-SPEC 8); 60 px
+      // remainder -> 133 ms, matching the measured nano 132-137 ms. Linear POP
+      // progress is already used in draw_transition.
+      const float rem = fabsf((go_back ? (float)HALO_W : 0.0f) - dx);
+      app.trans_dur = fminf(0.20f, fmaxf(0.05f, rem / 450.0f));
       app.trans_parent_home = app.depth > 0 && app.pages[app.depth - 1].screen == UI2_SCR_HOME;
       app.dirty = true;
       if (go_back && dx >= (float)HALO_W) {
@@ -2595,6 +2788,7 @@ static void transitions_tick(Ui2App &app, float dt) {
       app.trans_t = 1.0f;
       app.trans_mode = UI2_TRANS_NONE;
       app.trans_kept_ready = false;
+      clear_parent_pressed_row(app);
     }
     app.dirty = true;
   } else if (app.trans_mode == UI2_TRANS_POP) {
@@ -2604,6 +2798,7 @@ static void transitions_tick(Ui2App &app, float dt) {
       const bool finish = app.trans_finish_pop;
       app.trans_mode = UI2_TRANS_NONE;
       app.trans_kept_ready = false;
+      clear_parent_pressed_row(app);
       if (finish && app.depth > 0) {
         page_close_ui(app.pages[app.depth]);
         app.pages[app.depth] = Ui2Page{};
@@ -3116,6 +3311,26 @@ extern "C" void ui2_app_tick(float dt) {
     // Confirm/battery dialog owns input; page update frozen (except animations decay cleanly).
     app.bar_arm = 0;
     if (f.down || f.pressed || f.released) changed = true;
+  } else if (app.push_wait) {
+    // Round 11: push is waiting for its first rows (max 80 ms). The child is
+    // already top so its query/events/prefetch run, but it is not visible yet:
+    // feed its update an inert finger so no touch reaches the hidden child and
+    // ignore new touches until the wait resolves (draw shows the parent).
+    HaloFinger saved_finger = halo_finger;
+    halo_finger = HaloFinger{};
+    Ui2Page *cur = ui2_nav_top();
+    if (cur && cur->screen != -1) {
+      const Ui2ScreenOps *ops = ops_for_screen(cur->screen);
+      if (ops && ops->update) ops->update(app, *cur, dt);
+    }
+    ui2_group_home_tick(app, dt);
+    ui2_group_library_tick(app, dt);
+    ui2_group_settings_tick(app, dt);
+    ui2_group_nowplaying_tick(app, dt);
+    ui2_group_misc_tick(app, dt);
+    halo_finger = saved_finger;
+    app.bar_arm = 0;
+    if (f.down || f.pressed || f.released) changed = true;
   } else if (app.trans_mode != UI2_TRANS_NONE) {
     // During push/pop/drag, keep module ticks running but no screen touch.
     if (app.trans_mode == UI2_TRANS_DRAG_BACK) back_gesture_update(app);
@@ -3168,9 +3383,37 @@ extern "C" void ui2_app_tick(float dt) {
     }
   }
 
+  // Resolve a pending push wait after the child's update/events have run: start
+  // the slide as soon as the first rows are ready (every slide frame then has
+  // real rows), or at the 80 ms deadline with loading rows allowed.
+  if (app.push_wait) {
+    const Ui2Page *child = ui2_nav_top();
+    const bool rows_pending = child && page_rows_pending(*child);
+    const uint32_t elapsed = (uint32_t)(halo_ms() - app.push_wait_t0_ms);
+    if (!rows_pending || elapsed >= kPushWaitMaxMs) {
+      app.push_wait = false;
+      app.push_wait_t0_ms = 0;
+      if (app.depth > 0) {
+        start_push_transition(app, app.pages[app.depth - 1].screen, app.pages[app.depth].screen);
+        if (app.trans_mode == UI2_TRANS_NONE) clear_parent_pressed_row(app);
+      }
+      app.dirty = true;
+      changed = true;
+    }
+  }
+
   // Advance transitions / fly-in.
   if (app.trans_mode != UI2_TRANS_NONE || app.home_flyin_active) {
     transitions_tick(app, dt);
+  }
+
+  // Only the visible top (and, while waiting/sliding a push, its parent kept
+  // page) may keep a pressed row; clear stale highlights on hidden pages even
+  // if a module set it after the navigation call returned.
+  {
+    const int keep = (app.push_wait || app.trans_mode == UI2_TRANS_PUSH) ? app.depth - 1 : -1;
+    for (int i = 0; i < app.depth; i++)
+      if (i != keep && app.pages[i].pressed_row != -1) app.pages[i].pressed_row = -1;
   }
 
   // Prepare kept pages before draw().
@@ -3195,6 +3438,11 @@ extern "C" void ui2_app_draw(void) {
   Ui2App &app = g_app;
   if (!app.inited) return;
   Ui2Page *top = ui2_nav_top();
+  // While a push waits for its first rows the stack top is the child, but the
+  // screen still shows the parent full (content + bar) with its pressed row.
+  Ui2Page *shown = top;
+  if (app.push_wait && app.trans_mode == UI2_TRANS_NONE && app.depth > 0)
+    shown = &app.pages[app.depth - 1];
   const bool dialog_shadow = ui2_confirm_is_open(app) || ui2_battery_low_is_open(app);
   if (dialog_shadow) {
     // Darkened kept page instead of a live veil.
@@ -3214,13 +3462,13 @@ extern "C" void ui2_app_draw(void) {
     } else if (top) {
       draw_page_full(app, *top);
     }
-  } else if (top) {
-    draw_page_full(app, *top);
+  } else if (shown) {
+    draw_page_full(app, *shown);
   }
   if (app.kb_open) draw_keyboard(app);
   // Keyboard header strip starts at y 32 and would cover the light bar shadow; keep the
   // bar + its 6 px shadow on top while the keyboard is open (never over a dim dialog page).
-  if (app.kb_open && !dialog_shadow && top) draw_page_bar(app, *top);
+  if (app.kb_open && !dialog_shadow && shown) draw_page_bar(app, *shown);
   draw_volume_overlay(app);
   draw_toast_overlay(app);
   if (ui2_confirm_is_open(app)) draw_confirm_dialog(app);
@@ -3238,6 +3486,8 @@ void ui2_list_catch(HaloList &l) {
 // Home (at rest or while swiped) and the library pages paint every pixel themselves: the black clear before it would be wasted.
 extern "C" int ui2_app_covers(void) {
   const Ui2Page *top = ui2_nav_top();
+  if (g_app.push_wait && g_app.trans_mode == UI2_TRANS_NONE && g_app.depth > 0)
+    top = &g_app.pages[g_app.depth - 1];
   return g_app.inited && top && g_app.trans_mode == UI2_TRANS_NONE &&
          (top->screen == UI2_SCR_HOME || ui2_group_library_ops(top->screen));
 }
@@ -3331,5 +3581,32 @@ extern "C" int ui2_app_test_slider_row(void) {
 }
 extern "C" int ui2_app_test_transition(void) { return g_app.trans_mode; }
 extern "C" float ui2_app_test_transition_t(void) { return g_app.trans_t; }
+extern "C" int ui2_app_test_transition_pending(void) { return g_app.push_wait ? 1 : 0; }
+extern "C" int ui2_app_test_push_wait(void) { return g_app.push_wait ? 1 : 0; }
+extern "C" uint32_t ui2_app_test_transition_tap_ms(void) { return g_app.push_wait_t0_ms; }
+extern "C" uint32_t ui2_app_test_transition_wait_ms(void) {
+  return g_app.push_wait ? (uint32_t)(halo_ms() - g_app.push_wait_t0_ms) : 0u;
+}
 extern "C" int ui2_app_test_kept_bytes(void) { return kAppRamBytes; }
 extern "C" void ui2_app_test_set_transitions(int on) { ui2_app_set_transitions(on != 0); }
+
+extern "C" int ui2_app_test_keyboard_page_count(void) { return KB_PAGE_COUNT; }
+extern "C" int ui2_app_test_keyboard_page(void) { return g_kb.page; }
+extern "C" int ui2_app_test_keyboard_rects(int page, int *x, int *y, int *w, int *h, int *code,
+                                           int max) {
+  KbKey keys[KB_MAX_KEYS];
+  const int n = kb_layout_page(page, keys, KB_MAX_KEYS);
+  if (n <= 0) return 0;
+  int m = max < 0 ? 0 : (max < n ? max : n);
+  for (int i = 0; i < m; i++) {
+    if (x) x[i] = keys[i].x;
+    if (y) y[i] = keys[i].y;
+    if (w) w[i] = keys[i].w;
+    if (h) h[i] = keys[i].h;
+    if (code) code[i] = keys[i].code;
+  }
+  return n;
+}
+extern "C" int ui2_app_test_keyboard_key_at(int page, float x, float y) {
+  return kb_hit_page(page, x, y);
+}

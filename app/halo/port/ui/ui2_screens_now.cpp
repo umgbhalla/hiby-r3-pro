@@ -26,6 +26,8 @@ const int kControlsFadeMs = 130;
 const int kControlsHoldMs = 5000;
 const int kOutputSlideMs = 270;
 const int kLyricsTopBase = 113, kLyricsLinePitch = 42, kLyricsVisible = 7;
+const int kLyricsAnimFrames = 10;
+const float kLyricsAnimSec = (float)kLyricsAnimFrames / 60.0f;  // 166.7 ms, quad out
 const int kQueueRowsY = 76, kQueueToolbarRowsY = 84, kQueueRowH = 64;
 
 const uint32_t kDefTop = 0x2A2D33u;
@@ -87,6 +89,8 @@ struct NowState {
   bool lyrics_force_unavailable = false;
   float lyrics_scroll = 0.0f;
   float lyrics_anim_px = 0.0f;
+  int lyrics_anim_dir = 0;     // +1 next line, -1 previous line, 0 settled
+  float lyrics_anim_u = 0.0f;  // 0..1 progress over kLyricsAnimFrames (quad out)
   float lyrics_scroll_base = 0.0f;
   bool lyrics_drag = false;
   bool lyrics_tap_armed = false;
@@ -200,6 +204,123 @@ bool g_np_panel_default = false;
 uint32_t g_np_panel_art = 0;
 int g_np_big_kind = 0;  // 0 none, 1 np_overlay rows 0..123, 2 np_cover_dark rows 0..311
 bool g_np_probe = true;
+
+// Round 11 cover request state. g_np_art is the desired art for the current
+// track; g_np_disp_art is the art whose pixels/panels are actually displayed
+// (they differ while a new song's 312 cover is pending and the old cover stays
+// up). g_np_wait_mask holds px levels requested and still pending for g_np_art
+// (1 = 312, 2 = 240, 4 = 360). Ready events are remembered per art so a probe
+// only calls hui_art for a level the provider says is ready (or cleared).
+uint32_t g_np_disp_art = 0;
+uint32_t g_np_wait_art = 0;
+uint8_t g_np_wait_mask = 0;
+const uint8_t kPxBit312 = 1u, kPxBit240 = 2u, kPxBit360 = 4u;
+const int kReadySlots = 4;
+uint32_t g_np_ready_art[kReadySlots] = {};
+uint8_t g_np_ready_mask[kReadySlots] = {};
+uint32_t g_np_fail_art[kReadySlots] = {};
+uint8_t g_np_fail_mask[kReadySlots] = {};
+int g_np_ready_next = 0;
+
+inline uint8_t np_px_bit(int px) {
+  return px == 312 ? kPxBit312 : px == 240 ? kPxBit240 : px == 360 ? kPxBit360 : 0u;
+}
+void np_note_art_ready(uint32_t art, int px) {
+  const uint8_t bit = np_px_bit(px);
+  if (!art || !bit) return;
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_ready_art[i] == art) {
+      g_np_ready_mask[i] |= bit;
+      return;
+    }
+  }
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_ready_art[i] == 0) {
+      g_np_ready_art[i] = art;
+      g_np_ready_mask[i] = bit;
+      return;
+    }
+  }
+  g_np_ready_art[g_np_ready_next] = art;
+  g_np_ready_mask[g_np_ready_next] = bit;
+  g_np_ready_next = (g_np_ready_next + 1) % kReadySlots;
+}
+uint8_t np_ready_bits(uint32_t art) {
+  if (!art) return 0;
+  for (int i = 0; i < kReadySlots; i++)
+    if (g_np_ready_art[i] == art) return g_np_ready_mask[i];
+  return 0;
+}
+void np_clear_ready(uint32_t art, uint8_t bits) {
+  if (!art) return;
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_ready_art[i] != art) continue;
+    if (bits == 0) {
+      g_np_ready_art[i] = 0;
+      g_np_ready_mask[i] = 0;
+    } else {
+      g_np_ready_mask[i] &= (uint8_t)~bits;
+      if (g_np_ready_mask[i] == 0) g_np_ready_art[i] = 0;
+    }
+    return;
+  }
+}
+void np_clear_all_ready() {
+  for (int i = 0; i < kReadySlots; i++) {
+    g_np_ready_art[i] = 0;
+    g_np_ready_mask[i] = 0;
+    g_np_fail_art[i] = 0;
+    g_np_fail_mask[i] = 0;
+  }
+  g_np_ready_next = 0;
+}
+void np_note_art_fail(uint32_t art, uint8_t bits) {
+  if (!art || !bits) return;
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_fail_art[i] == art) {
+      g_np_fail_mask[i] |= bits;
+      return;
+    }
+  }
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_fail_art[i] == 0) {
+      g_np_fail_art[i] = art;
+      g_np_fail_mask[i] = bits;
+      return;
+    }
+  }
+  g_np_fail_art[g_np_ready_next] = art;
+  g_np_fail_mask[g_np_ready_next] = bits;
+  g_np_ready_next = (g_np_ready_next + 1) % kReadySlots;
+}
+uint8_t np_fail_bits(uint32_t art) {
+  if (!art) return 0;
+  for (int i = 0; i < kReadySlots; i++)
+    if (g_np_fail_art[i] == art) return g_np_fail_mask[i];
+  return 0;
+}
+void np_clear_fail(uint32_t art, uint8_t bits) {
+  if (!art) return;
+  for (int i = 0; i < kReadySlots; i++) {
+    if (g_np_fail_art[i] != art) continue;
+    if (bits == 0) {
+      g_np_fail_art[i] = 0;
+      g_np_fail_mask[i] = 0;
+    } else {
+      g_np_fail_mask[i] &= (uint8_t)~bits;
+      if (g_np_fail_mask[i] == 0) g_np_fail_art[i] = 0;
+    }
+    return;
+  }
+}
+void np_wait_set(uint8_t bit) {
+  g_np_wait_art = g_np_art;
+  g_np_wait_mask |= bit;
+}
+void np_wait_clear(uint8_t bits) {
+  g_np_wait_mask &= (uint8_t)~bits;
+  if (g_np_wait_mask == 0) g_np_wait_art = 0;
+}
 
 void compute_np_bg() {
   uint64_t sr = 0, sg = 0, sb = 0;
@@ -564,90 +685,12 @@ bool ensure_np_big(int want) {
   return true;
 }
 
-// Build the 312 x 312 cover and its backdrop panels once per song/art from the
-// best available source: native 312 first (future core/pl_art), then 240, then
-// 360; never live-scaled. No-track clears them; no-cover uses the default record
-// blur. Late HUI_EV_ART sets g_np_probe so a new art is picked up once.
-bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
-  bool changed = false;
-  if (!app.has_track) {
-    const bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_base_valid ||
-                     g_np_panel_valid || g_np_big_kind != 0 || g_np_bg_top != kDefTop ||
-                     g_np_bg_bot != kDefBot;
-    g_np_valid = false;
-    g_np_show_cover = false;
-    g_np_art = 0;
-    g_np_src_px = 0;
-    g_np_base_valid = false;
-    g_np_panel_valid = false;
-    g_np_panel_default = false;
-    g_np_panel_art = 0;
-    g_np_big_kind = 0;
-    g_np_bg_top = kDefTop;
-    g_np_bg_bot = kDefBot;
-    g_np_probe = true;
-    return had;
-  }
-  const uint32_t art = no_cover_forced ? 0 : app.tr.art;
-  if (art == 0) {
-    bool had = g_np_valid || g_np_show_cover || g_np_art != 0 ||
-               (g_np_base_valid && !g_np_panel_default);
-    g_np_valid = false;
-    g_np_show_cover = false;
-    g_np_art = 0;
-    g_np_src_px = 0;
-    if (ensure_default_panels(0)) had = true;
-    g_np_probe = false;
-    return had;
-  }
-  if (g_np_art != art) {
-    if (g_np_valid || g_np_show_cover) changed = true;
-    g_np_art = art;
-    g_np_valid = false;
-    g_np_show_cover = false;
-    g_np_src_px = 0;
-    g_np_probe = true;
-  }
-  if (!g_np_probe) {
-    if (g_np_valid && g_np_show_cover && g_np_base_valid && !g_np_panel_default &&
-        g_np_panel_art == art)
-      return changed;
-    if (g_np_base_valid && g_np_panel_default && g_np_panel_art == art) return changed;
-    g_np_probe = true;
-  }
-  g_np_probe = false;
-  const uint16_t *src = ui2_cover_get(app, art, 312);
-  int kind = 312;
-  if (!src) {
-    src = ui2_cover_get(app, art, 240);
-    kind = 240;
-    if (!src) {
-      if (!hui_art_pending(art, 240)) {
-        src = ui2_cover_get(app, art, 360);
-        kind = 360;
-      }
-    }
-  }
-  if (!src) {
-    const bool pending = hui_art_pending(art, 312) || hui_art_pending(art, 240) ||
-                         hui_art_pending(art, 360);
-    if (!pending) {
-      if (g_np_show_cover) {
-        g_np_show_cover = false;
-        g_np_valid = false;
-        changed = true;
-      }
-    } else if (g_np_valid && g_np_show_cover) {
-      // Keep the old cover while the new one is still decoding.
-      return changed;
-    } else if (g_np_show_cover) {
-      g_np_show_cover = false;
-      changed = true;
-    }
-    if (ensure_default_panels(art)) changed = true;
-    return changed;
-  }
-  if (g_np_valid && g_np_show_cover && g_np_art == art) {
+// Store a fetched cover (312 exact, or 240/360 stretched once) and rebuild its
+// backdrop panels. 312 always replaces 240/360; lower sizes never downgrade an
+// already displayed cover for the same art.
+void np_store_cover(uint32_t art, int kind, const uint16_t *src, bool &changed) {
+  np_clear_fail(art, 0);
+  if (g_np_valid && g_np_show_cover && g_np_disp_art == art) {
     if (g_np_src_px == 312 || kind != 312) {
       if (!(g_np_base_valid && !g_np_panel_default && g_np_panel_art == art)) {
         build_base_panels(g_np_px);
@@ -657,7 +700,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
         g_np_panel_art = art;
         changed = true;
       }
-      return changed;
+      return;
     }
   }
   const int n = kCoverSize;
@@ -676,6 +719,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   g_np_src_px = kind;
   g_np_valid = true;
   g_np_show_cover = true;
+  g_np_disp_art = art;
   compute_np_bg();
   build_base_panels(g_np_px);
   g_np_base_valid = true;
@@ -683,6 +727,259 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   g_np_panel_default = false;
   g_np_panel_art = art;
   changed = true;
+}
+
+// Still waiting for art: keep a displayed old cover up if there is one,
+// otherwise show the default-record placeholder panels.
+void np_wait_placeholder(uint32_t art, bool old_cover_up, bool &changed) {
+  if (old_cover_up) return;
+  const bool had = g_np_valid || g_np_show_cover || g_np_disp_art != 0;
+  g_np_valid = false;
+  g_np_show_cover = false;
+  g_np_disp_art = 0;
+  if (had) changed = true;
+  if (ensure_default_panels(art)) changed = true;
+}
+
+// No size available any more: drop a stale cover and use the default record.
+void np_fail_to_default(uint32_t art, bool &changed) {
+  const bool had = g_np_valid || g_np_show_cover || g_np_disp_art != 0;
+  g_np_valid = false;
+  g_np_show_cover = false;
+  g_np_disp_art = 0;
+  if (had) changed = true;
+  if (ensure_default_panels(art)) changed = true;
+}
+
+// Build the 312 x 312 cover and its backdrop panels once per song/art from the
+// best available source: native 312 first, then 240, then 360; never
+// live-scaled. No-track clears them; no-cover uses the default record blur.
+// Round 11: always ask 312 first. On a song/art change with an old cover still
+// displayed, keep its pixels/panels up while 312 is pending (no 240/360
+// request, no per-frame hui_art) and rebuild once when 312 arrives. Only when
+// 312 is not pending (failed/unavailable) fall back 240 then 360; on startup
+// with no old cover, request 240 as a placeholder fallback while 312 decodes,
+// then upgrade to 312 once. Late HUI_EV_ART sets g_np_probe/ready bits.
+bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
+  bool changed = false;
+  if (!app.has_track) {
+    const bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
+                     g_np_base_valid || g_np_panel_valid || g_np_big_kind != 0 ||
+                     g_np_bg_top != kDefTop || g_np_bg_bot != kDefBot || g_np_wait_mask != 0;
+    g_np_valid = false;
+    g_np_show_cover = false;
+    g_np_art = 0;
+    g_np_disp_art = 0;
+    g_np_src_px = 0;
+    g_np_base_valid = false;
+    g_np_panel_valid = false;
+    g_np_panel_default = false;
+    g_np_panel_art = 0;
+    g_np_big_kind = 0;
+    g_np_bg_top = kDefTop;
+    g_np_bg_bot = kDefBot;
+    g_np_wait_art = 0;
+    g_np_wait_mask = 0;
+    np_clear_all_ready();
+    g_np_probe = true;
+    return had;
+  }
+  const uint32_t art = no_cover_forced ? 0 : app.tr.art;
+  if (art == 0) {
+    bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
+               (g_np_base_valid && !g_np_panel_default) || g_np_wait_mask != 0;
+    g_np_valid = false;
+    g_np_show_cover = false;
+    g_np_art = 0;
+    g_np_disp_art = 0;
+    g_np_src_px = 0;
+    g_np_wait_art = 0;
+    g_np_wait_mask = 0;
+    np_clear_all_ready();
+    if (ensure_default_panels(0)) had = true;
+    g_np_probe = false;
+    return had;
+  }
+  if (g_np_art != art) {
+    if (g_np_valid || g_np_show_cover) changed = true;
+    if (g_np_art) {
+      np_clear_ready(g_np_art, 0);
+      np_clear_fail(g_np_art, 0);
+    }
+    g_np_art = art;
+    g_np_wait_art = 0;
+    g_np_wait_mask = 0;
+    g_np_probe = true;
+  }
+  const bool old_cover_up = g_np_valid && g_np_show_cover && g_np_disp_art != 0;
+
+  if (g_np_wait_mask && g_np_wait_art != art) {
+    g_np_wait_mask = 0;
+    g_np_wait_art = 0;
+  }
+  uint8_t fail = np_fail_bits(art);
+  if (g_np_wait_mask && (g_np_wait_mask & fail)) {
+    // A failed art event for the current art: stop waiting on that size even
+    // if the wrapper still reports it pending, and fall back instead.
+    np_wait_clear(g_np_wait_mask & fail);
+    g_np_probe = true;
+  }
+  if (g_np_wait_mask) {
+    uint8_t cleared = 0;
+    if ((g_np_wait_mask & kPxBit312) && !hui_art_pending(art, 312)) cleared |= kPxBit312;
+    if ((g_np_wait_mask & kPxBit240) && !hui_art_pending(art, 240)) cleared |= kPxBit240;
+    if ((g_np_wait_mask & kPxBit360) && !hui_art_pending(art, 360)) cleared |= kPxBit360;
+    if (cleared) {
+      g_np_probe = true;
+    } else if (!g_np_probe) {
+      // Everything requested is still decoding and no event arrived: keep the
+      // current cover up without calling hui_art again.
+      return changed;
+    }
+  }
+  if (!g_np_probe) {
+    if (g_np_valid && g_np_show_cover && g_np_disp_art == art && g_np_base_valid &&
+        !g_np_panel_default && g_np_panel_art == art)
+      return changed;
+    if (!g_np_valid && !g_np_show_cover && g_np_base_valid && g_np_panel_default &&
+        g_np_panel_art == art)
+      return changed;
+    g_np_probe = true;
+  }
+  g_np_probe = false;
+  const uint8_t ready = np_ready_bits(art);
+
+  // 312 first, always. Skip the call while already waiting on 312 unless the
+  // provider cleared it or an event says 312 arrived; a failed event lets the
+  // 240/360 fallback run instead of asking 312 again.
+  bool try312 = false;
+  if (ready & kPxBit312) {
+    try312 = true;
+    np_clear_fail(art, kPxBit312);
+  } else if (fail & kPxBit312) {
+    try312 = false;
+  } else if (!(g_np_wait_mask & kPxBit312)) {
+    try312 = g_np_wait_mask == 0;
+  } else if (!hui_art_pending(art, 312)) {
+    try312 = true;
+  }
+  const bool tried312 = try312;
+  if (try312) {
+    const uint16_t *src = ui2_cover_get(app, art, 312);
+    np_clear_ready(art, kPxBit312);
+    if (src) {
+      np_store_cover(art, 312, src, changed);
+      g_np_wait_mask = 0;
+      g_np_wait_art = 0;
+      np_clear_ready(art, 0);
+      return changed;
+    }
+    if (hui_art_pending(art, 312)) {
+      np_wait_set(kPxBit312);
+      if (old_cover_up) return changed;
+      // No old cover (startup/first song): fall through to the 240 fallback.
+    } else {
+      np_wait_clear(kPxBit312);
+    }
+  }
+  const bool pending312 = (g_np_wait_mask & kPxBit312) != 0;
+  if (pending312 && old_cover_up) return changed;
+  if (pending312 && !tried312) {
+    // No old cover and 312 still pending: only touch a fallback size that was
+    // already requested (ready event or pending cleared); do not re-request.
+    const bool fb_wait = (g_np_wait_mask & (kPxBit240 | kPxBit360)) != 0;
+    const bool fb_ready = (ready & (kPxBit240 | kPxBit360)) != 0;
+    if (!fb_wait && !fb_ready) {
+      np_wait_placeholder(art, old_cover_up, changed);
+      return changed;
+    }
+  }
+
+  // 240 fallback: only used when 312 is not pending, or on startup while 312
+  // decodes so a cover can appear early; 312 still upgrades it once later.
+  const bool skip240 = (fail & kPxBit240) && !(ready & kPxBit240);
+  if (!skip240) {
+    if (ready & kPxBit240) np_clear_fail(art, kPxBit240);
+    if (g_np_wait_mask & kPxBit240) {
+      if ((ready & kPxBit240) || !hui_art_pending(art, 240)) {
+        const uint16_t *src = ui2_cover_get(app, art, 240);
+        np_clear_ready(art, kPxBit240);
+        if (src) {
+          np_store_cover(art, 240, src, changed);
+          np_wait_clear(kPxBit240 | kPxBit360);
+          np_clear_ready(art, kPxBit360);
+          return changed;
+        }
+        if (hui_art_pending(art, 240)) {
+          np_wait_set(kPxBit240);
+          np_wait_placeholder(art, old_cover_up, changed);
+          return changed;
+        }
+        np_wait_clear(kPxBit240);
+      } else {
+        np_wait_placeholder(art, old_cover_up, changed);
+        return changed;
+      }
+    } else if (!(g_np_wait_mask & kPxBit360)) {
+      const uint16_t *src = ui2_cover_get(app, art, 240);
+      if (src) {
+        np_store_cover(art, 240, src, changed);
+        np_wait_clear(kPxBit240 | kPxBit360);
+        np_clear_ready(art, kPxBit240 | kPxBit360);
+        return changed;
+      }
+      np_clear_ready(art, kPxBit240);
+      if (hui_art_pending(art, 240)) {
+        np_wait_set(kPxBit240);
+        np_wait_placeholder(art, old_cover_up, changed);
+        return changed;
+      }
+      np_wait_clear(kPxBit240);
+    }
+  }
+
+  // 360 fallback (only when 240 is not pending, as before).
+  const bool skip360 = (fail & kPxBit360) && !(ready & kPxBit360);
+  if (!skip360) {
+    if (ready & kPxBit360) np_clear_fail(art, kPxBit360);
+    if (g_np_wait_mask & kPxBit360) {
+      if ((ready & kPxBit360) || !hui_art_pending(art, 360)) {
+        const uint16_t *src = ui2_cover_get(app, art, 360);
+        np_clear_ready(art, kPxBit360);
+        if (src) {
+          np_store_cover(art, 360, src, changed);
+          np_wait_clear(kPxBit360);
+          return changed;
+        }
+        if (hui_art_pending(art, 360)) {
+          np_wait_set(kPxBit360);
+          np_wait_placeholder(art, old_cover_up, changed);
+          return changed;
+        }
+        np_wait_clear(kPxBit360);
+      } else {
+        np_wait_placeholder(art, old_cover_up, changed);
+        return changed;
+      }
+    } else {
+      const uint16_t *src = ui2_cover_get(app, art, 360);
+      if (src) {
+        np_store_cover(art, 360, src, changed);
+        np_wait_clear(kPxBit360);
+        np_clear_ready(art, kPxBit360);
+        return changed;
+      }
+      np_clear_ready(art, kPxBit360);
+      if (hui_art_pending(art, 360)) {
+        np_wait_set(kPxBit360);
+        np_wait_placeholder(art, old_cover_up, changed);
+        return changed;
+      }
+      np_wait_clear(kPxBit360);
+    }
+  }
+
+  np_fail_to_default(art, changed);
   return changed;
 }
 
@@ -1631,6 +1928,8 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
         st.lyrics_drag = false;
         st.lyrics_scroll = 0.0f;
         st.lyrics_anim_px = 0.0f;
+        st.lyrics_anim_dir = 0;
+        st.lyrics_anim_u = 0.0f;
         st.lyrics_force_loading = false;
         st.lyrics_force_unavailable = false;
         st.controls_open = true;
@@ -1665,6 +1964,8 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
         st.lyrics_open = true;
         st.lyrics_scroll = 0.0f;
         st.lyrics_anim_px = 0.0f;
+        st.lyrics_anim_dir = 0;
+        st.lyrics_anim_u = 0.0f;
         st.lyrics_force_loading = false;
         st.lyrics_force_unavailable = false;
         ui2_lyrics_start(app);
@@ -1700,6 +2001,8 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
       st.lyrics_drag = false;
       st.lyrics_scroll = 0.0f;
       st.lyrics_anim_px = 0.0f;
+      st.lyrics_anim_dir = 0;
+      st.lyrics_anim_u = 0.0f;
       st.lyrics_force_loading = false;
       st.lyrics_force_unavailable = false;
       st.controls_open = true;
@@ -1729,6 +2032,8 @@ void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
       ui2_lyrics_start(app);
       st.lyrics_scroll = 0.0f;
       st.lyrics_anim_px = 0.0f;
+      st.lyrics_anim_dir = 0;
+      st.lyrics_anim_u = 0.0f;
       dirty = true;
     }
   }
@@ -1739,25 +2044,40 @@ void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
     const int cnt = app.lyrics_count;
     if (cur != st.last_lyrics_cur || stt != st.last_lyrics_state || cnt != st.last_lyrics_count ||
         app.lyrics_track != st.last_lyrics_track) {
-      if (cur >= 0 && st.last_lyrics_cur >= 0 && cur == st.last_lyrics_cur + 1)
-        st.lyrics_anim_px = 42.0f;
-      else if (cur >= 0 && st.last_lyrics_cur >= 0 && cur == st.last_lyrics_cur - 1)
-        st.lyrics_anim_px = -42.0f;
+      if (cur >= 0 && st.last_lyrics_cur >= 0 && cur == st.last_lyrics_cur + 1) {
+        st.lyrics_anim_dir = 1;
+        st.lyrics_anim_u = 0.0f;
+        st.lyrics_anim_px = (float)kLyricsLinePitch;
+      } else if (cur >= 0 && st.last_lyrics_cur >= 0 && cur == st.last_lyrics_cur - 1) {
+        st.lyrics_anim_dir = -1;
+        st.lyrics_anim_u = 0.0f;
+        st.lyrics_anim_px = -(float)kLyricsLinePitch;
+      }
       st.last_lyrics_cur = cur;
       st.last_lyrics_state = stt;
       st.last_lyrics_count = cnt;
       st.last_lyrics_track = app.lyrics_track;
       dirty = true;
     }
-    if (st.lyrics_anim_px != 0.0f) {
-      const float step = dt > 0.0f ? dt * 252.0f : 42.0f;  // 42 px in 10 frames
-      if (st.lyrics_anim_px > 0.0f) {
-        st.lyrics_anim_px -= step;
-        if (st.lyrics_anim_px < 0.0f) st.lyrics_anim_px = 0.0f;
+    if (st.lyrics_anim_dir != 0) {
+      // Quad out over 10 frames (166.7 ms): displacement from the old line is
+      // 42 * (1 - (1-u)^2). The offset added to the settled line positions is
+      // the remaining 42 * (1-u)^2, so it reaches exactly 0 at the end.
+      if (dt > 0.0f)
+        st.lyrics_anim_u += dt / kLyricsAnimSec;
+      else
+        st.lyrics_anim_u = 1.0f;
+      if (st.lyrics_anim_u >= 1.0f) {
+        st.lyrics_anim_u = 1.0f;
+        st.lyrics_anim_dir = 0;
+        st.lyrics_anim_px = 0.0f;
       } else {
-        st.lyrics_anim_px += step;
-        if (st.lyrics_anim_px > 0.0f) st.lyrics_anim_px = 0.0f;
+        const float remain = 1.0f - quad_out(st.lyrics_anim_u);
+        st.lyrics_anim_px = (float)st.lyrics_anim_dir * (float)kLyricsLinePitch * remain;
       }
+      dirty = true;
+    } else if (st.lyrics_anim_px != 0.0f) {
+      st.lyrics_anim_px = 0.0f;
       dirty = true;
     }
   }
@@ -2197,6 +2517,7 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     st.edit_mode = (page.launch.mode == 1);
     queue_sync_list(app, page, st, true);
     g_np_probe = true;
+    if (app.tr.art) np_clear_fail(app.tr.art, 0);
     ensure_np_cover(app, false);
   } else {
     const int mode = page.launch.mode;
@@ -2225,6 +2546,7 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     st.out_selected = port_to_option(app.pb.port);
     st.vol_frac = app.pb.volume / 100.0f;
     g_np_probe = true;
+    if (app.tr.art) np_clear_fail(app.tr.art, 0);
     if (ensure_np_cover(app, mode == UI2_NP_MODE_QUEUE ? false : st.no_cover_forced))
       app.dirty = true;
     if (st.lyrics_open) {
@@ -2291,7 +2613,17 @@ void now_leave(Ui2App &app, Ui2Page &page) {
 void now_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
   NowState &st = now_state(page);
   if (ev.type == HUI_EV_ART) {
-    // Re-evaluate the cover once on the next update; force a dirty frame.
+    // Remember which size/id arrived so the next probe calls hui_art once for
+    // the ready size (312 first) without polling while a request is pending.
+    if (ev.value > 0) {
+      np_note_art_ready(ev.id, ev.value);
+    } else if (ev.value < 0 && ev.id) {
+      // Engine art error: core already cleared pending for this art; mark the
+      // sizes we were waiting on as failed so the 240/360 fallback runs.
+      const uint8_t bits = (ev.id == g_np_art && g_np_wait_mask) ? g_np_wait_mask
+                                                                  : kPxBit312;
+      np_note_art_fail(ev.id, bits);
+    }
     g_np_probe = true;
     if (ev.value > 0) app.dirty = true;
   } else if (ev.type == HUI_EV_QUEUE) {

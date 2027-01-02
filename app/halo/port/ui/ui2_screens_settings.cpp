@@ -186,6 +186,11 @@ struct SState {
   bool scanning = false;
   uint32_t scan_start_ms = 0;
 
+  // Wi-Fi password keyboard (round 11): network SSID is the page title while
+  // open; the previous title is restored when the keyboard closes/leaves.
+  bool wifi_kb_active = false;
+  char wifi_kb_prev_title[64] = {0};
+
   // Periodic list refresh.
   uint32_t refresh_ms = 0;
 
@@ -674,6 +679,37 @@ void wifi_kb_done(Ui2App &app, const char *text) {
   else
     ui2_toast_push(app, "Connecting");
   refresh_wifi_list(app);
+  ui2_app_dirty(app);
+}
+
+// Wi-Fi password keyboard (round 11). The top bar shows the network name while
+// the keyboard is open; the field uses a lock instead of the search magnifier,
+// and the white area above the keys shows the exact SSID plus a short hint.
+void wifi_kb_open_password(Ui2App &app, Ui2Page &page, const char *ssid) {
+  SState &st = state_of(page);
+  char name[33];
+  copy_str(name, sizeof(name), (ssid && ssid[0]) ? ssid : "Wi-Fi");
+  copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), name);
+  copy_str(st.wifi_kb_prev_title, sizeof(st.wifi_kb_prev_title), page.title);
+  copy_str(page.title, sizeof(page.title), name);
+  ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
+  st.wifi_kb_active = true;
+  ui2_keyboard_set_icon(app, "sign_lock");
+  ui2_keyboard_set_heading(app, name, "Enter the Wi-Fi password");
+  ui2_app_dirty(app);
+}
+
+void wifi_kb_restore(Ui2App &app, Ui2Page &page) {
+  SState &st = state_of(page);
+  if (!st.wifi_kb_active) return;
+  st.wifi_kb_active = false;
+  if (st.wifi_kb_prev_title[0])
+    copy_str(page.title, sizeof(page.title), st.wifi_kb_prev_title);
+  else
+    copy_str(page.title, sizeof(page.title), "Wi-Fi");
+  st.wifi_kb_prev_title[0] = 0;
+  ui2_keyboard_set_icon(app, "");
+  ui2_keyboard_set_heading(app, "", "");
   ui2_app_dirty(app);
 }
 
@@ -2252,7 +2288,7 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
   const bool disabled = !ok || (v.flags & VF_SL_DIS) != 0;
   if (band_text(62)) {
     ui2_text_style(disabled ? UI2_TS_ROW_OFF : UI2_TS_HEAD, v.head, 16, 62, 0, 260);
-    if (v.valtxt[0]) ui2_text_style(UI2_TS_HEAD, v.valtxt, 344, 62, 2, 80);
+    if (v.valtxt[0]) ui2_text_style(UI2_TS_HEAD, v.valtxt, 344, 62, 2, 140);
   }
 
   if (band_touches(69, 72)) {
@@ -2267,16 +2303,6 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
       if (band_text(112)) {
         ui2_text_style(UI2_TS_SUB, "0", 16, 112, 0, 30);
         ui2_text_style(UI2_TS_SUB, "100", 344, 112, 2, 36);
-      }
-    } else if (setting == HUI_SET_IDLE_OFF_MIN) {
-      if (band_text(112)) {
-        ui2_text_style(UI2_TS_SUB, "Off", 16, 112, 0, 60);
-        ui2_text_style(UI2_TS_SUB, "120 min", 344, 112, 2, 80);
-      }
-    } else if (setting == HUI_SET_TZ_MINUTES) {
-      if (band_text(112)) {
-        ui2_text_style(UI2_TS_SUB, "UTC-12:00", 16, 112, 0, 90);
-        ui2_text_style(UI2_TS_SUB, "UTC+14:00", 344, 112, 2, 90);
       }
     }
   }
@@ -2293,6 +2319,23 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
     else {
       ui2_nine("track_light", sl.x, sl.y, sl.w, sl.h);
       ui2_pic_draw_name_a("knob", ui2_slider_geom(sl, frac).knob_x, ui2_slider_geom(sl, frac).knob_y, 128);
+    }
+  }
+  // Player Off / Time Zone range labels sit on the clear line above the knob
+  // (card white interior y74..135, knob y87..124), drawn after the slider.
+  // Baseline 86 gives ink y74..85: inside the card, 1 px clear of the knob,
+  // and clear of the track/knob at every knob position.
+  if (band_touches(69, 72)) {
+    if (setting == HUI_SET_IDLE_OFF_MIN) {
+      if (band_text(86)) {
+        ui2_text_style(UI2_TS_SUB, "Off", 16, 86, 0, 60);
+        ui2_text_style(UI2_TS_SUB, "120 min", 344, 86, 2, 80);
+      }
+    } else if (setting == HUI_SET_TZ_MINUTES) {
+      if (band_text(86)) {
+        ui2_text_style(UI2_TS_SUB, "UTC-12:00", 16, 86, 0, 90);
+        ui2_text_style(UI2_TS_SUB, "UTC+14:00", 344, 86, 2, 90);
+      }
     }
   }
   if (v.foot_lines > 0) draw_foot(v.l1, v.l2[0] ? v.l2 : nullptr, 69 + 72 + 24);
@@ -3319,6 +3362,9 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
+  // Password keyboard closed (Done, Cancel, back, reset): restore the Wi-Fi
+  // page title and clear the password icon/heading/hint.
+  if (st.wifi_kb_active && !ui2_keyboard_is_open(app)) wifi_kb_restore(app, page);
   if (app.caps.wifi) {
     const bool scanning_now = app.services.wifi_scanning != 0;
     const bool was = g_wifi_was_scanning;
@@ -3384,8 +3430,7 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
           const hui_wifi_net &wn = g_wifi[ni];
           if (!wn.connected) {
             if (wn.secured && !wn.saved) {
-              copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), wn.ssid);
-              ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
+              wifi_kb_open_password(app, page, wn.ssid);
             } else {
               int rc = hui_wifi_connect(wn.ssid, "");
               if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
@@ -4032,6 +4077,11 @@ const int kTimeRowH = 28;
 const int kTimePanelY = 36;
 const int kTimePanelH = 110;
 const int kTimeDateY = 152;
+// NANO7-SPEC section 8 picker selection band: 53 px high (top..bottom lines
+// inclusive), measured stops AFAFAF / 7A7B7C..68696A / hard 4F5051..4A4B4D /
+// 565758, then two 272727 shadow rows below.
+const int kTimeBandHalf = 26;
+const int kTimeBandShadow = 2;
 const int kTimeCardY = 272;
 const int kTimeBtnY = 416;
 const int kTimeBtnH = 48;
@@ -4278,18 +4328,42 @@ void time_wheel_geom(bool h24, int &ncols, int cols[3], int centers[3]) {
   }
 }
 
+uint32_t lerp_rgb(uint32_t a, uint32_t b, int i, int last) {
+  if (last <= 0) return i <= 0 ? a : b;
+  const int ar = (int)((a >> 16) & 0xFF), ag = (int)((a >> 8) & 0xFF), ab = (int)(a & 0xFF);
+  const int br = (int)((b >> 16) & 0xFF), bg = (int)((b >> 8) & 0xFF), bb = (int)(b & 0xFF);
+  const int r = (ar * (last - i) + br * i + last / 2) / last;
+  const int g = (ag * (last - i) + bg * i + last / 2) / last;
+  const int bl = (ab * (last - i) + bb * i + last / 2) / last;
+  return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
 void draw_time_wheel_panel(const ViewSnap &v, int panel_y, const int cols[3], const int centers[3],
                            int ncols, int logical_offset) {
   (void)logical_offset;
   if (!band_touches(panel_y, kTimePanelH)) return;
   ui2_nine("card_dark", 12, panel_y, 336, kTimePanelH);
   const int center = panel_y + kTimePanelH / 2;
-  const int band_top = center - kTimeRowH / 2;
-  const int band_bot = center + kTimeRowH / 2;
-  if (band_touches(band_top, kTimeRowH)) {
-    ui2_fill_alpha(18, band_top, 341, band_bot, 0xFFFFFF, 18);
-    ui2_fill_alpha(18, band_top, 341, band_top, 0x9AA3AD, 150);
-    ui2_fill_alpha(18, band_bot, 341, band_bot, 0x8A9098, 150);
+  const int band_top = center - kTimeBandHalf;
+  const int band_bot = center + kTimeBandHalf;
+  const int band_rows = (band_bot - band_top + 1) + kTimeBandShadow;
+  if (band_touches(band_top, band_rows)) {
+    // 1 px light line, upper gradient (26 rows), hard step to the lower
+    // gradient (25 rows), 1 px dark line, 2 shadow rows. Clipped to card
+    // interior x18..341 like the card art.
+    ui2_fill_alpha(18, band_top, 341, band_top, 0xAFAFAF, 255);
+    for (int i = 0; i < kTimeBandHalf; i++) {
+      const int y = band_top + 1 + i;
+      ui2_fill_alpha(18, y, 341, y, lerp_rgb(0x7A7B7C, 0x68696A, i, kTimeBandHalf - 1), 255);
+    }
+    const int lower_n = kTimeBandHalf - 1;
+    for (int i = 0; i < lower_n; i++) {
+      const int y = center + 1 + i;
+      ui2_fill_alpha(18, y, 341, y, lerp_rgb(0x4F5051, 0x4A4B4D, i, lower_n - 1), 255);
+    }
+    ui2_fill_alpha(18, band_bot, 341, band_bot, 0x565758, 255);
+    for (int i = 1; i <= kTimeBandShadow; i++)
+      ui2_fill_alpha(18, band_bot + i, 341, band_bot + i, 0x272727, 255);
   }
   for (int ci = 0; ci < ncols; ci++) {
     const int c = cols[ci];
@@ -4737,6 +4811,10 @@ void ops_leave(Ui2App &app, Ui2Page &page) {
   } else if (page.screen == UI2_SCR_WIFI) {
     SState &st = state_of(page);
     st.scanning = false;
+    if (st.wifi_kb_active) {
+      if (ui2_keyboard_is_open(app)) ui2_keyboard_close(app);
+      wifi_kb_restore(app, page);
+    }
   }
 }
 
@@ -4881,8 +4959,18 @@ const Ui2ScreenOps *ui2_group_settings_ops(int screen) {
 }
 
 void ui2_group_settings_tick(Ui2App &app, float dt) {
-  (void)app;
   (void)dt;
+  if (ui2_keyboard_is_open(app)) return;
+  // Restore any open Wi-Fi password page (title/icon/heading/hint) as soon as
+  // the keyboard closes, including during pop/push transitions when the page's
+  // own update is skipped.
+  const int depth = ui2_nav_depth();
+  for (int i = 1; i <= depth; i++) {
+    Ui2Page *p = ui2_nav_at(i);
+    if (!p || p->screen != UI2_SCR_WIFI) continue;
+    SState &st = state_of(*p);
+    if (st.wifi_kb_active) wifi_kb_restore(app, *p);
+  }
 }
 
 int ui2_group_settings_test_state(Ui2App &app, const char *name) {
@@ -5126,14 +5214,22 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (strcmp(name, "wifi_keyboard") == 0 || strcmp(name, "wifi_password") == 0) {
     test_radio_wifi(app, true, true, true);
     int rc = open_state(UI2_SCR_WIFI);
-    copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), "Attic");
+    if (rc != 0) return rc;
+    char ssid[33];
+    copy_str(ssid, sizeof(ssid), "Attic");
     for (int i = 0; i < g_wifi_n; i++) {
       if (g_wifi[i].secured && !g_wifi[i].saved) {
-        copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), g_wifi[i].ssid);
+        copy_str(ssid, sizeof(ssid), g_wifi[i].ssid);
         break;
       }
     }
-    ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
+    Ui2Page *page = ui2_nav_top();
+    if (page && page->screen == UI2_SCR_WIFI)
+      wifi_kb_open_password(app, *page, ssid);
+    else {
+      copy_str(g_wifi_ssid, sizeof(g_wifi_ssid), ssid);
+      ui2_keyboard_open(app, "Password", "", 32, wifi_kb_done);
+    }
     return rc;
   }
 

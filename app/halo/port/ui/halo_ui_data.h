@@ -428,9 +428,9 @@ int  hui_list_rows(uint32_t list, int first, int n, hui_row *out); /* pl_list_ro
 int  hui_list_letter(uint32_t list, uint8_t letter); /* pl_list_letter */
 void hui_list_close(uint32_t list);            /* pl_list_close */
 
-/* ---- cover art (px one of 64,120,240,360; NULL while absent).  Core pointer
- * stays valid until the next pl_poll; fake pointer until a later hui_art call
- * for the same px. ---------------------------------------------------------- */
+/* ---- cover art (px one of 64,120,240,312,360; NULL while absent).  Core
+ * pointer stays valid until the next pl_poll; fake pointer until a later
+ * hui_art call for the same px. -------------------------------------------- */
 const uint16_t *hui_art(uint32_t art, int px); /* pl_art */
 int  hui_art_pending(uint32_t art, int px);     /* 1: load in flight, event follows */
 
@@ -505,10 +505,23 @@ void hui_get_diagnostics(hui_diagnostics *out);
 void hui_fake_set_delay_frames(int frames);
 int  hui_fake_delay_frames(void);
 /* Generated library: albums 1..400, songs 0..5000 (songs 0 = empty library).
- * (0, 0) restores the default 56-track fake.  Rebuilds immediately and
+ * (0, 0) restores the default 56-track fake.  (-1, 0) selects the round 11
+ * sort-order test library (18 fixed tracks).  Rebuilds immediately and
  * clears open lists/queue.  IDs: tracks 1..songs, albums 1001+, artists
  * 2001+, genres 3001+, folders 4001+, playlists 5001+. */
 void hui_fake_set_large_library(int albums, int songs);
+/* Round 11 sort-order test library (fake only; core no-op): on=1 replaces the
+ * active library with 18 fixed tracks whose titles cover accented Latin
+ * (Aerial, Ångström, Éclair, eclair), duplicate case (APPLE, Apple, apple),
+ * natural numbers (01 Zero, 1 One, 2 Track, 10 Track, 100 Hundred), Cyrillic
+ * (Дом, Яблоко), CJK (月光) and punctuation (!Bang, (Intro)), plus Zebra.
+ * Sorted A-Z first then '#' last: Aerial is row 0 (letter 'A'), 月光 is the
+ * last row (letter '#'), and hui_list_letter('#') is the '#' block start.
+ * on=0 restores the default seeded 56-track library exactly like
+ * hui_fake_set_large_library(0, 0); the setting persists across hui_init. */
+static inline void hui_fake_set_sort_test_tracks(int on) {
+  hui_fake_set_large_library(on ? -1 : 0, 0);
+}
 void hui_fake_set_empty_library(int on);
 /* Fixed scan status/progress; running=1 holds it until changed or cancelled. */
 void hui_fake_set_scan_status(int running, uint32_t files, uint32_t tracks,

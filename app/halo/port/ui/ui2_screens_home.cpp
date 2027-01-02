@@ -73,6 +73,19 @@ int resting_page(const HaloPager &p) {
   return pg;
 }
 
+// Page shown by the dots: updated only when the pager is really at rest, so a
+// release stops at halo_pager_go's page target but the dot changes at the end
+// (UI2-SPEC 8, NANO7-SPEC 9.5).
+struct HomePriv {
+  uint8_t settled_page;
+};
+
+bool pager_at_rest(const Ui2Page &page) {
+  const HaloPager &p = page.pager;
+  return !p.drag && !page.pager_frozen && fabsf(p.off.x - (float)p.page) < 0.0015f &&
+         fabsf(p.off.v) < 0.02f;
+}
+
 // Whole-pixel page shift. Directional at the rubber ends so a slow drag never
 // stalls; exact at rest (0 or 360).
 int page_shift_px(float off) {
@@ -270,6 +283,8 @@ void home_enter(Ui2App &app, Ui2Page &page) {
   page.pager_regrab = false;
   page.pager_frozen = false;
   page.pressed_row = -1;
+  HomePriv *st = ui2_priv<HomePriv>(page);
+  st->settled_page = 0;
 }
 
 void home_update(Ui2App &app, Ui2Page &page, float dt) {
@@ -280,12 +295,22 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
     return;
   }
   if (f.pressed) app.test_home_pressed = -1;
+  HomePriv *st = ui2_priv<HomePriv>(page);
   const float prev_off = page.pager.off.x;
-  const int prev_page = page.pager.page;
+  const int prev_settled = (int)st->settled_page;
   home_pager_update(page, dt);
   // A slide moves only the icons and labels, rows 32 to 457: the bar and the dots stand still.
   if (page.pager.off.x != prev_off) halo_damage(0, UI2_BAR_H, HALO_W - 1, kLabelBaseY[2] - kLabelUp + kLabelH);
-  if (page.pager.page != prev_page) app.dirty = true;
+  if (pager_at_rest(page)) {
+    int pg = page.pager.page;
+    if (pg < 0) pg = 0;
+    if (pg >= kPages) pg = kPages - 1;
+    st->settled_page = (uint8_t)pg;
+  }
+  if (st->settled_page != prev_settled) {
+    // The dot (x 166/182, y 461, 12 x 12) changes only now, when the page rests.
+    halo_damage(160, kDotY - 2, 199, kDotY + 14);
+  }
 
   // Pressed icon under a still finger (never while the pager is dragged).
   int pressed = -1;
@@ -349,9 +374,10 @@ void home_draw(Ui2App &app, Ui2Page &page) {
     }
   }
 
-  // Page dots: stand still; the active dot is the pager's page target, which
-  // only changes when a drag is released (home_swipe_half keeps dot_on at 166).
-  const int cur_page = clampf((float)page.pager.page, 0.0f, 1.0f) < 0.5f ? 0 : 1;
+  // Page dots: stand still; the active dot is the settled page, changed only
+  // once the pager rests after a release (home_swipe_half keeps dot_on at 166).
+  const HomePriv *st = ui2_priv<HomePriv>(page);
+  const int cur_page = st->settled_page < 1 ? 0 : 1;
   for (int d = 0; d < 2; d++) {
     const int x = 180 - 14 + d * 16;
     if (!ui2_pic_draw_name(d == cur_page ? "dot_on" : "dot_off", x, kDotY)) {

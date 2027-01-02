@@ -1882,3 +1882,295 @@ Both builds emitted only the pre-existing vendor `HALO_INLINE` warning. Strict s
 - Wi-Fi “done + empty” after a **completed** search is not reachable with the current fixed fake seed (a completed scan always yields the seeded networks); hosttest covers idle empty `No networks` after forgetting saved networks (scanning false, list empty) and BT cancel-empty `No devices`. Busy animation dirty counts are checked for both radios; live `bt_scanning`/`wifi_scan` kStates intentionally show idle dirty=12/presents=12 while the search runs (damage remains 0/0).
 - All row-reachable settings pages were opened by real row taps; catalogue pages without any Settings row (`Shuffle`, `Repeat`, `Gapless` page, `USB`, `Storage`) were verified by direct push/`state_enter` arg checks and existing catalogue renders, not by tapping a non-existent row. Time wheel interaction covers hour tap/drag, 12h minute/AM-PM drag, day/month/year taps, 24h switch, timezone slider, Save/Cancel, and aliases; exhaustive wrap/leap-year boundary combinations were not enumerated.
 - Parallel agents' working-tree edits (`ui2/*`, `halo_ui_data*`, `app/core/services/*`) were present during final runs; this role edited only `app/halo/port/hosttest/hosttest.cpp` and this report.
+
+# R11. Round 11 hosttest coverage and exact final runs (#840, #889/#890 keyboard addendum)
+
+Owner: `ui2-r11-hosttest`. Date: 2027-01-02. Base HEAD `aa6199e` plus the
+round-11 working-tree edits (app/library/now/fake/keyboard/settings/home) and
+claude's concurrent `app/core` edits. Files written by this role only:
+`app/halo/port/hosttest/hosttest.cpp` and this report (`hosttest/build.sh`,
+`png.h` and every UI/data/core/vendor/build/assets/doc file were not edited).
+No commit/push, no device/adb/emulator/flashing, no Apple art/fonts/screenshots,
+no GPL/LGPL, no private/secrets. Only fake seed names (`Attic`, `Home`,
+`Test Network`) appear in keyboard tests/report.
+
+Labels: **verified/measured** = ran on Hyperion or this host; **observed** =
+read in source/reports; **not run** = not exercised on the player.
+
+## R11.1 What the harness now covers
+
+Preserved every round 1-10 contract (38 catalogue screens, 157 named states =
+195 renders, 210 PNGs, all-pairs 1406, render/damage/idle, widgets/draw/art,
+motion, delayed answers, etc.). No new named states/PNGs were added and no
+existing check was removed; expectations intentionally updated for S4/S7 and
+the 3-page keyboard cycle.
+
+- **Blank first page (#840 item 1).** Fresh Music Menu taps to Songs (y=320)
+  for delay frames 0..4 and to Artists (y=192) for delay 2, plus a Home ->
+  Playlists zoom tap for delay 2. Uses `ui2_app_test_transition_pending()`,
+  `_push_wait()`, `_transition_tap_ms()`, `_transition_wait_ms()` and the
+  existing transition hooks. Delay 0 starts PUSH on the tap tick (0 pending
+  frames); delays 1..4 wait exactly 1..4 pending frames on the parent (settings
+  stack top is the child, parent kept blue tapped row with `pressed_row` 3/4/2,
+  outside-row pixels unchanged across wait frames, `wait_ms == halo_ms -
+  tap_ms` and `<80`). Every one of the 17 PUSH frames has `list.answered`, its
+  kept child (`ui2_keep_B`) rows y>=38 pixel-identical to the immediate child
+  reference (real row content, no white loading rows), kept parent blue row
+  preserved, framebuffer equal to the parent/child kept-page blit for the
+  computed ease `s=1-(1-t)^2`, and `trans_mode`/`pressed_row` correct; after
+  finish parent `pressed_row==-1`, final screen equals the immediate reference,
+  damage/idle clean. Deadline delay 8: pending 5 frames, max wait 66 ms, slide
+  returns at 83 ms; first slide frame kept child has loading rows (dark text ink
+  <60, differs from reference >5000), slide 17 frames, final rows equal
+  reference. Cancel paths while pending (delay 20): `ui2_nav_pop` restores the
+  parent pixels/title; `ui2_nav_home` clears to Home; new `ui2_nav_push` cancels
+  old wait and clears the old parent pressed row; `halo_music_ui_screen_show(0)`
+  reset clears to Home; no late slide after 20 frames. `ui2_app_test_set_transitions(0)`
+  while pending jumps to the child immediately; transitions-off fresh tap shows
+  the child on the tap tick with parent pressed cleared and no PUSH frames;
+  turning transitions back on for later checks.
+- **Late covers (#840 item 1 cover rule).** With fake delay 8 and cleared
+  fake/app art caches, Albums first album row (y96) and Artists row 0 (y32, bar
+  shadow rows 32..37 excluded) answer at frame 8, show the shipped `cover_64`
+  picture pixel-exact for exactly 8 frames (cols 0..62, never blank/white), then
+  update at frame 16 to the real `ui2_cover_get(...,64)` pixels and stay stable.
+  Album page opened with `art=0` (`album_page`) header (16,50) shows shipped
+  `cover_120` at frames 8..15 then real art at frame 16. `hui_fake_set_art_unavailable(1)`
+  keeps rows and header on the shipped default record every checked frame (no
+  real art, no blank). The library 12-album/200-song scroll case checks every
+  visible cover cell during 10 drag frames + before/after has >1000 non-white
+  pixels (no blank square). Row cache invalidation is proved by the pixel
+  change + `damage_check()` 0/0 + 10-frame idle clean after arrival.
+- **Sort order / letters (#840 item 2).** `hui_fake_set_sort_test_tracks(1)`
+  checked at data level for Songs/Artists/Albums, ascending and
+  `HUI_SORT_NAME_DOWN`: exact 18-title order (Aerial, Ångström, APPLE, Apple,
+  apple, eclair, Éclair, Zebra, !Bang, (Intro), 1 One, 01 Zero, 2 Track,
+  10 Track, 100 Hundred, Дом, Яблоко, 月光), per-row letters, exact reverse on
+  down, `hui_list_letter` A=0/E=5/Z=7/#=8/M=-1/B=-1/lowercase a=-1 on up,
+  #=0/A=13/M=-1 on down; UI rows show Aerial top on Artists/Albums/Songs (with
+  All Songs/Shuffle rows intact). Index strip pop-up tested on
+  `artists_index`/`albums_index`/`songs_index` with drag to top, tap y45, drag
+  to bottom y479 and tap y479: rail char `A`/`S`/`#`, dark tile + bright glyph
+  ink counts (A ~7025-7033, S 7317, # ~7015-7336 dark ~12k), scroll top=32 or
+  bottom expected, last data row 月光/# visible with ink. Reset
+  (`hui_fake_set_sort_test_tracks(0)`) restores default 56 songs / 6 artists /
+  6 albums, top Aerial Lines (A), last Zebra Skies (Z), `hui_list_letter('#')==-1`,
+  and seeded Songs re-renders.
+- **312 art (#840 item 3).** Fake checks: 312 immediate returns pixels/pending
+  0; delayed returns NULL/pending 1, repeat keeps one pending but counts calls;
+  due tick clears pending, emits `HUI_EV_ART id/312`, cached read succeeds;
+  unavailable returns NULL/pending 0 and counts 1. NP old-cover case: choose a
+  new track with different art (track info immediate via delay 0, then delay 20,
+  paused), first frame requests exactly 1 art (312), `hui_art_pending(312)=1`,
+  pending 240/360=0, old cover and side panels pixel-identical; 19 waiting
+  frames keep request count 1 and old pixels; decode frame requests total 2,
+  cover changes and interior (1..310) equals 312 source pixels exactly; idle
+  frames 0 reads/0 pixel change. Startup no-old-cover with cached 240 + delayed
+  312: first frame one 312 request, 240 placeholder pixels exact for 4 frames,
+  then 312 exact upgrade once (total requests 2). Stock both-pending startup
+  (312+240 delay 5): enter requests 2, wait 0 extra, decode frame total 3 (312
+  only; 240 never fetched even after its late event). Fallback tests using app
+  cache preload + fake unavailable: 312 fail -> 240 stretched pixels exact
+  (requests 1); 312+240 fail -> 360 stretched exact (requests 2); all fail ->
+  default record matching `now_playing_no_cover` (requests 3, pending clear).
+  No-cover/no-track clear old cover region (>20k px change) and no-track cover
+  equals default record region; damage/idle clean.
+- **S1 toast.** Direct push check: `toast_until_ms - halo_ms() == 2000`;
+  second push queues (`qn=1`, active stays first); overlay pixels present after
+  first frame and at elapsed 1900 ms; fade starts at 2000 ms (anim drops below 1,
+  6 fade frames); second starts at 2083 ms and is gone 2084 ms later (~125
+  frames); Home restored, damage/idle clean; queue cap 4 drops oldest in order
+  (T3..T6). Existing 2 s auto-dismiss checks and comments updated.
+- **S2 Home dots.** Slow 0->1 and 1->0 swipes (20 drag frames + hold/release):
+  dot stays old on every drag and release frame while `pager.page` is the target
+  and `off` is still moving (including off<1.0>,<0.0>), flips only when
+  `|off - page| < 0.0015` at rest (flip frame log off=1.0000 / 0.0000); partial
+  drag snaps back keeping page-0 dot; damage/idle clean.
+- **S3 back swipe.** Albums swipe 40->340 (dx300, rem60): `trans_start_dx=300`,
+  `trans_dur=0.1333`, 8 POP frames with constant linear step 0.125, settles
+  Home; 40->300 (dx260, rem100): `trans_dur=0.2000` cap, 13 POP frames step
+  0.0833, settles Home; damage/idle clean.
+- **S5 lyrics quad-out.** Paused `now_playing_lyrics`, pre-idle 5/5 clean,
+  `hui_seek(12500)` 0->1: shifts vs settled rest measured 34 27 21 15 11 7 4 2
+  0 0 px, 10 dirty frames, settled frame equals post-idle frame, post-idle
+  5 bands clean; backward `hui_seek(0)` shifts -34 -27 -21 -15 -10 -7 -4 -2
+  0 0; damage/idle clean.
+- **S4/S6/S7 settings.** Player Off page labels at baseline 86 (`Off` x17..39,
+  `120 min` x287..342, header `5 min` then `Off` after drag) with width/ink
+  boxes; Time Zone page labels at baseline 86 (`UTC-12:00` x18..97,
+  `UTC+14:00` x257..342) and header `UTC+00:00` full right-aligned (width 83,
+  x260..342, max_w 140), all clear of knob row; BT codec choice row 0 ink
+  width ~101 px matches `Automatic` (not old `Auto` 47 px), row 1 selection
+  changes only `bt_codec`. Time wheel `check_time_wheel_render` updated to the
+  53 px band: row diffs at time 65/64 and 117/118, date 181/180 and 233/234,
+  exact RGB565 rows 65/66/91/92/116/117/118/119 and +116 date, upper/lower
+  gradient variation, hard step, shadow pair, clip x18..341; existing text
+  boxes 77..105/193..221 still pass.
+- **Keyboard addendum (#889/#890).** Hook geometry on all 3 pages: counts
+  32/33/33, zero pairwise rect overlaps, zero out-of-screen keys, unique codes,
+  `key_at` agrees at center and three corners of every rect and returns -1 in
+  white area/invalid page. (a) Shift off/on A label ink 79 px y348..358 vs
+  105 px y344..358, all letter rows change 5215 px, Shift key lit diff 1702 px
+  while latched; typing A then B gives `Ab`, unshifted H gives `h`, Shift/label
+  return to off/lowercase after one letter. (b) 3-page cycle 0->1->2->0 via
+  code 202, labels change >20 px each step, @ . : 1 and ? and z type exactly
+  `@.:1?z`, erase works, page1/2 have no Shift key, page cycle clears latched
+  Shift and typing yields lowercase `a`. Existing round-8 search typing updated
+  from 2-tap toggle to 3-tap cycle and still produces query `har `. (c)/(d)
+  `wifi_keyboard` opens with page title/heading fake `Attic`, icon `sign_lock`
+  (sprite opaque/matched 114/106 vs search sign_find 85/53; icon box differs
+  from search magnifier), hint `Enter the Wi-Fi password` centered baseline
+  204 (white-area ink 1424 px, lower y220..275 ink 0), heading centered baseline
+  172, top bar differs from `wifi_results` >100 px; Cancel restores exact
+  `wifi_results` pixels/title/icon/heading/hint; secured row tap at (180,240)
+  opens same page and Cancel restores exact list pixels; Done after `a` closes,
+  restores Wi-Fi title/icon/hint and connects fake `Attic`
+  (`services.wifi=CONNECTED`, ssid Attic); bar back after open, `ui2_nav_back(false)`
+  leave and reset clear keyboard/title; search magnifier present and icon/
+  heading setters ignored pixel-for-pixel on Search; playlist rename shows no
+  search magnifier (sign_find opaque/matched 85/1 vs search 85/53). No real
+  network names/passwords used.
+
+## R11.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Final tree: HEAD `aa6199e` + current working-tree edits (including concurrent
+`app/core` changes). Scratch base:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/`;
+remote mirror `/Users/umang/hyp-build/scratch/...`.
+
+### Hosttest build + 10 same-directory cycles + 3 fresh output directories
+
+```text
+$ third_party/remote/run nice -n10 sh -c '... hosttest/build.sh;
+    for i in 1..10: halo-hosttest $BASE/out > $BASE/run-same-$i.log;
+    for f in 1..3: halo-hosttest /tmp/r11-hosttest-fresh-$f > $BASE/run-fresh-$f.log;
+    validate PNGs with stdlib Python ...'
+  patch 0001-thick-arc-edge.patch .. patch 0005-glyph-fallback.patch applied
+  ... halo_draw.cpp:612: warning: 'HALO_INLINE' macro redefined (pre-existing vendor only)
+build.sh: compiled 29 sources for host
+build.sh: compile-only: .../hibybuild-hosttest-r11-final/build/host/obj
+build.sh: linked .../hibybuild-hosttest-r11-final/work/halo-hosttest
+hosttest_build_rc=0
+cycle 1..10: rc=0  states_rendered=195 pngs=210
+  damage: checks=2226 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=13598 static_states=225 static_dirty=0 live_states=19
+        live_dirty=19 live_presents=707
+  frames=54784 checks=8760 fails=0        (all 10 identical)
+fresh 1..3:  rc=0  states_rendered=195 pngs=210
+  damage: checks=2226 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=13598 static_states=225 static_dirty=0 live_states=19
+        live_dirty=19 live_presents=707
+  frames=54784 checks=8760 fails=0
+same_log_sha_unique=1
+png_validated=210 bad=0  (all 518,983 B, 360x480 RGB8)
+```
+
+All 10 same-directory logs are byte-identical (SHA-256 unique count 1); fresh
+logs differ only by output paths and have identical counts. Output files:
+`.../hibybuild-hosttest-r11-final/out/` (210 PNGs, `pngs.txt` 210 lines,
+`run-same-1.log` .. `run-same-10.log`), `run-fresh-{1,2,3}.log`,
+`build.log`; summary log lines:
+
+```text
+// ROUND 11 key log lines (same in every cycle)
+// push deadline delay8: pending_frames=5 max_wait=66 slide_at=83 ms
+// covers Albums delayed art delay8: answered=8 default_frames=8 real_at=16 art=1006
+// covers Artists delayed art delay8: answered=8 default_frames=8 real_at=16 art=2003
+// covers album header delay8: answered=8 default_frames=8 real_at=16 art=1006
+// index tile artists_index 'A': dark=12104 glyph_ink=7033
+// index tile artists_index '#': dark=12117 glyph_ink=7023
+// index tile albums_index 'A': dark=12124 glyph_ink=7025
+// index tile albums_index '#': dark=12137 glyph_ink=7015
+// index tile songs_index 'S': dark=12068 glyph_ink=7317
+// index tile songs_index '#': dark=12066 glyph_ink=7336
+// NP 312 old-cover wait: wait_frames=19 total_snap_requests=2
+// NP 312 startup placeholder: wait_frames=4 requests=2
+// NP 312 startup both-pending: wait_frames=4 requests=3
+// toast timing: frame1=0 at1900=1900ms fade_start=2000ms (frames=6)
+// toast timing: fade_start=2000 switch=2083 ms (waited 5 frames)
+// toast timing: second gone after 2084 ms (125 frames)
+// home dots 0->1: drag_frames=20 release_frames_to_flip=14 off=1.0000
+// home dots 1->0: release_frames_to_flip=14 off=0.0000
+// back swipe 60px remainder: start_dx=300.0 trans_dur=0.1333 expected 0.1333
+// back swipe 60px remainder: pop_frames=8 min_step=0.1250 max_step=0.1250
+// back swipe 100px remainder cap: start_dx=260.0 trans_dur=0.2000 expected 0.2000
+// back swipe 100px remainder cap: pop_frames=13 min_step=0.0833 max_step=0.0833
+// lyrics forward 0->1 shifts: 34 27 21 15 11 7 4 2 0 0 (bands 30..30)
+// lyrics backward 1->0 shifts: -34 -27 -21 -15 -10 -7 -4 -2 0 0 (bands 30..30)
+// keyboard pages=3
+// keyboard page 0: keys=32 overlap=0 outside=0 key_at_bad=0
+// keyboard page 1: keys=33 overlap=0 outside=0 key_at_bad=0
+// keyboard page 2: keys=33 overlap=0 outside=0 key_at_bad=0
+// keyboard search sign_find: opaque=85 matched=53
+// keyboard shift: A ink off=79 (y348..358) on=105 (y344..358) letters_diff=5215 shift_diff=1702
+// wifi keyboard sign_lock: opaque=114 matched=106
+// wifi keyboard white area ink=1424 lower_rows_ink=0
+// playlist rename sign_find: opaque=85 matched=1 (search matched=53)
+states=157 (catalogue=38, named=157; 195 renders, 210 PNGs)
+UI-FINDING: ui2_dim_page_buf ignores nonzero x0/y0 (writes at 0,0; app only calls 0,0 full-screen)
+```
+
+The only `UI-FINDING` log line is the existing round-7/8 widget note (not a
+round-11 regression); no failure lines were emitted.
+
+### Required builds (fresh scratch outputs, Hyperion, nice -n10)
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_BUILD_DIR=/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r11-default \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-hosttest-r11-default/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 29 sources for mips
+build.sh: linked .../hibybuild-hosttest-r11-default/mips/hibyui
+default_rc=0
+
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=.../claude/hibybuild-hosttest-r11-core \
+    HIBY_BUILD_DIR=.../claude/hibybuild-hosttest-r11-corebuild \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 28 sources for host
+build.sh: building app/core plain -> .../hibybuild-hosttest-r11-core/plain/libcore.a
+== plain: 262 objects, 8 programs
+build.sh: linked .../hibybuild-hosttest-r11-corebuild/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 28 sources for mips
+build.sh: building app/core mips -> .../hibybuild-hosttest-r11-core/mips/libcore.a
+== mips: 262 objects, 8 programs
+build.sh: linked .../hibybuild-hosttest-r11-corebuild/mips/hibyui
+core_rc=0
+```
+
+Strict single-file host syntax check of `hosttest.cpp` (`-Wall -Wextra
+-Wpedantic`) returns rc=0 with only the 16 pre-existing unused-variable/function
+warnings (none from the round-11 additions); `git diff --check` is clean.
+
+## R11.3 Limits / gaps
+
+- Host-only: no device/adb/emulator, no on-device timing, no physical touch,
+  no audio, no commit/push. Hosttest ran on the fake data provider; the
+  `HIBY_CORE=1` build was compiled/linked only (core adapter not run under
+  hosttest).
+- Stock fake has no per-size art failure or negative `HUI_EV_ART` hook. The
+  312-unavailable fallback checks simulate selective failure by preloading the
+  fallback size into the app cover cache while `hui_fake_set_art_unavailable(1)`
+  makes the other sizes fail; the negative-event path is implemented by the now
+  module and covered by its temp harness, not by this repo fake. Staged
+  240-before-312 startup is likewise exercised with cached 240 + delayed 312;
+  the stock both-pending case verifies 312-first/no-240-fetch.
+- Index-tile glyph checks use tile/glyph pixel counts plus rail-char and row
+  data verification (an exact whole-tile wref comparison is not used because
+  the glass tile composites over the page background).
+- Keyboard checks use the canonical geometry hooks (`rects`/`key_at`) for
+  overlap/bounds and rendered pixel checks for lowercase/uppercase/shift-lit/
+  lock/heading/hint; no real Wi-Fi SSIDs or passwords are used. Docs/tests use
+  fake names only.
+- Concurrent `app/core` edits were present and built in fresh scratch
+  `core`/`corebuild`; hosttest itself did not exercise the core provider (fake
+  provider only). All rows in the safe-fix/label checks are pixel-ink width
+  checks against shipped fonts, not OCR.
+- This role edited only `app/halo/port/hosttest/hosttest.cpp` and this report;
+  UI/data/core/vendor/build/assets/docs files remain the other owners' work.
