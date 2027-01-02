@@ -156,7 +156,7 @@ Only one person uses adb at a time.
 
 ## 2. Lock screen and waking
 
-Kind: page and slider **iOS era**; "only Power wakes" **nano 7**; no play keys on it because we have real ones, **our own**.
+Kind: page and slider **iOS era**; "only Power wakes" **nano 7**; music controls that come with a tap on the cover, **our own** place for them.
 
 ### 2.1 When which page comes
 
@@ -243,7 +243,8 @@ Kind: page and slider **iOS era**; "only Power wakes" **nano 7**; no play keys o
 | cover not ready on waking | gradient and record, then **one** swap. Never the colours of another album |
 | song changes while lit | same album: only the words. Other album: words, cover and colours change together when the new cover is there, after 0.5 s at the latest (then gradient and record) |
 | volume key | the usual volume panel, 196 x 200 |
-| finger on knob | words off |
+| finger on knob | words off; the music controls go away |
+| music controls open | dark glass over the lower part of the cover, see below. Cover, words and the play sign keep following the song |
 | charging | bolt in the battery |
 | stopped while shown | page stays; dark after 10 s |
 
@@ -255,13 +256,34 @@ Invented words on the present page ("Amber Hour", "Copper & Pine", "9:41") must 
 | Touch | x, y | w x h | Does |
 |---|---|---|---|
 | knob | 20, 414 (follows the knob) | 80 x 66 | drag to the right. Only this starts anything |
+| cover and the words below it | 24, 106 | 312 x 306 | a tap shows the music controls, or puts them away. It never unlocks and presses nothing |
 | rest of the page | | | nothing |
+
+**Music controls** (`ui3_lockctl.cpp`). Part of LOCK, not a state of its own. Seen on the host only, not yet on the player.
+
+```text
+ y                                                    x 66 to 293
+ 232   |   |<<     |    ||     |    >>|   |     three buttons, 76 x 64
+ 296   |------------------------------------|
+ 322   |  sign  =======(O)----------  sign  |     volume, knob 38
+ 347
+```
+
+| Part | Rule |
+|---|---|
+| Previous, Play or Pause, Next | act when the finger **lifts inside** the button, by the same calls as Now Playing. Slid off: nothing |
+| volume | follows the finger from where it is, a touch alone changes nothing. Same call and same owner's limit as Now Playing. Line out: "Fixed volume" |
+| AirPlay, DLNA, USB DAC | a button that the source does not offer is dim and dead |
+| goes away | 5 s after the last touch on it, a tap on the cover beside it, a touch on the knob, the screen going dark |
+| keys | act as always. The volume then shows on the line and not as the big sign, and the 5 s start again |
+| light | every touch starts the page's 10 s again, as anywhere on this page |
 
 | Motion | Time | Curve |
 |---|---|---|
 | knob follows the finger | 1 : 1 | - |
 | let go before 75 % (knob x below 208) | 150 ms back | quad out |
 | let go past 75 % | knob runs to the end in 80 ms, then the last page appears in **one** frame | quad out |
+| music controls come, go | 150 ms, 200 ms, in place | quad out |
 | light running through the words | twice in 2 s after waking, then it stands still. Second step, leave it out first | linear |
 
 ### 2.5 Redraw and cost
@@ -273,6 +295,9 @@ Invented words on the present page ("Amber Hour", "Copper & Pine", "9:41") must 
 | at rest, paused | nothing | 0 |
 | new minute | 5 bands | 2 |
 | dragging the knob | 4 bands; 4,380 px sent per frame (drawn) | under 1 |
+| music controls coming or going | 10 bands, 38,400 px at most, for 9 to 12 frames (drawn) | not measured |
+| turning the volume on them | 2,208 px at most for 5 px of finger (drawn) | under 1 |
+| music controls open, nobody touches | nothing | 0 |
 | unlocking | the page below, whole screen, once | 12 to 16, one frame, nothing moves in it |
 
 Memory: no new kept page. New art about 20 KB in flash.

@@ -8,6 +8,7 @@
 #include "halo_system.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
+#include "ui3_lockctl.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -470,6 +471,7 @@ void timers_for(int state) {
 
 void leave(Ui2App &app) {
   eat_finger();
+  ui3_lockctl_reset();
   app.volume_panel_shown = false;
   app.volume_panel_anim = 0.0f;
   app.dirty = true;
@@ -547,8 +549,12 @@ void lock_touch() {
   Shown &s = g_shown;
   if (f.pressed && s.motion != KNOB_RUN) {
     const Ui2TouchRect r = {s.knob - 8, 414, 80, 66};
-    if (ui2_touch_hit(r, (int)f.x0, (int)f.y0)) knob_motion(KNOB_HELD);
+    if (ui2_touch_hit(r, (int)f.x0, (int)f.y0)) {
+      knob_motion(KNOB_HELD);
+      ui3_lockctl_close();
+    }
   }
+  if (s.motion == KNOB_REST || s.motion == KNOB_BACK) return ui3_lockctl_touch(ui2_app());
   if (s.motion != KNOB_HELD) return;
   if (f.down) knob_to(imin(imax(s.from + (int)lroundf(f.x - f.x0), kKnobHome), kKnobEnd));
   else knob_motion(s.knob >= kKnobPass ? KNOB_RUN : KNOB_BACK);
@@ -600,6 +606,7 @@ void draw_lock() {
     ui2_text_style(UI2_TS_CLOCK, s.time, kW / 2, kTimeBase, 1, 300);
   plain_words(s.date, kW / 2, kDateBase, 0xD0D2D6, 1, 0.7f);
   draw_cover(s.cover);
+  ui3_lockctl_draw();
   if (band_hits_y(kTitleBase - 24, kSubBase + 10)) {
     ui2_text_fade(UI2_TS_NP_TITLE, s.title, kW / 2, kTitleBase, 1, kWordsW);
     ui2_text_fade(UI2_TS_NP_SUB, s.sub, kW / 2, kSubBase, 1, kWordsW);
@@ -682,6 +689,7 @@ void ui3_shade_tick(Ui2App &app, float dt) {
   if (!lock) return;
   sync_song(app);
   sync_line(app);
+  ui3_lockctl_tick(app, dt);
   knob_tick(dt);
 }
 
@@ -709,7 +717,9 @@ bool ui3_shade_key(Ui2App &app, uint8_t mask) {
   if (mask & HALO_HIBY_KEY_PREV) ui2_do_prev(app);
   const int step = ((mask & HALO_HIBY_KEY_VOLUP) ? 5 : 0) - ((mask & HALO_HIBY_KEY_VOLDOWN) ? 5 : 0);
   if (step) {
-    ui2_do_volume_step(app, step, true);
+    const bool seen = ui3_lockctl_key();
+    ui2_do_volume_step(app, step, !seen);
+    if (seen) return true;  // the panel over the cover shows the volume
     // The app leaves its volume panel out over Now Playing, which shows the volume itself. We do not.
     app.volume_panel_shown = true;
     app.volume_panel_until_ms = halo_ms() + 2000u;

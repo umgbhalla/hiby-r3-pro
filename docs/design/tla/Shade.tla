@@ -245,6 +245,8 @@ CableOut ==
      ELSE /\ ovr' = IF kind = "page" /\ set.never /\ "idlecable" \in Fix THEN "five" ELSE ovr
           /\ UNCHANGED <<sh, kind, child, light, run, locked, grace, finger>>
   /\ UNCHANGED <<set, music, flat, power, pgs, kp, mode>>
+(* Also the buttons on the lock page (2.4): they change the music and nothing else here. Whether they are shown is
+   not in the model: it never changes sh, light or run. *)
 MusicChange ==                               \* the list ends, AirPlay starts, a remote control
   /\ Free /\ music' \in {"play", "pause", "stop"} /\ UNCHANGED <<scr, set, cable, flat, power, pgs, usr>>
 Flat ==                                      \* the gauge says 0 %; with a cable it may rise again
