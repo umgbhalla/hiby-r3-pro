@@ -1434,15 +1434,30 @@ static inline uint16_t inset_pack565(int r, int g, int b, int x, int y) {
   return HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
 }
 
-static int inset_rrect_inset(int ly, int h, int r) {
-  if (r <= 0 || (ly >= r && ly < h - r)) return 0;
-  const float dy = (ly < r) ? (float)(r - ly) - 0.5f : (float)(ly - (h - r - 1)) + 0.5f;
-  const float sq = (float)(r * r) - dy * dy;
-  const float dx = sq > 0.0f ? sqrtf(sq) : 0.0f;
-  int ins = (int)ceilf((float)r - dx - 0.5f);
-  if (ins < 0) ins = 0;
-  if (ins > r) ins = r;
-  return ins;
+// One row of a card with round corners (radius 10) and a 1 px edge line, both smooth: every corner pixel mixes the page,
+// the line and the fill by how much of it each one covers. v: grey of the fill in this row.
+static void inset_card_row(int x, int w, int h, int ly, int sy, int v, uint32_t line) {
+  const int R = 10;
+  const int x0 = imax(x, band_x0()), x1 = imin(x + w - 1, band_x1());
+  if (x0 > x1) return;
+  uint16_t *row = halo_row(sy);
+  const uint16_t ln = halo_565(line);
+  uint16_t fill[4];  // the dither repeats every 4 px
+  for (int i = 0; i < 4; i++) fill[i] = inset_pack565(v, v, v, i, sy);
+  const int ey = imin(ly, h - 1 - ly);  // rows from the nearer end
+  for (int sx = x0; sx <= x1; sx++) {
+    const int ex = imin(sx - x, x + w - 1 - sx);
+    if (ex >= R && ey > 0) { row[sx] = fill[sx & 3]; continue; }
+    float d = (float)imin(ex, ey) + 0.5f;  // from the outer edge to the pixel centre
+    if (ex < R && ey < R) {
+      const float dx = (float)(R - ex) - 0.5f, dy = (float)(R - ey) - 0.5f;
+      d = (float)R - sqrtf(dx * dx + dy * dy);
+    }
+    if (d <= -0.5f) continue;
+    const int in = d >= 1.5f ? 255 : d <= 0.5f ? 0 : (int)((d - 0.5f) * 255.0f);
+    const uint16_t c = in == 255 ? fill[sx & 3] : in == 0 ? ln : blend565(ln, fill[sx & 3], in, sx, sy);
+    row[sx] = d >= 0.5f ? c : blend565(row[sx], c, (int)((d + 0.5f) * 255.0f), sx, sy);
+  }
 }
 
 void ui2_inset_sheet_draw(const Ui2InsetSheet &s) {
@@ -1458,19 +1473,7 @@ void ui2_inset_sheet_draw(const Ui2InsetSheet &s) {
     for (int ly = 0; ly < h; ly++) {
       const int sy = top + ly;
       if (sy < band_y0() || sy > band_y1()) continue;
-      const int r = 250 + ((183 - 250) * ly + den / 2) / den;
-      const int g = 250 + ((183 - 250) * ly + den / 2) / den;
-      const int b = 250 + ((183 - 250) * ly + den / 2) / den;
-      const int ins = inset_rrect_inset(ly, h, 10);
-      const int sx0 = imax(x + ins, band_x0());
-      const int sx1 = imin(x + w - 1 - ins, band_x1());
-      if (sx0 > sx1) continue;
-      uint16_t *row = halo_row(sy);
-      for (int sx = sx0; sx <= sx1; sx++) {
-        const int lx = sx - x;
-        if (lx == ins || lx == w - 1 - ins) row[sx] = halo_565(0x8C8C8Cu);
-        else row[sx] = inset_pack565(r, g, b, sx, sy);
-      }
+      inset_card_row(x, w, h, ly, sy, 250 + ((183 - 250) * ly + den / 2) / den, 0x8C8C8Cu);
     }
     // Row separators ACACAC (bottom line) + E2E2E2 (next row top), x 22..337.
     for (int i = 1; i < n; i++) {
@@ -1502,33 +1505,16 @@ void ui2_inset_sheet_draw(const Ui2InsetSheet &s) {
   }
   // Cancel card: gradient 626262->2A2A2A (top half), step 000000->1A1A1A.
   const int cy = UI2_INSET_CANCEL_Y;
+  const int lit = s.cancel_pressed && ui2_press_shown() ? 0x30 : 0;
   if (band_hits_y(cy, cy + rh - 1) && x <= band_x1() && x + w - 1 >= band_x0()) {
     for (int ly = 0; ly < rh; ly++) {
       const int sy = cy + ly;
       if (sy < band_y0() || sy > band_y1()) continue;
-      int rr, gg, bb;
-      if (ly < 26) {
-        const int t = ly;
-        rr = 0x62 + ((0x2A - 0x62) * t) / 26;
-        gg = rr; bb = rr;
-      } else {
-        const int t = ly - 26;
-        rr = (0x1A * t) / 26; gg = rr; bb = rr;
-      }
-      const int ins = inset_rrect_inset(ly, rh, 10);
-      const int sx0 = imax(x + ins, band_x0());
-      const int sx1 = imin(x + w - 1 - ins, band_x1());
-      if (sx0 > sx1) continue;
-      uint16_t *row = halo_row(sy);
-      for (int sx = sx0; sx <= sx1; sx++) {
-        const int lx = sx - x;
-        if (lx == ins || lx == w - 1 - ins) row[sx] = halo_565(0x000000u);
-        else row[sx] = inset_pack565(rr, gg, bb, sx, sy);
-      }
+      const int v = ly < 26 ? 0x62 + ((0x2A - 0x62) * ly) / 26 : (0x1A * (ly - 26)) / 26;
+      inset_card_row(x, w, rh, ly, sy, v + lit, 0x000000u);
     }
     ui2_text_style(UI2_TS_BUTTON, "Cancel", 180, 448, 1, 230);
   }
-  (void)s.cancel_pressed;
 }
 
 int ui2_inset_hit(const Ui2InsetSheet &s, int x, int y) {

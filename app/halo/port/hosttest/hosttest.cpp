@@ -3878,15 +3878,22 @@ static void ui2_test_widget_overlays(void) {
 // the header contract: x21..338, 52 px rows, bottom 404, radius 10, one
 // FAFAFA->B7B7B7 gradient, ACACAC/E2E2E2 separators, Cancel 626262->2A2A2A
 // step 000000->1A1A1A and white baseline 448).
-static int wref_inset_rrect(int ly, int h, int r) {
-  if (r <= 0 || (ly >= r && ly < h - r)) return 0;
-  const float dy = (ly < r) ? (float)(r - ly) - 0.5f : (float)(ly - (h - r - 1)) + 0.5f;
-  const float sq = (float)(r * r) - dy * dy;
-  const float dx = sq > 0.0f ? sqrtf(sq) : 0.0f;
-  int ins = (int)ceilf((float)r - dx - 0.5f);
-  if (ins < 0) ins = 0;
-  if (ins > r) ins = r;
-  return ins;
+// A card with round corners and a 1 px line, pixel by pixel from the distance to its outline.
+static void wref_inset_card(int x, int top, int w, int h, int ly, int v, uint32_t line) {
+  for (int lx = 0; lx < w; lx++) {
+    const double px = lx + 0.5, py = ly + 0.5, R = 10;
+    const double ix = std::min(px, w - px), iy = std::min(py, h - py);
+    const double d = ix < R && iy < R ? R - sqrt((R - ix) * (R - ix) + (R - iy) * (R - iy)) : std::min(ix, iy);
+    const double cover = std::min(1.0, d + 0.5), inner = std::min(1.0, d - 0.5);
+    if (cover <= 0) continue;
+    const int sx = x + lx, sy = top + ly;
+    uint16_t c = halo_565(line);
+    const uint16_t f = r14_pack_dither(v, v, v, sx, sy);
+    if (inner >= 1) c = f;
+    else if (inner > 0) c = w_blend(c, f, (int)(inner * 255), sx, sy);
+    uint16_t &p = g_u2_ref[sy * W + sx];
+    p = cover >= 1 ? c : w_blend(p, c, (int)(cover * 255), sx, sy);
+  }
 }
 static void wref_inset_fill(int x0, int y0, int x1, int y1, uint32_t rgb) {
   const uint16_t c = halo_565(rgb);
@@ -3901,14 +3908,7 @@ static void wref_inset_sheet(const Ui2InsetSheet &s) {
   const int x = 21, w = 318, rh = 52, top = 404 - rh * n, h = rh * n;
   const int den = h > 1 ? h - 1 : 1;
   for (int ly = 0; ly < h; ly++) {
-    const int sy = top + ly;
-    const int r = 250 + ((183 - 250) * ly + den / 2) / den;
-    const int ins = wref_inset_rrect(ly, h, 10);
-    for (int sx = x + ins; sx <= x + w - 1 - ins; sx++) {
-      const int lx = sx - x;
-      if (lx == ins || lx == w - 1 - ins) g_u2_ref[sy * W + sx] = halo_565(0x8C8C8C);
-      else g_u2_ref[sy * W + sx] = r14_pack_dither(r, r, r, sx, sy);
-    }
+    wref_inset_card(x, top, w, h, ly, 250 + ((183 - 250) * ly + den / 2) / den, 0x8C8C8C);
   }
   for (int i = 1; i < n; i++) {
     const int y = top + i * rh;
@@ -3934,16 +3934,11 @@ static void wref_inset_sheet(const Ui2InsetSheet &s) {
   }
   const int cy = 416;
   for (int ly = 0; ly < rh; ly++) {
-    const int sy = cy + ly;
     int rr;
     if (ly < 26) rr = 0x62 + ((0x2A - 0x62) * ly) / 26;
     else rr = (0x1A * (ly - 26)) / 26;
-    const int ins = wref_inset_rrect(ly, rh, 10);
-    for (int sx = x + ins; sx <= x + w - 1 - ins; sx++) {
-      const int lx = sx - x;
-      if (lx == ins || lx == w - 1 - ins) g_u2_ref[sy * W + sx] = halo_565(0);
-      else g_u2_ref[sy * W + sx] = r14_pack_dither(rr, rr, rr, sx, sy);
-    }
+    if (s.cancel_pressed) rr += 0x30;
+    wref_inset_card(x, cy, w, rh, ly, rr, 0);
   }
   wref_text_non_tab(UI2_TS_BUTTON, "Cancel", 180, 448, 1, 230);
 }
@@ -4019,8 +4014,8 @@ static void ui2_test_widget_inset(void) {
     check(g_u2_got[(144 + 8) * W + 20] == u2_pat(20 + 124, (144 + 8) + 124 * 3) &&
               g_u2_got[(144 + 8) * W + 339] == u2_pat(339 + 124, (144 + 8) + 124 * 3),
           "inset card drew outside x21..338");
-    // Pressed override turns a normal row blue; cancel_pressed currently a
-    // no-op (both exact against the same reference).
+    // Pressed override turns a normal row blue; cancel_pressed
+    // lights Cancel (both exact against the same reference).
     Ui2SheetRow one = {"Headphones", false, false, false, -1};
     Ui2InsetSheet s1;
     s1.rows = &one;
