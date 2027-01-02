@@ -452,6 +452,7 @@ void ui2_refresh_track(Ui2App &app) { refresh_current_track(app); }
 
 void ui2_refresh_playback(Ui2App &app) {
   hui_get_playback(&app.pb);
+  hui_get_live_info(&app.live);
   if (app.pb.track_id != app.track_id) {
     app.track_id = app.pb.track_id;
     app.np_time = 0.0f;
@@ -1982,9 +1983,16 @@ static int battery_bucket_impl(int pct, int cur) {
 // The bar play sign means music is playing (or a track is loading to play).
 // ui2_art2 has no pause status sprite (UI2-SPEC v2 section 6), so paused shows
 // nothing; a missing sign leaves no gap in the bar and its zone becomes title.
+static bool live_playing(const Ui2App &app) {
+  return app.live.kind != HUI_LIVE_NONE && app.live.playing != 0;
+}
+
 static bool bar_shows_play(const Ui2App &app, uint32_t flags) {
-  if (!app.has_track || (flags & UI2_BARF_NO_PLAY)) return false;
-  return app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING;
+  if (flags & UI2_BARF_NO_PLAY) return false;
+  if (app.has_track && (app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING))
+    return true;
+  // External live source (AirPlay/DLNA/USB DAC) plays without a track id.
+  return live_playing(app);
 }
 
 void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
@@ -2583,7 +2591,8 @@ static void bar_input(Ui2App &app) {
     if (a == 1) {
       ui2_nav_pop(true);
     } else if (a == 3) {
-      if (app.has_track && top->screen != UI2_SCR_NOW_PLAYING) ui2_nav_push(UI2_SCR_NOW_PLAYING, nullptr, true);
+      if ((app.has_track || live_playing(app)) && top->screen != UI2_SCR_NOW_PLAYING)
+        ui2_nav_push(UI2_SCR_NOW_PLAYING, nullptr, true);
     } else if (a == 2) {
       const Ui2ScreenOps *ops = ops_for_screen(top->screen);
       if (ops && ops->bar_tap) ops->bar_tap(app, *top);
@@ -2995,6 +3004,7 @@ extern "C" void ui2_app_init(void) {
   ui2_cover_cache_reset();
   hui_init();
   memset(&app.pb, 0, sizeof(app.pb));
+  memset(&app.live, 0, sizeof(app.live));
   memset(&app.tr, 0, sizeof(app.tr));
   memset(&app.caps, 0, sizeof(app.caps));
   memset(&app.services, 0, sizeof(app.services));
@@ -3048,6 +3058,7 @@ extern "C" void ui2_app_setup(void) {
     halo_diag_reset();
     ui2_poll_diag(app, true, 0);
     halo_diag_led_status(&app.led);
+    hui_get_live_info(&app.live);
     ui2_app_format_clock_utc(app, app.clock_buf, sizeof(app.clock_buf));
     app.setup_done = true;
     app.dirty = true;
@@ -3066,6 +3077,15 @@ static bool playback_other_changed(const hui_playback &a, const hui_playback &b)
          a.file_bits != b.file_bits || a.file_channels != b.file_channels ||
          a.bit_perfect != b.bit_perfect || a.dsp_bypassed != b.dsp_bypassed ||
          a.live != b.live || a.underruns != b.underruns || a.duration_ms != b.duration_ms;
+}
+
+// External live source metadata/caps/duration change (position is handled
+// per-page below so a live clock only dirties the Now Playing time display).
+static bool live_info_changed(const hui_live_info &a, const hui_live_info &b) {
+  return a.kind != b.kind || a.playing != b.playing || a.can_pause != b.can_pause ||
+         a.can_prev != b.can_prev || a.can_next != b.can_next || a.can_seek != b.can_seek ||
+         a.duration_ms != b.duration_ms || strcmp(a.title, b.title) != 0 ||
+         strcmp(a.artist, b.artist) != 0 || strcmp(a.format, b.format) != 0;
 }
 
 static void handle_event(Ui2App &app, const hui_event &ev) {
@@ -3106,6 +3126,12 @@ static void handle_event(Ui2App &app, const hui_event &ev) {
       break;
     case HUI_EV_TRACK:
       refresh_current_track(app);
+      break;
+    case HUI_EV_LIVE:
+      // External source started/changed/ended: refresh the live snapshot and
+      // service flags before module event callbacks see the event.
+      ui2_refresh_playback(app);
+      ui2_refresh_services(app);
       break;
     case HUI_EV_SERVICES:
     case HUI_EV_SETTING:
@@ -3186,9 +3212,10 @@ extern "C" void ui2_app_tick(float dt) {
       changed = true;
   }
 
-  // Playback / track snapshots.
+  // Playback / live source / track snapshots.
   {
     hui_playback old_pb = app.pb;
+    hui_live_info old_live = app.live;
     bool old_has = app.has_track;
     uint32_t old_tid = app.track_id;
     hui_track old_tr = app.tr;
@@ -3197,6 +3224,13 @@ extern "C" void ui2_app_tick(float dt) {
     const bool on_np = top && top->screen == UI2_SCR_NOW_PLAYING;
     if (playback_other_changed(old_pb, app.pb)) changed = true;
     else if (old_pb.position_ms != app.pb.position_ms && on_np) changed = true;
+    if (live_info_changed(old_live, app.live)) changed = true;
+    // Live position ticks the Now Playing time display only while playing on NP.
+    if (on_np && app.live.kind != HUI_LIVE_NONE && app.live.playing &&
+        old_live.position_ms != app.live.position_ms)
+      changed = true;
+    if (old_live.kind != app.live.kind || old_pb.live != app.pb.live)
+      ui2_refresh_services(app);
     if (old_has != app.has_track || old_tid != app.track_id ||
         memcmp(&old_tr, &app.tr, sizeof(app.tr)) != 0)
       changed = true;

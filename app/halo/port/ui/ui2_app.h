@@ -51,6 +51,7 @@ struct Ui2App {
 
   // ---- data snapshots ----
   hui_playback pb{};
+  hui_live_info live{};           // external source snapshot (kind/playing/caps/meta/time)
   hui_track tr{};
   bool has_track = false;
   uint32_t track_id = 0;
@@ -76,7 +77,7 @@ struct Ui2App {
   int64_t lyrics_ms[128] = {};
   char lyrics_text[128][96] = {};
 
-  // ---- toast (single visible slot, 3 s, FIFO max 4) ----
+  // ---- toast (single visible slot, 2 s hold + 100 ms fade, FIFO max 4) ----
   bool toast_showing = false;
   char toast_active[96] = {};
   uint32_t toast_until_ms = 0;

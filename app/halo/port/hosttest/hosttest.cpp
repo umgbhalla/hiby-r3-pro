@@ -4924,14 +4924,28 @@ static void check_settings_actions(void) {
     tap(180, 250);  // DSD row lands here after scroll
     check(halo_music_ui_screen_current() == 20, "Sound scrolled DSD tap -> cur=%d expected 20",
           halo_music_ui_screen_current());
-    // Disabled rows in scrolled Sound page (Stereo Width etc) no-op.
+    // Round 12: rows 8..11 are real now. A drag-scroll on Sound moves the
+    // page and a tap in the old dead grey band opens a real slider/tone page.
     state_ok("settings_sound");
+    Snap before_drag = take_snap();
     drag(180, 450, 180, 140, 12, true);
     settle();
-    Snap s = take_snap();
+    Snap scrolled = take_snap();
+    check(snap_diff(before_drag, scrolled) > 1000, "Sound drag-scroll did not move page");
     tap(180, 380);
-    check(halo_music_ui_screen_current() == 18 && snap_diff(s, take_snap()) == 0,
-          "disabled Sound row acted (cur=%d)", halo_music_ui_screen_current());
+    Ui2Page *sp = ui2_nav_top();
+    check(sp && sp->screen == 18 &&
+              (sp->launch.mode == 18 || sp->launch.mode == 19),
+          "Sound scrolled active row did not open slider/tone (cur=%d mode=%d)",
+          halo_music_ui_screen_current(), sp ? sp->launch.mode : -9);
+    if (sp && sp->screen == 18 && (sp->launch.mode == 18 || sp->launch.mode == 19)) {
+      tap(30, 20);
+      settle();
+      Ui2Page *bp = ui2_nav_top();
+      check(bp && bp->screen == 18 && strcmp(bp->title, "Sound") == 0,
+            "Sound scrolled row back did not return Sound (title='%s')",
+            bp ? bp->title : "?");
+    }
   }
   // Choice pages: Filter changes immediately; DSD disabled options do not.
   state_ok("digital_filter");
@@ -5492,8 +5506,12 @@ static void check_round10_radios(void) {
                    280);
     check_text_ink("BT row2 Kite Phone grey", res, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
                    280);
-    check_text_ink("BT row3 Work Laptop grey", res, UI2_TS_ROW_OFF, "Work Laptop", 20, 335 + 27,
-                   280);
+    // Round 12 fixed 3-row viewport: Work Laptop is row 3, inside the inner
+    // scroll, not drawn at y=335; the Sound Quality card stays fixed at y=346.
+    check_text_ink("BT fixed Sound Quality", res, UI2_TS_ROW, "Sound Quality", 20, 346 + 27,
+                   232);
+    check_text_ink("BT fixed Sound Quality sub", res, UI2_TS_SUB, "Automatic", 20, 346 + 50,
+                   232);
     check_idle_clean("BT scan results");
   }
 
@@ -5684,18 +5702,20 @@ static void check_round10_radios(void) {
           hui_fake_wifi_scan_ms());
     Snap res = take_snap();
     check(snap_diff(near, res) > 1000, "WiFi results did not appear at scan end");
+    // Round 12 stable sort: saved Home (-52), saved Cabin (out of range 0),
+    // then Attic (-67) in the fixed 3-row viewport. Guest/Studio scroll inside.
     check_text_ink("WiFi row0 Home", res, UI2_TS_ROW, "Home", 20, 143 + 27, 232);
-    check_text_ink("WiFi row1 Attic", res, UI2_TS_ROW, "Attic", 20, 207 + 27, 232);
-    check_text_ink("WiFi row2 Guest", res, UI2_TS_ROW, "Guest", 20, 271 + 27, 232);
-    check_text_ink("WiFi row3 Studio", res, UI2_TS_ROW, "Studio", 20, 335 + 27, 232);
-    check_text_ink("WiFi row4 Cabin", res, UI2_TS_ROW, "Cabin", 20, 399 + 27, 232);
+    check_text_ink("WiFi row1 Cabin", res, UI2_TS_ROW, "Cabin", 20, 207 + 27, 232);
+    check_text_ink("WiFi row2 Attic", res, UI2_TS_ROW, "Attic", 20, 271 + 39, 232);
     check_text_ink("WiFi Home Saved", res, UI2_TS_SUB, "Saved", 20, 143 + 50, 232);
     check(dark_count(res, 314, 143 + 20, 338, 143 + 44, 240) > 8,
           "WiFi Home in-range row has no signal bars");
     check_text_ink("WiFi Cabin out-of-range text", res, UI2_TS_SUB, "Saved, not in range", 20,
-                   399 + 50, 232);
-    check(dark_count(res, 314, 399 + 20, 338, 399 + 44, 240) == 0,
+                   207 + 50, 232);
+    check(dark_count(res, 314, 207 + 20, 338, 207 + 44, 240) == 0,
           "WiFi Cabin rssi0 row drew signal bars");
+    check_text_ink("WiFi fixed AirPlay title", res, UI2_TS_ROW, "AirPlay", 20, 346 + 27, 232);
+    check_text_ink("WiFi fixed DLNA title", res, UI2_TS_ROW, "DLNA", 20, 410 + 27, 232);
     check_idle_clean("WiFi scan results");
   }
   // Turn Wi-Fi off during a search: scanning cleared, switch-only page.
@@ -5733,7 +5753,8 @@ static void check_round10_radios(void) {
                    280);
     check_idle_clean("WiFi empty list");
   }
-  // Pre-scan saved networks (rssi 0) and AirPlay/DLNA grey non-actionable rows.
+  // Pre-scan saved networks (rssi 0): both saved out of range, stable order.
+  // Round 12 AirPlay/DLNA are real switches default off on the fixed card.
   {
     settings_reset_clean();
     hui_wifi_enable(1);
@@ -5741,6 +5762,8 @@ static void check_round10_radios(void) {
     show_screen(31);
     settle();
     Snap pre = take_snap();
+    check_text_ink("WiFi pre Home title", pre, UI2_TS_ROW, "Home", 20, 143 + 27, 232);
+    check_text_ink("WiFi pre Cabin title", pre, UI2_TS_ROW, "Cabin", 20, 207 + 27, 232);
     check_text_ink("WiFi pre Home Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
                    143 + 50, 232);
     check_text_ink("WiFi pre Cabin Saved not in range", pre, UI2_TS_SUB, "Saved, not in range", 20,
@@ -5749,23 +5772,29 @@ static void check_round10_radios(void) {
           "WiFi pre-scan Home rssi0 drew signal bars");
     check(dark_count(pre, 314, 207 + 20, 338, 207 + 44, 240) == 0,
           "WiFi pre-scan Cabin rssi0 drew signal bars");
-    check_text_ink("AirPlay row title grey", pre, UI2_TS_ROW_OFF, "AirPlay", 20, 282 + 27, 232);
-    check_text_ink("DLNA row title grey", pre, UI2_TS_ROW_OFF, "DLNA", 20, 346 + 27, 232);
-    check_text_ink("AirPlay row Unavailable", pre, UI2_TS_SUB, "Unavailable", 20, 282 + 50, 232);
-    check_text_ink("DLNA row Unavailable", pre, UI2_TS_SUB, "Unavailable", 20, 346 + 50, 232);
-    Snap pre2 = take_snap();
-    tap(180, 313);
+    check_text_ink("AirPlay row title", pre, UI2_TS_ROW, "AirPlay", 20, 346 + 27, 232);
+    check_text_ink("DLNA row title", pre, UI2_TS_ROW, "DLNA", 20, 410 + 27, 232);
+    check_text_ink("AirPlay row Off", pre, UI2_TS_SUB, "Off", 20, 346 + 50, 232);
+    check_text_ink("DLNA row Off", pre, UI2_TS_SUB, "Off", 20, 410 + 50, 232);
+    tap(180, 377);  // AirPlay toggle on
     settle();
-    check(halo_music_ui_screen_current() == 31 && snap_diff(pre2, take_snap()) == 0,
-          "AirPlay row acted");
+    check(hui_setting_get(HUI_SET_AIRPLAY_ON) == 1 && hui_setting_get(HUI_SET_DLNA_ON) == 0,
+          "AirPlay tap did not set only AirPlay (%d/%d)",
+          (int)hui_setting_get(HUI_SET_AIRPLAY_ON), (int)hui_setting_get(HUI_SET_DLNA_ON));
+    Snap after_ap = take_snap();
+    check_text_ink("AirPlay Needs Wi-Fi", after_ap, UI2_TS_SUB, "Needs Wi-Fi", 20, 396, 232);
+    check_text_ink("DLNA still Off", after_ap, UI2_TS_SUB, "Off", 20, 460, 232);
+    tap(180, 442);  // DLNA toggle on
+    settle();
+    check(hui_setting_get(HUI_SET_DLNA_ON) == 1, "DLNA tap did not set DLNA");
+    Snap after_both = take_snap();
+    check_text_ink("DLNA Needs Wi-Fi", after_both, UI2_TS_SUB, "Needs Wi-Fi", 20, 460, 232);
     tap(180, 377);
+    tap(180, 442);
     settle();
-    check(halo_music_ui_screen_current() == 31 && snap_diff(pre2, take_snap()) == 0,
-          "DLNA row acted");
-    int32_t a = hui_setting_get(HUI_SET_AIRPLAY_ON);
-    int32_t d = hui_setting_get(HUI_SET_DLNA_ON);
-    check(a == HUI_VALUE_INVALID || a == 0, "AirPlay setting changed (%d)", (int)a);
-    check(d == HUI_VALUE_INVALID || d == 0, "DLNA setting changed (%d)", (int)d);
+    check(hui_setting_get(HUI_SET_AIRPLAY_ON) == 0 && hui_setting_get(HUI_SET_DLNA_ON) == 0,
+          "AirPlay/DLNA toggles off failed (%d/%d)",
+          (int)hui_setting_get(HUI_SET_AIRPLAY_ON), (int)hui_setting_get(HUI_SET_DLNA_ON));
   }
   // Connected Wi-Fi row shows Connected with bars.
   {
@@ -10339,7 +10368,7 @@ static void check_round11_keyboard(void) {
     fake_restore_defaults();
     state_ok("wifi_results");
     Snap list_snap = take_snap();
-    tap(180, 240);  // row 1 Attic
+    tap(180, 303);  // row 2 Attic (sorted top3: Home, Cabin, Attic)
     settle();
     check(ui2_keyboard_is_open(app), "wifi secured row tap did not open password keyboard");
     Ui2Page *tp = ui2_nav_top();
@@ -10434,6 +10463,2505 @@ static void check_round11_keyboard(void) {
   state_ok("home");
 }
 
+// ===========================================================================
+// ROUND 12 helpers and checks: AirPlay/DLNA, lists, sound, library filter,
+// live Now Playing, marquee, queue chooser and Song Info
+// ===========================================================================
+static void r12_check_bright_text(const char *what, const Snap &s, Ui2TextStyle st,
+                                  const char *txt, int x0, int y0, int x1, int y1,
+                                  int center_x = -1, int tol = 18, int luma_min = 120) {
+  int minx = W, maxx = -1, n = 0;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c && luma(c) >= luma_min) {
+        n++;
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+      }
+    }
+  int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: bright ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx < minx) return;
+  int got = maxx - minx + 1;
+  check(abs(got - want) <= tol,
+        "%s: bright ink width %d expected %d for '%s' (x=%d..%d n=%d)", what, got, want, txt,
+        minx, maxx, n);
+  if (center_x >= 0)
+    check(abs((minx + maxx) / 2 - center_x) <= 5,
+          "%s: '%s' not centered at %d (x=%d..%d)", what, txt, center_x, minx, maxx);
+}
+
+static void r12_check_centered_dark(const char *what, const Snap &s, Ui2TextStyle st,
+                                    const char *txt, int baseline, int tol = 10,
+                                    int luma_max = 228) {
+  int minx = W, maxx = -1, n = 0;
+  for (int y = baseline - 12; y <= baseline + 2; y++)
+    for (int x = 0; x < W; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c && luma(c) < luma_max) {
+        n++;
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+      }
+    }
+  int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: dark ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx < minx) return;
+  int got = maxx - minx + 1;
+  check(abs(got - want) <= tol, "%s: ink width %d expected %d for '%s' (x=%d..%d n=%d)", what,
+        got, want, txt, minx, maxx, n);
+  check(abs((minx + maxx) / 2 - 180) <= 4, "%s: '%s' not centered at 180 (x=%d..%d)", what, txt,
+        minx, maxx);
+}
+
+static void r12_check_text_ink(const char *what, const Snap &s, Ui2TextStyle st,
+                               const char *txt, int x0, int baseline, int maxw, int tol = 14,
+                               int luma_max = 160) {
+  int minx = W, maxx = -1, n = 0;
+  int x1 = x0 + (maxw > 0 ? maxw : (W - x0));
+  if (x1 > 344) x1 = 344;
+  for (int y = baseline - 18; y < baseline + 6 && y < H; y++)
+    for (int x = x0 < 0 ? 0 : x0; x < x1; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c == 0 || luma(c) >= luma_max) continue;
+      n++;
+      if (x < minx) minx = x;
+      if (x > maxx) maxx = x;
+    }
+  int want = ui2_text_style_width(st, txt);
+  check(n >= 4 && maxx >= minx, "%s: text ink missing for '%s' (n=%d)", what, txt, n);
+  if (maxx < minx) return;
+  int got = maxx - minx + 1;
+  check(abs(got - want) <= tol,
+        "%s: ink width %d expected %d for '%s' (min=%d max=%d n=%d)", what, got, want, txt, minx,
+        maxx, n);
+}
+
+static int r12_min_ink_luma(const Snap &s, int x0, int y0, int x1, int y1) {
+  int m = 999;
+  for (int y = y0; y < y1 && y < H; y++)
+    for (int x = x0; x < x1 && x < W; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (!c) continue;
+      int l = luma(c);
+      if (l < 238 && l < m) m = l;
+    }
+  return m;
+}
+
+static int r12_query_rows(const hui_query &q, hui_row *out, int max) {
+  uint32_t h = hui_list_open(&q);
+  if (!h) return -1;
+  for (int i = 0; i < 40 && !hui_list_ready(h); i++) hui_tick(16);
+  int n = hui_list_count(h);
+  if (n < 0) n = 0;
+  if (n > max) n = max;
+  if (out && n > 0) {
+    memset(out, 0, (size_t)n * sizeof(out[0]));
+    hui_list_rows(h, 0, n, out);
+  }
+  hui_list_close(h);
+  return n;
+}
+
+static int r12_page_rows(Ui2Page *p, hui_row *out, int max) {
+  if (!p) return 0;
+  int n = 0;
+  while (n < max && ui2_list_row(p->list, n, &out[n])) n++;
+  return n;
+}
+
+static bool r12_rows_same(const hui_row *a, const hui_row *b, int n, const char *what) {
+  for (int i = 0; i < n; i++) {
+    if (a[i].id != b[i].id || a[i].kind != b[i].kind || a[i].title[0] == 0 ||
+        strcmp(a[i].title, b[i].title) != 0 || strcmp(a[i].subtitle, b[i].subtitle) != 0) {
+      check(false, "%s: row %d mismatch got id=%u kind=%d '%s'/'%s' want id=%u kind=%d '%s'/'%s'",
+            what, i, (unsigned)a[i].id, (int)a[i].kind, a[i].title, a[i].subtitle,
+            (unsigned)b[i].id, (int)b[i].kind, b[i].title, b[i].subtitle);
+      return false;
+    }
+  }
+  return true;
+}
+
+static void r12_clear_live(void) {
+  hui_fake_clear_live();
+  settle();  // app tick sees the live change and invalidates row/page caches
+}
+
+static void r12_set_live(uint8_t kind, int playing, int can_pause, int can_prev, int can_next,
+                         int can_seek, const char *title, const char *artist, const char *format,
+                         int64_t pos, int64_t dur) {
+  // Deliberately do not refresh app.live here: the next app tick compares the
+  // old and new snapshot, dirties the page and bumps content_no for row caches.
+  hui_fake_set_live_info(kind, playing, can_pause, can_prev, can_next, can_seek, title, artist,
+                         format, pos, dur);
+}
+
+static Ui2Page *r12_lib_page(int expect_screen) {
+  Ui2Page *p = ui2_nav_top();
+  check(p && p->screen == expect_screen, "expected library screen %d top=%d", expect_screen,
+        p ? p->screen : -9);
+  return p && p->screen == expect_screen ? p : nullptr;
+}
+
+static int r12_find_row_index(Ui2Page *p, const char *title) {
+  if (!p) return -1;
+  hui_row r;
+  for (int i = 0; i < 256 && ui2_list_row(p->list, i, &r); i++)
+    if (strcmp(r.title, title) == 0) return i;
+  return -1;
+}
+
+static void check_round12_airplay_dlna(void) {
+  logf("\n// ROUND 12 AirPlay/DLNA real switches, statuses, caps and reset\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  const hui_setting_def *da = hui_get_setting_def(HUI_SET_AIRPLAY_ON);
+  const hui_setting_def *dd = hui_get_setting_def(HUI_SET_DLNA_ON);
+  check(da && dd, "AirPlay/DLNA setting defs missing");
+  if (da && dd) {
+    check(strcmp(da->key, "airplay_on") == 0 && strcmp(dd->key, "dlna_on") == 0,
+          "AirPlay/DLNA keys '%s'/'%s'", da->key, dd->key);
+    check(strcmp(da->label, "AirPlay") == 0 && strcmp(dd->label, "DLNA") == 0,
+          "AirPlay/DLNA labels '%s'/'%s'", da->label, dd->label);
+    check(da->kind == HUI_SET_TOGGLE && dd->kind == HUI_SET_TOGGLE &&
+              da->min == 0 && da->max == 1 && da->def == 0 && dd->def == 0 &&
+              da->disabled == 0 && dd->disabled == 0 && da->note == nullptr &&
+              dd->note == nullptr && da->option_count == 0 && dd->option_count == 0,
+          "AirPlay/DLNA defs wrong (kind=%d/%d def=%d/%d dis=%d/%d)", da->kind, dd->kind,
+          (int)da->def, (int)dd->def, (int)da->disabled, (int)dd->disabled);
+  }
+  hui_caps caps;
+  memset(&caps, 0, sizeof caps);
+  hui_get_caps(&caps);
+  check(caps.wifi == 1 && caps.airplay == 1 && caps.dlna == 1,
+        "fake default caps wifi/airplay/dlna=%d/%d/%d expected 1/1/1", caps.wifi, caps.airplay,
+        caps.dlna);
+  check(hui_setting_get(HUI_SET_AIRPLAY_ON) == 0 && hui_setting_get(HUI_SET_DLNA_ON) == 0,
+        "AirPlay/DLNA defaults not off (%d/%d)", (int)hui_setting_get(HUI_SET_AIRPLAY_ON),
+        (int)hui_setting_get(HUI_SET_DLNA_ON));
+
+  // Wi-Fi on idle: fixed card, both switches default off -> status Off.
+  hui_wifi_enable(1);
+  settle();
+  show_screen(31);
+  settle();
+  Snap off = take_snap();
+  r12_check_text_ink("AirPlay title", off, UI2_TS_ROW, "AirPlay", 20, 373, 232);
+  r12_check_text_ink("DLNA title", off, UI2_TS_ROW, "DLNA", 20, 437, 232);
+  r12_check_text_ink("AirPlay Off", off, UI2_TS_SUB, "Off", 20, 396, 232);
+  r12_check_text_ink("DLNA Off", off, UI2_TS_SUB, "Off", 20, 460, 232);
+  r12_check_text_ink("Networks head", off, UI2_TS_HEAD, "Networks", 16, 132, 220);
+  r12_check_text_ink("WiFi switch card row", off, UI2_TS_ROW, "Wi-Fi", 20, 40 + 39, 248);
+
+  // Toggles through the fixed card rows: only the tapped setting changes and
+  // the cfg path receives it (fake stores/emits; core maps CFG_AIRPLAY/DLNA).
+  int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+  settings_snapshot_all(before);
+  tap(180, 377);  // AirPlay row y346..409
+  settle();
+  settings_snapshot_all(after);
+  check(settings_only_changed(before, after) == HUI_SET_AIRPLAY_ON &&
+            hui_setting_get(HUI_SET_AIRPLAY_ON) == 1 &&
+            hui_setting_get(HUI_SET_DLNA_ON) == 0,
+        "AirPlay tap changed wrong settings (%d -> %d/%d)",
+        settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_AIRPLAY_ON),
+        (int)hui_setting_get(HUI_SET_DLNA_ON));
+  Snap ap = take_snap();
+  r12_check_text_ink("AirPlay Needs Wi-Fi", ap, UI2_TS_SUB, "Needs Wi-Fi", 20, 396, 232);
+  r12_check_text_ink("DLNA still Off", ap, UI2_TS_SUB, "Off", 20, 460, 232);
+  settings_snapshot_all(before);
+  tap(180, 442);  // DLNA row y410..473
+  settle();
+  settings_snapshot_all(after);
+  check(settings_only_changed(before, after) == HUI_SET_DLNA_ON &&
+            hui_setting_get(HUI_SET_DLNA_ON) == 1,
+        "DLNA tap changed wrong settings (%d -> %d)", settings_only_changed(before, after),
+        (int)hui_setting_get(HUI_SET_DLNA_ON));
+  Snap both_nw = take_snap();
+  r12_check_text_ink("DLNA Needs Wi-Fi", both_nw, UI2_TS_SUB, "Needs Wi-Fi", 20, 460, 232);
+  hui_services sv;
+  memset(&sv, 0, sizeof sv);
+  hui_get_services(&sv);
+  check(sv.wifi != HUI_LINK_CONNECTED && sv.airplay == 0 && sv.dlna == 0,
+        "Wi-Fi idle receiver flags wrong wifi=%d airplay=%d dlna=%d", sv.wifi, sv.airplay,
+        sv.dlna);
+
+  // Connect Wi-Fi: both receivers run -> Ready as R3PRO.
+  check(hui_wifi_connect("Home", "") == HUI_OK, "fake wifi connect failed");
+  settle();
+  hui_get_services(&sv);
+  check(sv.wifi == HUI_LINK_CONNECTED && sv.airplay == 1 && sv.dlna == 1,
+        "connected receiver flags wrong wifi=%d airplay=%d dlna=%d", sv.wifi, sv.airplay,
+        sv.dlna);
+  Snap ready = take_snap();
+  r12_check_text_ink("AirPlay Ready as R3PRO", ready, UI2_TS_SUB, "Ready as R3PRO", 20, 396, 232);
+  r12_check_text_ink("DLNA Ready as R3PRO", ready, UI2_TS_SUB, "Ready as R3PRO", 20, 460, 232);
+
+  // Playing: fake live AirPlay playing -> AirPlay Playing, DLNA still Ready.
+  r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+               "ALAC 16 bit, 44 kHz", 65000, -1);
+  settle();
+  Snap ap_play = take_snap();
+  r12_check_text_ink("AirPlay Playing", ap_play, UI2_TS_SUB, "Playing", 20, 396, 232);
+  r12_check_text_ink("DLNA still Ready while AirPlay plays", ap_play, UI2_TS_SUB, "Ready as R3PRO",
+                 20, 460, 232);
+  // Paused live falls back to Ready.
+  r12_set_live(HUI_LIVE_AIRPLAY, 0, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+               "ALAC 16 bit, 44 kHz", 65000, -1);
+  settle();
+  Snap ap_paused = take_snap();
+  r12_check_text_ink("AirPlay paused Ready", ap_paused, UI2_TS_SUB, "Ready as R3PRO", 20, 396, 232);
+  // DLNA playing while AirPlay not.
+  r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry", "Harbour Lights",
+               "FLAC 24 bit, 96 kHz", 72000, 210000);
+  settle();
+  Snap dl_play = take_snap();
+  r12_check_text_ink("DLNA Playing", dl_play, UI2_TS_SUB, "Playing", 20, 460, 232);
+  r12_check_text_ink("AirPlay Ready while DLNA plays", dl_play, UI2_TS_SUB, "Ready as R3PRO", 20,
+                 396, 232);
+  r12_clear_live();
+  Snap ready2 = take_snap();
+  r12_check_text_ink("AirPlay Ready after live clear", ready2, UI2_TS_SUB, "Ready as R3PRO", 20,
+                 396, 232);
+  r12_check_text_ink("DLNA Ready after live clear", ready2, UI2_TS_SUB, "Ready as R3PRO", 20, 460,
+                 232);
+
+  // Starting...: on + connected + supported, receiver flag still 0. Keep the
+  // service cache fresh for one frame so the app tick does not refresh it back.
+  ui2_refresh_services(ui2_app());
+  halo_input_set_now_us(g_now_us);
+  ui2_app().services.airplay = 0;
+  ui2_app().services.dlna = 0;
+  ui2_app().services_last_ms = (uint32_t)halo_ms();
+  frame_once();
+  Snap starting = take_snap();
+  r12_check_text_ink("AirPlay Starting", starting, UI2_TS_SUB, "Starting...", 20, 396, 232);
+  r12_check_text_ink("DLNA Starting", starting, UI2_TS_SUB, "Starting...", 20, 460, 232);
+  ui2_refresh_services(ui2_app());
+  settle();
+
+  // Unavailable: setting on, connected, flag 0, cap 0.
+  halo_input_set_now_us(g_now_us);
+  ui2_app().caps.airplay = 0;
+  ui2_app().caps.dlna = 0;
+  ui2_app().services.airplay = 0;
+  ui2_app().services.dlna = 0;
+  ui2_app().services_last_ms = (uint32_t)halo_ms();
+  frame_once();
+  Snap unavail = take_snap();
+  r12_check_text_ink("AirPlay Unavailable status", unavail, UI2_TS_SUB, "Unavailable", 20, 396, 232);
+  r12_check_text_ink("DLNA Unavailable status", unavail, UI2_TS_SUB, "Unavailable", 20, 460, 232);
+  ui2_refresh_services(ui2_app());
+  settle();
+
+  // Reset clears both settings and running flags; rows return Off.
+  hui_settings_reset();
+  settle();
+  check(hui_setting_get(HUI_SET_AIRPLAY_ON) == 0 && hui_setting_get(HUI_SET_DLNA_ON) == 0,
+        "Reset did not clear AirPlay/DLNA (%d/%d)", (int)hui_setting_get(HUI_SET_AIRPLAY_ON),
+        (int)hui_setting_get(HUI_SET_DLNA_ON));
+  hui_get_services(&sv);
+  check(sv.airplay == 0 && sv.dlna == 0, "Reset left receiver flags (%d/%d)", sv.airplay,
+        sv.dlna);
+  hui_wifi_enable(1);
+  settle();
+  show_screen(31);
+  settle();
+  Snap reset_ui = take_snap();
+  r12_check_text_ink("AirPlay Off after reset", reset_ui, UI2_TS_SUB, "Off", 20, 396, 232);
+  r12_check_text_ink("DLNA Off after reset", reset_ui, UI2_TS_SUB, "Off", 20, 460, 232);
+
+  // Radio caps: wifi 0 disables the Wi-Fi page to its single old unavailable
+  // row and clears all three caps; restoring (1,1) restores the list.
+  hui_fake_set_radio_caps(1, 0);
+  settle();
+  hui_get_caps(&caps);
+  check(caps.wifi == 0 && caps.airplay == 0 && caps.dlna == 0,
+        "caps with wifi=0 wrong %d/%d/%d", caps.wifi, caps.airplay, caps.dlna);
+  Snap dis = take_snap();
+  r12_check_text_ink("disabled Wi-Fi row title", dis, UI2_TS_ROW_OFF, "Wi-Fi", 20, 40 + 27, 232);
+  r12_check_text_ink("disabled Wi-Fi row sub", dis, UI2_TS_SUB, "Unavailable on this hardware", 20,
+                 40 + 50, 232, 14, 225);
+  hui_fake_set_radio_caps(1, 1);
+  settle();
+  hui_get_caps(&caps);
+  check(caps.wifi == 1 && caps.airplay == 1 && caps.dlna == 1,
+        "caps after restore wrong %d/%d/%d", caps.wifi, caps.airplay, caps.dlna);
+  show_screen(31);
+  settle();
+  Snap restored = take_snap();
+  r12_check_text_ink("AirPlay restored", restored, UI2_TS_ROW, "AirPlay", 20, 373, 232);
+  r12_check_text_ink("DLNA restored", restored, UI2_TS_ROW, "DLNA", 20, 437, 232);
+  settings_reset_clean();
+}
+
+static void check_round12_list_viewport(void) {
+  logf("\n// ROUND 12 Wi-Fi/Bluetooth sort, fixed 3-row viewport and inner scroll\n");
+  auto expect_fixed_bottom_wifi = [](const Snap &s, const char *what) {
+    r12_check_text_ink(what, s, UI2_TS_ROW, "AirPlay", 20, 373, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB, "Off", 20, 396, 232);
+    r12_check_text_ink(what, s, UI2_TS_ROW, "DLNA", 20, 437, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB, "Off", 20, 460, 232);
+  };
+  auto expect_fixed_bottom_bt = [](const Snap &s, const char *what,
+                                    const char *quality = "Automatic") {
+    r12_check_text_ink(what, s, UI2_TS_ROW, "Sound Quality", 20, 373, 232);
+    r12_check_text_ink(what, s, UI2_TS_SUB, quality, 20, 396, 232);
+    r12_check_centered_dark(what, s, UI2_TS_NOTE, "Visible as HiBy R3 Pro", 434, 12, 160);
+  };
+  auto row_title = [](const char *what, const Snap &s, const char *txt, int y, bool has_sub,
+                      int maxw = 232) {
+    r12_check_text_ink(what, s, UI2_TS_ROW, txt, 20, y + (has_sub ? 27 : 39), maxw);
+  };
+
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("wifi_results");
+  Snap w0 = take_snap();
+  check(halo_music_ui_screen_current() == 31, "wifi_results screen=%d",
+        halo_music_ui_screen_current());
+  row_title("WiFi top0 Home", w0, "Home", 143, true);
+  r12_check_text_ink("WiFi top0 Home sub", w0, UI2_TS_SUB, "Saved", 20, 193, 232);
+  row_title("WiFi top0 Cabin", w0, "Cabin", 207, true);
+  r12_check_text_ink("WiFi top0 Cabin out-of-range", w0, UI2_TS_SUB, "Saved, not in range", 20,
+                 257, 232);
+  row_title("WiFi top0 Attic", w0, "Attic", 271, false);
+  check(dark_count(w0, 314, 143 + 20, 338, 143 + 44, 240) > 8,
+        "WiFi top0 Home in-range no signal bars");
+  check(dark_count(w0, 314, 207 + 20, 338, 207 + 44, 240) == 0,
+        "WiFi top0 Cabin out-of-range drew signal bars");
+  expect_fixed_bottom_wifi(w0, "WiFi fixed card at top0");
+
+  // Inner drag up one row: scroll top 1 (Cabin/Attic/Guest); release never taps
+  // the row under the finger (Home would connect if a tap leaked).
+  drag(180, 200, 180, 136, 10, true);
+  Snap w1 = take_snap();
+  check(halo_music_ui_screen_current() == 31, "WiFi drag left screen");
+  check(ui2_app().services.wifi != HUI_LINK_CONNECTED,
+        "WiFi drag release tapped Home and connected");
+  row_title("WiFi scroll1 Cabin", w1, "Cabin", 143, true);
+  r12_check_text_ink("WiFi scroll1 Cabin sub", w1, UI2_TS_SUB, "Saved, not in range", 20, 193, 232);
+  row_title("WiFi scroll1 Attic", w1, "Attic", 207, false);
+  row_title("WiFi scroll1 Guest", w1, "Guest", 271, false);
+  expect_fixed_bottom_wifi(w1, "WiFi fixed card at scroll1");
+
+  // Inner drag up another row: top 2 max (Attic/Guest/Studio).
+  drag(180, 330, 180, 202, 10, true);
+  Snap w2 = take_snap();
+  check(halo_music_ui_screen_current() == 31, "WiFi drag2 left screen");
+  row_title("WiFi top2 Attic", w2, "Attic", 143, false);
+  row_title("WiFi top2 Guest", w2, "Guest", 207, false);
+  row_title("WiFi top2 Studio", w2, "Studio", 271, false);
+  expect_fixed_bottom_wifi(w2, "WiFi fixed card at top2");
+  // Extra drag up clamps at top 2.
+  drag(180, 330, 180, 202, 10, true);
+  Snap w2b = take_snap();
+  row_title("WiFi clamped top2 Studio", w2b, "Studio", 271, false);
+  check(snap_diff(w2, w2b) == 0, "WiFi top2 clamp changed pixels (%llu)",
+        (unsigned long long)snap_diff(w2, w2b));
+  // Drag down clamps at top 0.
+  drag(180, 160, 180, 430, 10, true);
+  Snap w0b = take_snap();
+  row_title("WiFi drag down Home", w0b, "Home", 143, true);
+  row_title("WiFi drag down Attic", w0b, "Attic", 271, false);
+  expect_fixed_bottom_wifi(w0b, "WiFi fixed card after drag down");
+
+  // Tap maps top+visible: at top1 row1 (y207..270) is Attic -> password keyboard;
+  // Cancel resets list_top to 0 (Home/Cabin/Attic top3).
+  drag(180, 200, 180, 136, 10, true);
+  tap(180, 239);  // row1 center at top1 = Attic
+  settle();
+  check(ui2_keyboard_is_open(ui2_app()), "WiFi top1 row1 tap did not open Attic keyboard");
+  check(ui2_nav_top() && strcmp(ui2_nav_top()->title, "Attic") == 0,
+        "WiFi top1 row1 tap title='%s' expected Attic",
+        ui2_nav_top() ? ui2_nav_top()->title : "?");
+  check(strcmp(ui2_app().kb_heading, "Attic") == 0, "WiFi top1 row1 keyboard heading '%s'",
+        ui2_app().kb_heading);
+  tap(308, 59);  // Cancel
+  settle();
+  check(!ui2_keyboard_is_open(ui2_app()) && halo_music_ui_screen_current() == 31,
+        "WiFi keyboard Cancel wrong screen/kb");
+  Snap wcancel = take_snap();
+  row_title("WiFi after keyboard top0 Home", wcancel, "Home", 143, true);
+  row_title("WiFi after keyboard top0 Cabin", wcancel, "Cabin", 207, true);
+  row_title("WiFi after keyboard top0 Attic", wcancel, "Attic", 271, false);
+
+  // Tap after scroll connects saved Cabin and resets top to 0; connected tier
+  // first (Cabin row0 Connected; Home saved row1; Attic row2).
+  state_ok("wifi_results");
+  drag(180, 200, 180, 136, 10, true);
+  tap(180, 175);  // row0 center at top1 = Cabin
+  settle();
+  hui_services sv;
+  memset(&sv, 0, sizeof sv);
+  hui_get_services(&sv);
+  check(sv.wifi == HUI_LINK_CONNECTED && strcmp(sv.wifi_ssid, "Cabin") == 0,
+        "WiFi top1 row0 tap did not connect Cabin (link=%d ssid='%s')", sv.wifi, sv.wifi_ssid);
+  Snap wc = take_snap();
+  row_title("WiFi connected Cabin row0", wc, "Cabin", 143, true);
+  r12_check_text_ink("WiFi connected Cabin sub", wc, UI2_TS_SUB, "Connected", 20, 193, 232);
+  row_title("WiFi connected Home row1", wc, "Home", 207, true);
+  row_title("WiFi connected Attic row2", wc, "Attic", 271, false);
+  expect_fixed_bottom_wifi(wc, "WiFi fixed card after connect");
+
+  // state wifi_connected has Home connected and sorted first.
+  state_ok("wifi_connected");
+  Snap wh = take_snap();
+  row_title("WiFi connected Home row0", wh, "Home", 143, true);
+  r12_check_text_ink("WiFi connected Home sub", wh, UI2_TS_SUB, "Connected", 20, 193, 232);
+  row_title("WiFi connected Cabin row1", wh, "Cabin", 207, true);
+  row_title("WiFi connected Attic row2", wh, "Attic", 271, false);
+  expect_fixed_bottom_wifi(wh, "WiFi fixed card state wifi_connected");
+
+  // Placeholders stay at y143 with bottom cards fixed.
+  state_ok("wifi_scan");
+  settle();
+  Snap wscan = take_snap();
+  r12_check_text_ink("WiFi scanning Searching", wscan, UI2_TS_ROW_OFF, "Searching...", 20,
+                 143 + 39, 280);
+  expect_fixed_bottom_wifi(wscan, "WiFi fixed card while scanning");
+  settings_reset_clean();
+  hui_wifi_enable(1);
+  settle();
+  check(hui_wifi_forget("Home") == HUI_OK && hui_wifi_forget("Cabin") == HUI_OK,
+        "WiFi forget saved failed before empty-state check");
+  settle();
+  show_screen(31);
+  settle();
+  Snap wempty = take_snap();
+  r12_check_text_ink("WiFi empty No networks", wempty, UI2_TS_ROW_OFF, "No networks", 20, 143 + 27,
+                 280);
+  expect_fixed_bottom_wifi(wempty, "WiFi fixed card empty state");
+
+  // --- Bluetooth sorting + fixed viewport.
+  settings_reset_clean();
+  state_ok("bt_results");
+  Snap b0 = take_snap();
+  check(halo_music_ui_screen_current() == 30, "bt_results screen=%d",
+        halo_music_ui_screen_current());
+  r12_check_text_ink("BT initial Nova row0", b0, UI2_TS_ROW, "Nova Buds", 20, 143 + 27, 280);
+  r12_check_text_ink("BT initial Harbour row1", b0, UI2_TS_ROW, "Harbour Speaker", 20, 207 + 27,
+                 280);
+  r12_check_text_ink("BT initial Kite row2 grey", b0, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
+                 280);
+  r12_check_text_ink("BT initial Kite sub", b0, UI2_TS_SUB, "Not connected", 20, 271 + 50, 280,
+                     14, 225);
+  check(r12_min_ink_luma(b0, 20, 271 + 12, 260, 271 + 34) > 110,
+        "BT audio=0 Kite title not grey (min luma=%d)",
+        r12_min_ink_luma(b0, 20, 271 + 12, 260, 271 + 34));
+  check(r12_min_ink_luma(b0, 20, 143 + 12, 260, 143 + 34) < 80,
+        "BT audio=1 Nova title not normal dark");
+  expect_fixed_bottom_bt(b0, "BT fixed card at top0");
+
+  // Inner drag: top1 rows are Harbour/Kite/Work (Work row3 now visible).
+  drag(180, 200, 180, 136, 10, true);
+  Snap b1 = take_snap();
+  check(halo_music_ui_screen_current() == 30, "BT drag left screen");
+  check(ui2_app().services.bt != HUI_LINK_CONNECTED,
+        "BT drag release tapped Harbour and connected");
+  r12_check_text_ink("BT scroll1 Harbour row0", b1, UI2_TS_ROW, "Harbour Speaker", 20, 143 + 27,
+                 280);
+  r12_check_text_ink("BT scroll1 Kite row1 grey", b1, UI2_TS_ROW_OFF, "Kite Phone", 20, 207 + 27,
+                 280);
+  r12_check_text_ink("BT scroll1 Work row2 grey", b1, UI2_TS_ROW_OFF, "Work Laptop", 20, 271 + 27,
+                 280);
+  r12_check_text_ink("BT scroll1 Work sub", b1, UI2_TS_SUB, "Not connected", 20, 271 + 50, 280,
+                     14, 225);
+  expect_fixed_bottom_bt(b1, "BT fixed card at scroll1");
+  // n=4 -> max top=1; extra drag clamps.
+  drag(180, 200, 180, 136, 10, true);
+  Snap b1b = take_snap();
+  r12_check_text_ink("BT clamp top1 Work", b1b, UI2_TS_ROW_OFF, "Work Laptop", 20, 271 + 27, 280);
+  check(snap_diff(b1, b1b) == 0, "BT top1 clamp changed pixels (%llu)",
+        (unsigned long long)snap_diff(b1, b1b));
+
+  // Tap after scroll connects Harbour and resets top to 0: connected Harbour
+  // row0, Nova row1, Kite row2 grey.
+  tap(180, 175);  // row0 center at top1 = Harbour Speaker
+  settle();
+  memset(&sv, 0, sizeof sv);
+  hui_get_services(&sv);
+  check(sv.bt == HUI_LINK_CONNECTED && strcmp(sv.bt_name, "Harbour Speaker") == 0,
+        "BT top1 row0 tap did not connect Harbour (link=%d name='%s')", sv.bt, sv.bt_name);
+  Snap bh = take_snap();
+  r12_check_text_ink("BT connected Harbour row0", bh, UI2_TS_ROW, "Harbour Speaker", 20, 143 + 27,
+                 280);
+  r12_check_text_ink("BT connected Harbour sub", bh, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50,
+                 280);
+  r12_check_text_ink("BT connected Nova row1", bh, UI2_TS_ROW, "Nova Buds", 20, 207 + 27, 280);
+  r12_check_text_ink("BT connected Kite row2 grey", bh, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
+                 280);
+  expect_fixed_bottom_bt(bh, "BT fixed card after connect", "SBC");
+
+  // Paired/disconnected Nova + connected Harbour: Harbour row0, Nova row1 sub
+  // Paired, Kite row2 grey.
+  settings_reset_clean();
+  state_ok("bt_results");
+  {
+    hui_bt_device devs[8];
+    int n = hui_bt_devices(devs, 8);
+    const char *nova = nullptr, *harb = nullptr;
+    for (int i = 0; i < n; i++) {
+      if (strcmp(devs[i].name, "Nova Buds") == 0) nova = devs[i].addr;
+      if (strcmp(devs[i].name, "Harbour Speaker") == 0) harb = devs[i].addr;
+    }
+    check(nova && harb, "BT seed devices missing (n=%d)", n);
+    if (nova && harb) {
+      check(hui_bt_pair(nova) == HUI_OK, "fake pair Nova failed");
+      hui_tick(2);
+      check(hui_bt_disconnect(nova) == HUI_OK, "fake disconnect Nova failed");
+      hui_tick(2);
+      check(hui_bt_pair(harb) == HUI_OK, "fake pair Harbour failed");
+      hui_tick(2);
+      ui2_refresh_services(ui2_app());
+      settle();
+    }
+  }
+  Snap bp = take_snap();
+  r12_check_text_ink("BT paired Harbour row0", bp, UI2_TS_ROW, "Harbour Speaker", 20, 143 + 27,
+                 280);
+  r12_check_text_ink("BT paired Harbour sub", bp, UI2_TS_SUB, "Connected, SBC", 20, 143 + 50, 280);
+  r12_check_text_ink("BT paired Nova row1", bp, UI2_TS_ROW, "Nova Buds", 20, 207 + 27, 280);
+  r12_check_text_ink("BT paired Nova sub", bp, UI2_TS_SUB, "Paired", 20, 207 + 50, 280);
+  r12_check_text_ink("BT paired Kite row2 grey", bp, UI2_TS_ROW_OFF, "Kite Phone", 20, 271 + 27,
+                 280);
+  expect_fixed_bottom_bt(bp, "BT fixed card paired tier", "SBC");
+
+  // Non-audio row stays non-actionable on left tap; arrow opens detail.
+  settings_reset_clean();
+  state_ok("bt_results");
+  {
+    Snap before = take_snap();
+    tap(180, 303);  // Kite row2 center (audio=0)
+    settle();
+    memset(&sv, 0, sizeof sv);
+    hui_get_services(&sv);
+    check(halo_music_ui_screen_current() == 30 && sv.bt != HUI_LINK_CONNECTED &&
+              !ui2_app().toast_showing,
+          "BT audio=0 left tap acted/toasted");
+    check(snap_diff(before, take_snap()) == 0, "BT audio=0 left tap changed pixels (%llu)",
+          (unsigned long long)snap_diff(before, take_snap()));
+    tap(320, 303);
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 30 && p->launch.mode == 1 && strcmp(p->title, "Kite Phone") == 0,
+          "BT audio=0 arrow detail wrong");
+  }
+  // BT scanning placeholder and fixed Sound Quality card.
+  state_ok("bt_scanning");
+  settle();
+  Snap bscan = take_snap();
+  r12_check_text_ink("BT scanning Searching placeholder", bscan, UI2_TS_ROW_OFF, "Searching...", 20,
+                 143 + 39, 280);
+  expect_fixed_bottom_bt(bscan, "BT fixed card while scanning");
+  settings_reset_clean();
+}
+
+static void check_round12_sound(void) {
+  logf("\n// ROUND 12 Sound rows 8..11, sliders, Listening Sliders and aliases\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  auto drag_slider_to = [&](int target_x) {
+    Ui2Page *tp = ui2_nav_top();
+    uint8_t id = (uint8_t)(tp ? tp->launch.arg : 0);
+    const hui_setting_def *d = hui_get_setting_def(id);
+    int32_t v = hui_setting_get(id);
+    if (!d) return;
+    if (v == HUI_VALUE_INVALID) v = d->def;
+    float frac = (float)(v - d->min) / (float)(d->max - d->min);
+    Ui2SliderGeom g = ui2_slider_geom(ui2_slider_page(), frac);
+    drag(g.center_x, 105, target_x, 105, 10, true);
+    settle();
+  };
+  // First screen unchanged: rows 0..7 only; sound_bottom still 857.
+  state_ok("settings_sound");
+  {
+    Snap s0 = take_snap();
+    r12_check_text_ink("Sound first Equalizer", s0, UI2_TS_ROW, "Equalizer", 20, 40 + 27, 298);
+    r12_check_text_ink("Sound first DSD (offscreen check row6)", s0, UI2_TS_ROW, "Replay Gain", 20,
+                   446 + 39, 298);
+    check(r12_min_ink_luma(s0, 20, 446 + 27, 240, 446 + 50) < 80,
+          "Sound first-screen Replay Gain not normal dark");
+  }
+  state_ok("sound_bottom");
+  {
+    Snap s = take_snap();
+    check(halo_music_ui_screen_current() == 18, "sound_bottom screen=%d",
+          halo_music_ui_screen_current());
+    // rows at y144/208/272/336/400: DSD Mode, Stereo Width, Listening Sliders,
+    // Speed, Fade on Skip; all real normal rows (no grey Unavailable).
+    r12_check_text_ink("Sound bottom DSD", s, UI2_TS_ROW, "DSD Mode", 20, 144 + 27, 298);
+    r12_check_text_ink("Sound bottom Stereo Width", s, UI2_TS_ROW, "Stereo Width", 20, 208 + 27,
+                   298);
+    r12_check_text_ink("Sound bottom Stereo Width sub", s, UI2_TS_SUB, "100%", 20, 208 + 50, 298);
+    r12_check_text_ink("Sound bottom Listening Sliders", s, UI2_TS_ROW, "Listening Sliders", 20,
+                   272 + 27, 298);
+    r12_check_text_ink("Sound bottom Listening Sliders sub", s, UI2_TS_SUB, "Off", 20, 272 + 50,
+                   298);
+    r12_check_text_ink("Sound bottom Speed", s, UI2_TS_ROW, "Speed", 20, 336 + 27, 298);
+    r12_check_text_ink("Sound bottom Speed sub", s, UI2_TS_SUB, "100%", 20, 336 + 50, 298);
+    r12_check_text_ink("Sound bottom Fade", s, UI2_TS_ROW, "Fade on Skip", 20, 400 + 27, 298);
+    r12_check_text_ink("Sound bottom Fade sub", s, UI2_TS_SUB, "Off", 20, 400 + 50, 298);
+    for (int i = 8; i <= 11; i++) {
+      int yy = 144 + (i - 7) * 64;
+      int ml = r12_min_ink_luma(s, 20, yy + 8, 260, yy + 38);
+      check(ml < 80, "Sound row %d title is not normal dark (min luma=%d)", i, ml);
+    }
+    check(snap_diff_region(s, s, 0, 0, W, H) == 0, "snapshot sanity");
+    check_damage_clean("sound_bottom");
+    IdleRes idle = idle_frames(10);
+    g_idle_frames += 10;
+    g_idle_static_states++;
+    if (idle.dirty_frames) g_idle_static_dirty++;
+    check(idle.dirty_frames == 0 && idle.bands == 0, "sound_bottom idle not clean");
+  }
+
+  // Row 8 -> Stereo Width slider 0..200 %, drag writes, back returns Sound.
+  state_ok("sound_bottom");
+  tap(180, 240);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 18 && p->launch.arg == HUI_SET_WIDTH &&
+              strcmp(p->title, "Stereo Width") == 0,
+          "Stereo Width row open wrong screen=%d mode=%d arg=%d title='%s'",
+          p ? p->screen : -9, p ? p->launch.mode : -9, p ? p->launch.arg : -9,
+          p ? p->title : "?");
+    Snap s = take_snap();
+    r12_check_text_ink("Stereo Width header", s, UI2_TS_HEAD, "Stereo Width", 16, 62, 220);
+    r12_check_text_ink("Stereo Width 100%", s, UI2_TS_HEAD, "100%", 200, 62, 140);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag_slider_to(304);
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_WIDTH &&
+              hui_setting_get(HUI_SET_WIDTH) == 200,
+          "Stereo Width max drag wrong (changed=%d val=%d)",
+          settings_only_changed(before, after), (int)hui_setting_get(HUI_SET_WIDTH));
+    Snap s200 = take_snap();
+    r12_check_text_ink("Stereo Width 200%", s200, UI2_TS_HEAD, "200%", 200, 62, 140);
+    drag_slider_to(56);
+    check(hui_setting_get(HUI_SET_WIDTH) == 0, "Stereo Width min drag val=%d",
+          (int)hui_setting_get(HUI_SET_WIDTH));
+    Snap s0v = take_snap();
+    r12_check_text_ink("Stereo Width 0%", s0v, UI2_TS_HEAD, "0%", 240, 62, 100);
+    tap(30, 20);
+    settle();
+    p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Sound") == 0,
+          "Stereo Width back title='%s'", p ? p->title : "?");
+  }
+
+  // Row 9 -> Listening Sliders page (mode 19): toggle + 10 tone slider rows.
+  state_ok("sound_bottom");
+  tap(180, 300);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 19 &&
+              strcmp(p->title, "Listening Sliders") == 0,
+          "Listening Sliders row open wrong mode=%d title='%s'", p ? p->launch.mode : -9,
+          p ? p->title : "?");
+    Snap s = take_snap();
+    r12_check_text_ink("Tone row0 title", s, UI2_TS_ROW, "Listening Sliders", 20, 40 + 39, 248);
+    static const struct { const char *label; int entry; } tone_rows[10] = {
+        {"Temperature", 1}, {"Deep Bass", 2}, {"Bass", 3}, {"Thickness", 4},
+        {"Vocal", 5},       {"Female", 6},    {"Sibilance Low", 7},
+        {"Sibilance High", 8}, {"Impulse", 9}, {"Air", 10}};
+    for (const auto &t : tone_rows) {
+      if (t.entry > 6) continue;  // visible without scroll: rows 1..6
+      int y = 40 + t.entry * 64;
+      r12_check_text_ink("Tone label", s, UI2_TS_ROW, t.label, 20, y + 27, 298);
+      r12_check_text_ink("Tone value", s, UI2_TS_SUB, "0", 20, y + 50, 298);
+    }
+    // Toggle row0 (tap y72) sets tone_on.
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    tap(180, 72);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_TONE_ON &&
+              hui_setting_get(HUI_SET_TONE_ON) == 1,
+          "Tone toggle wrong (changed=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_TONE_ON));
+    // Scroll to bottom (max 280): row10 Air visible at y400. Use two drags so
+    // the spring clamps cleanly at max_scroll=280.
+    drag(180, 450, 180, 60, 12, true);
+    settle();
+    drag(180, 450, 180, 100, 12, true);
+    settle();
+    Snap sb = take_snap();
+    r12_check_text_ink("Tone bottom Sibilance Low", sb, UI2_TS_ROW, "Sibilance Low", 20,
+                       208 + 27, 298);
+    r12_check_text_ink("Tone bottom Sibilance High", sb, UI2_TS_ROW, "Sibilance High", 20,
+                       272 + 27, 298);
+    r12_check_text_ink("Tone bottom Impulse", sb, UI2_TS_ROW, "Impulse", 20, 336 + 27, 298);
+    r12_check_text_ink("Tone bottom Air", sb, UI2_TS_ROW, "Air", 20, 400 + 27, 298);
+    r12_check_text_ink("Tone bottom Air sub", sb, UI2_TS_SUB, "0", 20, 400 + 50, 298);
+    // Tap Air row -> generic slider Temperature? no: Air = HUI_SET_TONE_9.
+    tap(180, 430);
+    settle();
+    p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 18 && p->launch.arg == HUI_SET_TONE_9 &&
+              strcmp(p->title, "Air") == 0,
+          "Tone Air row open wrong arg=%d title='%s'", p ? p->launch.arg : -9,
+          p ? p->title : "?");
+    Snap sair = take_snap();
+    r12_check_text_ink("Air header", sair, UI2_TS_HEAD, "Air", 16, 62, 220);
+    r12_check_text_ink("Air value 0", sair, UI2_TS_HEAD, "0", 300, 62, 44);
+    settings_snapshot_all(before);
+    drag_slider_to(304);
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_TONE_9 &&
+              hui_setting_get(HUI_SET_TONE_9) == 200,
+          "Tone Air max drag wrong (changed=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_TONE_9));
+    drag_slider_to(56);
+    check(hui_setting_get(HUI_SET_TONE_9) == -200, "Tone Air min drag val=%d",
+          (int)hui_setting_get(HUI_SET_TONE_9));
+    Snap sneg = take_snap();
+    r12_check_text_ink("Tone negative plain value", sneg, UI2_TS_HEAD, "-200", 270, 62, 74);
+    tap(30, 20);
+    settle();
+    p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 19 &&
+              strcmp(p->title, "Listening Sliders") == 0,
+          "Tone Air slider back wrong title='%s'", p ? p->title : "?");
+    tap(30, 20);
+    settle();
+    p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Sound") == 0,
+          "Tone page back to Sound wrong title='%s'", p ? p->title : "?");
+  }
+
+  // Row 10 -> Speed slider 50..200 %.
+  state_ok("sound_bottom");
+  tap(180, 368);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 18 && p->launch.arg == HUI_SET_SPEED &&
+              strcmp(p->title, "Speed") == 0,
+          "Speed row open wrong arg=%d title='%s'", p ? p->launch.arg : -9,
+          p ? p->title : "?");
+    Snap s = take_snap();
+    r12_check_text_ink("Speed header", s, UI2_TS_HEAD, "Speed", 16, 62, 220);
+    r12_check_text_ink("Speed 100%", s, UI2_TS_HEAD, "100%", 200, 62, 140);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag_slider_to(56);
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_SPEED &&
+              hui_setting_get(HUI_SET_SPEED) == 50,
+          "Speed min drag wrong (changed=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_SPEED));
+    Snap s50 = take_snap();
+    r12_check_text_ink("Speed 50%", s50, UI2_TS_HEAD, "50%", 240, 62, 100);
+    drag_slider_to(304);
+    check(hui_setting_get(HUI_SET_SPEED) == 200, "Speed max drag val=%d",
+          (int)hui_setting_get(HUI_SET_SPEED));
+    Snap s200 = take_snap();
+    r12_check_text_ink("Speed 200%", s200, UI2_TS_HEAD, "200%", 200, 62, 140);
+    tap(30, 20);
+    settle();
+  }
+
+  // Row 11 -> Fade on Skip slider 0..3000 step 100, Off at 0 else N ms.
+  state_ok("sound_bottom");
+  tap(180, 430);
+  settle();
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 18 && p->launch.arg == HUI_SET_FADE_MS &&
+              strcmp(p->title, "Fade on Skip") == 0,
+          "Fade row open wrong arg=%d title='%s'", p ? p->launch.arg : -9,
+          p ? p->title : "?");
+    Snap s = take_snap();
+    r12_check_text_ink("Fade header", s, UI2_TS_HEAD, "Fade on Skip", 16, 62, 220);
+    check_label_ink_box("Fade header Off", s, UI2_TS_HEAD, "Off", 250, 62, 346, 6, 160);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    drag_slider_to(304);
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == HUI_SET_FADE_MS &&
+              hui_setting_get(HUI_SET_FADE_MS) == 3000,
+          "Fade max drag wrong (changed=%d val=%d)", settings_only_changed(before, after),
+          (int)hui_setting_get(HUI_SET_FADE_MS));
+    Snap s3000 = take_snap();
+    check_label_ink_box("Fade header 3000 ms", s3000, UI2_TS_HEAD, "3000 ms", 200, 62, 346, 6,
+                        160);
+    // Drag to mid: rounded to a 100 ms step.
+    drag_slider_to(180);
+    int32_t fv = hui_setting_get(HUI_SET_FADE_MS);
+    check(fv > 0 && fv < 3000 && (fv % 100) == 0, "Fade mid value %d not a 100 ms step",
+          (int)fv);
+    char fbuf[32];
+    snprintf(fbuf, sizeof(fbuf), "%d ms", (int)fv);
+    Snap sf = take_snap();
+    check_label_ink_box("Fade header mid", sf, UI2_TS_HEAD, fbuf, 180, 62, 346, 8, 160);
+    drag_slider_to(56);
+    check(hui_setting_get(HUI_SET_FADE_MS) == 0, "Fade min drag val=%d",
+          (int)hui_setting_get(HUI_SET_FADE_MS));
+    Snap s0v = take_snap();
+    check_label_ink_box("Fade header Off again", s0v, UI2_TS_HEAD, "Off", 250, 62, 346, 6, 160);
+    tap(30, 20);
+    settle();
+  }
+
+  // Sound rows reflect settings values after returning: set values and check.
+  settings_reset_clean();
+  hui_setting_set(HUI_SET_WIDTH, 150);
+  hui_setting_set(HUI_SET_TONE_ON, 1);
+  hui_setting_set(HUI_SET_SPEED, 125);
+  hui_setting_set(HUI_SET_FADE_MS, 500);
+  settle();
+  state_ok("sound_bottom");
+  {
+    Snap s = take_snap();
+    r12_check_text_ink("Sound sub Width 150%", s, UI2_TS_SUB, "150%", 20, 258, 298);
+    r12_check_text_ink("Sound sub Tone On", s, UI2_TS_SUB, "On", 20, 322, 298);
+    r12_check_text_ink("Sound sub Speed 125%", s, UI2_TS_SUB, "125%", 20, 386, 298);
+    r12_check_text_ink("Sound sub Fade 500 ms", s, UI2_TS_SUB, "500 ms", 20, 450, 298);
+  }
+
+  // State aliases.
+  struct AliasCase {
+    const char *name;
+    int mode;
+    int arg;
+    const char *title;
+  } cases[] = {
+      {"stereo_width", 18, HUI_SET_WIDTH, "Stereo Width"},
+      {"sound_width", 18, HUI_SET_WIDTH, "Stereo Width"},
+      {"width", 18, HUI_SET_WIDTH, "Stereo Width"},
+      {"speed", 18, HUI_SET_SPEED, "Speed"},
+      {"sound_speed", 18, HUI_SET_SPEED, "Speed"},
+      {"fade_on_skip", 18, HUI_SET_FADE_MS, "Fade on Skip"},
+      {"fade_ms", 18, HUI_SET_FADE_MS, "Fade on Skip"},
+      {"sound_fade", 18, HUI_SET_FADE_MS, "Fade on Skip"},
+      {"listening_sliders", 19, 0, "Listening Sliders"},
+      {"tone", 19, 0, "Listening Sliders"},
+      {"tone_page", 19, 0, "Listening Sliders"},
+      {"tone_slider", 18, HUI_SET_TONE_0, "Temperature"},
+      {"tone_temperature", 18, HUI_SET_TONE_0, "Temperature"},
+  };
+  for (const auto &c : cases) {
+    state_ok(c.name);
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == c.mode &&
+              (c.mode == 19 || p->launch.arg == c.arg) && strcmp(p->title, c.title) == 0,
+          "state alias %s wrong screen=%d mode=%d arg=%d title='%s' expected mode=%d arg=%d '%s'",
+          c.name, p ? p->screen : -9, p ? p->launch.mode : -9, p ? p->launch.arg : -9,
+          p ? p->title : "?", c.mode, c.arg, c.title);
+  }
+  const char *sb_aliases[] = {"sound_bottom", "sound_end", "settings_sound_bottom"};
+  Snap sb_ref;
+  bool have_sb = false;
+  for (const char *nm : sb_aliases) {
+    state_ok(nm);
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && strcmp(p->title, "Sound") == 0 && p->launch.mode == 10,
+          "sound alias %s wrong screen/title/mode (mode=%d)", nm, p ? p->launch.mode : -9);
+    Snap s = take_snap();
+    if (!have_sb) {
+      sb_ref = s;
+      have_sb = true;
+    } else {
+      check(snap_diff(s, sb_ref) == 0, "sound alias %s pixels differ from sound_bottom (%llu)",
+            nm, (unsigned long long)snap_diff(s, sb_ref));
+    }
+  }
+  settings_reset_clean();
+}
+
+// Filtered Albums All Songs count/list tests (round 12 bug fix).
+static void check_round12_library_filter(void) {
+  logf("\n// ROUND 12 filtered Albums All Songs count/list + library event aux\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  hui_query q;
+  memset(&q, 0, sizeof q);
+  q.kind = HUI_LIB_SONGS;
+  q.parent_kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+
+  // Plain Albums: whole library count 56 and whole library list.
+  state_ok("albums");
+  Ui2Page *p = r12_lib_page(UI2_SCR_ALBUMS);
+  if (!p) return;
+  check(p->launch.has_query && p->launch.query.parent_kind == HUI_LIB_SONGS &&
+            p->launch.query.parent == 0,
+        "plain Albums query parent=%d/%u expected SONGS/0", p->launch.query.parent_kind,
+        (unsigned)p->launch.query.parent);
+  Snap albums_plain = take_snap();
+  r12_check_text_ink("plain Albums All Songs 56 songs", albums_plain, UI2_TS_SUB, "56 songs", 76, 32 + 50,
+                 240);
+  tap(120, 60);
+  settle();
+  p = r12_lib_page(UI2_SCR_SONGS);
+  if (!p) return;
+  check(p->launch.query.kind == HUI_LIB_SONGS &&
+            p->launch.query.parent_kind == HUI_LIB_SONGS && p->launch.query.parent == 0 &&
+            p->launch.parent_kind == HUI_LIB_SONGS && p->launch.parent == 0,
+        "plain Albums All Songs opened wrong query (kind=%d pk=%d parent=%u launch pk=%d parent=%u)",
+        p->launch.query.kind, p->launch.query.parent_kind, (unsigned)p->launch.query.parent,
+        p->launch.parent_kind, (unsigned)p->launch.parent);
+  check(p->list.count == 57, "plain Albums All Songs list.count=%d expected 57", p->list.count);
+  static hui_row want[128], got[128];
+  memset(want, 0, sizeof want);
+  memset(got, 0, sizeof got);
+  int wn = r12_query_rows(q, want, 128);
+  int gn = r12_page_rows(p, got, 128);
+  check(wn == 56 && gn == 56, "plain Albums rows query=%d page=%d expected 56", wn, gn);
+  if (wn == 56 && gn == 56) r12_rows_same(got, want, 56, "plain Albums All Songs list");
+  check_damage_clean("plain Albums All Songs list");
+
+  // Artists -> Mira Lakes -> filtered Albums: count/list are that artist subset.
+  state_ok("artists");
+  p = r12_lib_page(UI2_SCR_ARTISTS);
+  if (!p) return;
+  int mira_idx = r12_find_row_index(p, "Mira Lakes");
+  hui_row mira_row;
+  memset(&mira_row, 0, sizeof mira_row);
+  check(mira_idx >= 0 && ui2_list_row(p->list, mira_idx, &mira_row),
+        "Mira Lakes row not found (idx=%d)", mira_idx);
+  uint32_t mira_id = mira_row.id;
+  check(mira_id != 0, "Mira Lakes id zero");
+  tap(180, 32 + mira_idx * 64 + 32);
+  settle();
+  p = r12_lib_page(UI2_SCR_ALBUMS);
+  if (!p) return;
+  check(p->launch.has_query && p->launch.query.parent_kind == HUI_LIB_ARTISTS &&
+            p->launch.query.parent == mira_id && p->launch.parent_kind == HUI_LIB_ARTISTS &&
+            p->launch.parent == mira_id,
+        "filtered Albums query pk=%d parent=%u launch=%d/%u expected ARTISTS/%u",
+        p->launch.query.parent_kind, (unsigned)p->launch.query.parent, p->launch.parent_kind,
+        (unsigned)p->launch.parent, (unsigned)mira_id);
+  Snap albums_mira = take_snap();
+  r12_check_text_ink("filtered Albums All Songs 10 songs", albums_mira, UI2_TS_SUB, "10 songs", 76,
+                 32 + 50, 240);
+  check(snap_diff_region(albums_plain, albums_mira, 76, 32 + 34, 340, 32 + 60) > 20,
+        "filtered All Songs subtitle band not different from whole library");
+  check(p->list.count == 2, "filtered Albums list.count=%d expected 2 (All Songs + 1 album)",
+        p->list.count);
+  hui_row album_rows[8];
+  memset(album_rows, 0, sizeof album_rows);
+  int an = r12_page_rows(p, album_rows, 8);
+  check(an == 1 && strcmp(album_rows[0].title, "Paper Lanterns") == 0,
+        "filtered Albums actual rows=%d first='%s' expected 1/Paper Lanterns", an,
+        an > 0 ? album_rows[0].title : "?");
+  // Tap All Songs on filtered Albums -> Songs with same parent and exact rows.
+  tap(120, 60);
+  settle();
+  p = r12_lib_page(UI2_SCR_SONGS);
+  if (!p) return;
+  check(p->launch.query.kind == HUI_LIB_SONGS &&
+            p->launch.query.parent_kind == HUI_LIB_ARTISTS &&
+            p->launch.query.parent == mira_id && p->launch.parent_kind == HUI_LIB_ARTISTS &&
+            p->launch.parent == mira_id,
+        "filtered All Songs opened wrong query");
+  check(p->list.count == 11, "filtered All Songs list.count=%d expected 11", p->list.count);
+  hui_query mira_q;
+  memset(&mira_q, 0, sizeof mira_q);
+  mira_q.kind = HUI_LIB_SONGS;
+  mira_q.parent_kind = HUI_LIB_ARTISTS;
+  mira_q.parent = mira_id;
+  mira_q.sort = HUI_SORT_NAME;
+  wn = r12_query_rows(mira_q, want, 128);
+  gn = r12_page_rows(p, got, 128);
+  check(wn == 10 && gn == 10, "filtered All Songs rows query=%d page=%d expected 10", wn, gn);
+  if (wn == 10 && gn == 10) r12_rows_same(got, want, 10, "filtered All Songs rows");
+  check_damage_clean("filtered All Songs rows");
+  IdleRes idle = idle_frames(20);
+  g_idle_frames += 20;
+  g_idle_static_states++;
+  if (idle.dirty_frames) g_idle_static_dirty++;
+  check(idle.dirty_frames == 0 && idle.bands == 0, "filtered Songs idle not clean");
+  // Back to filtered Albums (still 10 songs), back to Artists, reopen.
+  tap(30, 20);
+  settle();
+  p = r12_lib_page(UI2_SCR_ALBUMS);
+  if (p) r12_check_text_ink("filtered Albums after back 10 songs", take_snap(), UI2_TS_SUB, "10 songs",
+                        76, 32 + 50, 240);
+  tap(30, 20);
+  settle();
+  p = r12_lib_page(UI2_SCR_ARTISTS);
+  if (p) {
+    int idx2 = r12_find_row_index(p, "Mira Lakes");
+    if (idx2 >= 0) {
+      tap(180, 32 + idx2 * 64 + 32);
+      settle();
+      p = r12_lib_page(UI2_SCR_ALBUMS);
+      if (p)
+        r12_check_text_ink("filtered Albums reopen 10 songs", take_snap(), UI2_TS_SUB, "10 songs", 76,
+                       32 + 50, 240);
+    }
+  }
+
+  // Album row in filtered Albums remains ALBUM_PAGE with ALBUMS parent.
+  state_ok("artists");
+  p = r12_lib_page(UI2_SCR_ARTISTS);
+  if (!p) return;
+  mira_idx = r12_find_row_index(p, "Mira Lakes");
+  if (mira_idx >= 0) {
+    ui2_list_row(p->list, mira_idx, &mira_row);
+    mira_id = mira_row.id;
+    tap(180, 32 + mira_idx * 64 + 32);
+    settle();
+    tap(180, 32 + 64 + 32);  // v=1 album row
+    settle();
+    p = ui2_nav_top();
+    check(halo_music_ui_screen_current() == -1 && ui2_app_page_current() == 38 && p &&
+              p->screen == UI2_SCR_ALBUM_PAGE,
+          "filtered album row did not open ALBUM_PAGE (cur=%d page=%d)",
+          halo_music_ui_screen_current(), ui2_app_page_current());
+    if (p) {
+      check(p->launch.query.parent_kind == HUI_LIB_ALBUMS &&
+                p->launch.query.parent == album_rows[0].id,
+            "album row query pk=%d parent=%u expected ALBUMS/%u", p->launch.query.parent_kind,
+            (unsigned)p->launch.query.parent, (unsigned)album_rows[0].id);
+      static hui_row asong[32];
+      memset(asong, 0, sizeof asong);
+      int n = r12_page_rows(p, asong, 32);
+      check(n == 10, "album row page rows=%d expected 10", n);
+    }
+  }
+
+  // HUI_EV_LIBRARY while filtered Albums open: aux_reopen preserves the filter.
+  state_ok("artists");
+  p = r12_lib_page(UI2_SCR_ARTISTS);
+  if (p) {
+    mira_idx = r12_find_row_index(p, "Mira Lakes");
+    if (mira_idx >= 0) {
+      ui2_list_row(p->list, mira_idx, &mira_row);
+      mira_id = mira_row.id;
+      tap(180, 32 + mira_idx * 64 + 32);
+      settle();
+      uint32_t fav_id = want[0].id;
+      check(fav_id != 0, "whole-library first row id missing");
+      check(hui_set_favorite(fav_id, 1) == HUI_OK, "hui_set_favorite failed");
+      settle();
+      p = r12_lib_page(UI2_SCR_ALBUMS);
+      if (p) {
+        check(p->list.list_ready && p->list.answered, "filtered Albums not answered after event");
+        int an2 = r12_page_rows(p, album_rows, 8);
+        check(an2 == 1, "filtered Albums actual rows after event=%d expected 1", an2);
+        r12_check_text_ink("filtered Albums 10 songs after event", take_snap(), UI2_TS_SUB,
+                       "10 songs", 76, 32 + 50, 240);
+        tap(120, 60);
+        settle();
+        p = r12_lib_page(UI2_SCR_SONGS);
+        if (p) {
+          check(p->launch.query.parent_kind == HUI_LIB_ARTISTS &&
+                    p->launch.query.parent == mira_id,
+                "filtered All Songs after event wrong parent %d/%u",
+                p->launch.query.parent_kind, (unsigned)p->launch.query.parent);
+          int gn2 = r12_page_rows(p, got, 128);
+          check(gn2 == 10, "filtered All Songs after event rows=%d expected 10", gn2);
+        }
+      }
+      hui_set_favorite(fav_id, 0);
+      settle();
+    }
+  }
+
+  // Delayed aux (delay 8): no subtitle at ~50 ms; at ~300 ms list answered +
+  // 10 songs + working All Songs.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("artists");
+  p = r12_lib_page(UI2_SCR_ARTISTS);
+  if (p) {
+    mira_idx = r12_find_row_index(p, "Mira Lakes");
+    if (mira_idx >= 0) {
+      ui2_list_row(p->list, mira_idx, &mira_row);
+      mira_id = mira_row.id;
+      ui2_app_set_transitions(false);
+      hui_fake_set_delay_frames(8);
+      r11_tap_frames(180, 32 + mira_idx * 64 + 32);
+      advance_frames(3);  // ~50 ms
+      Snap early = take_snap();
+      p = ui2_nav_top();
+      int early_ink = 0;
+      if (p && p->screen == UI2_SCR_ALBUMS) {
+        for (int y = 32 + 34; y < 32 + 60; y++)
+          for (int x = 76; x < 340; x++)
+            if (luma(early.fb[y * W + x]) < 200) early_ink++;
+      }
+      check(p && p->screen == UI2_SCR_ALBUMS, "delayed filtered Albums top screen=%d",
+            p ? p->screen : -9);
+      check(early_ink == 0, "delayed aux showed subtitle ink early (%d px)", early_ink);
+      advance_frames(40);  // >300 ms
+      settle();
+      ui2_app_set_transitions(true);
+      Snap late = take_snap();
+      check(snap_diff(early, late) > 500, "delayed aux did not redraw page (%llu px)",
+            (unsigned long long)snap_diff(early, late));
+      p = r12_lib_page(UI2_SCR_ALBUMS);
+      if (p) {
+        check(p->list.list_ready && p->list.answered, "delayed aux list not answered at 300 ms");
+        r12_check_text_ink("delayed aux 10 songs", late, UI2_TS_SUB, "10 songs", 76, 32 + 50, 240);
+        tap(120, 60);
+        settle();
+        p = r12_lib_page(UI2_SCR_SONGS);
+        if (p) {
+          int n = r12_page_rows(p, got, 128);
+          check(n == 10 && p->launch.query.parent_kind == HUI_LIB_ARTISTS &&
+                    p->launch.query.parent == mira_id,
+                "delayed aux All Songs wrong n=%d parent=%d/%u", n, p->launch.query.parent_kind,
+                (unsigned)p->launch.query.parent);
+        }
+      }
+      hui_fake_set_delay_frames(0);
+    }
+  }
+
+  // Album Artists: first row -> filtered Albums with same ALBUM_ARTISTS parent.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("album_artists");
+  p = r12_lib_page(UI2_SCR_ALBUM_ARTISTS);
+  if (p) {
+    hui_row aa;
+    memset(&aa, 0, sizeof aa);
+    check(ui2_list_row(p->list, 0, &aa), "Album Artists row0 missing");
+    uint32_t aaid = aa.id;
+    char aaname[128];
+    snprintf(aaname, sizeof aaname, "%s", aa.title);
+    tap(180, 64);
+    settle();
+    p = r12_lib_page(UI2_SCR_ALBUMS);
+    if (p) {
+      check(p->launch.query.parent_kind == HUI_LIB_ALBUM_ARTISTS &&
+                p->launch.query.parent == aaid,
+            "Album Artists filtered Albums query wrong %d/%u", p->launch.query.parent_kind,
+            (unsigned)p->launch.query.parent);
+      hui_query aq;
+      memset(&aq, 0, sizeof aq);
+      aq.kind = HUI_LIB_SONGS;
+      aq.parent_kind = HUI_LIB_ALBUM_ARTISTS;
+      aq.parent = aaid;
+      aq.sort = HUI_SORT_NAME;
+      int want_n = r12_query_rows(aq, want, 128);
+      char sub[32];
+      snprintf(sub, sizeof sub, "%d %s", want_n, want_n == 1 ? "song" : "songs");
+      check(want_n > 0, "Album Artists first row has no songs (%s)", aaname);
+      r12_check_text_ink("Album Artists All Songs count", take_snap(), UI2_TS_SUB, sub, 76, 32 + 50,
+                     240);
+      tap(120, 60);
+      settle();
+      p = r12_lib_page(UI2_SCR_SONGS);
+      if (p) {
+        int gn = r12_page_rows(p, got, 128);
+        check(gn == want_n && p->launch.query.parent_kind == HUI_LIB_ALBUM_ARTISTS &&
+                  p->launch.query.parent == aaid,
+              "Album Artists All Songs rows=%d expected %d", gn, want_n);
+        if (gn == want_n && want_n > 0) r12_rows_same(got, want, want_n, "Album Artists rows");
+      }
+    }
+  }
+
+  // Genres catalogue row still opens Songs filtered directly (unchanged).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("genres");
+  p = r12_lib_page(UI2_SCR_GENRES);
+  if (p) {
+    int gidx = r12_find_row_index(p, "Indie Folk");
+    hui_row gr;
+    memset(&gr, 0, sizeof gr);
+    check(gidx >= 0 && ui2_list_row(p->list, gidx, &gr), "Genres Indie Folk row missing");
+    uint32_t gid = gr.id;
+    tap(180, 32 + gidx * 64 + 32);
+    settle();
+    p = r12_lib_page(UI2_SCR_SONGS);
+    if (p) {
+      check(p->launch.query.parent_kind == HUI_LIB_GENRES && p->launch.query.parent == gid,
+            "Genres row query wrong %d/%u", p->launch.query.parent_kind,
+            (unsigned)p->launch.query.parent);
+      hui_query gq;
+      memset(&gq, 0, sizeof gq);
+      gq.kind = HUI_LIB_SONGS;
+      gq.parent_kind = HUI_LIB_GENRES;
+      gq.parent = gid;
+      gq.sort = HUI_SORT_NAME;
+      int wn = r12_query_rows(gq, want, 128);
+      int gn = r12_page_rows(p, got, 128);
+      check(wn == 10 && gn == 10,
+            "Genres Songs rows query=%d page=%d expected 10", wn, gn);
+      if (wn == 10 && gn == 10) r12_rows_same(got, want, 10, "Genres rows");
+    }
+  }
+
+  // Genres-filtered Albums explicit launch: All Songs uses GENRES subset.
+  state_ok("home");
+  {
+    hui_query gq;
+    memset(&gq, 0, sizeof gq);
+    gq.kind = HUI_LIB_GENRES;
+    gq.parent_kind = HUI_LIB_SONGS;
+    gq.sort = HUI_SORT_NAME;
+    hui_row grs[32];
+    memset(grs, 0, sizeof grs);
+    int gnr = r12_query_rows(gq, grs, 32);
+    uint32_t gid = 0;
+    for (int i = 0; i < gnr; i++)
+      if (strcmp(grs[i].title, "Indie Folk") == 0) gid = grs[i].id;
+    check(gid != 0, "Indie Folk genre id missing");
+    Ui2Launch l;
+    memset(&l, 0, sizeof l);
+    l.kind = HUI_LIB_ALBUMS;
+    l.parent_kind = HUI_LIB_GENRES;
+    l.parent = gid;
+    l.query.kind = HUI_LIB_ALBUMS;
+    l.query.parent_kind = HUI_LIB_GENRES;
+    l.query.parent = gid;
+    l.query.sort = HUI_SORT_NAME;
+    l.has_query = true;
+    snprintf(l.title, sizeof l.title, "Indie Folk");
+    if (ui2_nav_push(UI2_SCR_ALBUMS, &l, false) == 0) {
+      settle();
+      p = r12_lib_page(UI2_SCR_ALBUMS);
+      if (p) {
+        Snap gs = take_snap();
+        r12_check_text_ink("Genres filtered Albums 10 songs", gs, UI2_TS_SUB, "10 songs", 76,
+                       32 + 50, 240);
+        tap(120, 60);
+        settle();
+        p = r12_lib_page(UI2_SCR_SONGS);
+        if (p) {
+          check(p->launch.query.parent_kind == HUI_LIB_GENRES &&
+                    p->launch.query.parent == gid,
+                "Genres filtered All Songs parent wrong %d/%u", p->launch.query.parent_kind,
+                (unsigned)p->launch.query.parent);
+          int n = r12_page_rows(p, got, 128);
+          check(n == 10, "Genres filtered All Songs rows=%d expected 10", n);
+        }
+      }
+    } else {
+      check(false, "ui2_nav_push filtered Albums (Genres) failed");
+    }
+  }
+
+  // Composers filtered Albums explicit launch: subtitle 0 songs (not 56) and
+  // All Songs opens Songs with COMPOSERS/4242 and zero rows.
+  state_ok("home");
+  {
+    Ui2Launch l;
+    memset(&l, 0, sizeof l);
+    l.kind = HUI_LIB_ALBUMS;
+    l.parent_kind = HUI_LIB_COMPOSERS;
+    l.parent = 4242;
+    l.query.kind = HUI_LIB_ALBUMS;
+    l.query.parent_kind = HUI_LIB_COMPOSERS;
+    l.query.parent = 4242;
+    l.query.sort = HUI_SORT_NAME;
+    l.has_query = true;
+    snprintf(l.title, sizeof l.title, "Composer");
+    if (ui2_nav_push(UI2_SCR_ALBUMS, &l, false) == 0) {
+      settle();
+      p = r12_lib_page(UI2_SCR_ALBUMS);
+      if (p) {
+        Snap cs = take_snap();
+        r12_check_text_ink("Composers filtered Albums 0 songs", cs, UI2_TS_SUB, "0 songs", 76,
+                       32 + 50, 240);
+        tap(120, 60);
+        settle();
+        p = r12_lib_page(UI2_SCR_SONGS);
+        if (p) {
+          check(p->launch.query.parent_kind == HUI_LIB_COMPOSERS &&
+                    p->launch.query.parent == 4242,
+                "Composers filtered All Songs parent wrong %d/%u",
+                p->launch.query.parent_kind, (unsigned)p->launch.query.parent);
+          int n = r12_page_rows(p, got, 128);
+          check(n == 0 && p->list.count == 0,
+                "Composers filtered All Songs rows=%d count=%d expected 0/0", n, p->list.count);
+        }
+      }
+    } else {
+      check(false, "ui2_nav_push filtered Albums (Composers) failed");
+    }
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+}
+
+static int r12_marq_best_shift(const Snap &base, const Snap &cur, int y0, int y1, int maxd,
+                               int *out_bad) {
+  int best = 0, badbest = 0x7fffffff;
+  if (maxd < 0) maxd = 0;
+  for (int d = 0; d <= maxd; d++) {
+    int bad = 0;
+    for (int y = y0; y <= y1 && y < H; y++)
+      for (int x = 12; x <= 347 - d; x++)
+        if (abs(luma(cur.fb[y * W + x]) - luma(base.fb[y * W + (x + d)])) > 24) bad++;
+    if (bad < badbest) {
+      badbest = bad;
+      best = d;
+    }
+  }
+  if (out_bad) *out_bad = badbest;
+  return best;
+}
+
+static int r12_marq_shift1_bad(const Snap &prev, const Snap &cur, int y0, int y1) {
+  int bad = 0;
+  for (int y = y0; y <= y1 && y < H; y++)
+    for (int x = 12; x <= 346; x++)
+      if (abs(luma(cur.fb[y * W + x]) - luma(prev.fb[y * W + (x + 1)])) > 24) bad++;
+  return bad;
+}
+
+static uint64_t r12_diff_outside_strip(const Snap &a, const Snap &b) {
+  uint64_t n = 0;
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      if ((x < 12 || x > 347) && a.fb[y * W + x] != b.fb[y * W + x]) n++;
+  return n;
+}
+
+static void check_round12_live_np(void) {
+  logf("\n// ROUND 12 external-source Now Playing (AirPlay/DLNA/USB DAC)\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(ui2_app());
+  settle();
+
+  state_ok("now_playing_no_cover");
+  Snap ref_cover = take_snap();
+
+  auto check_title_sub = [](const char *what, const Snap &s, const char *title,
+                            const char *sub) {
+    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, title, 0, 33, 360, 54, 180, 18, 120);
+    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 56, 360, 73, 180, 18, 120);
+  };
+  auto boxes = [](const Snap &s, int *l, int *c, int *r) {
+    *l = bright_count(s, 32, 385, 88, 441);
+    *c = bright_count(s, 152, 385, 208, 441);
+    *r = bright_count(s, 272, 385, 328, 441);
+  };
+
+  // AirPlay fixture: source title, artist – title sub, no-cover default record,
+  // only pause allowed; hidden prev/next boxes empty; static live idle clean.
+  state_ok("now_playing_airplay");
+  {
+    check(halo_music_ui_screen_current() == 17, "AirPlay NP screen=%d",
+          halo_music_ui_screen_current());
+    Snap s = take_snap();
+    check_title_sub("NP AirPlay", s, "AirPlay", "Guest DJ – Midnight Stream");
+    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+          "AirPlay cover/backdrop differs from now_playing_no_cover (%llu)",
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+    int l, c, r;
+    boxes(s, &l, &c, &r);
+    logf("// live NP AirPlay transport ink L/C/R=%d/%d/%d\n", l, c, r);
+    check(l < 20 && r < 20 && c > 100, "AirPlay transport boxes wrong L/C/R %d/%d/%d", l, c, r);
+    IdleRes id = idle_frames(30);
+    g_idle_frames += 30;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.dirty_frames == 0 && id.bands == 0,
+          "AirPlay static live idle not clean dirty=%u", id.dirty_frames);
+  }
+  r12_clear_live();
+
+  // DLNA fixture and USB DAC fixture.
+  state_ok("now_playing_dlna");
+  {
+    Snap s = take_snap();
+    check_title_sub("NP DLNA", s, "DLNA", "Harbour Lights – Night Ferry");
+    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+          "DLNA cover/backdrop differs from now_playing_no_cover (%llu)",
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+  }
+  r12_clear_live();
+  state_ok("now_playing_usb_dac");
+  {
+    Snap s = take_snap();
+    check_title_sub("NP USB DAC", s, "USB DAC", "FLAC 24 bit, 96 kHz");
+    check(snap_diff_region(s, ref_cover, 24, 76, 336, 388) == 0,
+          "USB DAC cover/backdrop differs from now_playing_no_cover (%llu)",
+          (unsigned long long)snap_diff_region(s, ref_cover, 24, 76, 336, 388));
+    int l, c, r;
+    boxes(s, &l, &c, &r);
+    logf("// live NP USB DAC transport ink L/C/R=%d/%d/%d\n", l, c, r);
+    check(l < 20 && r < 20 && c > 100, "USB transport boxes wrong L/C/R %d/%d/%d", l, c, r);
+  }
+  r12_clear_live();
+
+  // Aliases and manual fixtures: current fake live state, sub priority order.
+  auto open_live_custom = [&](const char *what, uint8_t kind, int playing, int can_pause,
+                              int can_prev, int can_next, int can_seek, const char *title,
+                              const char *artist, const char *format, const char *sub,
+                              const char *state_name = "now_playing_live") {
+    r12_set_live(kind, playing, can_pause, can_prev, can_next, can_seek, title, artist, format,
+                 65000, -1);
+    state_ok(state_name);
+    Snap s = take_snap();
+    const char *name = hui_live_source_name(kind);
+    r12_check_bright_text(what, s, UI2_TS_NP_TITLE, name, 0, 33, 360, 54, 180, 18, 120);
+    r12_check_bright_text(what, s, UI2_TS_NP_SUB, sub, 0, 56, 360, 73, 180, 18, 120);
+    r12_clear_live();
+  };
+  open_live_custom("NP live alias AirPlay", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream",
+                   "Guest DJ", "ALAC 16 bit, 44 kHz", "Guest DJ – Midnight Stream");
+  open_live_custom("NP np_airplay alias", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream",
+                   "Guest DJ", "ALAC 16 bit, 44 kHz", "Guest DJ – Midnight Stream", "np_airplay");
+  open_live_custom("NP np_dlna alias", HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry",
+                   "Harbour Lights", "FLAC 24 bit, 96 kHz", "Harbour Lights – Night Ferry",
+                   "np_dlna");
+  open_live_custom("NP now_playing_usb alias", HUI_LIVE_USB, 1, 1, 0, 0, 0, "", "",
+                   "FLAC 24 bit, 96 kHz", "FLAC 24 bit, 96 kHz", "now_playing_usb");
+  open_live_custom("NP np_usb_dac alias", HUI_LIVE_USB, 1, 1, 0, 0, 0, "", "",
+                   "FLAC 24 bit, 96 kHz", "FLAC 24 bit, 96 kHz", "np_usb_dac");
+  open_live_custom("NP np_live alias", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "",
+                   "ALAC 16 bit, 44 kHz", "Midnight Stream", "np_live");
+  open_live_custom("NP now_playing_external alias", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "",
+                   "Guest DJ", "ALAC 16 bit, 44 kHz", "Guest DJ", "now_playing_external");
+  open_live_custom("NP sub format fallback", HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "", "",
+                   "ALAC 16 bit, 44 kHz", "ALAC 16 bit, 44 kHz");
+  open_live_custom("NP sub Playing fallback", HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "", "", "",
+                   "Playing");
+  open_live_custom("NP sub Paused fallback", HUI_LIVE_DLNA, 0, 0, 0, 0, 1, "", "", "", "Paused");
+  open_live_custom("NP sub title+artist order", HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry",
+                   "Harbour Lights", "FLAC 24 bit, 96 kHz", "Harbour Lights – Night Ferry");
+
+  // Stock-like live caps: can_prev/can_next always 0 -> boxes hidden and inert,
+  // can_pause gates the centred button, hold-seek suppressed.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_playback local0;
+    hui_get_playback(&local0);
+    uint32_t tid0 = local0.track_id;
+    int idx0 = local0.index;
+    int64_t pos0 = local0.position_ms;
+    const uint8_t kinds[3] = {HUI_LIVE_AIRPLAY, HUI_LIVE_DLNA, HUI_LIVE_USB};
+    for (int ki = 0; ki < 3; ki++) {
+      uint8_t kind = kinds[ki];
+      const char *title = kind == HUI_LIVE_DLNA ? "Night Ferry" : "Midnight Stream";
+      const char *artist = kind == HUI_LIVE_DLNA ? "Harbour Lights" : "Guest DJ";
+      const char *fmt = "FLAC 24 bit, 96 kHz";
+      r12_set_live(kind, 1, 1, 0, 0, kind == HUI_LIVE_DLNA ? 1 : 0, title, artist, fmt, 72000,
+                   210000);
+      settle();
+      Snap s = take_snap();
+      int l, c, r;
+      boxes(s, &l, &c, &r);
+      logf("// live NP caps(prev0,pause1,next0) kind=%d transport ink L/C/R=%d/%d/%d\n", kind, l,
+           c, r);
+      check(l < 20 && r < 20 && c > 100, "live stock caps transport wrong kind=%d %d/%d/%d",
+            kind, l, c, r);
+      Snap before_tap = take_snap();
+      tap(60, 405);   // hidden prev zone
+      settle();
+      tap(300, 405);  // hidden next zone
+      settle();
+      check(snap_diff(before_tap, take_snap()) == 0,
+            "hidden prev/next tap changed pixels kind=%d", kind);
+      hold_touch(300, 405, 45, false);  // unsupported hold-seek suppresses tap
+      settle();
+      check(snap_diff(before_tap, take_snap()) == 0,
+            "hold on hidden next changed pixels kind=%d", kind);
+      r12_clear_live();
+    }
+    hui_playback local1;
+    hui_get_playback(&local1);
+    check(local1.track_id == tid0 && local1.index == idx0 && local1.position_ms == pos0 &&
+              local1.state == HUI_ENG_PAUSED,
+          "hidden prev/next/hold mutated local playback (tid %u->%u idx %d->%d pos %lld->%lld)",
+          (unsigned)tid0, (unsigned)local1.track_id, idx0, local1.index, (long long)pos0,
+          (long long)local1.position_ms);
+  }
+  // can_pause=0: centre button hidden and inert; paused live with all caps 0.
+  {
+    r12_set_live(HUI_LIVE_AIRPLAY, 1, 0, 0, 0, 0, "Midnight Stream", "Guest DJ",
+                 "ALAC 16 bit, 44 kHz", 65000, -1);
+    settle();
+    Snap s = take_snap();
+    int l, c, r;
+    boxes(s, &l, &c, &r);
+    logf("// live NP can_pause0 transport ink L/C/R=%d/%d/%d\n", l, c, r);
+    check(l < 20 && c < 20 && r < 20, "can_pause=0 centre button not hidden %d/%d/%d", l, c, r);
+    Snap before = take_snap();
+    tap(180, 405);
+    settle();
+    check(snap_diff(before, take_snap()) == 0, "can_pause=0 centre tap acted");
+    r12_set_live(HUI_LIVE_AIRPLAY, 0, 0, 0, 0, 0, "Midnight Stream", "Guest DJ",
+                 "ALAC 16 bit, 44 kHz", 65000, -1);
+    settle();
+    Snap sp = take_snap();
+    boxes(sp, &l, &c, &r);
+    check(l < 20 && c < 20 && r < 20, "paused live caps0 boxes not empty %d/%d/%d", l, c, r);
+    r12_clear_live();
+  }
+
+  // Controls overlay: AirPlay has format top line, elapsed only (no duration),
+  // no scrubber; DLNA has format, time, scrubber + icon row hidden + seek gating.
+  state_ok("now_playing_airplay_controls");
+  {
+    Snap s = take_snap();
+    check(ui2_app_test_sheet_amount() > 0.99f, "AirPlay controls not open");
+    r12_check_bright_text("AirPlay controls top", s, UI2_TS_NP_TIME, "ALAC 16 bit, 44 kHz", 0,
+                          80, 360, 104, 180, 18, 120);
+    r12_check_bright_text("AirPlay controls elapsed", s, UI2_TS_NP_TIME, "1:05", 10, 112, 64,
+                          132, -1, 12, 120);
+    check(bright_count(s, 296, 112, 350, 132) < 8,
+          "AirPlay controls showed remaining time without duration");
+    int sc = bright_count(s, 150, 110, 210, 132);
+    check(sc < 20, "AirPlay controls drew a scrubber without can_seek/duration (%d)", sc);
+    tap(180, 117);
+    check(halo_music_ui_test_scrubbing() == 0, "AirPlay scrubber press started scrubbing");
+    r12_clear_live();
+  }
+  state_ok("now_playing_dlna_controls");
+  {
+    Snap s = take_snap();
+    check(ui2_app_test_sheet_amount() > 0.99f, "DLNA controls not open");
+    r12_check_bright_text("DLNA controls top", s, UI2_TS_NP_TIME, "FLAC 24 bit, 96 kHz", 0, 80,
+                          360, 104, 180, 18, 120);
+    r12_check_bright_text("DLNA controls elapsed", s, UI2_TS_NP_TIME, "1:12", 10, 112, 64, 132,
+                          -1, 12, 120);
+    r12_check_bright_text("DLNA controls remaining", s, UI2_TS_NP_TIME, "-2:18", 294, 112, 350,
+                          132, -1, 12, 120);
+    int icons = bright_count(s, 16, 152, 340, 192);
+    int sc = bright_count(s, 66, 112, 295, 132);
+    logf("// live DLNA controls icon row ink=%d scrubber ink=%d\n", icons, sc);
+    check(icons < 20, "live controls 5-icon row not hidden (%d px)", icons);
+    check(sc > 100, "DLNA controls scrubber ink too small (%d)", sc);
+    // 5-icon row taps are inert.
+    int rep0 = (int)hui_setting_get(HUI_SET_REPEAT);
+    int shf0 = (int)hui_setting_get(HUI_SET_SHUFFLE);
+    tap(36, 172);
+    tap(108, 172);
+    settle();
+    check((int)hui_setting_get(HUI_SET_REPEAT) == rep0 &&
+              (int)hui_setting_get(HUI_SET_SHUFFLE) == shf0,
+          "live controls icon tap changed repeat/shuffle");
+    // Scrubber press claims and releases cleanly.
+    touch_down_xy(180, 117);
+    frame_once();
+    check(halo_music_ui_test_scrubbing() == 1, "DLNA scrubber press did not start scrubbing");
+    touch_up_xy(180, 117);
+    frame_once();
+    frame_once();
+    settle();
+    check(halo_music_ui_test_scrubbing() == 0, "DLNA scrubber release left scrubbing");
+    // can_seek=0 with duration: no scrubber and press is inert.
+    r12_set_live(HUI_LIVE_DLNA, 1, 1, 1, 1, 0, "Night Ferry", "Harbour Lights",
+                 "FLAC 24 bit, 96 kHz", 72000, 210000);
+    settle();
+    Snap ns = take_snap();
+    check(bright_count(ns, 66, 112, 295, 132) < 20, "can_seek=0 drew scrubber");
+    touch_down_xy(180, 117);
+    frame_once();
+    check(halo_music_ui_test_scrubbing() == 0, "can_seek=0 scrubber press started scrubbing");
+    touch_up_xy(180, 117);
+    frame_once();
+    frame_once();
+    settle();
+    // can_seek=1 but no duration: no scrubber.
+    r12_set_live(HUI_LIVE_DLNA, 1, 1, 1, 1, 1, "Night Ferry", "Harbour Lights",
+                 "FLAC 24 bit, 96 kHz", 72000, -1);
+    settle();
+    Snap nd = take_snap();
+    check(bright_count(nd, 66, 112, 295, 132) < 20, "duration -1 drew scrubber");
+    // Format absent -> top line Playing / Paused.
+    r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ", "", 65000, -1);
+    settle();
+    Snap tp = take_snap();
+    r12_check_bright_text("live controls top Playing", tp, UI2_TS_NP_TIME, "Playing", 0, 80, 360,
+                          104, 180, 18, 120);
+    r12_set_live(HUI_LIVE_AIRPLAY, 0, 1, 0, 0, 0, "Midnight Stream", "Guest DJ", "", 65000, -1);
+    settle();
+    Snap tz = take_snap();
+    r12_check_bright_text("live controls top Paused", tz, UI2_TS_NP_TIME, "Paused", 0, 80, 360,
+                          104, 180, 18, 120);
+    r12_clear_live();
+  }
+  // USB DAC controls state alias renders.
+  for (const char *nm : {"now_playing_usb_dac_controls", "np_usb_dac_controls",
+                         "np_airplay_controls", "np_dlna_controls"}) {
+    state_ok(nm);
+    check(halo_music_ui_screen_current() == 17, "controls alias %s screen=%d", nm,
+          halo_music_ui_screen_current());
+    r12_clear_live();
+  }
+
+  // Volume row works unchanged for live.
+  state_ok("now_playing_airplay");
+  {
+    hui_playback pb0;
+    hui_get_playback(&pb0);
+    int v0 = pb0.volume;
+    Ui2Slider vs = ui2_slider_volume();
+    float frac = (float)v0 / 100.0f;
+    int x0 = ui2_slider_geom(vs, frac).center_x;
+    drag(x0, 458, x0 + 40, 458, 10, true);
+    settle();
+    hui_playback pb1;
+    hui_get_playback(&pb1);
+    check(ui2_app().live.kind == HUI_LIVE_AIRPLAY && ui2_app().live.playing == 1 &&
+              pb1.volume != (uint8_t)v0,
+          "live volume drag failed (v %d -> %d live kind=%d)", v0, (int)pb1.volume,
+          ui2_app().live.kind);
+    hui_set_volume(v0);
+    ui2_refresh_playback(ui2_app());
+    settle();
+  }
+  r12_clear_live();
+
+  // Live end restores local cover (paused track) and no-track page exactly.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    Snap local_paused = take_snap();
+    r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry", "Harbour Lights",
+                 "FLAC 24 bit, 96 kHz", 72000, 210000);
+    settle();
+    Snap live_snap = take_snap();
+    check(snap_diff_region(local_paused, live_snap, 24, 76, 336, 388) > 20000,
+          "live source did not replace local cover (%llu)",
+          (unsigned long long)snap_diff_region(local_paused, live_snap, 24, 76, 336, 388));
+    r12_clear_live();
+    Snap restored = take_snap();
+    check(snap_diff_region(restored, live_snap, 24, 76, 336, 388) > 20000,
+          "live end did not restore local cover (%llu)",
+          (unsigned long long)snap_diff_region(restored, live_snap, 24, 76, 336, 388));
+    check(snap_diff_region(restored, local_paused, 24, 76, 336, 388) == 0,
+          "restored local cover differs from pre-live cover (%llu)",
+          (unsigned long long)snap_diff_region(restored, local_paused, 24, 76, 336, 388));
+  }
+  hui_queue_clear();
+  hui_stop();
+  ui2_refresh_playback(ui2_app());
+  settle();
+  state_ok("now_playing_no_track");
+  {
+    Snap nt = take_snap();
+    r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+                 "ALAC 16 bit, 44 kHz", 65000, -1);
+    settle();
+    Snap lv = take_snap();
+    r12_check_bright_text("no-track live title AirPlay", lv, UI2_TS_NP_TITLE, "AirPlay", 0, 33,
+                          360, 54, 180, 18, 120);
+    check(snap_diff_region(nt, lv, 0, 32, W, 80) > 200,
+          "no-track live did not replace Nothing playing title");
+    r12_clear_live();
+    Snap nt2 = take_snap();
+    check(snap_diff_region(nt, nt2, 0, 0, W, H) == 0,
+          "live end no-track differs from now_playing_no_track (%llu)",
+          (unsigned long long)snap_diff_region(nt, nt2, 0, 0, W, H));
+    r12_check_bright_text("no-track restored title", nt2, UI2_TS_NP_TITLE, "Nothing playing", 0,
+                          33, 360, 54, 180, 18, 120);
+  }
+
+  // Home: no new strip; Now Playing icon opens the live page.
+  settings_reset_clean();
+  fake_restore_defaults();
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(ui2_app());
+  settle();
+  state_ok("home");
+  Snap home0 = take_snap();
+  state_ok("music_menu");
+  Snap menu0 = take_snap();
+  r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+               "ALAC 16 bit, 44 kHz", 65000, -1);
+  state_ok("home");
+  Snap home_live = take_snap();
+  check(snap_diff_region(home0, home_live, 0, 32, W, H) == 0,
+        "Home live source added/changed content below bar (%llu)",
+        (unsigned long long)snap_diff_region(home0, home_live, 0, 32, W, H));
+  check(snap_diff_region(home0, home_live, 0, 0, 280, 32) == 0,
+        "Home bar left/time changed with live source");
+  tap(260, 100);  // Home Now Playing icon
+  settle();
+  check(halo_music_ui_screen_current() == 17, "Home NP icon with live -> cur=%d expected 17",
+        halo_music_ui_screen_current());
+  {
+    Snap s = take_snap();
+    check_title_sub("Home icon live NP", s, "AirPlay", "Guest DJ – Midnight Stream");
+    check(ui2_app().live.kind == HUI_LIVE_AIRPLAY, "Home icon tap lost live source");
+  }
+
+  // Music Menu row 0: live source title/sub/mark; tap opens live page; metadata
+  // updates redraw; clear returns grey no-mark no-op; local row unchanged.
+  state_ok("music_menu");
+  {
+    Snap mm = take_snap();
+    r12_check_text_ink("Menu live title AirPlay", mm, UI2_TS_ROW, "AirPlay", 60, 32 + 27, 250);
+    r12_check_text_ink("Menu live sub", mm, UI2_TS_SUB, "Midnight Stream, Guest DJ", 60, 32 + 50,
+                   250);
+    int mark = 0;
+    for (int y = 52; y < 76; y++)
+      for (int x = 326; x < 354; x++) {
+        uint16_t c = mm.fb[y * W + x];
+        if (c != 0 && luma(c) < 180) mark++;
+      }
+    logf("// Music Menu live mark box non-bg ink=%d (base diff=%llu)\n", mark,
+         (unsigned long long)snap_diff_region(menu0, mm, 328, 52, 352, 76));
+    check(snap_diff_region(menu0, mm, 328, 52, 352, 76) > 20,
+          "Music Menu live mark_playing missing");
+    tap(120, 60);
+    settle();
+    check(halo_music_ui_screen_current() == 17 && ui2_app().live.kind == HUI_LIVE_AIRPLAY,
+          "Music Menu live row tap did not open live NP (cur=%d kind=%d)",
+          halo_music_ui_screen_current(), ui2_app().live.kind);
+    Snap np = take_snap();
+    check_title_sub("Menu tap live NP", np, "AirPlay", "Guest DJ – Midnight Stream");
+    // Metadata change redraws row to DLNA / Night Ferry, Harbour Lights.
+    r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "Night Ferry", "Harbour Lights",
+                 "FLAC 24 bit, 96 kHz", 72000, 210000);
+    settle();
+    state_ok("music_menu");
+    Snap md = take_snap();
+    r12_check_text_ink("Menu DLNA title", md, UI2_TS_ROW, "DLNA", 60, 32 + 27, 250);
+    r12_check_text_ink("Menu DLNA sub", md, UI2_TS_SUB, "Night Ferry, Harbour Lights", 60,
+                   32 + 50, 250);
+    // Empty metadata playing -> Playing + mark; paused -> Paused, no mark.
+    r12_set_live(HUI_LIVE_DLNA, 1, 1, 0, 0, 1, "", "", "", 0, -1);
+    settle();
+    state_ok("music_menu");
+    Snap mp = take_snap();
+    r12_check_text_ink("Menu empty playing sub", mp, UI2_TS_SUB, "Playing", 60, 32 + 50, 250);
+    check(snap_diff_region(menu0, mp, 328, 52, 352, 76) > 20,
+          "Menu live playing mark missing on empty metadata");
+    r12_set_live(HUI_LIVE_DLNA, 0, 1, 0, 0, 1, "", "", "", 0, -1);
+    settle();
+    state_ok("music_menu");
+    Snap mz = take_snap();
+    r12_check_text_ink("Menu empty paused sub", mz, UI2_TS_SUB, "Paused", 60, 32 + 50, 250);
+    check(snap_diff_region(menu0, mz, 328, 52, 352, 76) == 0,
+          "Menu live paused still draws mark_playing (%llu)",
+          (unsigned long long)snap_diff_region(menu0, mz, 328, 52, 352, 76));
+    // USB -> title USB DAC, sub format, mark, tap opens live NP.
+    r12_set_live(HUI_LIVE_USB, 1, 1, 0, 0, 0, "", "", "FLAC 24 bit, 96 kHz", -1, -1);
+    settle();
+    state_ok("music_menu");
+    Snap mu = take_snap();
+    r12_check_text_ink("Menu USB title", mu, UI2_TS_ROW, "USB DAC", 60, 32 + 27, 250);
+    r12_check_text_ink("Menu USB sub", mu, UI2_TS_SUB, "FLAC 24 bit, 96 kHz", 60, 32 + 50, 250);
+    tap(120, 60);
+    settle();
+    check(halo_music_ui_screen_current() == 17 && ui2_app().live.kind == HUI_LIVE_USB,
+          "Menu USB row tap did not open live NP");
+    r12_clear_live();
+    state_ok("music_menu");
+    Snap mg = take_snap();
+    r12_check_text_ink("Menu clear grey title", mg, UI2_TS_ROW_OFF, "Now Playing", 60, 32 + 27, 250);
+    r12_check_text_ink("Menu clear grey sub", mg, UI2_TS_SUB, "Nothing playing", 60, 32 + 50, 250);
+    check(snap_diff_region(menu0, mg, 328, 52, 352, 76) == 0,
+          "Menu clear mark region differs from no-live baseline");
+    tap(120, 60);
+    settle();
+    check(halo_music_ui_screen_current() == 1, "Menu no-live/no-track row tap acted");
+  }
+
+  // Bar play sign and tap for live playing vs paused.
+  r12_set_live(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+               "ALAC 16 bit, 44 kHz", 65000, -1);
+  show_screen(1);
+  {
+    Snap playing = take_snap();
+    int op = 0, match = 0;
+    sprite_opaque_match(playing, "stat_play_light", 304, 8, &op, &match);
+    logf("// live bar play sign: opaque=%d matched=%d\n", op, match);
+    check(op > 20 && match * 4 >= op * 3, "live bar play sign missing (%d/%d)", match, op);
+    tap(320, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 17 && ui2_app().live.kind == HUI_LIVE_AIRPLAY,
+          "live bar play tap cur=%d expected 17", halo_music_ui_screen_current());
+    r12_set_live(HUI_LIVE_AIRPLAY, 0, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+                 "ALAC 16 bit, 44 kHz", 65000, -1);
+    state_ok("music_menu");
+    Snap paused = take_snap();
+    int pop = 0, pmatch = 0;
+    sprite_opaque_match(paused, "stat_play_light", 304, 8, &pop, &pmatch);
+    logf("// paused live bar play sign: opaque=%d matched=%d\n", pop, pmatch);
+    check(pop > 20 && pmatch * 4 < pop, "paused live bar still shows play sign (%d/%d)", pmatch,
+          pop);
+    tap(320, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 1, "paused live bar play tap acted (cur=%d)",
+          halo_music_ui_screen_current());
+  }
+  r12_clear_live();
+  settings_reset_clean();
+  fake_restore_defaults();
+}
+
+static void check_round12_marquee(void) {
+  logf("\n// ROUND 12 long-title/subtitle marquee: hold 2s, slide 40 px/s, hold 2s, jump back\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_long_title");
+  {
+    Snap initial = take_snap();
+    const char *lt = "The Longest Drive Home Through the Rain at Midnight";
+    int w = ui2_text_style_width(UI2_TS_NP_TITLE, lt);
+    int dist = w - 336;
+    logf("// marquee title width=%d dist=%d\n", w, dist);
+    check(w > 336 && dist > 0, "marquee title width=%d expected >336", w);
+    int first_change = -1, dirty_before = 0;
+    Snap cur = initial;
+    for (int i = 1; i <= 140; i++) {
+      int bands = frame_once();
+      Snap s = take_snap();
+      if (snap_diff(s, initial) > 0) {
+        first_change = i;
+        cur = s;
+        break;
+      }
+      if (bands != 0) dirty_before++;
+    }
+    logf("// marquee first change after %d frames (expected ~117 after settle), pre-dirty=%d\n",
+         first_change, dirty_before);
+    check(first_change >= 112 && first_change <= 124,
+          "marquee first move at frame %d expected ~117", first_change);
+    check(dirty_before == 0, "marquee dirtied during initial 2s hold (%d frames)", dirty_before);
+    int bad0 = 0;
+    int sft0 = r12_marq_best_shift(initial, cur, 35, 52, dist, &bad0);
+    check(sft0 == 1 && bad0 <= 80, "marquee first move shift=%d bad=%d expected 1", sft0, bad0);
+    Snap prev = cur;
+    int changes = 1;
+    int same_dirty = 0;
+    int return_frame = -1;
+    int last_slide_frame = first_change;
+    Snap last_snap = cur;
+    int jump_dirty = 0;
+    int bad_shift1 = 0;
+    int outside_bad = 0;
+    for (int i = 1; i <= 650; i++) {
+      int bands = frame_once();
+      Snap s = take_snap();
+      if (snap_diff(s, initial) == 0 && changes > 0) {
+        return_frame = first_change + i;
+        jump_dirty = bands != 0;
+        break;
+      }
+      if (snap_diff(s, prev) > 0) {
+        if (r12_marq_shift1_bad(prev, s, 35, 52) > 80) bad_shift1++;
+        if (r12_diff_outside_strip(initial, s) > 0) outside_bad++;
+        changes++;
+        last_slide_frame = first_change + i;
+        last_snap = s;
+        if (bands == 0) same_dirty++;
+        prev = s;
+      } else if (bands != 0) {
+        same_dirty++;
+      }
+    }
+    check(bad_shift1 == 0, "marquee had %d non-whole-pixel shift frames", bad_shift1);
+    check(outside_bad == 0, "marquee changed pixels outside strip x12..347 in %d frames",
+          outside_bad);
+    check(same_dirty == 0, "marquee dirtied without whole-pixel offset change (%d frames)",
+          same_dirty);
+    check(return_frame > 0, "marquee never jumped back to offset 0 within 650 frames");
+    check(changes == dist, "marquee changed %d frames for dist=%d offsets", changes, dist);
+    int badlast = 0;
+    int slast = r12_marq_best_shift(initial, last_snap, 35, 52, dist + 2, &badlast);
+    check(slast == dist && badlast <= 80, "marquee slide end offset=%d expected %d bad=%d", slast,
+          dist, badlast);
+    double rate = (changes > 1 && last_slide_frame > first_change)
+                      ? (double)(changes - 1) * 60.0 / (double)(last_slide_frame - first_change)
+                      : 0.0;
+    int hold_after = return_frame - last_slide_frame;
+    logf("// marquee: changes=%d last_slide=%d return=%d rate=%.2f px/s hold_after=%d frames\n",
+         changes, last_slide_frame, return_frame, rate, hold_after);
+    check(rate >= 38.0 && rate <= 42.0, "marquee slide rate %.2f px/s expected ~40", rate);
+    check(hold_after >= 114 && hold_after <= 126,
+          "marquee end hold %d frames expected ~120", hold_after);
+    check(jump_dirty, "marquee jump back did not dirty a frame");
+    int post_dirty = 0;
+    for (int i = 0; i < 100; i++) post_dirty += frame_once() != 0;
+    Snap post = take_snap();
+    check(post_dirty == 0 && snap_diff(post, initial) == 0,
+          "marquee post-jump hold not idle/initial (dirty=%d diff=%llu)", post_dirty,
+          (unsigned long long)snap_diff(post, initial));
+    check_damage_clean("marquee after jump back");
+  }
+
+  // Finger down freezes the marquee; release resumes from the same phase.
+  state_ok("now_playing_long_title");
+  {
+    advance_frames(150);
+    Snap f0 = take_snap();
+    touch_down_xy(180, 60);
+    frame_once();
+    Snap fdown = take_snap();
+    check(snap_diff(fdown, f0) == 0, "marquee jumped on finger down");
+    // The app damages every active touch frame by design; the marquee itself
+    // must not move: pixels stay identical for 60 held frames.
+    for (int i = 0; i < 60; i++) frame_once();
+    Snap f1 = take_snap();
+    check(snap_diff(f1, fdown) == 0, "marquee moved while finger down (diff=%llu)",
+          (unsigned long long)snap_diff(f1, fdown));
+    touch_up_xy(180, 60);
+    frame_once();
+    Snap resumed = take_snap();
+    int badr = 0;
+    int offr = r12_marq_best_shift(f0, resumed, 35, 52, 4, &badr);
+    logf("// marquee freeze 60f: resume shift delta=%d (bad=%d)\n", offr, badr);
+    check(offr >= 0 && offr <= 2, "marquee did not resume from same phase (delta=%d)", offr);
+  }
+
+  // Short title/sub fits: existing centered path, idle clean 200 frames.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    Snap s0 = take_snap();
+    int tw = ui2_text_style_width(UI2_TS_NP_TITLE, "Aerial Lines");
+    int sw = ui2_text_style_width(UI2_TS_NP_SUB, "Nova Field – Open Skies");
+    check(tw <= 336 && sw <= 336, "short fixture text widths %d/%d exceed 336", tw, sw);
+    IdleRes id = idle_frames(200);
+    g_idle_frames += 200;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.dirty_frames == 0 && id.bands == 0 &&
+              snap_diff(s0, take_snap()) == 0,
+          "short title idle 200f not clean (dirty=%u bands=%u)", id.dirty_frames, id.bands);
+    check_damage_clean("short title idle");
+  }
+
+  // Long live subtitle: title (source name AirPlay) static, sub strip slides;
+  // nothing outside x12..347 changes.
+  state_ok("now_playing_live_long");
+  {
+    Snap s0 = take_snap();
+    const char *longsub =
+        "Harbour Lights and the Quiet Engine – The Longest Drive Home Through The Rain at Midnight";
+    int sw = ui2_text_style_width(UI2_TS_NP_SUB, longsub);
+    logf("// live long subtitle width=%d dist=%d\n", sw, sw - 336);
+    check(sw > 336, "live long subtitle width=%d expected >336", sw);
+    int first = -1, bad = 0, changes = 0;
+    Snap prev = s0;
+    for (int i = 1; i <= 150; i++) {
+      frame_once();
+      Snap s = take_snap();
+      if (snap_diff(s, s0) > 0) {
+        if (first < 0) first = i;
+        if (snap_diff_region(s, s0, 12, 33, 348, 54) != 0) bad++;
+        if (r12_diff_outside_strip(s0, s) > 0) bad++;
+        if (snap_diff(s, prev) > 0) changes++;
+        prev = s;
+      }
+    }
+    logf("// live long subtitle first move=%d changes=%d bad=%d\n", first, changes, bad);
+    check(first >= 110 && first <= 128, "live long subtitle first move=%d expected ~117", first);
+    check(changes > 0 && bad == 0, "live long subtitle moved wrong region/bad=%d", bad);
+    r12_clear_live();
+  }
+  // Long-title state aliases.
+  for (const char *nm : {"np_long_title", "now_playing_long_title"}) {
+    state_ok(nm);
+    check(halo_music_ui_screen_current() == 17, "marquee alias %s screen=%d", nm,
+          halo_music_ui_screen_current());
+  }
+  for (const char *nm : {"np_live_long_subtitle", "now_playing_live_long"}) {
+    state_ok(nm);
+    check(halo_music_ui_screen_current() == 17, "live long alias %s screen=%d", nm,
+          halo_music_ui_screen_current());
+    r12_clear_live();
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+}
+
+static void check_round12_queue_info(void) {
+  logf("\n// ROUND 12 queue menu Add to Playlist chooser and Song Info facts page\n");
+  auto playlist_rows = [](hui_row *out, int max) {
+    hui_query q;
+    memset(&q, 0, sizeof q);
+    q.kind = HUI_LIB_PLAYLISTS;
+    q.parent_kind = HUI_LIB_SONGS;
+    q.sort = HUI_SORT_NAME;
+    return r12_query_rows(q, out, max);
+  };
+  auto playlist_total_tracks = [](uint32_t pid) {
+    hui_query q;
+    memset(&q, 0, sizeof q);
+    q.kind = HUI_LIB_SONGS;
+    q.parent_kind = HUI_LIB_PLAYLISTS;
+    q.parent = pid;
+    q.sort = HUI_SORT_NAME;
+    hui_row rows[96];
+    memset(rows, 0, sizeof rows);
+    int n = r12_query_rows(q, rows, 96);
+    return n;
+  };
+  auto playlist_has_song = [](uint32_t pid, uint32_t song) {
+    hui_query q;
+    memset(&q, 0, sizeof q);
+    q.kind = HUI_LIB_SONGS;
+    q.parent_kind = HUI_LIB_PLAYLISTS;
+    q.parent = pid;
+    q.sort = HUI_SORT_NAME;
+    hui_row rows[96];
+    memset(rows, 0, sizeof rows);
+    int n = r12_query_rows(q, rows, 96);
+    for (int i = 0; i < n; i++)
+      if (rows[i].id == song) return true;
+    return false;
+  };
+  auto check_menu_labels = [](const char *what, const Snap &s) {
+    static const char *const labels[6] = {"Play Next",       "Add to Queue", "Add to Playlist",
+                                          "Favourite",       "Go to Album",  "Song Info"};
+    for (int i = 0; i < 6; i++)
+      r12_check_text_ink(what, s, UI2_TS_ROW, labels[i], 20, 80 + 56 * i + 35, 270);
+  };
+
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  Snap qbase = take_snap();
+  hui_row qr0;
+  memset(&qr0, 0, sizeof qr0);
+  check(hui_queue_rows(0, 1, &qr0) == 1 && qr0.id != 0, "queue row0 missing");
+  state_ok("queue_menu");
+  {
+    Snap s = take_snap();
+    check(halo_music_ui_screen_current() == 16, "queue_menu screen=%d",
+          halo_music_ui_screen_current());
+    r12_check_bright_text("Queue menu header", s, UI2_TS_BUTTON, qr0.title, 0, 45, 360, 70, 180,
+                          18, 120);
+    check_menu_labels("Queue menu", s);
+    check(snap_diff_region(s, qbase, 0, 0, W, H) > 5000, "queue menu did not dim page");
+    tap(180, 448);  // Cancel
+    settle();
+    check(halo_music_ui_screen_current() == 16, "queue menu Cancel left screen");
+    check(snap_diff(take_snap(), qbase) == 0, "queue menu Cancel did not restore Queue (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qbase));
+  }
+
+  // Menu option 2 opens chooser; row labels come from sorted playlist list.
+  hui_row pls[8];
+  memset(pls, 0, sizeof pls);
+  int pln = playlist_rows(pls, 8);
+  check(pln == 4, "fake playlists count=%d expected 4", pln);
+  state_ok("queue_menu");
+  tap(180, 80 + 2 * 56 + 28);  // Add to Playlist
+  settle();
+  {
+    Snap s = take_snap();
+    r12_check_bright_text("Chooser header", s, UI2_TS_BUTTON, "Add to Playlist", 0, 45, 360, 70,
+                          180, 18, 120);
+    for (int i = 0; i < pln && i < 6; i++)
+      r12_check_text_ink("Chooser playlist row", s, UI2_TS_ROW, pls[i].title, 20, 80 + 56 * i + 35,
+                     270);
+    tap(180, 448);  // Cancel
+    settle();
+    check(halo_music_ui_screen_current() == 16, "chooser Cancel left screen");
+    check(snap_diff(take_snap(), qbase) == 0, "chooser Cancel did not restore Queue (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qbase));
+  }
+
+  // Selecting a playlist adds queue row0 song, toasts, closes; after 2s toast
+  // returns exact Queue baseline.
+  state_ok("queue_menu_playlist");
+  {
+    uint32_t pid = pls[0].id;
+    int before = playlist_total_tracks(pid);
+    check(!playlist_has_song(pid, qr0.id), "playlist already contains queue row0");
+    Snap s = take_snap();
+    r12_check_bright_text("Chooser state header", s, UI2_TS_BUTTON, "Add to Playlist", 0, 45,
+                          360, 70, 180, 18, 120);
+    for (int i = 0; i < pln && i < 6; i++)
+      r12_check_text_ink("Chooser state row", s, UI2_TS_ROW, pls[i].title, 20, 80 + 56 * i + 35,
+                     270);
+    tap(180, 108);  // row 0 = Focus
+    settle();
+    check(halo_music_ui_screen_current() == 16, "chooser select left Queue");
+    check(ui2_app().toast_showing &&
+              strstr(ui2_app().toast_active, "Added to playlist") != nullptr,
+          "chooser select toast missing ('%s')", ui2_app().toast_active);
+    int after = playlist_total_tracks(pid);
+    check(after == before + 1 && playlist_has_song(pid, qr0.id),
+          "chooser select did not add queue row song to playlist (%d -> %d)", before, after);
+    advance_frames(150);
+    settle();
+    check(snap_diff(take_snap(), qbase) == 0,
+          "chooser select did not settle back to Queue baseline (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qbase));
+  }
+
+  // Cancel and outside/header close without adding.
+  state_ok("queue_menu_playlist");
+  {
+    int before = playlist_total_tracks(pls[0].id);
+    tap(180, 448);
+    settle();
+    check(halo_music_ui_screen_current() == 16 && !ui2_app().toast_showing &&
+              playlist_total_tracks(pls[0].id) == before,
+          "chooser Cancel added/toasted");
+    check(snap_diff(take_snap(), qbase) == 0, "chooser Cancel changed Queue pixels");
+  }
+  state_ok("queue_menu_playlist");
+  {
+    int before = playlist_total_tracks(pls[0].id);
+    tap(180, 60);  // header/outside
+    settle();
+    check(halo_music_ui_screen_current() == 16 && !ui2_app().toast_showing &&
+              playlist_total_tracks(pls[0].id) == before,
+          "chooser header outside tap added/toasted");
+    check(snap_diff(take_snap(), qbase) == 0, "chooser outside close changed Queue pixels");
+  }
+
+  // Loading placeholder then names (delay 5 frames).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  Snap qbase2 = take_snap();
+  hui_fake_set_delay_frames(5);
+  {
+    int rc = halo_music_ui_test_state("queue_menu_playlist");
+    check(rc == 0, "raw queue_menu_playlist rc=%d", rc);
+    frame_once();
+    Snap load = take_snap();
+    r12_check_text_ink("Chooser Loading placeholder", load, UI2_TS_ROW_OFF, "Loading...", 20, 115,
+                   270);
+    advance_frames(7);
+    settle();
+    Snap names = take_snap();
+    check(snap_diff(load, names) > 500, "chooser Loading -> names did not redraw (%llu)",
+          (unsigned long long)snap_diff(load, names));
+    r12_check_text_ink("Chooser names first Focus", names, UI2_TS_ROW, "Focus", 20, 115, 270);
+    hui_fake_set_delay_frames(0);
+    tap(180, 448);
+    settle();
+    check(halo_music_ui_screen_current() == 16 &&
+              snap_diff(take_snap(), qbase2) == 0,
+          "chooser delayed Cancel did not restore Queue");
+  }
+
+  // No Playlists placeholder grey; tapping it closes without add.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  {
+    hui_row plall[8];
+    memset(plall, 0, sizeof plall);
+    int n = playlist_rows(plall, 8);
+    for (int i = 0; i < n; i++) {
+      check(hui_playlist_delete(plall[i].id) == HUI_OK, "delete playlist failed");
+      hui_tick(2);
+    }
+    settle();
+    state_ok("queue_menu_playlist");
+    settle();
+    Snap s = take_snap();
+    r12_check_text_ink("Chooser No Playlists", s, UI2_TS_ROW_OFF, "No Playlists", 20, 115, 270);
+    tap(180, 108);
+    settle();
+    check(halo_music_ui_screen_current() == 16 && !ui2_app().toast_showing,
+          "No Playlists row tap left screen/toasted");
+  }
+
+  // Existing options: Add to Queue increments queue + toast; Go to Album opens
+  // album page; labels already checked above.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  {
+    hui_playback p0;
+    hui_get_playback(&p0);
+    state_ok("queue_menu");
+    tap(180, 80 + 1 * 56 + 28);  // Add to Queue
+    settle();
+    hui_playback p1;
+    hui_get_playback(&p1);
+    check(p1.count == p0.count + 1 &&
+              ui2_app().toast_showing &&
+              strstr(ui2_app().toast_active, "Added to queue") != nullptr,
+          "Queue menu Add to Queue failed (%u->%u toast='%s')", (unsigned)p0.count,
+          (unsigned)p1.count, ui2_app().toast_active);
+    state_ok("queue_menu");
+    tap(180, 80 + 4 * 56 + 28);  // Go to Album
+    settle();
+    check(ui2_app_page_current() == 38 && halo_music_ui_screen_current() == -1,
+          "Queue menu Go to Album wrong page=%d cur=%d", ui2_app_page_current(),
+          halo_music_ui_screen_current());
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  {
+    hui_row qrow;
+    memset(&qrow, 0, sizeof qrow);
+    check(hui_queue_rows(0, 1, &qrow) == 1, "queue row0 missing for menu options");
+    hui_track tr0;
+    memset(&tr0, 0, sizeof tr0);
+    hui_get_track(qrow.id, &tr0);
+    int fav0 = tr0.favorite;
+    state_ok("queue_menu");
+    tap(180, 80 + 3 * 56 + 28);  // Favourite
+    settle();
+    hui_track tr1;
+    memset(&tr1, 0, sizeof tr1);
+    hui_get_track(qrow.id, &tr1);
+    check(halo_music_ui_screen_current() == 16 && tr1.favorite != fav0,
+          "Queue menu Favourite did not toggle (fav %d -> %d)", fav0, tr1.favorite);
+    hui_playback p0;
+    hui_get_playback(&p0);
+    state_ok("queue_menu");
+    tap(180, 80 + 0 * 56 + 28);  // Play Next
+    settle();
+    hui_playback p1;
+    hui_get_playback(&p1);
+    check(halo_music_ui_screen_current() == 16 && p1.count == p0.count + 1 &&
+              ui2_app().toast_showing &&
+              strstr(ui2_app().toast_active, "Playing next") != nullptr,
+          "Queue menu Play Next failed (%u->%u toast='%s')", (unsigned)p0.count,
+          (unsigned)p1.count, ui2_app().toast_active);
+  }
+
+  // Song Info facts view (state queue_song_info): layout, all labels, wrapped
+  // format/path, 1:1 scroll with fixed header/footer, Close and bar back.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("queue");
+  Snap qinfo_base = take_snap();
+  state_ok("queue_song_info");
+  {
+    Ui2Page *p = ui2_nav_top();
+    check(halo_music_ui_screen_current() == 16 && ui2_app_page_current() == 16,
+          "song_info cur=%d page=%d expected 16/16", halo_music_ui_screen_current(),
+          ui2_app_page_current());
+    check(p && p->launch.mode == 5 && strcmp(p->title, "Song Info") == 0,
+          "song_info top launch/title wrong mode=%d title='%s'", p ? p->launch.mode : -9,
+          p ? p->title : "?");
+    check(ui2_nav_depth() >= 2, "song_info nav depth=%d expected >=2", ui2_nav_depth());
+    Snap top = take_snap();
+    r12_check_bright_text("Song Info header", top, UI2_TS_NP_TITLE, "Song Info", 0, 33, 360, 54,
+                          180, 18, 120);
+    r12_check_bright_text("Song Info sub header", top, UI2_TS_NP_SUB, qr0.title, 0, 56, 360, 73,
+                          180, 18, 120);
+    // Simulate the facts layout to know label/value baselines and wrapping.
+    hui_track tr;
+    memset(&tr, 0, sizeof tr);
+    hui_get_track(qr0.id, &tr);
+    const char *labels[14] = {"Title", "Artist", "Album", "Album Artist", "Genre",
+                              "Composer", "Year", "Track", "Disc", "Duration",
+                              "Format", "Bitrate", "File Size", "Path"};
+    char vals[14][640];
+    auto txt_or_dash = [](const char *s) { return (s && s[0]) ? s : "—"; };
+    snprintf(vals[0], 640, "%s", txt_or_dash(tr.title));
+    snprintf(vals[1], 640, "%s", txt_or_dash(tr.artist));
+    snprintf(vals[2], 640, "%s", txt_or_dash(tr.album));
+    snprintf(vals[3], 640, "%s", txt_or_dash(tr.album_artist));
+    snprintf(vals[4], 640, "%s", txt_or_dash(tr.genre));
+    snprintf(vals[5], 640, "%s", txt_or_dash(tr.composer));
+    if (tr.year) snprintf(vals[6], 640, "%u", (unsigned)tr.year);
+    else snprintf(vals[6], 640, "%s", "—");
+    if (tr.track_no) snprintf(vals[7], 640, "%u", (unsigned)tr.track_no);
+    else snprintf(vals[7], 640, "%s", "—");
+    if (tr.disc_no) snprintf(vals[8], 640, "%u", (unsigned)tr.disc_no);
+    else snprintf(vals[8], 640, "%s", "—");
+    if (tr.duration_ms > 0) {
+      unsigned sec = (unsigned)(tr.duration_ms / 1000u);
+      if (sec >= 3600u)
+        snprintf(vals[9], 640, "%u:%02u:%02u", sec / 3600u, (sec / 60u) % 60u, sec % 60u);
+      else snprintf(vals[9], 640, "%u:%02u", sec / 60u, sec % 60u);
+    } else snprintf(vals[9], 640, "%s", "—");
+    snprintf(vals[10], 640, "FLAC %u bit, %u kHz", (unsigned)(tr.file_bits ? tr.file_bits : 16),
+             (unsigned)((tr.file_rate + 500u) / 1000u));
+    if (tr.bitrate) snprintf(vals[11], 640, "%u kbps", (unsigned)tr.bitrate);
+    else snprintf(vals[11], 640, "%s", "—");
+    if (tr.file_size) ui2_fmt_bytes(vals[12], 640, tr.file_size);
+    else snprintf(vals[12], 640, "%s", "—");
+    snprintf(vals[13], 640, "%s", txt_or_dash(tr.path));
+    struct InfoFieldPos {
+      int lbl;
+      int val;
+      int lines;
+      char lines_txt[6][116];
+    } fp[14];
+    memset(fp, 0, sizeof fp);
+    int cursor = 0, content_h = 0;
+    for (int fi = 0; fi < 14; fi++) {
+      fp[fi].lbl = cursor + 18;
+      int bl = cursor + 42;
+      fp[fi].val = bl;
+      const char *s = vals[fi];
+      int nlines = 0;
+      while (s && *s && nlines < 6) {
+        char cand[116];
+        int li = 0;
+        while (*s && li < 115) {
+          int clen = 1;
+          unsigned char ch = (unsigned char)*s;
+          if ((ch & 0xE0) == 0xC0) clen = 2;
+          else if ((ch & 0xF0) == 0xE0) clen = 3;
+          else if ((ch & 0xF8) == 0xF0) clen = 4;
+          int rem = (int)strlen(s);
+          if (clen > rem) clen = rem;
+          if (li + clen >= 115) break;
+          memcpy(cand, fp[fi].lines_txt[nlines], (size_t)li);
+          memcpy(cand + li, s, (size_t)clen);
+          cand[li + clen] = 0;
+          if (li > 0 && ui2_text_style_width(UI2_TS_ROW_DARK, cand) > 328) break;
+          memcpy(fp[fi].lines_txt[nlines] + li, s, (size_t)clen);
+          fp[fi].lines_txt[nlines][li + clen] = 0;
+          li += clen;
+          s += clen;
+        }
+        if (li <= 0) break;
+        fp[fi].lines_txt[nlines][li] = 0;
+        bl += 22;
+        nlines++;
+      }
+      fp[fi].lines = nlines;
+      int last_bl = bl - 22;
+      if (last_bl < cursor + 42) last_bl = cursor + 42;
+      cursor = last_bl + 26;
+      content_h = last_bl + 18;
+    }
+    int max_scroll = content_h - 340;
+    if (max_scroll < 0) max_scroll = 0;
+    logf("// Song Info layout content_h=%d max_scroll=%d path_lines=%d\n", content_h,
+         max_scroll, fp[13].lines);
+    check(fp[13].lines >= 2, "Song Info Path did not wrap to 2 lines (%d)", fp[13].lines);
+    bool seen_label[14] = {false};
+    auto check_labels_at = [&](const char *what, const Snap &s, int scroll) {
+      int seen = 0;
+      for (int fi = 0; fi < 14; fi++) {
+        int sy = 84 + fp[fi].lbl - scroll;
+        if (sy >= 100 && sy <= 416) {
+          r12_check_bright_text(what, s, UI2_TS_SUB_DARK, labels[fi], 16, sy - 16, 340, sy + 2,
+                                -1, 18, 120);
+          seen++;
+          seen_label[fi] = true;
+        }
+        for (int ln = 0; ln < fp[fi].lines && ln < 6; ln++) {
+          int vy = 84 + fp[fi].val + 22 * ln - scroll;
+          if (vy >= 100 && vy <= 416 && (fi == 10 || fi == 13)) {
+            r12_check_bright_text(what, s, UI2_TS_ROW_DARK, fp[fi].lines_txt[ln], 16, vy - 16,
+                                  340, vy + 2, -1, 18, 120);
+          }
+        }
+      }
+      return seen;
+    };
+    int seen0 = check_labels_at("Song Info top", top, 0);
+    check(seen0 >= 2, "Song Info top scroll shows too few labels (%d)", seen0);
+    // Scroll 1:1 in 200 px steps to the bottom; header/footer stay fixed and
+    // every fact label is verified at some scroll position.
+    int cur_scroll = 0;
+    bool first_scroll = true;
+    Snap smax = top;
+    while (cur_scroll < max_scroll) {
+      int step = 200;
+      if (cur_scroll + step > max_scroll) step = max_scroll - cur_scroll;
+      drag(180, 400, 180, 400 - step, 10, true);
+      settle();
+      cur_scroll += step;
+      Snap sc = take_snap();
+      check(snap_diff_region(top, sc, 0, 32, W, 76) == 0,
+            "Song Info header moved while scrolling (%llu)",
+            (unsigned long long)snap_diff_region(top, sc, 0, 32, W, 76));
+      check(snap_diff_region(top, sc, 0, 424, W, H) == 0,
+            "Song Info footer moved while scrolling (%llu)",
+            (unsigned long long)snap_diff_region(top, sc, 0, 424, W, H));
+      uint64_t bleed = snap_diff_region(top, sc, 0, 76, W, 84);
+      if (bleed) {
+        int by0 = H, by1 = -1;
+        for (int y = 76; y < 84; y++)
+          for (int x = 0; x < W; x++)
+            if (top.fb[y * W + x] != sc.fb[y * W + x]) {
+              if (y < by0) by0 = y;
+              if (y > by1) by1 = y;
+              break;
+            }
+        logf("UI-FINDING: Song Info translucent bar shadow y76..83 shows scrolled facts (%llu px, rows %d..%d, scroll=%d)\n",
+             (unsigned long long)bleed, by0, by1, cur_scroll);
+      }
+      if (first_scroll) {
+        check(snap_diff_region(top, sc, 0, 84, W, 423) > 500,
+              "Song Info body did not scroll/change");
+        first_scroll = false;
+      }
+      int seen = check_labels_at("Song Info scrolled", sc, cur_scroll);
+      check(seen >= 1, "Song Info scroll %d shows no labels", cur_scroll);
+      // The 1:1 whole-pixel drag maps exactly to the tracked scroll offset;
+      // verify a computed label/value line at this offset for one position.
+      smax = sc;
+    }
+    {
+      int unseen = 0;
+      for (int fi = 0; fi < 14; fi++)
+        if (!seen_label[fi]) unseen++;
+      check(unseen == 0, "Song Info facts did not show all 14 labels (%d unseen)", unseen);
+    }
+    {
+      int py = 84 + fp[13].lbl - max_scroll;
+      if (py >= 100 && py <= 416)
+        r12_check_bright_text("Song Info bottom Path label", smax, UI2_TS_SUB_DARK, "Path", 16,
+                              py - 16, 340, py + 2, -1, 18, 120);
+    }
+    // Another upward drag at bottom does nothing.
+    drag(180, 400, 180, 150, 10, true);
+    settle();
+    Snap smax2 = take_snap();
+    check(snap_diff(smax, smax2) == 0, "Song Info bottom clamp moved (%llu)",
+          (unsigned long long)snap_diff(smax, smax2));
+    // Close button fixed at 16,432 328x48; tap returns exact Queue baseline.
+    tap(180, 448);
+    settle();
+    check(halo_music_ui_screen_current() == 16 && !ui2_keyboard_is_open(ui2_app()),
+          "Song Info Close did not pop to Queue (cur=%d)",
+          halo_music_ui_screen_current());
+    check(snap_diff(take_snap(), qinfo_base) == 0,
+          "Song Info Close did not restore Queue baseline (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qinfo_base));
+  }
+  // Bar back pops Song Info to Queue exact baseline.
+  state_ok("queue_song_info");
+  {
+    tap(30, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 16, "Song Info bar back cur=%d",
+          halo_music_ui_screen_current());
+    check(snap_diff(take_snap(), qinfo_base) == 0,
+          "Song Info bar back did not restore Queue baseline (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qinfo_base));
+  }
+  // Queue menu option 5 opens Song Info; Close returns Queue.
+  state_ok("queue_menu");
+  {
+    int depth0 = ui2_nav_depth();
+    tap(180, 80 + 5 * 56 + 28);
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == UI2_SCR_QUEUE && p->launch.mode == 5 &&
+              strcmp(p->title, "Song Info") == 0 && ui2_app_page_current() == 16 &&
+              ui2_nav_depth() == depth0 + 1,
+          "Queue menu Song Info option wrong page/mode/title/depth");
+    tap(180, 448);
+    settle();
+    check(halo_music_ui_screen_current() == 16, "Queue menu Song Info Close left Queue");
+  }
+  // Song Info alias.
+  state_ok("song_info");
+  check(ui2_nav_top() && ui2_nav_top()->launch.mode == 5 &&
+            strcmp(ui2_nav_top()->title, "Song Info") == 0,
+        "state song_info alias wrong");
+  settings_reset_clean();
+  fake_restore_defaults();
+}
+
 // ---------------------------------------------------------------------------
 // Catalogue state tables and main
 // ---------------------------------------------------------------------------
@@ -10446,7 +12974,7 @@ static const char *const kScreenNamesExpected[38] = {
     "Bluetooth",    "Wi-Fi",       "Sleep Timer",   "Language",     "Storage",        "Library Rescan",
     "About",        "Diagnostics"};
 
-enum { CFG_NONE = 0, CFG_EMPTY, CFG_LARGE, CFG_SCANEMPTY, CFG_RADIO };
+enum { CFG_NONE = 0, CFG_EMPTY, CFG_LARGE, CFG_SCANEMPTY, CFG_RADIO, CFG_LIVE };
 struct StateDef {
   const char *name;
   int cur;
@@ -10612,6 +13140,24 @@ static const StateDef kStates[] = {
     {"row_menu_playlist", 10, 10, false, 0},
     {"row_menu_genre", 6, 6, false, 0},
     {"row_menu_folder", 7, 7, false, 0},
+    // Round 12 named states: external sources, marquee, chooser/info, sound.
+    {"now_playing_airplay", 17, 17, true, CFG_LIVE},
+    {"now_playing_dlna", 17, 17, true, CFG_LIVE},
+    {"now_playing_usb_dac", 17, 17, true, CFG_LIVE},
+    {"now_playing_airplay_controls", 17, 17, true, CFG_LIVE},
+    {"now_playing_dlna_controls", 17, 17, true, CFG_LIVE},
+    {"now_playing_usb_dac_controls", 17, 17, true, CFG_LIVE},
+    {"now_playing_live_long", 17, 17, true, CFG_LIVE},
+    {"now_playing_long_title", 17, 17, true, 0},
+    {"queue_menu", 16, 16, false, 0},
+    {"queue_menu_playlist", 16, 16, false, 0},
+    {"queue_song_info", 16, 16, false, 0},
+    {"sound_bottom", 18, 18, false, 0},
+    {"stereo_width", 18, 18, false, 0},
+    {"speed", 18, 18, false, 0},
+    {"fade_on_skip", 18, 18, false, 0},
+    {"listening_sliders", 18, 18, false, 0},
+    {"tone_slider", 18, 18, false, 0},
 };
 static const int kStateCount = (int)(sizeof(kStates) / sizeof(kStates[0]));
 
@@ -10712,6 +13258,18 @@ int main(int argc, char **argv) {
         hui_settings_reset();
         settle();
       }
+      if (d.cfg == CFG_LIVE) {
+        hui_fake_clear_live();
+        ui2_refresh_playback(ui2_app());
+        settle();
+      }
+      fake_restore_defaults();
+    }
+    if (strcmp(d.name, "now_playing_long_title") == 0) {
+      hui_stop();
+      hui_queue_clear();
+      ui2_refresh_playback(ui2_app());
+      settle();
       fake_restore_defaults();
     }
   }
@@ -10750,6 +13308,13 @@ int main(int argc, char **argv) {
   check_round11_lyrics_quadout();
   check_round11_settings_extras();
   check_round11_keyboard();
+  check_round12_airplay_dlna();
+  check_round12_list_viewport();
+  check_round12_sound();
+  check_round12_library_filter();
+  check_round12_live_np();
+  check_round12_marquee();
+  check_round12_queue_info();
   check_ui2_widgets();
   check_ui2_round7();
 

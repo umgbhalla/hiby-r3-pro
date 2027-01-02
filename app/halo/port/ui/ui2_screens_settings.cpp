@@ -48,7 +48,9 @@ enum {
   SM_SCREEN_OFF = 14,
   SM_PLAYER_OFF = 15,
   SM_RESUME = 16,
-  SM_TIMEZONE = 17
+  SM_TIMEZONE = 17,
+  SM_SLIDER = 18,       // generic slider page over launch.arg hui_setting_id
+  SM_TONE = 19          // Listening Sliders (tone_on + 10 tone sliders)
 };
 
 // Row end elements.
@@ -191,6 +193,15 @@ struct SState {
   bool wifi_kb_active = false;
   char wifi_kb_prev_title[64] = {0};
 
+  // Fixed 3-row Bluetooth / Wi-Fi list viewport (round 12): first visible row
+  // and inner drag state.
+  int list_top = 0;
+  bool list_drag_candidate = false;
+  bool list_drag_active = false;
+  bool list_moved = false;
+  float list_y0 = 0.0f;
+  int list_top0 = 0;
+
   // Periodic list refresh.
   uint32_t refresh_ms = 0;
 
@@ -275,6 +286,65 @@ char g_bt_detail_addr[18] = {0};
 char g_bt_detail_name[64] = {0};
 bool g_bt_detail_audio = true;
 char g_wifi_ssid[33] = {0};
+
+// Fixed list viewport (UI2-SPEC bluetooth / wifi): card_white 4,139 352x200,
+// rows y=143/207/271 (3 visible); bottom cards stay fixed at y=342.
+const int kListCardX = 4;
+const int kListCardY = 139;
+const int kListCardW = 352;
+const int kListCardH = 200;
+const int kListRowY = 143;
+const int kListRowH = 64;
+const int kListRows = 3;
+const int kBottomCardRowY = 346;  // card top 342: BT Sound Quality / Wi-Fi AirPlay+DLNA
+
+int list_top_for(const SState &st, int n) {
+  if (n <= kListRows) return 0;
+  const int max_top = n - kListRows;
+  int t = st.list_top;
+  if (t < 0) return 0;
+  if (t > max_top) return max_top;
+  return t;
+}
+
+void list_drag_update(Ui2App &app, SState &st, const HaloFinger &f, bool press_in_list, int n) {
+  const int max_top = n > kListRows ? n - kListRows : 0;
+  if (f.pressed && !f.owner) {
+    st.list_drag_candidate = press_in_list && n > kListRows;
+    st.list_y0 = f.y0;
+    st.list_top0 = list_top_for(st, n);
+    st.list_moved = false;
+  }
+  if (st.list_drag_candidate && !st.list_drag_active && f.down && f.dragging && !f.horiz &&
+      !f.owner && n > kListRows) {
+    if (halo_finger_claim(&st)) {
+      st.list_drag_active = true;
+      st.list_moved = true;
+      st.pressed_row = -1;
+      ui2_app_dirty(app);
+    }
+  }
+  if (st.list_drag_active && f.down && f.owner == &st) {
+    const float dy = st.list_y0 - f.y;
+    const int delta = (int)lroundf(dy / (float)kListRowH);
+    int nt = st.list_top0 + delta;
+    if (nt < 0) nt = 0;
+    if (nt > max_top) nt = max_top;
+    if (nt != st.list_top) {
+      st.list_top = nt;
+      ui2_app_dirty(app);
+    }
+  }
+  if (st.list_drag_active && (f.released || !f.down)) {
+    st.list_drag_active = false;
+    st.list_drag_candidate = false;
+    st.pressed_row = -1;
+    ui2_app_dirty(app);
+  }
+  if (!f.down) st.list_drag_candidate = false;
+  if (st.list_top > max_top) st.list_top = max_top;
+  if (st.list_top < 0) st.list_top = 0;
+}
 
 // Local Screen Off choice (display setting, persisted; brightness uses halo_system).
 int g_screen_off_choice = 2;
@@ -447,6 +517,38 @@ void card_group(int y, int n, F fill) {
   }
 }
 
+void draw_fixed_list_card(const ViewSnap &v, int n, int top, int pressed_row) {
+  if (band_touches(kListCardY, kListCardH))
+    ui2_nine("card_white", kListCardX, kListCardY, kListCardW, kListCardH);
+  int visible = n < kListRows ? n : kListRows;
+  if (visible < 1) visible = 1;
+  for (int i = 0; i + 1 < visible; i++) {
+    const int ly = kListRowY + i * kListRowH;
+    if (band_touches(ly + 63, 1)) ui2_card_line(ly);
+  }
+  for (int i = 0; i < visible; i++) {
+    const int yy = kListRowY + i * kListRowH;
+    if (!band_touches(yy, kListRowH)) continue;
+    const int actual = top + i;
+    if (actual < 0 || 1 + actual >= (int)v.rows_n) continue;
+    RowSpec r;
+    row_to_spec(v.rows[1 + actual], r, pressed_row == 10 + actual);
+    if (r.pressed && !r.disabled) ui2_card_selected_rect(4, yy - 4, 352, 72);
+    draw_row_content(yy, r);
+  }
+  if (n > kListRows) {
+    const int track_y = kListRowY;
+    const int track_h = kListRows * kListRowH;
+    int thumb_h = track_h * kListRows / n;
+    if (thumb_h < 24) thumb_h = 24;
+    const int max_top = n - kListRows;
+    int thumb_y = track_y;
+    if (max_top > 0) thumb_y += (track_h - thumb_h) * top / max_top;
+    if (band_touches(thumb_y, thumb_h))
+      ui2_fill_alpha(349, thumb_y, 351, thumb_y + thumb_h - 1, UI2_COL_TRACK_SCROLL, 153);
+  }
+}
+
 void draw_disabled_btn(Ui2ButtonKind kind, int x, int y, int w, int h, const char *label) {
   if (!band_touches(y, h)) return;
   ui2_nine_a(ui2_button_sprite(kind, false), x, y, w, h, 120);
@@ -579,6 +681,53 @@ int wifi_bars_for(int rssi) {
 
 // Bluetooth / Wi-Fi data refresh. The radios write their list only when a search
 // ends, so never read a partial list while app.services.*_scanning is set.
+// Sorting (round 12, stable/deterministic, done here not in draw):
+//   Bluetooth: connected, paired, others; audio before non-audio within a tier.
+//   Wi-Fi: connected, saved, others; strongest RSSI first, out-of-range last.
+int bt_sort_tier(const hui_bt_device &d) {
+  return d.connected ? 0 : (d.paired ? 1 : 2);
+}
+bool bt_sorts_before(const hui_bt_device &a, const hui_bt_device &b) {
+  const int ta = bt_sort_tier(a), tb = bt_sort_tier(b);
+  if (ta != tb) return ta < tb;
+  if (a.audio != b.audio) return a.audio != 0;
+  return false;  // equal tier: keep the provider order
+}
+void sort_bt_list(hui_bt_device *arr, int n) {
+  for (int i = 1; i < n; i++) {
+    hui_bt_device cur = arr[i];
+    int j = i;
+    while (j > 0 && bt_sorts_before(cur, arr[j - 1])) {
+      arr[j] = arr[j - 1];
+      j--;
+    }
+    arr[j] = cur;
+  }
+}
+int wifi_sort_tier(const hui_wifi_net &n) {
+  return n.connected ? 0 : (n.saved ? 1 : 2);
+}
+bool wifi_rssi_valid(int rssi) { return rssi != 0 && rssi > -128; }
+bool wifi_sorts_before(const hui_wifi_net &a, const hui_wifi_net &b) {
+  const int ta = wifi_sort_tier(a), tb = wifi_sort_tier(b);
+  if (ta != tb) return ta < tb;
+  const bool va = wifi_rssi_valid(a.rssi), vb = wifi_rssi_valid(b.rssi);
+  if (va != vb) return va;  // out-of-range (0 / <= -128) last within the tier
+  if (va && a.rssi != b.rssi) return a.rssi > b.rssi;  // stronger first
+  return false;  // equal signal: keep the provider order
+}
+void sort_wifi_list(hui_wifi_net *arr, int n) {
+  for (int i = 1; i < n; i++) {
+    hui_wifi_net cur = arr[i];
+    int j = i;
+    while (j > 0 && wifi_sorts_before(cur, arr[j - 1])) {
+      arr[j] = arr[j - 1];
+      j--;
+    }
+    arr[j] = cur;
+  }
+}
+
 void refresh_bt_list(const Ui2App &app) {
   g_bt_refresh_ms = halo_ms();
   if (!bt_radio_on(app)) {
@@ -592,11 +741,8 @@ void refresh_bt_list(const Ui2App &app) {
     int n = hui_bt_devices(tmp, 8);
     if (n > 8) n = 8;
     if (n < 0) n = 0;
-    // Audio devices keep their order; phones and computers (audio=0) go last.
-    for (int i = 0; i < n; i++)
-      if (tmp[i].audio) g_bt[g_bt_n++] = tmp[i];
-    for (int i = 0; i < n; i++)
-      if (!tmp[i].audio) g_bt[g_bt_n++] = tmp[i];
+    sort_bt_list(tmp, n);
+    for (int i = 0; i < n; i++) g_bt[g_bt_n++] = tmp[i];
   }
 }
 
@@ -611,6 +757,7 @@ void refresh_wifi_list(const Ui2App &app) {
   if (app.caps.wifi) {
     int n = hui_wifi_networks(g_wifi, 12);
     g_wifi_n = n > 0 ? (n > 12 ? 12 : n) : 0;
+    sort_wifi_list(g_wifi, g_wifi_n);
   }
 }
 
@@ -703,6 +850,7 @@ void wifi_kb_restore(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   if (!st.wifi_kb_active) return;
   st.wifi_kb_active = false;
+  st.list_top = 0;
   if (st.wifi_kb_prev_title[0])
     copy_str(page.title, sizeof(page.title), st.wifi_kb_prev_title);
   else
@@ -926,8 +1074,16 @@ enum {
   ACT_SLEEP, ACT_USB, ACT_LANGUAGE, ACT_ABOUT, ACT_DIAG, ACT_RESET, ACT_RESTART,
   ACT_BT_SCAN, ACT_BT_CONNECT, ACT_BT_DETAIL, ACT_BT_FORGET, ACT_BT_CODEC,
   ACT_WIFI_TOGGLE, ACT_WIFI_SCAN, ACT_WIFI_NET, ACT_WIFI_FORGET,
-  ACT_SCREENOFF_CHOICE, ACT_PLAYEROFF_CHOICE
+  ACT_SCREENOFF_CHOICE, ACT_PLAYEROFF_CHOICE,
+  ACT_WIDTH, ACT_TONE, ACT_SPEED, ACT_FADE
 };
+
+void fade_value_text(int v, char *out, size_t n) {
+  if (v <= 0)
+    copy_str(out, n, "Off");
+  else
+    snprintf(out, n, "%d ms", v);
+}
 
 int sound_bottom() {
   // g3 at 521 with 5 rows: card top 517, height 328, bottom 845 + pad.
@@ -1058,14 +1214,63 @@ void refresh_sound(Ui2App &app) {
       row_sub(r, sub);
     }
   }
-  // 8..11 unavailable rows.
-  static const char *const extra[4] = {"Stereo Width", "Listening Sliders", "Speed", "Fade on Skip"};
-  for (int i = 0; i < 4; i++) {
-    RowSnap &r = v.rows[8 + i];
-    row_init(r, extra[i]);
-    r.flags |= RF_DIS;
-    row_sub(r, "Unavailable");
-    r.end = END_NONE;
+  // 8 Stereo Width (slider 0..200 %)
+  {
+    RowSnap &r = v.rows[8];
+    row_init(r, "Stereo Width");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_WIDTH);
+    if (dis) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_WIDTH, "Unavailable"));
+    } else {
+      ui2_setting_value_text(app, HUI_SET_WIDTH, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
+  }
+  // 9 Listening Sliders (tone_on switch + 10 tone sliders page)
+  {
+    RowSnap &r = v.rows[9];
+    row_init(r, "Listening Sliders");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_TONE_ON);
+    if (dis) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_TONE_ON, "Unavailable"));
+    } else {
+      int32_t tv = hui_setting_get(HUI_SET_TONE_ON);
+      row_sub(r, tv > 0 ? "On" : "Off");
+    }
+  }
+  // 10 Speed (slider 50..200 %)
+  {
+    RowSnap &r = v.rows[10];
+    row_init(r, "Speed");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_SPEED);
+    if (dis) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_SPEED, "Unavailable"));
+    } else {
+      ui2_setting_value_text(app, HUI_SET_SPEED, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
+  }
+  // 11 Fade on Skip (slider 0..3000 ms; 0 shown as Off)
+  {
+    RowSnap &r = v.rows[11];
+    row_init(r, "Fade on Skip");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_FADE_MS);
+    if (dis) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_FADE_MS, "Unavailable"));
+    } else {
+      int32_t fv = hui_setting_get(HUI_SET_FADE_MS);
+      if (fv == HUI_VALUE_INVALID) fv = 0;
+      fade_value_text((int)fv, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
   }
 }
 
@@ -1135,6 +1340,10 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
         case 5: action = ACT_GAPLESS; break;
         case 6: action = ACT_REPLAYGAIN; break;
         case 7: action = ACT_DSD; break;
+        case 8: action = ACT_WIDTH; break;
+        case 9: action = ACT_TONE; break;
+        case 10: action = ACT_SPEED; break;
+        case 11: action = ACT_FADE; break;
         default: break;
       }
       if (!disabled) {
@@ -1155,6 +1364,29 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
           ui2_nav_push(UI2_SCR_REPLAYGAIN, nullptr, true);
         } else if (action == ACT_DSD) {
           ui2_nav_push(UI2_SCR_DSD, nullptr, true);
+        } else if (action == ACT_WIDTH) {
+          Ui2Launch l;
+          l.mode = SM_SLIDER;
+          l.arg = HUI_SET_WIDTH;
+          copy_str(l.title, sizeof(l.title), "Stereo Width");
+          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        } else if (action == ACT_TONE) {
+          Ui2Launch l;
+          l.mode = SM_TONE;
+          copy_str(l.title, sizeof(l.title), "Listening Sliders");
+          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        } else if (action == ACT_SPEED) {
+          Ui2Launch l;
+          l.mode = SM_SLIDER;
+          l.arg = HUI_SET_SPEED;
+          copy_str(l.title, sizeof(l.title), "Speed");
+          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        } else if (action == ACT_FADE) {
+          Ui2Launch l;
+          l.mode = SM_SLIDER;
+          l.arg = HUI_SET_FADE_MS;
+          copy_str(l.title, sizeof(l.title), "Fade on Skip");
+          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
         }
       }
       ui2_app_dirty(app);
@@ -2225,6 +2457,12 @@ void refresh_slider(Ui2App &app, Ui2Page &page) {
   if (ok) {
     if (setting == HUI_SET_VOLUME_MAX)
       head = "Volume Limit";
+    else if (setting == HUI_SET_WIDTH)
+      head = "Stereo Width";
+    else if (setting == HUI_SET_SPEED)
+      head = "Speed";
+    else if (setting == HUI_SET_FADE_MS)
+      head = "Fade on Skip";
     else if (si.def->label)
       head = si.def->label;
   }
@@ -2232,7 +2470,7 @@ void refresh_slider(Ui2App &app, Ui2Page &page) {
 
   if (ok) {
     const int cur_val = si.val;
-    const int show_val = (st.preview >= 0.0f && setting == HUI_SET_VOLUME_MAX) ? st.preview_val : cur_val;
+    const int show_val = (st.preview >= 0.0f) ? st.preview_val : cur_val;
     char valtxt[24] = {0};
     if (setting == HUI_SET_BALANCE) {
       if (show_val > 0)
@@ -2248,6 +2486,10 @@ void refresh_slider(Ui2App &app, Ui2Page &page) {
         snprintf(valtxt, sizeof(valtxt), "%d min", show_val);
     } else if (setting == HUI_SET_TZ_MINUTES) {
       tz_value_text(show_val, valtxt, sizeof(valtxt));
+    } else if (setting == HUI_SET_FADE_MS) {
+      fade_value_text(show_val, valtxt, sizeof(valtxt));
+    } else if (si.def->kind == HUI_SET_SLIDER) {
+      ui2_format_slider_value(si.def, show_val, valtxt, sizeof(valtxt));
     }
     copy_str(v.valtxt, sizeof(v.valtxt), valtxt);
   }
@@ -2507,6 +2749,105 @@ void draw_slider_screen(Ui2App &app, Ui2Page &page) {
   draw_slider_page(app, page);
   SState &st = state_of(page);
   if (st.pending_val >= 0) draw_volume_limit_dialog(app, page, st);
+}
+
+// ---------------------------------------------------------------------------
+// Listening Sliders (tone_on + 10 tone sliders; round 12 SM_TONE page)
+// ---------------------------------------------------------------------------
+int tone_bottom() {
+  // 11 rows in one card at y=40: card bottom + foot padding.
+  return 40 + 11 * 64 + 4 + 12;
+}
+
+void refresh_tone(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 11;
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Listening Sliders");
+    r.end = END_SWITCH;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_TONE_ON);
+    row_flag(r, RF_DIS, dis);
+    int32_t on = hui_setting_get(HUI_SET_TONE_ON);
+    row_flag(r, RF_ON, !dis && on > 0);
+  }
+  for (int i = 0; i < 10; i++) {
+    const uint8_t id = (uint8_t)(HUI_SET_TONE_0 + i);
+    RowSnap &r = v.rows[1 + i];
+    const hui_setting_def *d = hui_get_setting_def(id);
+    row_init(r, d && d->label ? d->label : "");
+    r.end = END_ARROW;
+    bool dis = ui2_setting_force_disabled(app, id);
+    if (dis) {
+      r.flags |= RF_DIS;
+      r.end = END_NONE;
+      row_sub(r, ui2_setting_disabled_note(app, id, "Unavailable"));
+    } else {
+      char sub[48];
+      ui2_setting_value_text(app, id, sub, sizeof(sub));
+      row_sub(r, sub);
+    }
+  }
+}
+
+void draw_tone_page(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+  const int n = v.rows_n > 0 ? v.rows_n : 1;
+  card_group(40 - s, n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
+  });
+}
+
+void update_tone_page(Ui2App &app, Ui2Page &page, float dt) {
+  (void)dt;
+  SState &st = state_of(page);
+  HaloFinger &f = halo_finger;
+  st.max_scroll = (float)(tone_bottom() - 480);
+  if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
+  scroll_press(st, f);
+  if (scroll_move(st, f, st.max_scroll)) {
+    st.pressed_row = -1;
+    ui2_app_dirty(app);
+  }
+  const int s = sscroll(st);
+  const ViewSnap &v = snap_of(page);
+  const int n = v.rows_n > 0 ? v.rows_n : 1;
+  int hit = -1;
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f)
+    hit = group_hit((int)f.x0, (int)f.y0, 40 - s, n, 0);
+  if (f.down && hit != st.pressed_row) {
+    st.pressed_row = hit;
+    ui2_app_dirty(app);
+  }
+  if (f.released) {
+    if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
+      const int i = st.pressed_row;
+      st.pressed_row = -1;
+      if (i >= 0 && i < n && (v.rows[i].flags & RF_DIS) == 0) {
+        if (i == 0) {
+          int32_t cur = hui_setting_get(HUI_SET_TONE_ON);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          ui2_apply_setting(app, HUI_SET_TONE_ON, cur ? 0 : 1);
+        } else if (i >= 1 && i <= 10) {
+          const uint8_t id = (uint8_t)(HUI_SET_TONE_0 + (i - 1));
+          if (!ui2_setting_force_disabled(app, id)) {
+            Ui2Launch l;
+            l.mode = SM_SLIDER;
+            l.arg = id;
+            const hui_setting_def *d = hui_get_setting_def(id);
+            copy_str(l.title, sizeof(l.title), d && d->label ? d->label : "Listening Sliders");
+            ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          }
+        }
+      }
+      ui2_app_dirty(app);
+    }
+    if (!f.tap) st.pressed_row = -1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2901,12 +3242,6 @@ void update_confirm_choice(Ui2App &app, Ui2Page &page, float dt) {
 // ---------------------------------------------------------------------------
 // Bluetooth / Wi-Fi
 // ---------------------------------------------------------------------------
-int bt_list_bottom(int dev_n, int sq_y) {
-  (void)dev_n;
-  // Sound Quality card bottom + foot baseline + margin.
-  return sq_y + 64 + 4 + 20 + 16;
-}
-
 void bt_refresh_services(Ui2App &app) { ui2_refresh_services(app); }
 
 void refresh_bt(Ui2App &app, Ui2Page &page) {
@@ -3059,25 +3394,20 @@ void draw_bt_screen(Ui2App &app, Ui2Page &page) {
     return;
   }
 
-  const int s = sscroll(st);
-  card_group(40 - s, 1, [&](int, RowSpec &r) {
+  card_group(40, 1, [&](int, RowSpec &r) {
     row_to_spec(v.rows[0], r, st.pressed_row == 0);
   });
   if (!(v.flags & VF_BT_ON)) return;  // radio off: header/switch only
-  if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132 - s, 0, 200);
-  if (v.busy[0] && band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 84, 115 - s);
+  if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132, 0, 200);
+  if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 84, 115);
   const int dev_n = v.list_n > 0 ? v.list_n : 1;
-  const int dy = 143 - s;
-  card_group(dy, dev_n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[1 + i], r, false);
+  const int top = list_top_for(st, dev_n);
+  draw_fixed_list_card(v, dev_n, top, st.pressed_row);
+  // Fixed Sound Quality card 4,342 352x72 (row y 346) and footer baseline 434.
+  card_group(kBottomCardRowY, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[1 + dev_n], r, st.pressed_row == 5);
   });
-  const int sq_y = 143 - s + dev_n * 64 + 11;
-  card_group(sq_y, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[1 + dev_n], r, false);
-  });
-  if (band_text(sq_y + 64 + 4 + 20))
-    ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, sq_y + 64 + 4 + 20, 1, 336);
-  (void)bt_list_bottom;
+  if (band_text(434)) ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, 434, 1, 336);
 }
 
 void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
@@ -3156,24 +3486,30 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
 
   const bool bt_on = bt_radio_on(app);
   const int dev_n = (bt_on && g_bt_n > 0) ? g_bt_n : (bt_on ? 1 : 0);
-  const int sq_y = 143 + (dev_n > 0 ? dev_n : 1) * 64 + 11;
-  const int content_bottom = bt_on ? bt_list_bottom(g_bt_n, sq_y) : 0;
-  st.max_scroll = (float)(content_bottom - 480);
-  if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  scroll_press(st, f);
-  if (scroll_move(st, f, st.max_scroll)) {
-    st.pressed_row = -1;
-    ui2_app_dirty(app);
+  st.max_scroll = 0.0f;
+  if (!bt_on) {
+    st.list_top = 0;
+    st.list_drag_active = false;
+    st.list_drag_candidate = false;
+    st.list_moved = false;
+  } else {
+    const bool press_in_list =
+        f.pressed && f.x0 >= 8.0f && f.x0 < 352.0f && f.y0 >= 143.0f && f.y0 < 335.0f;
+    list_drag_update(app, st, f, press_in_list, dev_n);
   }
-  const int s = sscroll(st);
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0)
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.list_drag_active &&
+      f.y0 >= 44.0f) {
+    if (group_hit((int)f.x0, (int)f.y0, 40, 1, 0) == 0)
       hit = 0;
     else if (bt_on) {
-      int dh = group_hit((int)f.x0, (int)f.y0, 143 - s, dev_n, 0);
-      if (dh >= 0 && g_bt_n > 0) hit = 10 + dh;
-      else if (group_hit((int)f.x0, (int)f.y0, sq_y - s, 1, 0) == 0) hit = 5;
+      const int top = list_top_for(st, dev_n);
+      int dh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
+      if (dh >= 0 && g_bt_n > 0) {
+        const int actual = top + dh;
+        if (actual >= 0 && actual < g_bt_n) hit = 10 + actual;
+      }
+      if (hit < 0 && group_hit((int)f.x0, (int)f.y0, kBottomCardRowY, 1, 0) == 0) hit = 5;
     }
   }
   if (f.down && hit != st.pressed_row) {
@@ -3181,9 +3517,8 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   if (f.released) {
-    if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-      int row = st.pressed_row;
-      st.pressed_row = -1;
+    if (f.tap && !f.owner && !st.drag_scroll && !st.list_moved && f.y0 >= 44.0f) {
+      const int row = st.pressed_row;
       if (row == 0) {
         bool cur_on = bt_radio_on(app);
         bool next = !cur_on;
@@ -3195,6 +3530,7 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
         } else {
           hui_bt_scan(0);
           g_bt_n = 0;
+          st.list_top = 0;
         }
         bt_refresh_services(app);
         refresh_bt_list(app);
@@ -3227,15 +3563,15 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
             else
               rc = hui_bt_pair(dv.addr);  // pair() connects itself; never call connect() after it
             bt_result_toast(app, rc);
+            if (rc >= 0) st.list_top = 0;
             bt_refresh_services(app);
             refresh_bt_list(app);
           }
         }
       }
       ui2_app_dirty(app);
-    } else if (!f.tap) {
-      st.pressed_row = -1;
     }
+    st.pressed_row = -1;
   }
   // Tap header "Devices" to start/stop scanning.
   if (bt_on && f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f &&
@@ -3318,10 +3654,36 @@ void refresh_wifi(Ui2App &app, Ui2Page &page) {
     RowSnap &r = v.rows[1 + net_n + i];
     row_init(r, i == 0 ? "AirPlay" : "DLNA");
     r.end = END_SWITCH;
-    // Held grey until the owner has tried both services on the player.
-    row_flag(r, RF_ON, false);
-    row_flag(r, RF_DIS, true);
-    row_sub(r, "Unavailable");
+    const uint8_t id = i == 0 ? HUI_SET_AIRPLAY_ON : HUI_SET_DLNA_ON;
+    const bool dis = !app.caps.wifi || ui2_setting_force_disabled(app, id);
+    if (dis) {
+      row_flag(r, RF_DIS, true);
+      row_sub(r, ui2_setting_disabled_note(app, id, "Unavailable"));
+      continue;
+    }
+    const int32_t onv = hui_setting_get(id);
+    const bool on = onv != HUI_VALUE_INVALID && onv > 0;
+    row_flag(r, RF_ON, on);
+    const char *status = "Off";
+    if (on) {
+      const uint8_t kind = (uint8_t)(i == 0 ? HUI_LIVE_AIRPLAY : HUI_LIVE_DLNA);
+      const uint8_t svc = i == 0 ? app.services.airplay : app.services.dlna;
+      const uint8_t cap = i == 0 ? app.caps.airplay : app.caps.dlna;
+      const bool playing = (app.live.kind == kind && app.live.playing) ||
+                           (app.pb.live == kind && app.pb.state == HUI_ENG_PLAYING);
+      const bool connected = app.services.wifi == HUI_LINK_CONNECTED;
+      if (playing)
+        status = "Playing";
+      else if (svc)
+        status = "Ready as R3PRO";
+      else if (!connected)
+        status = "Needs Wi-Fi";
+      else if (!cap)
+        status = "Unavailable";
+      else
+        status = "Starting...";
+    }
+    row_sub(r, status);
   }
   if (scanning) {
     const int frame = ui2_busy_frame(halo_ms());
@@ -3340,21 +3702,19 @@ void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
     });
     return;
   }
-  const int s = sscroll(st);
-  card_group(40 - s, 1, [&](int, RowSpec &r) {
+  card_group(40, 1, [&](int, RowSpec &r) {
     row_to_spec(v.rows[0], r, st.pressed_row == 0);
   });
   if (!(v.flags & VF_WIFI_ON)) return;  // radio off: header/switch only
-  if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132 - s, 0, 220);
-  if (v.busy[0] && band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 92, 115 - s);
+  if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132, 0, 220);
+  if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 92, 115);
   const int net_n = v.list_n > 0 ? v.list_n : 1;
-  const int ny = 143 - s;
-  card_group(ny, net_n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[1 + i], r, false);
-  });
-  const int sw_y = 143 - s + net_n * 64 + 11;
-  card_group(sw_y, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[1 + net_n + i], r, false);
+  const int top = list_top_for(st, net_n);
+  draw_fixed_list_card(v, net_n, top, st.pressed_row);
+  // Fixed AirPlay / DLNA card 4,342 352x136 (rows y=346 and y=410).
+  const int sw_base = 1 + net_n;
+  card_group(kBottomCardRowY, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[sw_base + i], r, st.pressed_row == 5 + i);
   });
 }
 
@@ -3378,26 +3738,31 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
 
   const bool wifi_on = wifi_radio_on(app);
   const int net_n = (wifi_on && g_wifi_n > 0) ? g_wifi_n : (wifi_on ? 1 : 0);
-  const int sw_y = 143 + (net_n > 0 ? net_n : 1) * 64 + 11;
-  const int content_bottom = wifi_on ? sw_y + 2 * 64 + 4 + 12 : 0;
-  st.max_scroll = (float)(content_bottom - 480);
-  if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
-  scroll_press(st, f);
-  if (scroll_move(st, f, st.max_scroll)) {
-    st.pressed_row = -1;
-    ui2_app_dirty(app);
+  st.max_scroll = 0.0f;
+  if (!wifi_on) {
+    st.list_top = 0;
+    st.list_drag_active = false;
+    st.list_drag_candidate = false;
+    st.list_moved = false;
+  } else {
+    const bool press_in_list =
+        f.pressed && f.x0 >= 8.0f && f.x0 < 352.0f && f.y0 >= 143.0f && f.y0 < 335.0f;
+    list_drag_update(app, st, f, press_in_list, net_n);
   }
-  const int s = sscroll(st);
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40 - s, 1, 0) == 0)
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.list_drag_active &&
+      f.y0 >= 44.0f) {
+    if (group_hit((int)f.x0, (int)f.y0, 40, 1, 0) == 0)
       hit = 0;
     else if (wifi_on) {
-      int nh = group_hit((int)f.x0, (int)f.y0, 143 - s, net_n, 0);
+      const int top = list_top_for(st, net_n);
+      int nh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
       if (nh >= 0 && g_wifi_n > 0) {
-        hit = 10 + nh;
-      } else {
-        int sh = group_hit((int)f.x0, (int)f.y0, sw_y - s, 2, 0);
+        const int actual = top + nh;
+        if (actual >= 0 && actual < g_wifi_n) hit = 10 + actual;
+      }
+      if (hit < 0) {
+        int sh = group_hit((int)f.x0, (int)f.y0, kBottomCardRowY, 2, 0);
         if (sh >= 0) hit = 5 + sh;
       }
     }
@@ -3407,9 +3772,8 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   if (f.released) {
-    if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-      int row = st.pressed_row;
-      st.pressed_row = -1;
+    if (f.tap && !f.owner && !st.drag_scroll && !st.list_moved && f.y0 >= 44.0f) {
+      const int row = st.pressed_row;
       if (row == 0) {
         bool on = wifi_radio_on(app);
         bool next = !on;
@@ -3420,10 +3784,19 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
           if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
         } else {
           g_wifi_n = 0;
+          st.list_top = 0;
         }
         ui2_refresh_services(app);
         refresh_wifi_list(app);
         ui2_app_dirty(app);
+      } else if ((row == 5 || row == 6) && wifi_on) {
+        const uint8_t id = row == 5 ? HUI_SET_AIRPLAY_ON : HUI_SET_DLNA_ON;
+        if (app.caps.wifi && !ui2_setting_force_disabled(app, id)) {
+          int32_t cur = hui_setting_get(id);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          ui2_apply_setting(app, id, cur ? 0 : 1);
+          ui2_refresh_services(app);
+        }
       } else if (row >= 10 && wifi_on && g_wifi_n > 0) {
         int ni = row - 10;
         if (ni >= 0 && ni < g_wifi_n) {
@@ -3433,7 +3806,10 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
               wifi_kb_open_password(app, page, wn.ssid);
             } else {
               int rc = hui_wifi_connect(wn.ssid, "");
-              if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
+              if (rc < 0)
+                ui2_toast_push(app, ui2_err_label(rc));
+              else
+                st.list_top = 0;
               ui2_refresh_services(app);
               refresh_wifi_list(app);
             }
@@ -3441,9 +3817,8 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
         }
       }
       ui2_app_dirty(app);
-    } else if (!f.tap) {
-      st.pressed_row = -1;
     }
+    st.pressed_row = -1;
   }
   // Header "Networks" tap: scan.
   if (wifi_on && f.released && f.tap && !f.owner && f.y0 >= 108.0f && f.y0 < 139.0f &&
@@ -3457,12 +3832,14 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   // Long press a network row (600 ms): forget a saved/connected network.
   if (wifi_on && f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.long_fired &&
       f.y0 >= 143.0f) {
-    int nh = group_hit((int)f.x0, (int)f.y0, 143 - s, net_n, 0);
-    if (nh >= 0 && nh < g_wifi_n) {
-      if ((int)(halo_ms() - f.t0) >= 600) {
+    const int top = list_top_for(st, net_n);
+    int nh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
+    if (nh >= 0 && g_wifi_n > 0) {
+      const int actual = top + nh;
+      if (actual >= 0 && actual < g_wifi_n && (int)(halo_ms() - f.t0) >= 600) {
         if (halo_finger_claim(&st)) {
           st.long_fired = true;
-          const hui_wifi_net &wn = g_wifi[nh];
+          const hui_wifi_net &wn = g_wifi[actual];
           if (wn.saved || wn.connected) {
             int rc = hui_wifi_forget(wn.ssid);
             if (rc < 0)
@@ -3478,7 +3855,6 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   }
   if (!f.down) {
     st.long_fired = false;
-    if (st.pressed_row >= 0 && f.released) st.pressed_row = -1;
   }
   if (st.long_fired && f.down) ui2_app_dirty(app);
 }
@@ -4578,8 +4954,10 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
     else if (mode == SM_LIBRARY) refresh_library(app, false);
     else if (mode == SM_GENERAL) refresh_general(app);
     else if (mode == SM_SCREEN_OFF) refresh_local_choice(kScreenOffOpts, 5, g_screen_off_choice);
-    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE) refresh_slider(app, page);
+    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
+      refresh_slider(app, page);
     else if (mode == SM_RESUME) refresh_choice(app, HUI_SET_RESUME);
+    else if (mode == SM_TONE) refresh_tone(app);
   } else {
     switch (screen) {
       case UI2_SCR_EQ:
@@ -4720,10 +5098,12 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
     else if (mode == SM_GENERAL) update_general_page(app, page, dt);
     else if (mode == SM_SCREEN_OFF)
       update_local_choice(app, page, kScreenOffOpts, 5, g_screen_off_choice);
-    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE)
+    else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
       update_slider_page(app, page, dt);
     else if (mode == SM_RESUME)
       update_choice_page(app, page, HUI_SET_RESUME, dt);
+    else if (mode == SM_TONE)
+      update_tone_page(app, page, dt);
     refresh_view(app, page);
     return;
   }
@@ -4765,8 +5145,10 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
       else if (mode == SM_LIBRARY) draw_library_info(app, page, false);
       else if (mode == SM_GENERAL) draw_general_page(app, page);
       else if (mode == SM_SCREEN_OFF) draw_local_choice(app, page);
-      else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE) draw_slider_screen(app, page);
+      else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
+        draw_slider_screen(app, page);
       else if (mode == SM_RESUME) draw_choice_page(app, page);
+      else if (mode == SM_TONE) draw_tone_page(app, page);
       break;
     }
     case UI2_SCR_EQ: draw_eq(app, page); break;
@@ -4984,6 +5366,23 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (strcmp(name, "settings_sound") == 0 || strcmp(name, "sound") == 0 ||
       strcmp(name, "sound_page") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_SOUND, "Sound");
+  if (strcmp(name, "sound_bottom") == 0 || strcmp(name, "sound_end") == 0 ||
+      strcmp(name, "settings_sound_bottom") == 0) {
+    int rc = open_state(UI2_SCR_SETTINGS, SM_SOUND, "Sound");
+    if (rc == 0) {
+      Ui2Page *top = ui2_nav_top();
+      if (top && top->screen == UI2_SCR_SETTINGS && top->launch.mode == SM_SOUND) {
+        SState &st = state_of(*top);
+        float ms = (float)(sound_bottom() - 480);
+        if (ms < 0.0f) ms = 0.0f;
+        st.max_scroll = ms;
+        st.scroll = ms;
+        ui2_app_dirty(app);
+        halo_damage_all();
+      }
+    }
+    return rc;
+  }
   if (strcmp(name, "settings_screen") == 0 || strcmp(name, "screen_sleep") == 0 ||
       strcmp(name, "screen_and_sleep") == 0 || strcmp(name, "slider_page") == 0) {
     if (strcmp(name, "slider_page") == 0) {
@@ -5003,6 +5402,19 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
     return open_state(UI2_SCR_SETTINGS, SM_PLAYER_OFF, "Player Off");
   if (strcmp(name, "resume") == 0 || strcmp(name, "general_resume") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_RESUME, "Resume");
+  if (strcmp(name, "stereo_width") == 0 || strcmp(name, "sound_width") == 0 ||
+      strcmp(name, "width") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_SLIDER, "Stereo Width", HUI_SET_WIDTH);
+  if (strcmp(name, "speed") == 0 || strcmp(name, "sound_speed") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_SLIDER, "Speed", HUI_SET_SPEED);
+  if (strcmp(name, "fade_on_skip") == 0 || strcmp(name, "fade_ms") == 0 ||
+      strcmp(name, "sound_fade") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_SLIDER, "Fade on Skip", HUI_SET_FADE_MS);
+  if (strcmp(name, "listening_sliders") == 0 || strcmp(name, "tone") == 0 ||
+      strcmp(name, "tone_page") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_TONE, "Listening Sliders");
+  if (strcmp(name, "tone_slider") == 0 || strcmp(name, "tone_temperature") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_SLIDER, "Temperature", HUI_SET_TONE_0);
   if (strcmp(name, "time_zone") == 0 || strcmp(name, "timezone") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_TIMEZONE, "Time Zone");
   if (strcmp(name, "time") == 0 || strcmp(name, "date_time") == 0 ||

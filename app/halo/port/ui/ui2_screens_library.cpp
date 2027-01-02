@@ -466,6 +466,36 @@ static char virtual_row_letter(Ui2Page &page, int screen, int v) {
   return row_letter_char(hr);
 }
 
+// Songs query for the Albums page All Songs row (count list and opened page).
+// Only the plain whole-library Albums page (parent 0) uses every song; filtered
+// Albums pages from Artists/Album Artists/Genres/Composers carry their parent in
+// the page query and must count/open that same subset.
+static hui_query albums_songs_query(const Ui2Page &page) {
+  hui_query q;
+  memset(&q, 0, sizeof(q));
+  q.kind = HUI_LIB_SONGS;
+  q.parent_kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  hui_lib_kind pk = HUI_LIB_SONGS;
+  uint32_t parent = 0;
+  if (page.launch.has_query) {
+    pk = page.launch.query.parent_kind;
+    parent = page.launch.query.parent;
+  } else if (page.list.open) {
+    pk = page.list.query.parent_kind;
+    parent = page.list.query.parent;
+  }
+  if (parent == 0 && page.launch.parent != 0) {
+    pk = page.launch.parent_kind;
+    parent = page.launch.parent;
+  }
+  if (parent != 0) {
+    q.parent_kind = pk;
+    q.parent = parent;
+  }
+  return q;
+}
+
 // ---------------------------------------------------------------------------
 // State init / data refresh helpers
 // ---------------------------------------------------------------------------
@@ -536,11 +566,7 @@ static void open_screen_list(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   ui2_list_ensure_ready(app, page.list);
 
   if (screen == UI2_SCR_ALBUMS) {
-    hui_query aq;
-    memset(&aq, 0, sizeof(aq));
-    aq.kind = HUI_LIB_SONGS;
-    aq.parent_kind = HUI_LIB_SONGS;
-    aq.sort = HUI_SORT_NAME;
+    hui_query aq = albums_songs_query(page);
     pv.aux_handle = hui_list_open(&aq);
     pv.aux_count = 0;
     pv.aux_ready = 0;
@@ -605,14 +631,9 @@ static void aux_close(LibPriv &pv) {
 
 static void aux_reopen(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   (void)app;
-  (void)page;
   aux_close(pv);
   if (page.screen != UI2_SCR_ALBUMS) return;
-  hui_query aq;
-  memset(&aq, 0, sizeof(aq));
-  aq.kind = HUI_LIB_SONGS;
-  aq.parent_kind = HUI_LIB_SONGS;
-  aq.sort = HUI_SORT_NAME;
+  hui_query aq = albums_songs_query(page);
   pv.aux_handle = hui_list_open(&aq);
   if (pv.aux_handle && hui_list_ready(pv.aux_handle)) {
     pv.aux_count = hui_list_count(pv.aux_handle);
@@ -1165,6 +1186,20 @@ static void menu_update(Ui2App &app, Ui2Page &page, LibPriv &pv) {
 // ---------------------------------------------------------------------------
 // Draw helpers: rows
 // ---------------------------------------------------------------------------
+// External live source (AirPlay/DLNA/USB DAC) snapshot for Music Menu row 0.
+// Reads only the app snapshots; no data-layer calls.
+static uint8_t music_menu_live_kind(const Ui2App &app) {
+  if (app.live.kind != HUI_LIVE_NONE) return (uint8_t)app.live.kind;
+  if (app.pb.live != HUI_LIVE_NONE) return (uint8_t)app.pb.live;
+  return (uint8_t)HUI_LIVE_NONE;
+}
+
+static bool music_menu_live_playing(const Ui2App &app, uint8_t kind) {
+  if (kind == HUI_LIVE_NONE) return false;
+  if (app.live.kind != HUI_LIVE_NONE) return app.live.playing != 0;
+  return app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING;
+}
+
 static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
   static const char *const kIcons[11] = {
       "list_now_playing", "list_playlists", "list_artists", "list_albums",
@@ -1181,6 +1216,7 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
   if (!ui2_pic_draw_name(icon, 12, y + 14)) ui2_pic_draw_name(kIcons[v], 12, y + 14);
 
   if (v == 0) {
+    const uint8_t live_kind = music_menu_live_kind(app);
     if (app.has_track) {
       char sub[160];
       if (app.tr.artist[0]) snprintf(sub, sizeof(sub), "%s, %s", app.tr.title, app.tr.artist);
@@ -1188,6 +1224,28 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
       ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Now Playing", 60, y + 27, 0, 250);
       ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 250);
       ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 328, y + 20);
+    } else if (live_kind != HUI_LIVE_NONE) {
+      // External source: source name on the title line, live metadata or
+      // Playing/Paused underneath; mark_playing only while the source plays.
+      const bool live_playing = music_menu_live_playing(app, live_kind);
+      const char *src = hui_live_source_name(live_kind);
+      if (!src || !src[0]) src = "Now Playing";
+      char sub[192];
+      sub[0] = 0;
+      if (app.live.kind != HUI_LIVE_NONE) {
+        if (app.live.title[0] && app.live.artist[0])
+          snprintf(sub, sizeof(sub), "%s, %s", app.live.title, app.live.artist);
+        else if (app.live.title[0])
+          snprintf(sub, sizeof(sub), "%s", app.live.title);
+        else if (app.live.artist[0])
+          snprintf(sub, sizeof(sub), "%s", app.live.artist);
+        else if (app.live.format[0])
+          snprintf(sub, sizeof(sub), "%s", app.live.format);
+      }
+      if (!sub[0]) snprintf(sub, sizeof(sub), "%s", live_playing ? "Playing" : "Paused");
+      ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, src, 60, y + 27, 0, 250);
+      ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 60, y + 50, 0, 250);
+      if (live_playing) ui2_pic_draw_name(sel ? "mark_playing_sel" : "mark_playing", 328, y + 20);
     } else {
       ui2_text_style(UI2_TS_ROW_OFF, "Now Playing", 60, y + 27, 0, 250);
       ui2_text_style(UI2_TS_SUB, "Nothing playing", 60, y + 50, 0, 250);
@@ -1973,7 +2031,7 @@ static void activate_virtual_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int v,
   if (screen == UI2_SCR_MUSIC_MENU) {
     switch (v) {
       case 0:
-        if (app.has_track) {
+        if (app.has_track || music_menu_live_kind(app) != HUI_LIVE_NONE) {
           navigated = true;
           ui2_nav_push(UI2_SCR_NOW_PLAYING, nullptr, true);
         }
@@ -2050,7 +2108,7 @@ static void activate_virtual_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int v,
   const int extra = extra_rows(screen);
   if (v < extra) {
     if (screen == UI2_SCR_ALBUMS) {
-      hui_query q = default_query(UI2_SCR_SONGS);
+      hui_query q = albums_songs_query(page);
       navigated = true;
       push_library_launch(UI2_SCR_SONGS, q, "Songs", true);
     } else if (screen == UI2_SCR_SONGS || screen == UI2_SCR_FAVOURITES) {

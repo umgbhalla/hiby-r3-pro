@@ -29,6 +29,15 @@ const int kLyricsTopBase = 113, kLyricsLinePitch = 42, kLyricsVisible = 7;
 const int kLyricsAnimFrames = 10;
 const float kLyricsAnimSec = (float)kLyricsAnimFrames / 60.0f;  // 166.7 ms, quad out
 const int kQueueRowsY = 76, kQueueToolbarRowsY = 84, kQueueRowH = 64;
+// Long-title marquee (UI2-SPEC section 2): 336 px strip x12..347, hold 2 s,
+// slide left at 40 px/s, hold 2 s, jump back. Only text wider than the strip.
+const int kMarqX0 = 12, kMarqX1 = 347, kMarqW = 336;
+const float kMarqHoldSec = 2.0f;
+const float kMarqRate = 40.0f;
+// Queue page launch.mode for the in-page Song Info facts view.
+const int kQueueModeSongInfo = 5;
+const int kInfoY0 = 84, kInfoY1 = 423;
+const int kInfoCloseY = 432, kInfoCloseH = 48;
 
 const uint32_t kDefTop = 0x2A2D33u;
 const uint32_t kDefBot = 0x0B0C0Eu;
@@ -78,6 +87,15 @@ inline uint16_t pack565(int r, int g, int b) {
 // ---------------------------------------------------------------------------
 // Module state (fits Ui2Page::priv 1024 bytes)
 // ---------------------------------------------------------------------------
+struct Marquee {
+  bool active = false;   // long text animating (marquee draw path)
+  float t = 0.0f;        // seconds into hold/slide/hold cycle
+  int offset = 0;        // whole-pixel left shift 0..dist
+  int dist = 0;          // width - strip width
+  int width = 0;         // measured text width
+  uint32_t hash = 0;     // text identity
+};
+
 struct NowState {
   bool controls_open = false;
   float controls_anim = 0.0f;
@@ -142,6 +160,13 @@ struct NowState {
   int menu_row = -1;
   int menu_arm = 0;            // 0 none, 1..6 row, 20 cancel, 21 outside
   char menu_title[128] = {0};
+  bool menu_pl_open = false;   // playlist chooser inside the queue menu
+  uint32_t menu_pl_handle = 0;
+  int menu_pl_count = 0;
+  bool menu_pl_ready = false;
+  uint32_t menu_song_id = 0;   // queue row song being added to a playlist
+  char menu_pl_names[6][40] = {};
+  int menu_pl_names_n = 0;
   int delete_arm_row = -1;
   bool delete_pressed = false;
   int grip_row = -1;
@@ -156,6 +181,18 @@ struct NowState {
   bool q_summary_valid = false;
   uint32_t q_summary_pb_count = 0xFFFFFFFFu;
   float last_scroll = 0.0f;
+
+  // Long-title marquee state (title and subtitle measured separately).
+  Marquee title_m{};
+  Marquee sub_m{};
+
+  // Song Info facts view scroll/close state (page launch.mode kQueueModeSongInfo).
+  int info_scroll = 0;
+  int info_max_scroll = 0;
+  int info_drag_y0 = 0;
+  int info_drag_base = 0;
+  bool info_drag = false;
+  bool info_close_arm = false;
 };
 static_assert(sizeof(NowState) <= 1024, "NowState exceeds Ui2Page::priv");
 
@@ -762,7 +799,9 @@ void np_fail_to_default(uint32_t art, bool &changed) {
 // then upgrade to 312 once. Late HUI_EV_ART sets g_np_probe/ready bits.
 bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   bool changed = false;
-  if (!app.has_track) {
+  // no_cover_forced also covers an external live source with no local track:
+  // build the default-record panels (now_playing_no_cover) instead of clearing.
+  if (!app.has_track && !no_cover_forced) {
     const bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
                      g_np_base_valid || g_np_panel_valid || g_np_big_kind != 0 ||
                      g_np_bg_top != kDefTop || g_np_bg_bot != kDefBot || g_np_wait_mask != 0;
@@ -784,7 +823,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
     g_np_probe = true;
     return had;
   }
-  const uint32_t art = no_cover_forced ? 0 : app.tr.art;
+  const uint32_t art = (no_cover_forced || !app.has_track) ? 0 : app.tr.art;
   if (art == 0) {
     bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
                (g_np_base_valid && !g_np_panel_default) || g_np_wait_mask != 0;
@@ -1036,9 +1075,76 @@ void copy_str_local(char *dst, size_t n, const char *src) {
   dst[i] = 0;
 }
 
+// ---------------------------------------------------------------------------
+// External source (AirPlay / DLNA / USB DAC) helpers.  Reads only the app
+// snapshot (app.live / app.pb); no data-layer calls in draw or update.
+// ---------------------------------------------------------------------------
+bool np_live_on(const Ui2App &app) {
+  return app.live.kind != HUI_LIVE_NONE || app.pb.live != HUI_LIVE_NONE;
+}
+
+uint8_t np_live_kind(const Ui2App &app) {
+  return app.live.kind != HUI_LIVE_NONE ? app.live.kind : (uint8_t)app.pb.live;
+}
+
+const char *np_live_name(const Ui2App &app) {
+  const char *name = hui_live_source_name(np_live_kind(app));
+  return (name && name[0]) ? name : "Source";
+}
+
+bool np_live_playing(const Ui2App &app) {
+  if (app.live.kind != HUI_LIVE_NONE) return app.live.playing != 0;
+  return app.pb.state == HUI_ENG_PLAYING;
+}
+
+bool np_transport_active(const Ui2App &app, int act) {
+  if (!np_live_on(app)) return true;
+  if (app.live.kind == HUI_LIVE_NONE) return false;
+  if (act == 1) return app.live.can_prev != 0;
+  if (act == 2) return app.live.can_pause != 0;
+  if (act == 3) return app.live.can_next != 0;
+  return false;
+}
+
+int64_t np_duration_ms(const Ui2App &app) {
+  if (np_live_on(app)) return app.live.duration_ms;
+  return app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
+}
+
+int64_t np_position_ms(const Ui2App &app) {
+  if (np_live_on(app)) return app.live.position_ms;
+  return app.pb.position_ms;
+}
+
+void np_title_text(const Ui2App &app, char *out, size_t n) {
+  if (!out || !n) return;
+  if (np_live_on(app)) {
+    copy_str_local(out, n, np_live_name(app));
+    return;
+  }
+  copy_str_local(out, n, app.tr.title[0] ? app.tr.title : "Unknown Title");
+}
+
 void np_subtitle(const Ui2App &app, char *out, size_t n) {
   if (!out || !n) return;
   out[0] = 0;
+  if (np_live_on(app)) {
+    const hui_live_info &L = app.live;
+    if (L.kind == HUI_LIVE_NONE) {
+      copy_str_local(out, n, np_live_playing(app) ? "Playing" : "Paused");
+    } else if (L.artist[0] && L.title[0]) {
+      snprintf(out, n, "%s – %s", L.artist, L.title);
+    } else if (L.title[0]) {
+      copy_str_local(out, n, L.title);
+    } else if (L.artist[0]) {
+      copy_str_local(out, n, L.artist);
+    } else if (L.format[0]) {
+      copy_str_local(out, n, L.format);
+    } else {
+      copy_str_local(out, n, L.playing ? "Playing" : "Paused");
+    }
+    return;
+  }
   if (!app.has_track) return;
   const char *artist = app.tr.artist;
   const char *album = app.tr.album;
@@ -1051,6 +1157,92 @@ void np_subtitle(const Ui2App &app, char *out, size_t n) {
   } else {
     copy_str_local(out, n, "Unknown Artist");
   }
+}
+
+// ---------------------------------------------------------------------------
+// Long-title marquee (UI2-SPEC section 2).  Text that fits stays the existing
+// centered fade path with no timer/dirty state; only overflowing title/sub use
+// the strip.  Offsets are whole pixels and freeze while a finger is down.
+// ---------------------------------------------------------------------------
+uint32_t np_str_hash(const char *s) {
+  uint32_t h = 2166136261u;
+  if (!s) return h;
+  while (*s) {
+    h ^= (uint8_t)*s++;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+void np_marquee_line(Marquee &m, const char *text, Ui2TextStyle st, bool titles_real,
+                     bool finger_down, float dt, bool &dirty) {
+  if (!titles_real || !text || !text[0]) {
+    if (m.active || m.offset != 0) {
+      m = Marquee{};
+      dirty = true;
+    }
+    return;
+  }
+  const int w = ui2_text_style_width(st, text);
+  const uint32_t h = np_str_hash(text);
+  const bool over = w > kMarqW;
+  if (!over) {
+    // Text fits: drop any marquee state; one dirty frame only when it was
+    // animating/drawn as a marquee before, otherwise this is a no-op.
+    if (m.active || m.offset != 0) {
+      m = Marquee{};
+      dirty = true;
+    }
+    return;
+  }
+  const int dist = w - kMarqW;
+  if (!m.active || m.hash != h || m.width != w || m.dist != dist) {
+    const bool changed = !m.active || m.hash != h || m.width != w || m.dist != dist ||
+                         m.offset != 0;
+    m.active = true;
+    m.t = 0.0f;
+    m.offset = 0;
+    m.width = w;
+    m.hash = h;
+    m.dist = dist;
+    if (changed) dirty = true;
+    return;
+  }
+  if (finger_down || dt <= 0.0f) return;
+  const float slide_sec = (float)m.dist / kMarqRate;
+  const float cycle = kMarqHoldSec + slide_sec + kMarqHoldSec;
+  float t = m.t + dt;
+  if (t >= cycle) t -= cycle;
+  if (t < 0.0f) t = 0.0f;
+  m.t = t;
+  int off;
+  if (t < kMarqHoldSec - 1e-4f) {
+    off = 0;
+  } else if (t < kMarqHoldSec + slide_sec - 1e-4f) {
+    off = (int)floorf((t - kMarqHoldSec) * kMarqRate + 1e-3f);
+  } else {
+    off = m.dist;
+  }
+  if (off < 0) off = 0;
+  if (off > m.dist) off = m.dist;
+  if (off != m.offset) {
+    m.offset = off;
+    dirty = true;
+  }
+}
+
+void np_sync_marquee(const Ui2App &app, NowState &st, bool finger_down, float dt, bool &dirty) {
+  const bool titles = np_live_on(app) || app.has_track;
+  char title[128];
+  char sub[320];
+  title[0] = 0;
+  sub[0] = 0;
+  if (titles) {
+    np_title_text(app, title, sizeof(title));
+    np_subtitle(app, sub, sizeof(sub));
+  }
+  np_marquee_line(st.title_m, title, UI2_TS_NP_TITLE, titles, finger_down, dt, dirty);
+  np_marquee_line(st.sub_m, sub, UI2_TS_NP_SUB, titles, finger_down, dt, dirty);
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,8 +1312,9 @@ void draw_scrubber_alpha(float frac, int alpha) {
 bool make_time_strings(const Ui2App &app, const NowState &st, char *elapsed, size_t ne,
                        char *remaining, size_t nr, float *out_frac) {
   (void)ne;
-  (void)nr;  const int64_t dur_ms = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
-  int64_t pos_ms = st.scrubbing ? (int64_t)lroundf(st.scrub_ms) : (int64_t)app.pb.position_ms;
+  (void)nr;
+  const int64_t dur_ms = np_duration_ms(app);
+  int64_t pos_ms = st.scrubbing ? (int64_t)lroundf(st.scrub_ms) : np_position_ms(app);
   if (pos_ms < 0) pos_ms = 0;
   if (dur_ms > 0 && pos_ms > dur_ms) pos_ms = dur_ms;
   int esec = (int)(pos_ms / 1000);
@@ -1308,6 +1501,71 @@ void queue_menu_geometry(const char *labels[6]) {
   labels[5] = "Song Info";
 }
 
+void queue_pl_close(NowState &st) {
+  if (st.menu_pl_handle) hui_list_close(st.menu_pl_handle);
+  st.menu_pl_handle = 0;
+  st.menu_pl_count = 0;
+  st.menu_pl_ready = false;
+  st.menu_pl_names_n = 0;
+  st.menu_pl_open = false;
+}
+
+void queue_pl_cache(NowState &st) {
+  st.menu_pl_names_n = 0;
+  if (!st.menu_pl_ready || !st.menu_pl_handle || st.menu_pl_count <= 0) return;
+  const int n = imin(6, st.menu_pl_count);
+  for (int i = 0; i < n; i++) {
+    hui_row r;
+    memset(&r, 0, sizeof(r));
+    if (hui_list_rows(st.menu_pl_handle, i, 1, &r) == 1)
+      copy_str_local(st.menu_pl_names[i], sizeof(st.menu_pl_names[i]),
+                     r.title[0] ? r.title : "Playlist");
+    else
+      copy_str_local(st.menu_pl_names[i], sizeof(st.menu_pl_names[i]), "Playlist");
+    st.menu_pl_names_n = i + 1;
+  }
+}
+
+void queue_pl_open(NowState &st) {
+  queue_pl_close(st);
+  hui_query q;
+  memset(&q, 0, sizeof(q));
+  q.kind = HUI_LIB_PLAYLISTS;
+  q.parent_kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  st.menu_pl_handle = hui_list_open(&q);
+  st.menu_pl_open = true;
+  if (!st.menu_pl_handle) {
+    st.menu_pl_count = 0;
+    st.menu_pl_ready = true;
+    return;
+  }
+  if (hui_list_ready(st.menu_pl_handle)) {
+    st.menu_pl_count = hui_list_count(st.menu_pl_handle);
+    st.menu_pl_ready = true;
+  } else {
+    st.menu_pl_count = 0;
+    st.menu_pl_ready = false;
+  }
+  queue_pl_cache(st);
+}
+
+void queue_pl_poll(NowState &st, bool &dirty) {
+  if (!st.menu_pl_open || st.menu_pl_ready || !st.menu_pl_handle) return;
+  if (hui_list_ready(st.menu_pl_handle)) {
+    st.menu_pl_count = hui_list_count(st.menu_pl_handle);
+    st.menu_pl_ready = true;
+    queue_pl_cache(st);
+    dirty = true;
+  }
+}
+
+int queue_menu_rows(const NowState &st) {
+  if (!st.menu_pl_open) return 6;
+  if (!st.menu_pl_ready || st.menu_pl_count <= 0) return 1;
+  return imin(6, st.menu_pl_count);
+}
+
 void draw_queue_menu(const Ui2App &app, const NowState &st) {
   // Darken the page once (static while the menu is open).
   ui2_fill_alpha(0, 0, 359, 479, 0x000000, 153);
@@ -1319,12 +1577,24 @@ void draw_queue_menu(const Ui2App &app, const NowState &st) {
   }
   const char *labels[6];
   queue_menu_geometry(labels);
-  for (int i = 0; i < 6; i++) {
+  const int n = queue_menu_rows(st);
+  const bool placeholder = st.menu_pl_open && (!st.menu_pl_ready || st.menu_pl_count <= 0);
+  for (int i = 0; i < n; i++) {
     const int y = 80 + 56 * i;
     if (band_hits(y, y + 55)) ui2_tile_pic("sheet_row", 0, y, 360, 56);
     if (!band_hits(y + 11, y + 48)) continue;
     const bool pressed = st.menu_arm == i + 1;
-    ui2_text_style(pressed ? UI2_TS_ROW_BLUE : UI2_TS_ROW, labels[i], 20, y + 35, 0, 270);
+    const char *label = labels[i];
+    if (st.menu_pl_open) {
+      if (!st.menu_pl_ready) label = "Loading...";
+      else if (st.menu_pl_count <= 0) label = "No Playlists";
+      else if (i < st.menu_pl_names_n) label = st.menu_pl_names[i];
+      else label = "Playlist";
+    }
+    Ui2TextStyle ts = UI2_TS_ROW;
+    if (placeholder) ts = UI2_TS_ROW_OFF;
+    else if (pressed) ts = UI2_TS_ROW_BLUE;
+    ui2_text_style(ts, label, 20, y + 35, 0, 270);
   }
   if (band_hits(416, 479)) {
     ui2_gradient_v(0, 416, 359, 479, 0x2C2E31u, 0x0E0F10u);
@@ -1370,17 +1640,272 @@ void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
 }
 
 // ---------------------------------------------------------------------------
+// Queue Song Info facts page (pushed as UI2_SCR_QUEUE launch.mode == 5).
+// Facts are laid out once in enter/update and drawn band-clipped; no data
+// calls or formatting in draw.
+// ---------------------------------------------------------------------------
+const int kInfoMaxLines = 96;
+struct InfoLine {
+  int16_t baseline;
+  uint8_t kind;  // 0 label, 1 value
+  char text[116];
+};
+InfoLine g_info_lines[kInfoMaxLines];
+int g_info_lines_n = 0;
+int g_info_content_h = 0;
+hui_track g_info_tr;
+uint32_t g_info_id = 0;
+bool g_info_valid = false;
+
+const char *info_codec_name(hui_codec c) {
+  switch (c) {
+    case HUI_CODEC_PCM: return "PCM";
+    case HUI_CODEC_FLAC: return "FLAC";
+    case HUI_CODEC_ALAC: return "ALAC";
+    case HUI_CODEC_APE: return "APE";
+    case HUI_CODEC_WAVPACK: return "WavPack";
+    case HUI_CODEC_MP1: return "MP1";
+    case HUI_CODEC_MP2: return "MP2";
+    case HUI_CODEC_MP3: return "MP3";
+    case HUI_CODEC_AAC: return "AAC";
+    case HUI_CODEC_VORBIS: return "Vorbis";
+    case HUI_CODEC_OPUS: return "Opus";
+    case HUI_CODEC_WMA: return "WMA";
+    case HUI_CODEC_DSD: return "DSD";
+    case HUI_CODEC_DST: return "DST";
+    default: return "Audio";
+  }
+}
+
+int info_utf8_len(unsigned char c) {
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+
+void info_add_line(int baseline, int kind, const char *text) {
+  if (g_info_lines_n >= kInfoMaxLines) return;
+  InfoLine &l = g_info_lines[g_info_lines_n++];
+  l.baseline = (int16_t)baseline;
+  l.kind = (uint8_t)kind;
+  copy_str_local(l.text, sizeof(l.text), text ? text : "");
+}
+
+void info_wrap_value(int &bl, const char *value) {
+  if (!value || !value[0]) value = "—";
+  const char *s = value;
+  while (s && *s) {
+    char line[116];
+    int li = 0;
+    while (*s) {
+      const size_t rem = strlen(s);
+      int clen = info_utf8_len((unsigned char)*s);
+      if ((size_t)clen > rem) clen = (int)rem;
+      if (clen < 1) break;
+      if (li + clen >= (int)sizeof(line)) break;
+      char cand[116];
+      memcpy(cand, line, (size_t)li);
+      memcpy(cand + li, s, (size_t)clen);
+      cand[li + clen] = 0;
+      if (li > 0 && ui2_text_style_width(UI2_TS_ROW_DARK, cand) > 328) break;
+      memcpy(line + li, s, (size_t)clen);
+      li += clen;
+      s += clen;
+    }
+    if (li <= 0) break;
+    line[li] = 0;
+    info_add_line(bl, 1, line);
+    bl += 22;
+  }
+}
+
+void info_add_field(int &cursor, const char *label, const char *value) {
+  info_add_line(cursor + 18, 0, label);
+  int bl = cursor + 42;
+  const int start_bl = bl;
+  info_wrap_value(bl, value);
+  int last_bl = bl - 22;
+  if (last_bl < start_bl) last_bl = start_bl;
+  cursor = last_bl + 26;
+  g_info_content_h = last_bl + 18;
+}
+
+void info_build(uint32_t id) {
+  memset(&g_info_tr, 0, sizeof(g_info_tr));
+  g_info_id = id;
+  g_info_valid = (id != 0 && hui_get_track(id, &g_info_tr) == HUI_OK);
+  g_info_lines_n = 0;
+  g_info_content_h = 0;
+  int cursor = 0;
+  char buf[640];
+  const hui_track &t = g_info_tr;
+  auto text_or_dash = [](const char *s) { return (s && s[0]) ? s : "—"; };
+  info_add_field(cursor, "Title", text_or_dash(t.title));
+  info_add_field(cursor, "Artist", text_or_dash(t.artist));
+  info_add_field(cursor, "Album", text_or_dash(t.album));
+  info_add_field(cursor, "Album Artist", text_or_dash(t.album_artist));
+  info_add_field(cursor, "Genre", text_or_dash(t.genre));
+  info_add_field(cursor, "Composer", text_or_dash(t.composer));
+  if (t.year) snprintf(buf, sizeof(buf), "%u", (unsigned)t.year);
+  else copy_str_local(buf, sizeof(buf), "—");
+  info_add_field(cursor, "Year", buf);
+  if (t.track_no) snprintf(buf, sizeof(buf), "%u", (unsigned)t.track_no);
+  else copy_str_local(buf, sizeof(buf), "—");
+  info_add_field(cursor, "Track", buf);
+  if (t.disc_no) snprintf(buf, sizeof(buf), "%u", (unsigned)t.disc_no);
+  else copy_str_local(buf, sizeof(buf), "—");
+  info_add_field(cursor, "Disc", buf);
+  if (t.duration_ms > 0) {
+    const unsigned sec = (unsigned)(t.duration_ms / 1000u);
+    if (sec >= 3600u)
+      snprintf(buf, sizeof(buf), "%u:%02u:%02u", sec / 3600u, (sec / 60u) % 60u, sec % 60u);
+    else
+      snprintf(buf, sizeof(buf), "%u:%02u", sec / 60u, sec % 60u);
+  } else {
+    copy_str_local(buf, sizeof(buf), "—");
+  }
+  info_add_field(cursor, "Duration", buf);
+  {
+    char fmt[96];
+    const char *cn = info_codec_name(t.codec);
+    if (t.file_rate > 0 && t.file_bits > 0)
+      snprintf(fmt, sizeof(fmt), "%s %u bit, %u kHz", cn, (unsigned)t.file_bits,
+               (unsigned)((t.file_rate + 500u) / 1000u));
+    else
+      copy_str_local(fmt, sizeof(fmt), cn);
+    info_add_field(cursor, "Format", fmt);
+  }
+  if (t.bitrate) snprintf(buf, sizeof(buf), "%u kbps", (unsigned)t.bitrate);
+  else copy_str_local(buf, sizeof(buf), "—");
+  info_add_field(cursor, "Bitrate", buf);
+  if (t.file_size) ui2_fmt_bytes(buf, sizeof(buf), t.file_size);
+  else copy_str_local(buf, sizeof(buf), "—");
+  info_add_field(cursor, "File Size", buf);
+  info_add_field(cursor, "Path", text_or_dash(t.path));
+}
+
+void draw_info_page(const Ui2App &app, Ui2Page &page, NowState &st) {
+  (void)app;
+  (void)page;
+  if (band_hits(32, 479)) ui2_fill(0, 32, 359, 479, kQueueBg);
+  // Facts (scrolled) drawn before header/footer; those opaque covers clip the
+  // viewport edges so drag/scroll never bleeds into the header or Close bar.
+  for (int i = 0; i < g_info_lines_n; i++) {
+    const InfoLine &l = g_info_lines[i];
+    const int by = kInfoY0 + l.baseline - st.info_scroll;
+    if (by + 10 < 82 || by - 26 > kInfoY1) continue;
+    if (!band_hits(by - 24, by + 8)) continue;
+    if (l.kind == 0)
+      ui2_text_style(UI2_TS_SUB_DARK, l.text, 16, by, 0, 328);
+    else
+      ui2_text_style(UI2_TS_ROW_DARK, l.text, 16, by, 0, 328);
+  }
+  if (band_hits(32, 75)) draw_title_panel_colors(false);
+  if (band_hits(28, 65))
+    ui2_text_style(UI2_TS_NP_TITLE, "Song Info", 180, kTitleBase, 1, 348);
+  if (band_hits(49, 83)) {
+    const char *sub = g_info_valid && g_info_tr.title[0] ? g_info_tr.title : "Song";
+    ui2_text_style(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 348);
+  }
+  if (band_hits(76, 81)) ui2_tile_pic("bar_shadow", 0, 76, 360, 6);
+  if (band_hits(424, 479)) {
+    ui2_gradient_v(0, 424, 359, 479, 0x2C2E31u, 0x0E0F10u);
+    if (band_hits(432, 479))
+      ui2_button_draw(UI2_BTN_BLACK, 16, kInfoCloseY, 328, "Close", st.info_close_arm, kInfoCloseH);
+  }
+}
+
+void info_update(Ui2App &app, Ui2Page &page, NowState &st) {
+  if (g_info_id != page.launch.id) {
+    info_build(page.launch.id);
+    st.info_max_scroll = imax(0, g_info_content_h - 340);
+    st.info_scroll = 0;
+    app.dirty = true;
+  }
+  HaloFinger &f = halo_finger;
+  bool dirty = false;
+  if (f.pressed && !f.owner) {
+    if (f.y0 >= 424.0f) {
+      if (halo_finger_claim(&st)) {
+        st.info_close_arm = true;
+        dirty = true;
+      }
+    } else if (f.y0 >= 76.0f) {
+      if (halo_finger_claim(&st)) {
+        st.info_drag = true;
+        st.info_drag_y0 = (int)lroundf(f.y0);
+        st.info_drag_base = st.info_scroll;
+      }
+    }
+  }
+  if (st.info_drag && f.owner == &st && f.down) {
+    int target = st.info_drag_base + (st.info_drag_y0 - (int)lroundf(f.y));
+    if (target < 0) target = 0;
+    if (target > st.info_max_scroll) target = st.info_max_scroll;
+    if (target != st.info_scroll) {
+      st.info_scroll = target;
+      dirty = true;
+    }
+  }
+  if (f.released && f.owner == &st) {
+    const bool close = st.info_close_arm && f.tap;
+    st.info_drag = false;
+    if (st.info_close_arm) {
+      st.info_close_arm = false;
+      dirty = true;
+    }
+    if (close) {
+      ui2_nav_pop(true);
+      return;
+    }
+  }
+  if (!f.down) {
+    if (st.info_drag) {
+      st.info_drag = false;
+      dirty = true;
+    }
+    if (st.info_close_arm) {
+      st.info_close_arm = false;
+      dirty = true;
+    }
+  }
+  if (dirty) app.dirty = true;
+}
+
+// ---------------------------------------------------------------------------
 // Drawing: Now Playing page and its overlays
 // ---------------------------------------------------------------------------
-void draw_np_titles(const Ui2App &app) {
-  if (app.has_track) {
-    if (band_hits(28, 65)) {
-      const char *title = app.tr.title[0] ? app.tr.title : "Unknown Title";
+// Long text: draw inside the 336 px strip x12..347 (band-clipped) from left x12
+// shifted left by whole-pixel offset. The surrounding title/text drawing is
+// unchanged through ui2_text_style + clipped hb.x0/x1.
+void draw_np_marquee_line(const Marquee &m, const char *text, Ui2TextStyle st, int baseline,
+                          int band_y0, int band_y1) {
+  if (!band_hits(band_y0, band_y1)) return;
+  const int save0 = hb.x0, save1 = hb.x1;
+  if (hb.x0 < kMarqX0) hb.x0 = kMarqX0;
+  if (hb.x1 > kMarqX1) hb.x1 = kMarqX1;
+  if (hb.x0 <= hb.x1)
+    ui2_text_style(st, text, kMarqX0 - m.offset, baseline, 0, 0);
+  hb.x0 = save0;
+  hb.x1 = save1;
+}
+
+void draw_np_titles(const Ui2App &app, const NowState &st) {
+  if (np_live_on(app) || app.has_track) {
+    char title[128];
+    np_title_text(app, title, sizeof(title));
+    if (st.title_m.active) {
+      draw_np_marquee_line(st.title_m, title, UI2_TS_NP_TITLE, kTitleBase, 28, 65);
+    } else if (band_hits(28, 65)) {
       ui2_text_fade(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328);
     }
-    if (band_hits(49, 83)) {
-      char sub[320];
-      np_subtitle(app, sub, sizeof(sub));
+    char sub[320];
+    np_subtitle(app, sub, sizeof(sub));
+    if (st.sub_m.active) {
+      draw_np_marquee_line(st.sub_m, sub, UI2_TS_NP_SUB, kSubBase, 49, 83);
+    } else if (band_hits(49, 83)) {
       ui2_text_fade(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 328);
     }
   } else {
@@ -1457,19 +1982,57 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
   }
   if (band_hits(200, 205)) ui2_tile_pic("bar_shadow", 0, 200, 360, 6);
 
+  const bool live = np_live_on(app);
   if (band_hits(78, 108)) {
-    char line[32];
-    int idx = app.pb.index >= 0 ? app.pb.index + 1 : 0;
-    int count = app.pb.count > 0 ? app.pb.count : 0;
-    if (count > 0 && idx < 1) idx = 1;
-    if (idx > count) idx = count;
-    snprintf(line, sizeof(line), "%d of %d", idx, count);
-    ui2_text_style_a(UI2_TS_NP_TIME, line, 180, 96, 1, 348, a);
+    if (live) {
+      char line[80];
+      if (app.live.kind != HUI_LIVE_NONE && app.live.format[0])
+        copy_str_local(line, sizeof(line), app.live.format);
+      else
+        copy_str_local(line, sizeof(line), np_live_playing(app) ? "Playing" : "Paused");
+      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, 96, 1, 348, a);
+    } else {
+      char line[32];
+      int idx = app.pb.index >= 0 ? app.pb.index + 1 : 0;
+      int count = app.pb.count > 0 ? app.pb.count : 0;
+      if (count > 0 && idx < 1) idx = 1;
+      if (idx > count) idx = count;
+      snprintf(line, sizeof(line), "%d of %d", idx, count);
+      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, 96, 1, 348, a);
+    }
   }
 
   const bool time_hit = band_hits(110, 140);
   const bool scrub_hit = band_hits(105, 145);
-  if (time_hit || scrub_hit) {
+  if (live) {
+    // External source: time only when the source provides position/duration;
+    // scrubber only when can_seek and a duration is known.
+    const bool have_dur = app.live.kind != HUI_LIVE_NONE && app.live.duration_ms > 0;
+    const bool have_pos = st.scrubbing ||
+                          (app.live.kind != HUI_LIVE_NONE && app.live.position_ms >= 0);
+    const bool can_seek = app.live.kind != HUI_LIVE_NONE && app.live.can_seek && have_dur;
+    if (time_hit || scrub_hit) {
+      int64_t pos_ms = have_pos ? (st.scrubbing ? (int64_t)lroundf(st.scrub_ms)
+                                                : app.live.position_ms) : 0;
+      int64_t dur_ms = have_dur ? app.live.duration_ms : 0;
+      if (pos_ms < 0) pos_ms = 0;
+      if (have_dur && pos_ms > dur_ms) pos_ms = dur_ms;
+      float frac = have_dur ? fclampf((float)pos_ms / (float)dur_ms, 0.0f, 1.0f) : 0.0f;
+      if (time_hit && have_pos) {
+        char elapsed[16], remaining[16];
+        ui2_fmt_time(elapsed, (int)(pos_ms / 1000), false);
+        ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 58, 128, 2, 46, a);
+        if (have_dur) {
+          int esec = (int)(pos_ms / 1000);
+          int dsec = (int)(dur_ms / 1000);
+          if (esec > dsec) esec = dsec;
+          ui2_fmt_time(remaining, dsec - esec, true);
+          ui2_text_style_a(UI2_TS_NP_TIME, remaining, 302, 128, 0, 50, a);
+        }
+      }
+      if (scrub_hit && can_seek) draw_scrubber_alpha(frac, alpha);
+    }
+  } else if (time_hit || scrub_hit) {
     char elapsed[16], remaining[16];
     float frac = 0.0f;
     make_time_strings(app, st, elapsed, sizeof(elapsed), remaining, sizeof(remaining), &frac);
@@ -1480,7 +2043,8 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
     if (scrub_hit) draw_scrubber_alpha(frac, alpha);
   }
 
-  if (band_hits(148, 196)) {
+  // Repeat/shuffle/favourite/lyrics/queue do not apply to an external source.
+  if (!live && band_hits(148, 196)) {
     const bool one_repeat = app.pb.repeat == HUI_REPEAT_ONE;
     const char *icon = "sym_repeat";
     if (one_repeat)
@@ -1503,13 +2067,15 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
 }
 
 void draw_transport(const Ui2App &app, const NowState &st) {
-  const bool playing = app.pb.state == HUI_ENG_PLAYING;
+  const bool playing = np_live_playing(app);
   const char *names[3];
   names[0] = "sym_previous";
   names[1] = playing ? "sym_pause" : "sym_play";
   names[2] = "sym_next";
   for (int i = 0; i < 3; i++) {
-    if (st.arm_transport == i + 1 && halo_finger.down && !halo_finger.dragging) {
+    const int act = i + 1;
+    if (!np_transport_active(app, act)) continue;
+    if (st.arm_transport == act && halo_finger.down && !halo_finger.dragging) {
       halo_circle((float)(kIconX[i] + kIconSize / 2), (float)(kIconY + kIconSize / 2), 28.0f,
                   0xFFFFFF, 0.14f);
     }
@@ -1546,8 +2112,9 @@ void draw_output_sheet(Ui2App &app, NowState &st) {
     const uint32_t base = g_np_show_cover ? g_np_bg_top : kDefTop;
     ui2_gradient_v(0, 32, 359, 479, rgb_darken(base, 0.45f), rgb_darken(base, 0.72f));
   }
-  if (app.has_track) {
-    const char *title = app.tr.title[0] ? app.tr.title : "Unknown Title";
+  if (np_live_on(app) || app.has_track) {
+    char title[128];
+    np_title_text(app, title, sizeof(title));
     if (band_hits(28, 65))
       ui2_text_style_a(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328, 0.45f);
     if (band_hits(49, 83)) {
@@ -1602,7 +2169,8 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
     draw_output_sheet(app, st);
     return;
   }
-  const bool with_cover = app.has_track && !st.no_cover_forced && g_np_show_cover && g_np_valid;
+  const bool live = np_live_on(app);
+  const bool with_cover = !live && app.has_track && !st.no_cover_forced && g_np_show_cover && g_np_valid;
   const bool lyrics = st.lyrics_open;
   const bool panels = g_np_base_valid;
   // Title panel y 32..75 (cached np_title; queue header uses the same panel).
@@ -1647,7 +2215,7 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
     if (panels) blit565_band(g_np_ctrl_px, 360, 92, 0, 388, 388, 479);
     else draw_np_bottom_colors(with_cover);
   }
-  if (band_hits(28, 83)) draw_np_titles(app);
+  if (band_hits(28, 83)) draw_np_titles(app, st);
   if (lyrics) draw_lyrics_text(app, st);
   if (st.controls_anim > 0.001f && !lyrics) draw_controls_overlay(app, st);
   if (band_hits(385, 441)) draw_transport(app, st);
@@ -1657,17 +2225,21 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
 // ---------------------------------------------------------------------------
 // Now Playing update / input
 // ---------------------------------------------------------------------------
-bool transport_hit(float x, float y, int *which) {
+bool transport_hit(const Ui2App &app, float x, float y, int *which) {
   if (y < (float)kTransportY0 || y >= (float)kTransportY1) return false;
-  int w = x < 120.0f ? 1 : x < 240.0f ? 2 : 3;
-  if (which) *which = w;
+  const int act = x < 120.0f ? 1 : x < 240.0f ? 2 : 3;
+  if (!np_transport_active(app, act)) return false;
+  if (which) *which = act;
   return true;
 }
 
 void np_scrub_begin(Ui2App &app, NowState &st, const HaloFinger &f) {
-  const int64_t dur_ms = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
+  if (np_live_on(app) && (!app.live.can_seek || app.live.duration_ms <= 0)) return;
+  const int64_t dur_ms = np_duration_ms(app);
+  int64_t pos = np_position_ms(app);
+  if (pos < 0) pos = 0;
   float frac = 0.0f;
-  if (dur_ms > 0) frac = fclampf((float)app.pb.position_ms / (float)dur_ms, 0.0f, 1.0f);
+  if (dur_ms > 0) frac = fclampf((float)pos / (float)dur_ms, 0.0f, 1.0f);
   Ui2Slider s = ui2_slider_scrub();
   ui2_slider_drag_begin(&st.scrub_drag, (int)lroundf(f.x0), frac);
   st.scrubbing = true;
@@ -1685,7 +2257,16 @@ void np_scrub_begin(Ui2App &app, NowState &st, const HaloFinger &f) {
 
 void np_scrub_update(Ui2App &app, NowState &st, const HaloFinger &f) {
   if (!st.scrubbing) return;
-  const int64_t dur_ms = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
+  if (np_live_on(app) && (!app.live.can_seek || app.live.duration_ms <= 0)) {
+    ui2_slider_drag_end(&st.scrub_drag);
+    st.scrubbing = false;
+    st.scrub_fine = false;
+    st.scrub_moved = false;
+    app.test_scrubbing = 0;
+    app.test_scrub_ms = 0.0f;
+    return;
+  }
+  const int64_t dur_ms = np_duration_ms(app);
   const float dur = dur_ms > 0 ? (float)dur_ms : 0.0f;
   const Ui2Slider s = ui2_slider_scrub();
   if (f.down) {
@@ -1709,7 +2290,8 @@ void np_scrub_update(Ui2App &app, NowState &st, const HaloFinger &f) {
     app.test_progress_x = (float)ui2_slider_geom(s, frac).center_x;
     st.controls_until_ms = halo_ms() + (uint32_t)kControlsHoldMs;
   } else {
-    if (st.scrub_moved && dur_ms > 0) {
+    if (st.scrub_moved && dur_ms > 0 &&
+        (!np_live_on(app) || (app.live.can_seek && app.live.duration_ms > 0))) {
       ui2_do_seek(app, (int64_t)lroundf(st.scrub_ms));
     }
     ui2_slider_drag_end(&st.scrub_drag);
@@ -1770,14 +2352,23 @@ void np_transport_hold_update(Ui2App &app, NowState &st, const HaloFinger &f) {
     return;
   }
   int zone = 0;
-  if (!transport_hit(f.x, f.y, &zone) || zone != st.arm_transport) {
+  if (!transport_hit(app, f.x, f.y, &zone) || zone != st.arm_transport) {
     return;
   }
   if ((uint32_t)(halo_ms() - f.t0) < 500u) return;
+  if (np_live_on(app) &&
+      (!np_transport_active(app, st.arm_transport) || !app.live.can_seek ||
+       app.live.duration_ms <= 0)) {
+    // Source cannot seek: no hold-seek, but a long press still suppresses the tap.
+    st.transport_holding = true;
+    return;
+  }
   if (!st.transport_holding) {
     st.transport_holding = true;
     st.transport_hold_dir = st.arm_transport == 3 ? 1 : -1;
-    st.transport_hold_base = (int64_t)app.pb.position_ms;
+    int64_t base = np_position_ms(app);
+    if (base < 0) base = 0;
+    st.transport_hold_base = base;
     st.transport_hold_acc = 0.0f;
     st.transport_last_seek = st.transport_hold_base;
   }
@@ -1785,7 +2376,7 @@ void np_transport_hold_update(Ui2App &app, NowState &st, const HaloFinger &f) {
   if (st.transport_hold_acc > 100000.0f) st.transport_hold_acc = 100000.0f;
   int64_t target = st.transport_hold_base +
                    (int64_t)lroundf((float)st.transport_hold_dir * st.transport_hold_acc);
-  const int64_t dur = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
+  const int64_t dur = np_duration_ms(app);
   if (target < 0) target = 0;
   if (dur > 0 && target > dur) target = dur;
   const int64_t diff = target > st.transport_last_seek ? target - st.transport_last_seek
@@ -1865,16 +2456,23 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
       } else if (speaker_hit) {
         halo_finger_claim(&st);
       }
-    } else if (transport_hit(f.x0, f.y0, &st.arm_transport)) {
+    } else if (transport_hit(app, f.x0, f.y0, &st.arm_transport)) {
       st.transport_holding = false;
     } else if (st.lyrics_open) {
       if (f.y0 >= 76.0f && f.y0 < 388.0f) st.lyrics_tap_armed = true;
     } else if (st.controls_open || st.controls_anim > 0.5f) {
+      const bool live = np_live_on(app);
       if (f.y0 >= 102.0f && f.y0 < 148.0f) {
-        if (halo_finger_claim(&st)) np_scrub_begin(app, st, f);
+        const bool can_scrub = live ? (app.live.can_seek && app.live.duration_ms > 0)
+                                    : true;
+        if (can_scrub) {
+          if (halo_finger_claim(&st)) np_scrub_begin(app, st, f);
+        }
       } else if (f.y0 >= 148.0f && f.y0 < 200.0f) {
-        int idx = (int)(f.x0 / 72.0f);
-        if (idx >= 0 && idx < 5) st.controls_arm = idx + 1;
+        if (!live) {
+          int idx = (int)(f.x0 / 72.0f);
+          if (idx >= 0 && idx < 5) st.controls_arm = idx + 1;
+        }
         st.controls_until_ms = halo_ms() + (uint32_t)kControlsHoldMs;
       } else if (f.y0 >= 76.0f && f.y0 < 388.0f) {
         st.arm_cover = 2;  // tap cover hides controls
@@ -1949,7 +2547,7 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
           app.dirty = true;
         }
       }
-    } else if (st.controls_arm && f.tap && !f.owner && st.controls_open) {
+    } else if (st.controls_arm && f.tap && !f.owner && st.controls_open && !np_live_on(app)) {
       const int act = st.controls_arm;
       st.controls_arm = 0;
       if (act == 1) {
@@ -1983,16 +2581,18 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
       const int act = st.arm_transport;
       st.arm_transport = 0;
       if (act == 1) {
-        ui2_do_prev(app);
+        if (!np_live_on(app) || np_transport_active(app, 1)) ui2_do_prev(app);
       } else if (act == 2) {
-        if (app.has_track)
+        if (np_live_on(app)) {
+          if (np_transport_active(app, 2)) ui2_do_toggle_play(app);
+        } else if (app.has_track) {
           ui2_do_toggle_play(app);
-        else {
+        } else {
           hui_play();
           ui2_refresh_playback(app);
         }
       } else if (act == 3) {
-        ui2_do_next(app);
+        if (!np_live_on(app) || np_transport_active(app, 3)) ui2_do_next(app);
       }
       app.dirty = true;
     } else if (st.lyrics_tap_armed && f.tap && !f.owner) {
@@ -2021,7 +2621,18 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
 
 void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
   bool dirty = false;
-  if (ensure_np_cover(app, st.no_cover_forced)) dirty = true;
+  const bool live = np_live_on(app);
+  if (ensure_np_cover(app, st.no_cover_forced || live)) dirty = true;
+  np_sync_marquee(app, st, halo_finger.down, dt, dirty);
+  if (st.scrubbing && live && (!app.live.can_seek || app.live.duration_ms <= 0)) {
+    ui2_slider_drag_end(&st.scrub_drag);
+    st.scrubbing = false;
+    st.scrub_fine = false;
+    st.scrub_moved = false;
+    app.test_scrubbing = 0;
+    app.test_scrub_ms = 0.0f;
+    dirty = true;
+  }
 
   // Lyrics lifecycle on track change / late track info / late load.
   if (st.lyrics_open && !st.lyrics_force_loading) {
@@ -2155,8 +2766,9 @@ void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
     app.test_scrub_ms = st.scrub_ms;
   }
   float frac = 0.0f;
-  const int64_t dur = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
-  int64_t pos = st.scrubbing ? (int64_t)lroundf(st.scrub_ms) : (int64_t)app.pb.position_ms;
+  const int64_t dur = np_duration_ms(app);
+  int64_t pos = st.scrubbing ? (int64_t)lroundf(st.scrub_ms) : np_position_ms(app);
+  if (pos < 0) pos = 0;
   if (dur > 0) frac = fclampf((float)pos / (float)dur, 0.0f, 1.0f);
   app.test_progress_x = (float)ui2_slider_geom(ui2_slider_scrub(), frac).center_x;
   if (!st.vol_drag) {
@@ -2186,15 +2798,46 @@ void queue_activate_row(Ui2App &app, Ui2Page &page, NowState &st, int row, bool 
   app.dirty = true;
 }
 
+void queue_pl_select(Ui2App &app, NowState &st, int idx) {
+  if (!st.menu_pl_open) return;
+  if (st.menu_pl_ready && st.menu_pl_count > 0 && st.menu_pl_handle &&
+      idx >= 0 && idx < imin(6, st.menu_pl_count)) {
+    hui_row pr;
+    memset(&pr, 0, sizeof(pr));
+    if (hui_list_rows(st.menu_pl_handle, idx, 1, &pr) == 1 && pr.id && st.menu_song_id) {
+      if (hui_playlist_add(pr.id, HUI_LIB_SONGS, st.menu_song_id) == HUI_OK)
+        ui2_toast_push(app, "Added to playlist");
+    }
+  }
+  queue_pl_close(st);
+}
+
 void queue_menu_action(Ui2App &app, Ui2Page &page, NowState &st, int opt) {
   (void)page;
   const int row_idx = st.menu_row;
-  st.menu_row = -1;
   st.menu_arm = 0;
-  if (row_idx < 0) return;
+  if (row_idx < 0) {
+    st.menu_row = -1;
+    queue_pl_close(st);
+    return;
+  }
   hui_row row;
   memset(&row, 0, sizeof(row));
-  if (hui_queue_rows(row_idx, 1, &row) != 1) return;
+  if (hui_queue_rows(row_idx, 1, &row) != 1) {
+    st.menu_row = -1;
+    queue_pl_close(st);
+    return;
+  }
+  if (opt == 2) {  // Add to Playlist: open the playlist chooser in-menu
+    st.menu_row = row_idx;
+    st.menu_song_id = row.id;
+    copy_str_local(st.menu_title, sizeof(st.menu_title), "Add to Playlist");
+    queue_pl_open(st);
+    app.dirty = true;
+    return;
+  }
+  st.menu_row = -1;
+  queue_pl_close(st);
   switch (opt) {
     case 0:  // Play Next
       if (hui_enqueue(HUI_LIB_SONGS, row.id, HUI_QUEUE_NEXT) == HUI_OK)
@@ -2206,8 +2849,7 @@ void queue_menu_action(Ui2App &app, Ui2Page &page, NowState &st, int opt) {
         ui2_toast_push(app, "Added to queue");
       ui2_refresh_playback(app);
       break;
-    case 2:  // Add to Playlist
-      ui2_toast_push(app, "Choose a playlist");
+    case 2:  // handled above
       break;
     case 3:  // Favourite
       ui2_do_toggle_favorite(app, row.id);
@@ -2231,7 +2873,16 @@ void queue_menu_action(Ui2App &app, Ui2Page &page, NowState &st, int opt) {
       }
       break;
     }
-    case 5:  // Song Info (facts page lives in another module); keep the sheet closed.
+    case 5: {  // Song Info: real facts page (own pushed view inside this module)
+      if (row.id) {
+        Ui2Launch l;
+        l.mode = kQueueModeSongInfo;
+        l.id = row.id;
+        copy_str_local(l.title, sizeof(l.title), "Song Info");
+        ui2_nav_push(UI2_SCR_QUEUE, &l, true);
+      }
+      break;
+    }
     default:
       break;
   }
@@ -2243,11 +2894,12 @@ void queue_menu_touch(Ui2App &app, Ui2Page &page, NowState &st, const HaloFinger
   if (fm.pressed && !fm.owner) {
     if (halo_finger_claim(&st)) {
       st.menu_arm = 0;
+      const int rows = queue_menu_rows(st);
       if (fm.y0 >= 416.0f) {
         st.menu_arm = 20;
-      } else if (fm.y0 >= 80.0f && fm.y0 < 416.0f) {
+      } else if (fm.y0 >= 80.0f && fm.y0 < 80.0f + 56.0f * (float)rows) {
         int idx = (int)((fm.y0 - 80.0f) / 56.0f);
-        st.menu_arm = (idx >= 0 && idx < 6) ? idx + 1 : 21;
+        st.menu_arm = (idx >= 0 && idx < rows) ? idx + 1 : 21;
       } else {
         st.menu_arm = 21;
       }
@@ -2257,11 +2909,20 @@ void queue_menu_touch(Ui2App &app, Ui2Page &page, NowState &st, const HaloFinger
     if (fm.tap && st.menu_arm != 0) {
       int arm = st.menu_arm;
       if (arm == 20 || arm == 21) {
+        queue_pl_close(st);
         st.menu_row = -1;
         st.menu_arm = 0;
         app.dirty = true;
       } else if (arm >= 1 && arm <= 6) {
-        queue_menu_action(app, page, st, arm - 1);
+        if (st.menu_pl_open) {
+          queue_pl_select(app, st, arm - 1);
+          st.menu_row = -1;
+          st.menu_arm = 0;
+          st.pressed_row = -1;
+          app.dirty = true;
+        } else {
+          queue_menu_action(app, page, st, arm - 1);
+        }
       } else {
         st.menu_arm = 0;
       }
@@ -2277,7 +2938,8 @@ void queue_update(Ui2App &app, Ui2Page &page, NowState &st, bool from_np_mode, f
   queue_sync_list(app, page, st, false);
 
   if (st.menu_row >= 0) {
-    // Row menu is modal inside the queue page.
+    // Row menu / playlist chooser is modal inside the queue page.
+    queue_pl_poll(st, dirty);
     queue_menu_touch(app, page, st, f);
     if (dirty) app.dirty = true;
     return;
@@ -2447,7 +3109,9 @@ void queue_update(Ui2App &app, Ui2Page &page, NowState &st, bool from_np_mode, f
       hui_row qr;
       memset(&qr, 0, sizeof(qr));
       if (hui_queue_rows(row, 1, &qr) == 1) {
+        queue_pl_close(st);
         copy_str_local(st.menu_title, sizeof(st.menu_title), qr.title);
+        st.menu_song_id = qr.id;
         st.menu_row = row;
         st.menu_arm = 0;
         st.pressed_row = -1;
@@ -2511,7 +3175,14 @@ void now_enter(Ui2App &app, Ui2Page &page) {
   app.test_scrubbing = 0;
   app.test_scrub_ms = 0.0f;
   app.test_volume_dragging = 0;
-  if (page.screen == UI2_SCR_QUEUE) {
+  if (page.screen == UI2_SCR_QUEUE && page.launch.mode == kQueueModeSongInfo) {
+    if (page.title[0] == 0) copy_str_local(page.title, sizeof(page.title), "Song Info");
+    info_build(page.launch.id);
+    st.info_max_scroll = imax(0, g_info_content_h - 340);
+    st.info_scroll = 0;
+    st.info_drag = false;
+    st.info_close_arm = false;
+  } else if (page.screen == UI2_SCR_QUEUE) {
     st.force_loading = (page.launch.arg & 1) != 0;
     st.toolbar_open = (page.launch.mode == 1) || ((page.launch.arg & 2) != 0);
     st.edit_mode = (page.launch.mode == 1);
@@ -2547,15 +3218,19 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     st.vol_frac = app.pb.volume / 100.0f;
     g_np_probe = true;
     if (app.tr.art) np_clear_fail(app.tr.art, 0);
-    if (ensure_np_cover(app, mode == UI2_NP_MODE_QUEUE ? false : st.no_cover_forced))
+    const bool enter_live = np_live_on(app);
+    if (ensure_np_cover(app, mode == UI2_NP_MODE_QUEUE ? false : (st.no_cover_forced || enter_live)))
       app.dirty = true;
+    bool marq_dirty = false;
+    np_sync_marquee(app, st, false, 0.0f, marq_dirty);
+    if (marq_dirty) app.dirty = true;
     if (st.lyrics_open) {
       ensure_np_big(2);
     } else if (!st.output_open && st.controls_anim > 0.001f) {
       ensure_np_big(1);
     }
-    const int64_t dur = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
-    const int64_t pos = app.pb.position_ms;
+    const int64_t dur = np_duration_ms(app);
+    const int64_t pos = np_position_ms(app);
     const float frac = dur > 0 ? fclampf((float)pos / (float)dur, 0.0f, 1.0f) : 0.0f;
     app.test_progress_x = (float)ui2_slider_geom(ui2_slider_scrub(), frac).center_x;
     app.test_volume_frac = st.vol_frac;
@@ -2578,6 +3253,10 @@ void now_update_np(Ui2App &app, Ui2Page &page, float dt) {
 
 void now_update_queue(Ui2App &app, Ui2Page &page, float dt) {
   NowState &st = now_state(page);
+  if (page.launch.mode == kQueueModeSongInfo) {
+    info_update(app, page, st);
+    return;
+  }
   queue_update(app, page, st, false, dt);
 }
 
@@ -2594,12 +3273,17 @@ void now_draw_np(Ui2App &app, Ui2Page &page) {
 
 void now_draw_queue(Ui2App &app, Ui2Page &page) {
   NowState &st = now_state(page);
+  if (page.launch.mode == kQueueModeSongInfo) {
+    draw_info_page(app, page, st);
+    return;
+  }
   if (st.last_list_count < 0) queue_sync_list(app, page, st, true);
   draw_queue_content(app, page, st);
 }
 
 void now_leave(Ui2App &app, Ui2Page &page) {
   NowState &st = now_state(page);
+  queue_pl_close(st);
   if (page.screen == UI2_SCR_NOW_PLAYING || page.screen == UI2_SCR_QUEUE) {
     app.test_scrubbing = 0;
     app.test_scrub_ms = 0.0f;
@@ -2636,6 +3320,16 @@ void now_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
     }
     app.dirty = true;
   } else if (ev.type == HUI_EV_LYRICS) {
+    app.dirty = true;
+  } else if (ev.type == HUI_EV_LIST) {
+    // Playlist chooser inside the queue menu (not a page.list query).
+    if (st.menu_pl_open && st.menu_pl_handle && st.menu_pl_handle == ev.id) {
+      st.menu_pl_count = ev.value >= 0 ? ev.value : 0;
+      st.menu_pl_ready = true;
+      queue_pl_cache(st);
+      app.dirty = true;
+    }
+  } else if (ev.type == HUI_EV_LIVE) {
     app.dirty = true;
   } else if (ev.type == HUI_EV_SETTING || ev.type == HUI_EV_SERVICES) {
     app.dirty = true;
@@ -2724,10 +3418,142 @@ int test_open_queue(Ui2App &app, int mode, int arg) {
   return ui2_nav_push(UI2_SCR_QUEUE, &l, false);
 }
 
+int test_open_np_live(Ui2App &app, int set_kind, bool controls = false) {
+  if (set_kind == HUI_LIVE_AIRPLAY) {
+    hui_fake_set_live_info(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0, "Midnight Stream", "Guest DJ",
+                           "ALAC 16 bit, 44 kHz", 65000, -1);
+  } else if (set_kind == HUI_LIVE_DLNA) {
+    hui_fake_set_live_info(HUI_LIVE_DLNA, 1, 1, 1, 1, 1, "Night Ferry", "Harbour Lights",
+                           "FLAC 24 bit, 96 kHz", 72000, 210000);
+  } else if (set_kind == HUI_LIVE_USB) {
+    hui_fake_set_live_info(HUI_LIVE_USB, 1, 1, 0, 0, 0, "", "", "FLAC 24 bit, 96 kHz", -1, -1);
+  } else if (set_kind == 100) {  // long live subtitle state fixture
+    hui_fake_set_live_info(HUI_LIVE_AIRPLAY, 1, 1, 0, 0, 0,
+                           "The Longest Drive Home Through The Rain at Midnight",
+                           "Harbour Lights and the Quiet Engine", "ALAC 16 bit, 44 kHz", 65000, -1);
+  }
+  ui2_refresh_playback(app);
+  Ui2Launch l;
+  l.mode = controls ? UI2_NP_MODE_CONTROLS : UI2_NP_MODE_NORMAL;
+  l.arg = 0;
+  l.title[0] = 0;
+  return ui2_nav_push(UI2_SCR_NOW_PLAYING, &l, false);
+}
+
+int test_open_np_long_title(Ui2App &app) {
+  hui_query q;
+  memset(&q, 0, sizeof(q));
+  q.kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  uint32_t h = hui_list_open(&q);
+  uint32_t id = 0;
+  if (h) {
+    hui_row r;
+    const int n = hui_list_count(h);
+    for (int i = 0; i < n; i++) {
+      if (hui_list_rows(h, i, 1, &r) == 1 && strstr(r.title, "The Longest") != nullptr) {
+        id = r.id;
+        break;
+      }
+    }
+    hui_list_close(h);
+  }
+  if (id) hui_play_item(HUI_LIB_SONGS, id, 0);
+  ui2_refresh_playback(app);
+  hui_pause();
+  ui2_refresh_playback(app);
+  Ui2Launch l;
+  l.mode = UI2_NP_MODE_NORMAL;
+  l.arg = 0;
+  int rc = ui2_nav_push(UI2_SCR_NOW_PLAYING, &l, false);
+  app.dirty = true;
+  return rc;
+}
+
+int test_open_queue_menu(Ui2App &app, bool playlist_chooser, int row_only) {
+  int rc = test_open_queue(app, 0, 0);
+  if (rc != 0) return rc;
+  Ui2Page *page = ui2_nav_top();
+  if (!page) return rc;
+  NowState &st = now_state(*page);
+  hui_row qr;
+  memset(&qr, 0, sizeof(qr));
+  int idx = row_only;
+  if (idx < 0) idx = 0;
+  if (hui_queue_rows(idx, 1, &qr) != 1 && app.pb.count > 0) {
+    idx = 0;
+    if (hui_queue_rows(0, 1, &qr) != 1) return rc;
+  }
+  queue_pl_close(st);
+  copy_str_local(st.menu_title, sizeof(st.menu_title), qr.title[0] ? qr.title : "Song");
+  st.menu_song_id = qr.id;
+  st.menu_row = idx;
+  st.menu_arm = 0;
+  st.pressed_row = -1;
+  if (playlist_chooser) {
+    copy_str_local(st.menu_title, sizeof(st.menu_title), "Add to Playlist");
+    queue_pl_open(st);
+  }
+  app.dirty = true;
+  return 0;
+}
+
+int test_open_song_info(Ui2App &app, int mode, int arg) {
+  int rc = test_open_queue(app, mode, arg);
+  if (rc != 0) return rc;
+  Ui2Page *page = ui2_nav_top();
+  if (!page) return rc;
+  hui_row qr;
+  memset(&qr, 0, sizeof(qr));
+  uint32_t id = 0;
+  if (hui_queue_rows(0, 1, &qr) == 1) id = qr.id;
+  if (!id && app.track_id) id = app.track_id;
+  if (!id) return rc;
+  Ui2Launch l;
+  l.mode = kQueueModeSongInfo;
+  l.id = id;
+  copy_str_local(l.title, sizeof(l.title), "Song Info");
+  return ui2_nav_push(UI2_SCR_QUEUE, &l, false);
+}
+
 bool str_has(const char *name, const char *sub) { return strstr(name, sub) != nullptr; }
 
 int now_test_state(Ui2App &app, const char *name) {
   if (!name) return -1;
+  if (strcmp(name, "now_playing_live") == 0 || strcmp(name, "np_live") == 0 ||
+      strcmp(name, "now_playing_external") == 0) {
+    return test_open_np_live(app, 0);
+  }
+  if (strcmp(name, "now_playing_airplay") == 0 || strcmp(name, "np_airplay") == 0) {
+    return test_open_np_live(app, HUI_LIVE_AIRPLAY);
+  }
+  if (strcmp(name, "now_playing_dlna") == 0 || strcmp(name, "np_dlna") == 0) {
+    return test_open_np_live(app, HUI_LIVE_DLNA);
+  }
+  if (strcmp(name, "now_playing_usb_dac") == 0 || strcmp(name, "now_playing_usb") == 0 ||
+      strcmp(name, "np_usb_dac") == 0) {
+    return test_open_np_live(app, HUI_LIVE_USB);
+  }
+  if (strcmp(name, "now_playing_airplay_controls") == 0 ||
+      strcmp(name, "np_airplay_controls") == 0) {
+    return test_open_np_live(app, HUI_LIVE_AIRPLAY, true);
+  }
+  if (strcmp(name, "now_playing_dlna_controls") == 0 ||
+      strcmp(name, "np_dlna_controls") == 0) {
+    return test_open_np_live(app, HUI_LIVE_DLNA, true);
+  }
+  if (strcmp(name, "now_playing_usb_dac_controls") == 0 ||
+      strcmp(name, "np_usb_dac_controls") == 0) {
+    return test_open_np_live(app, HUI_LIVE_USB, true);
+  }
+  if (strcmp(name, "now_playing_live_long") == 0 ||
+      strcmp(name, "np_live_long_subtitle") == 0) {
+    return test_open_np_live(app, 100);
+  }
+  if (strcmp(name, "now_playing_long_title") == 0 ||
+      strcmp(name, "np_long_title") == 0) {
+    return test_open_np_long_title(app);
+  }
   if (strcmp(name, "now_playing") == 0 || strcmp(name, "now_playing_playing") == 0 ||
       strcmp(name, "now_playing_night") == 0 || strcmp(name, "now_playing_bright") == 0 ||
       strcmp(name, "now_playing_loading") == 0 || strcmp(name, "np_loading") == 0 ||
@@ -2809,6 +3635,16 @@ int now_test_state(Ui2App &app, const char *name) {
     int mode = (strcmp(name, "queue_pull") == 0) ? 0 : 1;
     int arg = (strcmp(name, "queue_pull") == 0) ? 2 : 0;
     return test_open_queue(app, mode, arg);
+  }
+  if (strcmp(name, "queue_menu") == 0 || strcmp(name, "queue_row_menu") == 0) {
+    return test_open_queue_menu(app, false, 0);
+  }
+  if (strcmp(name, "queue_menu_playlist") == 0 || strcmp(name, "queue_add_to_playlist") == 0 ||
+      strcmp(name, "queue_chooser") == 0) {
+    return test_open_queue_menu(app, true, 0);
+  }
+  if (strcmp(name, "queue_song_info") == 0 || strcmp(name, "song_info") == 0) {
+    return test_open_song_info(app, 0, 0);
   }
   if (strcmp(name, "now_playing_volume") == 0) {
     return test_open_np(app, UI2_NP_MODE_NORMAL, 0);

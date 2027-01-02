@@ -2174,3 +2174,293 @@ warnings (none from the round-11 additions); `git diff --check` is clean.
   checks against shipped fonts, not OCR.
 - This role edited only `app/halo/port/hosttest/hosttest.cpp` and this report;
   UI/data/core/vendor/build/assets/docs files remain the other owners' work.
+
+## R12. Round 12 hosttest coverage, exact final runs and gaps
+
+Owner: `ui2-r12-hosttest`. Files written (only these): `app/halo/port/hosttest/hosttest.cpp`
+and this report. Base: current round-12 working tree (task base HEAD `76111de`;
+tree later moved to `4b9eb40` by concurrent docs commits; hosttest and all app work
+files were present). No commit/push, no device/adb/emulator, no edits to UI/data/
+core/vendor/build/assets/docs. Labels: **measured** = ran on Hyperion via
+`third_party/remote/run`; **observed** = read in source/contract; **not run** =
+not exercised on the player.
+
+### R12.1 What the harness now covers
+
+Preserved all existing coverage (38 catalogue screens, all old checks and
+expectations except the legitimate round-12 changes below). Added 17 named
+states (named states 157 -> **174**, renders 195 -> **212**, PNGs 210 -> **227**):
+`now_playing_airplay`, `now_playing_dlna`, `now_playing_usb_dac`,
+`now_playing_airplay_controls`, `now_playing_dlna_controls`,
+`now_playing_usb_dac_controls`, `now_playing_live_long`,
+`now_playing_long_title`, `queue_menu`, `queue_menu_playlist`,
+`queue_song_info`, `sound_bottom`, `stereo_width`, `speed`, `fade_on_skip`,
+`listening_sliders`, `tone_slider`. Live-fixture states clear the fake live
+snapshot after their render; the long-title state stops/clears local playback
+after its render. Existing tests updated only where the contract changed:
+AirPlay/DLNA grey/no-op checks -> real switches/Off status; Wi-Fi/BT row
+positions -> sorted fixed 3-row viewport and inner scroll; Wi-Fi keyboard Attic
+row tap y240 -> y303; Sound disabled-row tap y380 -> active slider/tone row;
+BT fixed Sound Quality sub follows codec ("Automatic" unconnected, "SBC"
+connected).
+
+Measured round-12 coverage (all passing):
+
+1. **AirPlay/DLNA real switches (Settings Wi-Fi page).** Defs `airplay_on` /
+   `dlna_on`, toggle 0/1 default off, disabled=0, no note; default fake caps
+   wifi/airplay/dlna 1/1/1; fixed card rows y346/410, title baselines 373/437,
+   status baselines 396/460, labels `AirPlay`/`DLNA`; default `Off`; taps
+   x8..351 on y346..409 / y410..473 change only that setting via
+   `ui2_apply_setting` (snapshot-all + `hui_setting_get`; fake emits
+   `HUI_EV_SETTING`/`HUI_EV_SERVICES`; core `CFG_AIRPLAY_ON`/`CFG_DLNA_ON`
+   mapping verified by data report/core build, not executed by hosttest).
+   Statuses measured: Wi-Fi on idle + on -> `Needs Wi-Fi`; connect Home ->
+   `Ready as R3PRO`; fake AirPlay/DLNA playing -> `Playing`; paused/clear ->
+   `Ready as R3PRO`; `Starting...` and `Unavailable` via held one-frame
+   service/cap snapshots; `hui_settings_reset()` clears both settings/flags and
+   rows return `Off`; `hui_fake_set_radio_caps(1,0)` makes all three caps 0
+   and keeps the old single disabled Wi-Fi row, restoring `(1,1)` restores
+   the list. Old round-10 grey `Unavailable`/no-op expectations replaced.
+
+2. **Wi-Fi/BT stable sorting + fixed 3-row viewport.** Wi-Fi fake scan sorted
+   top3 Home y143 (saved, bars), Cabin y207 (`Saved, not in range`, 0 bars),
+   Attic y271; inner drag top1 -> Cabin/Attic/Guest, top2 -> Attic/Guest/Studio
+   (max n-3=2, clamped); fixed AirPlay/DLNA card verified at every scroll and
+   placeholder/empty/scanning state (y373/396/437/460 unchanged); drag release
+   never taps (Home would connect); tap maps top+visible (top1 row1 -> Attic
+   password keyboard; Cancel resets top0; top1 row0 -> saved Cabin connects and
+   resets top0, connected tier first); `wifi_connected` Home connected row0;
+   placeholders remain y143; radio-off unchanged (old tests). Bluetooth sorted
+   initial Nova row0, Harbour row1, Kite row2 grey (`UI2_TS_ROW_OFF`, min luma
+   >110 vs normal dark <80, left tap no-op, arrow opens detail), Work Laptop
+   row3 only after inner scroll1; top clamp at1; top1 row0 tap connects Harbour
+   and resets top0; paired/disconnected Nova + connected Harbour -> Harbour row0,
+   Nova row1 `Paired`, Kite row2 grey; fixed Sound Quality card baseline 373 /
+   sub 396 (`Automatic` then `SBC` when connected) and centered footer
+   `Visible as HiBy R3 Pro` baseline 434 at scroll and scanning. Old row-y
+   checks updated. Stable tie order is observed in source; no equal-RSSI seed
+   exists to exercise it (gap).
+
+3. **External-source Now Playing (AirPlay/DLNA/USB DAC).** Fake hooks
+   `hui_fake_set_live_info`/`hui_fake_clear_live` + settle tick drive
+   `app.live`; fixtures/aliases tested: `now_playing_live`/`np_live`/
+   `now_playing_external`, `now_playing_airplay`/`np_airplay`,
+   `now_playing_dlna`/`np_dlna`, `now_playing_usb_dac`/`now_playing_usb`/
+   `np_usb_dac`, controls and long aliases. Measured: source-name title
+   (`AirPlay`/`DLNA`/`USB DAC`), sub priority artist – title, title, artist,
+   format, `Playing`/`Paused` (widths checked against shipped font metrics),
+   cover/backdrop x24..336 y76..387 pixel-equal to `now_playing_no_cover`
+   (0 px); transport ink AirPlay/USB/stock-caps DLNA 0/603/0 and can_pause=0
+   or caps=0 0/0/0; hidden prev/next taps and unsupported hold-seek change no
+   pixels and leave local track/index/position unchanged after clearing live;
+   controls overlay top format or `Playing`/`Paused`, AirPlay elapsed only /
+   no scrubber (press `test_scrubbing=0`), DLNA time elapsed+remaining,
+   icon-row ink 0 and taps inert, scrubber ink 794, press starts scrubbing,
+   release ends; DLNA can_seek=0 and duration=-1 draw no scrubber and press
+   inert; volume drag changes volume with live source unchanged; live end
+   restores local cover (>20,000 px vs live, 0 px vs pre-live cover) and
+   no-track end equals `now_playing_no_track` (0 px); static live idle 30f clean.
+   Home with live has no new strip (pixels y>=32 identical and bar x0..280
+   identical) and the Now Playing icon opens the live page; Music Menu row 0
+   shows live title/sub/mark, metadata change redraws, empty metadata shows
+   `Playing`/`Paused` with mark only while playing, USB row tap opens live NP,
+   clear returns grey no-mark no-op; live bar play sign visible (opaque 60 /
+   matched 48) and tap opens Now Playing, paused sign hidden (matched 0) and
+   tap inert. Note: UI honors `can_prev`/`can_next` flags; stock-like caps=0
+   hidden/inert checked manually for all three sources (the `now_playing_dlna`
+   fixture, per its contract, sets all caps 1).
+
+4. **Long-title/subtitle marquee.** local long title width 529, dist 193;
+   first move 117 frames after settle (2.0 s hold including 5 settle frames),
+   pre-move dirty 0; 193 changed frames for 193 px offsets, every change a
+   whole-pixel left shift, no changes outside strip x12..347, 0 dirty frames
+   without offset change; slide rate 40.00 px/s, last slide frame 405, end
+   hold 120 frames, jump back at frame 525, jump dirty, post-jump 100 frames
+   idle with pixels equal initial; damage parity 0. Finger held 60 frames
+   freezes pixels; release resumes same phase (delta 0 px). Short title/sub
+   (widths <=336) idle 200 frames dirty 0 / pixels identical; paused long
+   title animates; live long subtitle width 746 dist 410, first move 117,
+   title band y33..54 and outside strip unchanged over 150 frames; aliases
+   `np_long_title`/`now_playing_long_title` and `np_live_long_subtitle`/
+   `now_playing_live_long` render screen 17. Existing cover/backdrop/312 flow
+   checks still pass.
+
+5. **Queue menu placeholders + Song Info.** Queue menu 6 labels verified;
+   option 2 opens Add to Playlist chooser with header, sorted playlist rows
+   Focus/Late Night/Road Trip/Sunday Morning; select row0 adds queue row0 song
+   to playlist (count +1, exact song id), toast `Added to playlist`, menu
+   closes, after 150 frames pixels equal Queue baseline; Cancel and
+   header/outside close with no add and exact baseline; Loading... -> names
+   with delay 5 frames; empty playlists shows grey `No Playlists`, row tap
+   closes without add; existing Play Next (`Playing next`, count+1), Add to
+   Queue (`Added to queue`, count+1), Favourite (toggles), Go to Album (page
+   38) checked. Song Info (`queue_song_info`/`song_info`): screen 16, page 16,
+   top launch.mode 5, depth +1, header Song Info + track title; simulated facts
+   layout content_h 966, max_scroll 626, Path wraps 2 lines; scrolling in
+   200 px 1:1 steps shows all 14 labels (Title..Path) and wrapped Format/Path
+   values; opaque header y32..75 and footer y424..479 pixel-identical; bottom
+   clamp stable; Close, bar back and menu option 5 return exact Queue baseline
+   (0 px). UI finding below for translucent shadow rows y76..83.
+
+6. **Sound rows 8..11 + Listening Sliders.** First screen rows 0..7 and card
+   groups unchanged; `sound_bottom` rows y144/208/272/336/400 are real normal
+   dark rows (no grey Unavailable): Stereo Width 100%, Listening Sliders
+   Off/On, Speed 100%, Fade on Skip Off/N ms; row taps open mode 18/19 and
+   back returns Sound. Sliders: Stereo Width 0..200 % (drag writes only
+   HUI_SET_WIDTH, header 100%/200%/0%); Speed 50..200 % (50%/200%);
+   Fade on Skip 0..3000 step 100 (`Off`, `3000 ms`, mid value multiple of 100,
+   no double space); tone page mode 19 row0 toggle (only HUI_SET_TONE_ON) plus
+   10 labels Temperature..Air numeric subs; bottom scroll shows Sibilance
+   Low/High/Impulse/Air; Air row opens HUI_SET_TONE_9, drag writes 200/-200
+   plain signed int, back returns Listening Sliders then Sound. Settings
+   values reflected on Sound rows (150%, On, 125%, 500 ms). All state aliases
+   verified: `sound_bottom`/`sound_end`/`settings_sound_bottom` pixel-equal
+   Sound mode 10; `stereo_width`/`sound_width`/`width`; `speed`/`sound_speed`;
+   `fade_on_skip`/`fade_ms`/`sound_fade`; `listening_sliders`/`tone`/`tone_page`;
+   `tone_slider`/`tone_temperature`. Actual drag-scroll on Sound still works
+   and the old dead-band tap now opens a real slider/tone page and returns.
+
+7. **Filtered Albums All Songs bug.** Plain Albums: All Songs subtitle ink
+   matches `56 songs`, tap opens Songs query/launch `SONGS/0`, list.count 57,
+   56 rows identical to direct whole-library query. Artists -> Mira Lakes
+   filtered Albums: query/launch `ARTISTS/<id>`, All Songs subtitle `10 songs`
+   (band differs >20 px from plain `56 songs`), actual rows 1 (Paper Lanterns),
+   list.count 2; tap All Songs opens Songs `ARTISTS/<id>`, list.count 11,
+   10 rows id/title/subtitle equal direct query; back/reopen keeps 10 songs;
+   filtered album row still opens ALBUM_PAGE with `ALBUMS/<Paper Lanterns id>`
+   and 10 rows; `HUI_EV_LIBRARY` (favorite) keeps `10 songs` and 10 artist rows;
+   delayed aux (delay 8, transitions off) at ~50 ms shows no subtitle ink, at
+   ~300 ms redraw shows `10 songs` and All Songs 10 rows. Album Artists first
+   row -> `ALBUM_ARTISTS/<id>`, subtitle/All Songs match direct count/rows;
+   catalogue Genres row still opens Songs filtered `GENRES/<Indie Folk id>`
+   (10 rows); explicit Genres-filtered Albums launch shows `10 songs`, opens
+   Songs `GENRES/<id>` 10 rows; explicit Composers-filtered Albums launch
+   subtitle `0 songs` (not 56), All Songs opens `COMPOSERS/4242` with 0 rows
+   (fake has no composer data/albums query is unfiltered: documented gap).
+   Full-redraw parity and 20-frame idle clean on filtered Songs.
+
+### R12.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Final tree: HEAD `4b9eb40` + current round-12 working tree (only hosttest/report
+edited by this role). Scratch base:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/` (remote mirror
+`/Users/umang/hyp-build/scratch/...`).
+
+Hosttest build + 10 same-dir cycles + 3 fresh output dirs + PNG validation:
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_HOSTTEST_WORK=.../claude/hibybuild-hosttest-r12-final/work \
+    HIBY_BUILD_DIR=.../claude/hibybuild-hosttest-r12-final/work/build \
+    sh -c './app/halo/port/hosttest/build.sh; 10 cycles -> out; 3 fresh dirs; validate PNGs'
+  patches 0001..0005; only pre-existing vendor halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-hosttest-r12-final/work/halo-hosttest
+hosttest_build_rc=0
+cycle 1..10: rc=0 states_rendered=212 pngs=227
+  damage: checks=2265 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=14878 static_states=238 static_dirty=0 live_states=27
+        live_dirty=19 live_presents=707
+  frames=61030 checks=9938 fails=0       (all 10 identical)
+fresh 1..3: rc=0 states_rendered=212 pngs=227
+  damage: checks=2265 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=14878 static_states=238 static_dirty=0 live_states=27
+        live_dirty=19 live_presents=707
+  frames=61030 checks=9938 fails=0
+same_log_sha_unique=1
+png_validated=227 bad=0 min_size=518983 max_size=518983
+manifest_lines=227
+states=174 (catalogue=38, named=174; 212 renders, 227 PNGs)
+```
+
+Key measured log lines (identical in every cycle):
+
+```text
+// live NP AirPlay transport ink L/C/R=0/603/0
+// live NP USB DAC transport ink L/C/R=0/603/0
+// live NP caps(prev0,pause1,next0) kind=2/3/1 transport ink L/C/R=0/603/0
+// live NP can_pause0 transport ink L/C/R=0/0/0
+// live DLNA controls icon row ink=0 scrubber ink=794
+// Music Menu live mark box non-bg ink=96 (base diff=132)
+// live bar play sign: opaque=60 matched=48
+// marquee title width=529 dist=193
+// marquee first change after 117 frames (expected ~117 after settle), pre-dirty=0
+// marquee: changes=193 last_slide=405 return=525 rate=40.00 px/s hold_after=120 frames
+// marquee freeze 60f: resume shift delta=0 (bad=0)
+// live long subtitle width=746 dist=410
+// live long subtitle first move=117 changes=23 bad=0
+// Song Info layout content_h=966 max_scroll=626 path_lines=2
+UI-FINDING: Song Info translucent bar shadow y76..83 shows scrolled facts (264 px, rows 76..83, scroll=626)
+UI-FINDING: ui2_dim_page_buf ignores nonzero x0/y0 (writes at 0,0; app only calls 0,0 full-screen)
+```
+
+Required builds (fresh scratch outputs, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_BUILD_DIR=.../claude/hibybuild-hosttest-r12-default-final \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-hosttest-r12-default-final/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 29 sources for mips
+build.sh: linked .../hibybuild-hosttest-r12-default-final/mips/hibyui
+default_rc=0
+
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=.../claude/hibybuild-hosttest-r12-core-final \
+    HIBY_BUILD_DIR=.../claude/hibybuild-hosttest-r12-corebuild-final \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 28 sources for host
+build.sh: building app/core plain -> .../hibybuild-hosttest-r12-core-final/plain/libcore.a
+== plain: 262 objects, 8 programs
+build.sh: linked .../hibybuild-hosttest-r12-corebuild-final/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 28 sources for mips
+build.sh: building app/core mips -> .../hibybuild-hosttest-r12-core-final/mips/libcore.a
+== mips: 262 objects, 8 programs
+build.sh: linked .../hibybuild-hosttest-r12-corebuild-final/mips/hibyui
+core_rc=0
+```
+
+Strict single-file host syntax check (`-Wall -Wextra -Wpedantic
+-Wno-unknown-pragmas -Wno-ignored-pragmas`) returns rc=0 with the 16 pre-existing
+unused-variable/function warnings (none from round 12); `git diff --check` is
+clean.
+
+### R12.3 Limitations / gaps
+
+- Host-only: no device/adb/emulator/commit/push, no physical touch/audio or
+  on-device timing. Hosttest ran on the fake provider; `HIBY_CORE=1` was built
+  and linked only (fresh plain+mips core, 262 objects/8 programs each) and not
+  run under hosttest. AirPlay/DLNA status wiring uses the fake provider; core
+  `CFG_AIRPLAY_ON`/`CFG_DLNA_ON`/`pl_get_live_info` paths are covered by data/
+  core reports and build, not executed here.
+- Fake live snapshots are static and fake transport calls do not mutate live
+  metadata/caps; UI hit zones, guards, caps gating, scrubber claim/release and
+  live-end snapshots were verified, not real AirPlay/DLNA/USB transport, seek
+  or receiver startup. `Starting...`/`Unavailable` rows were rendered by
+  holding a service/cap snapshot for one frame (fake naturally yields Ready
+  when connected+on and Needs Wi-Fi when disconnected), so they check the UI
+  status precedence/string only.
+- `now_playing_dlna`/`now_playing_dlna_controls` fixtures set all transport
+  caps true (existing contract fixture); stock UI hiding/inertness of
+  `can_prev`/`can_next` was verified with manual hook caps 0 for all three
+  sources, matching core's always-0 flags.
+- Wi-Fi stable tie ordering (equal RSSI) is observed in source; fake seeds have
+  no equal-RSSI pair, so hosttest checks connected/saved/rest tiers, stronger
+  before weaker, out-of-range last and provider-order stability on pre-scan.
+- Composers: fake library has no composers and its Albums query ignores an
+  unknown parent kind; hosttest verifies filtered Albums All Songs subtitle
+  `0 songs` and Songs `COMPOSERS/4242` with 0 rows (never whole library), not
+  real composer album filtering.
+- UI finding (logged, not a failure): Song Info draws content lines before the
+  fixed header using only band-text bounds, so scrolled glyphs can show through
+  the translucent `bar_shadow` rows y76..83 (264 px at scroll=626, rows 76..83);
+  opaque header y32..75 and footer y424..479 stay fixed. This is a minor
+  rendering gap in `ui2_screens_now.cpp`'s Song Info fact viewport clip.
+- Labels are verified by rendered ink widths/positions against shipped font
+  metrics and state/geometry checks, not OCR; no real network names/passwords
+  or secrets were used.

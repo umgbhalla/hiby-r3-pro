@@ -205,6 +205,21 @@ typedef struct hui_playback {
   uint32_t underruns;
 } hui_playback;
 
+/* External live source (AirPlay, DLNA, USB DAC) for Now Playing.  Cheap snapshot:
+ * call once per frame.  When kind != HUI_LIVE_NONE the transport flags say which
+ * of hui_toggle/hui_play/hui_pause/hui_prev/hui_next/hui_seek work on this
+ * source; a flag of 0 means the control must be shown disabled.  Strings are
+ * "" when unknown; times are < 0 when unknown.  hui_playback.live mirrors kind,
+ * state is HUI_ENG_PLAYING/HUI_ENG_PAUSED, track_id is 0 and index is -1 while
+ * a live source plays. */
+typedef struct hui_live_info {
+  uint8_t kind;            /* hui_live: NONE/USB/AIRPLAY/DLNA */
+  uint8_t playing;         /* 1 playing, 0 paused/stopped */
+  uint8_t can_pause, can_prev, can_next, can_seek; /* 1 if transport works on this source */
+  char title[HUI_TEXT], artist[HUI_TEXT], format[64];
+  int64_t position_ms, duration_ms; /* <0 unknown */
+} hui_live_info;
+
 typedef struct hui_track {
   uint32_t id, album_id, artist_id, art;
   char title[HUI_TEXT], artist[HUI_TEXT], album[HUI_TEXT];
@@ -361,8 +376,23 @@ typedef enum hui_setting_id {
   HUI_SET_LED,              /* led: charging/status light 0/1 */
   HUI_SET_CLOCK_24H,        /* clock_24h: 0 = 12-hour, 1 = 24-hour */
   HUI_SET_TZ_MINUTES,       /* tz_minutes: -720..840 minutes from UTC */
-  HUI_SET_AIRPLAY_ON,       /* airplay_on: disabled until device check */
-  HUI_SET_DLNA_ON,          /* dlna_on: disabled until device check */
+  HUI_SET_AIRPLAY_ON,       /* airplay_on: 0/1; receiver runs when Wi-Fi is connected */
+  HUI_SET_DLNA_ON,          /* dlna_on: 0/1; receiver runs when Wi-Fi is connected */
+  /* round 12: sound settings (cfg keys/ranges from settings_keys.h) */
+  HUI_SET_WIDTH,            /* stereo_width: 0..200 %, 100 unchanged, 0 mono */
+  HUI_SET_SPEED,            /* speed: 50..200 %, 100 unchanged */
+  HUI_SET_FADE_MS,          /* fade_ms: 0..3000 ms on user skip */
+  HUI_SET_TONE_ON,          /* tone_on: 0/1, the ten listening sliders */
+  HUI_SET_TONE_0,           /* tone_temperature */
+  HUI_SET_TONE_1,           /* tone_deep_bass */
+  HUI_SET_TONE_2,           /* tone_bass */
+  HUI_SET_TONE_3,           /* tone_thickness */
+  HUI_SET_TONE_4,           /* tone_vocal */
+  HUI_SET_TONE_5,           /* tone_female */
+  HUI_SET_TONE_6,           /* tone_sibilance_low */
+  HUI_SET_TONE_7,           /* tone_sibilance_high */
+  HUI_SET_TONE_8,           /* tone_impulse */
+  HUI_SET_TONE_9,           /* tone_air */
   HUI_SET_COUNT
 } hui_setting_id;
 
@@ -491,6 +521,8 @@ int64_t hui_get_clock(void);                   /* current unix seconds (fake: la
 void hui_get_storage(hui_storage_info *out);
 void hui_get_about(hui_about_info *out);
 void hui_get_diagnostics(hui_diagnostics *out);
+void hui_get_live_info(hui_live_info *out);    /* core: pl_get_live_info (weak), else pl_get_status */
+const char *hui_live_source_name(uint8_t kind); /* "USB DAC"/"AirPlay"/"DLNA"/"" */
 
 /* ---- fake provider test controls -----------------------------------------
  * No-ops in the core adapter (getters return 0, stats return 0).  The fake
@@ -536,14 +568,28 @@ void hui_fake_set_power_result(int rc);
 void hui_fake_set_reset_result(int rc);  /* return value of hui_settings_reset(); default HUI_OK */
 void hui_fake_set_art_unavailable(int on);
 /* Round 10 radio simulation: default Bluetooth and Wi-Fi caps are 1 (radios
- * off, bt_on/wifi_on default 0) with deterministic devices/networks; AirPlay
- * and DLNA caps stay 0.  Override caps here (persists across hui_init; 0 makes
- * that radio unavailable).  hui_bt_scan/hui_wifi_scan keep results/list
- * unchanged until 12000 ms of hui_tick() time has passed; scan_ms reports the
- * remaining time of an active search (0 when idle). */
+ * off, bt_on/wifi_on default 0) with deterministic devices/networks.  AirPlay
+ * and DLNA caps follow the Wi-Fi cap (1 when wifi=1, 0 when wifi=0).
+ * Override caps here (persists across hui_init; 0 makes that radio
+ * unavailable).  hui_bt_scan/hui_wifi_scan keep results/list unchanged until
+ * 12000 ms of hui_tick() time has passed; scan_ms reports the remaining time
+ * of an active search (0 when idle). */
 void hui_fake_set_radio_caps(int bt, int wifi);
 int  hui_fake_bt_scan_ms(void);
 int  hui_fake_wifi_scan_ms(void);
+/* Round 12 fake external source (AirPlay/DLNA/USB DAC): stores the snapshot
+ * returned by hui_get_live_info.  While kind != HUI_LIVE_NONE the fake also
+ * reports it through hui_get_playback (live=kind, state PLAYING/PAUSED,
+ * track_id 0, index -1, position/duration from the hook) and, for HUI_LIVE_USB,
+ * through hui_get_services (jacks JACK_USB_DAC, usb_mode USB_DAC,
+ * usb_connected 1) and hui_get_caps (usb_dac 1).  The hooks do not push
+ * events; the snapshot is cleared by hui_init()/hui_shutdown() and by
+ * hui_fake_clear_live() (kind HUI_LIVE_NONE).  No-ops in the core adapter. */
+void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_prev,
+                            int can_next, int can_seek, const char *title,
+                            const char *artist, const char *format,
+                            int64_t position_ms, int64_t duration_ms);
+void hui_fake_clear_live(void);
 
 #ifdef __cplusplus
 }

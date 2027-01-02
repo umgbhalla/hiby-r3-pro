@@ -41,6 +41,32 @@ struct PendingArt {
   uint16_t px;
 };
 
+// ABI used by the weak pl_get_live_info call: must match pl_live_info in
+// player_api.h exactly (asserted below): svc_live kind (enum int, 4 bytes),
+// five flag bytes, title[128], artist[128], format[64], two int64_t times.
+// Declared with a local identifier and the real symbol name as weak so this
+// adapter still builds/links before core defines pl_get_live_info (fallback
+// below) and resolves to the strong core symbol when it is present.
+struct UiLiveInfoAbi {
+  svc_live kind;
+  uint8_t playing, can_pause, can_prev, can_next, can_seek;
+  char title[128], artist[128], format[64];
+  int64_t position_ms, duration_ms;
+};
+static_assert(sizeof(UiLiveInfoAbi) == sizeof(pl_live_info), "pl_live_info size");
+static_assert(alignof(UiLiveInfoAbi) == alignof(pl_live_info), "pl_live_info align");
+static_assert(offsetof(UiLiveInfoAbi, kind) == offsetof(pl_live_info, kind), "pl kind");
+static_assert(offsetof(UiLiveInfoAbi, playing) == offsetof(pl_live_info, playing), "pl playing");
+static_assert(offsetof(UiLiveInfoAbi, can_pause) == offsetof(pl_live_info, can_pause), "pl can_pause");
+static_assert(offsetof(UiLiveInfoAbi, can_prev) == offsetof(pl_live_info, can_prev), "pl can_prev");
+static_assert(offsetof(UiLiveInfoAbi, can_next) == offsetof(pl_live_info, can_next), "pl can_next");
+static_assert(offsetof(UiLiveInfoAbi, can_seek) == offsetof(pl_live_info, can_seek), "pl can_seek");
+static_assert(offsetof(UiLiveInfoAbi, title) == offsetof(pl_live_info, title), "pl title");
+static_assert(offsetof(UiLiveInfoAbi, artist) == offsetof(pl_live_info, artist), "pl artist");
+static_assert(offsetof(UiLiveInfoAbi, format) == offsetof(pl_live_info, format), "pl format");
+static_assert(offsetof(UiLiveInfoAbi, position_ms) == offsetof(pl_live_info, position_ms), "pl pos");
+static_assert(offsetof(UiLiveInfoAbi, duration_ms) == offsetof(pl_live_info, duration_ms), "pl dur");
+
 OpenList g_lists[8];
 PendingArt g_pending_art[64];
 int g_language;
@@ -208,8 +234,22 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_LED, "led", "Charging Light", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_CLOCK_24H, "clock_24h", "24-Hour Time", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_TZ_MINUTES, "tz_minutes", "Time Zone", HUI_SET_SLIDER, -720, 840, 15, 0, 0, nullptr, 0, "min", 0, nullptr),
-    HUI_DEF_ROW(HUI_SET_AIRPLAY_ON, "airplay_on", "AirPlay", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Unavailable"),
-    HUI_DEF_ROW(HUI_SET_DLNA_ON, "dlna_on", "DLNA", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Unavailable"),
+    HUI_DEF_ROW(HUI_SET_AIRPLAY_ON, "airplay_on", "AirPlay", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DLNA_ON, "dlna_on", "DLNA", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_WIDTH, "stereo_width", "Stereo Width", HUI_SET_SLIDER, 0, 200, 1, 100, 0, nullptr, 0, "%", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_SPEED, "speed", "Speed", HUI_SET_SLIDER, 50, 200, 1, 100, 0, nullptr, 0, "%", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_FADE_MS, "fade_ms", "Fade on Skip", HUI_SET_SLIDER, 0, 3000, 100, 0, 0, nullptr, 0, " ms", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_ON, "tone_on", "Listening Sliders", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_0, "tone_temperature", "Temperature", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_1, "tone_deep_bass", "Deep Bass", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_2, "tone_bass", "Bass", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_3, "tone_thickness", "Thickness", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_4, "tone_vocal", "Vocal", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_5, "tone_female", "Female", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_6, "tone_sibilance_low", "Sibilance Low", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_7, "tone_sibilance_high", "Sibilance High", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_8, "tone_impulse", "Impulse", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_TONE_9, "tone_air", "Air", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
 };
 #undef HUI_DEF_ROW
 
@@ -252,6 +292,20 @@ int cfg_for_setting(uint8_t id) {
     case HUI_SET_TZ_MINUTES:  return CFG_TZ_MIN;
     case HUI_SET_AIRPLAY_ON:  return CFG_AIRPLAY_ON;
     case HUI_SET_DLNA_ON:     return CFG_DLNA_ON;
+    case HUI_SET_WIDTH:       return CFG_WIDTH;
+    case HUI_SET_SPEED:       return CFG_SPEED;
+    case HUI_SET_FADE_MS:     return CFG_FADE_MS;
+    case HUI_SET_TONE_ON:     return CFG_TONE_ON;
+    case HUI_SET_TONE_0:      return CFG_TONE_0;
+    case HUI_SET_TONE_1:      return CFG_TONE_1;
+    case HUI_SET_TONE_2:      return CFG_TONE_2;
+    case HUI_SET_TONE_3:      return CFG_TONE_3;
+    case HUI_SET_TONE_4:      return CFG_TONE_4;
+    case HUI_SET_TONE_5:      return CFG_TONE_5;
+    case HUI_SET_TONE_6:      return CFG_TONE_6;
+    case HUI_SET_TONE_7:      return CFG_TONE_7;
+    case HUI_SET_TONE_8:      return CFG_TONE_8;
+    case HUI_SET_TONE_9:      return CFG_TONE_9;
     default:                  return -1;
   }
 }
@@ -265,6 +319,15 @@ int sleep_choice_for_minutes(int minutes) {
 }
 
 }  // namespace
+
+// Mach-O adds a leading underscore to C symbols; ELF (the device) does not.
+#if defined(__APPLE__)
+#define UI_PL_GET_LIVE_INFO_ASM "_pl_get_live_info"
+#else
+#define UI_PL_GET_LIVE_INFO_ASM "pl_get_live_info"
+#endif
+extern "C" void ui_pl_get_live_info(UiLiveInfoAbi *out)
+    __asm__(UI_PL_GET_LIVE_INFO_ASM) __attribute__((weak));
 
 static int g_cap;   // volume limit in percent while sound is being tested, 0: none
 
@@ -413,6 +476,47 @@ void hui_get_playback(hui_playback *out) {
   out->dsp_bypassed = st.play.dsp_bypassed;
   out->live = st.play.live;
   out->underruns = st.play.underruns;
+}
+
+void hui_get_live_info(hui_live_info *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  if (ui_pl_get_live_info) {
+    UiLiveInfoAbi a;
+    memset(&a, 0, sizeof(a));
+    ui_pl_get_live_info(&a);
+    out->kind = (uint8_t)a.kind;
+    out->playing = a.playing ? 1 : 0;
+    out->can_pause = a.can_pause ? 1 : 0;
+    out->can_prev = a.can_prev ? 1 : 0;
+    out->can_next = a.can_next ? 1 : 0;
+    out->can_seek = a.can_seek ? 1 : 0;
+    copy_str(out->title, sizeof(out->title), a.title);
+    copy_str(out->artist, sizeof(out->artist), a.artist);
+    copy_str(out->format, sizeof(out->format), a.format);
+    out->position_ms = a.position_ms;
+    out->duration_ms = a.duration_ms;
+    return;
+  }
+  // Core predates pl_get_live_info: report what pl_status knows, no transport
+  // capabilities and no metadata.
+  pl_status st;
+  memset(&st, 0, sizeof(st));
+  pl_get_status(&st);
+  out->kind = (uint8_t)st.play.live;
+  out->playing = st.play.state == ENG_PLAYING ? 1 : 0;
+  out->can_pause = out->can_prev = out->can_next = out->can_seek = 0;
+  out->position_ms = st.play.position_ms;
+  out->duration_ms = st.play.duration_ms;
+}
+
+const char *hui_live_source_name(uint8_t kind) {
+  switch (kind) {
+    case HUI_LIVE_USB: return "USB DAC";
+    case HUI_LIVE_AIRPLAY: return "AirPlay";
+    case HUI_LIVE_DLNA: return "DLNA";
+    default: return "";
+  }
 }
 
 int hui_get_track(uint32_t id, hui_track *out) {
@@ -695,9 +799,10 @@ void hui_get_caps(hui_caps *out) {
   out->usb_dac = (svc.jacks & JACK_USB_DAC) ? 1 : 0;
   out->storage_info = 1;
   out->bt = out->bt_codecs = out->wifi = 1;
+  out->airplay = out->dlna = 1;   // stock helpers work; receivers still need Wi-Fi on
   out->about = 1;
   out->diagnostics = 1;
-  // airplay, dlna, usb_storage, usb_charge, dsd_dop, dsd_native, mic, pedometer, ebook stay 0 until their checks pass.
+  // usb_storage, usb_charge, dsd_dop, dsd_native, mic, pedometer, ebook stay 0 until their checks pass.
 }
 
 void hui_get_services(hui_services *out) {
@@ -861,6 +966,15 @@ void hui_fake_set_art_unavailable(int on) { (void)on; }
 void hui_fake_set_radio_caps(int bt, int wifi) { (void)bt; (void)wifi; }
 int  hui_fake_bt_scan_ms(void) { return 0; }
 int  hui_fake_wifi_scan_ms(void) { return 0; }
+void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_prev,
+                            int can_next, int can_seek, const char *title,
+                            const char *artist, const char *format,
+                            int64_t position_ms, int64_t duration_ms) {
+  (void)kind; (void)playing; (void)can_pause; (void)can_prev; (void)can_next;
+  (void)can_seek; (void)title; (void)artist; (void)format;
+  (void)position_ms; (void)duration_ms;
+}
+void hui_fake_clear_live(void) {}
 
 }  // extern "C"
 
