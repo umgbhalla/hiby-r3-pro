@@ -144,12 +144,14 @@ void convert_track(const lib_track &in, hui_track *out) {
 }
 
 // ---- settings catalogue (same labels/options as the fake provider) --------
-const char *const kEqPresetNames[10] = {"Flat",   "Rock",  "Pop",   "Jazz", "Classical",
-                                        "Dance",  "Bass",  "Treble", "Vocal", "Custom"};
-const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native DSD"};
+// Same order/names as app/core pl_eq_preset_name() and UI2-SPEC v2; row 0 is
+// the user's own, row 9 is Flat.
+const char *const kEqPresetNames[10] = {"Custom", "Pop", "Blues", "Classic", "Jazz",
+                                        "Rock",   "Dance", "Metal", "Voice", "Flat"};
+const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native"};
 const char *const kOptGain[2] = {"Low (-6 dB)", "High"};
-const char *const kOptFilter[4] = {"Fast filter Low latency", "Fast filter Phase compensated",
-                                   "Low filter Low latency", "Low filter Phase compensated"};
+const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
+                                   "Slow, low latency", "Slow, phase corrected"};
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};

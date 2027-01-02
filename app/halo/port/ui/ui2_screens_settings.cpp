@@ -1974,10 +1974,11 @@ void draw_eq_normal(Ui2App &app, Ui2Page &page) {
   } else {
     char sub[64];
     eq_subtitle_text(sub, sizeof(sub));
-    ui2_text_style(UI2_TS_SUB_DARK, sub, 22, 92, 0, 190);
+    ui2_text_style(UI2_TS_SUB_DARK, sub, 22, 92, 0, 110);
     char pre[32];
     eq_auto_preamp_text(app, pre, sizeof(pre));
-    ui2_text_style(UI2_TS_SUB_DARK, pre, 264, 92, 2, 90);
+    // Fit "Pre -12.0 dB" (the old 90 px limit clipped at -10 dB and below).
+    ui2_text_style(UI2_TS_SUB_DARK, pre, 264, 92, 2, 140);
   }
   draw_switch_at(278, 56, on, eq_dis);
 

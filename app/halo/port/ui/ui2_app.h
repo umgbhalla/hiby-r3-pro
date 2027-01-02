@@ -150,6 +150,7 @@ struct Ui2App {
   bool dirty = true;
   bool force_damage = false;
   uint32_t frame_no = 0;
+  uint32_t content_no = 0;       // counts changes of what rows show (library, track, covers, services)
 
   // ---- motion test metrics (modules may mirror their live values here) ----
   float test_scrub_ms = 0.0f;

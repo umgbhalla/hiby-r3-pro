@@ -188,6 +188,7 @@ void ui2_cover_begin(Ui2Cover &c);
 void ui2_cover_add_pic(Ui2Cover &c, const Ui2Pic &p, int x, int y);
 void ui2_cover_add_rect(Ui2Cover &c, int x0, int y0, int x1, int y1);
 void ui2_wall_draw(const Ui2Wall &w, const Ui2Cover &c);
+void ui2_copy_px(uint16_t *d, const uint16_t *s, int n);  // plain fast copy, no clipping
 // A solid picture (one opaque run per row, as wide as the picture), left out where a solid run of the pictures in top will
 // hide it. top is ordered from left to right and its pictures do not overlap; draw them afterwards.
 struct Ui2Placed { const Ui2Pic *pic; int x, y; };

@@ -206,7 +206,17 @@ void build_np_dark() {
 // native 312 first (future core/pl_art), then 240, then 360; never live-scaled.
 bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   bool changed = false;
-  const uint32_t art = (app.has_track && !no_cover_forced) ? app.tr.art : 0;
+  if (!app.has_track) {
+    // No track: drop the previous song's cover so it cannot stay on screen.
+    changed = g_np_valid || g_np_show_cover || g_np_dark_valid || g_np_art != 0;
+    g_np_valid = false;
+    g_np_show_cover = false;
+    g_np_dark_valid = false;
+    g_np_art = 0;
+    g_np_src_px = 0;
+    return changed;
+  }
+  const uint32_t art = no_cover_forced ? 0 : app.tr.art;
   if (art == 0) {
     return false;
   }
@@ -574,11 +584,13 @@ void draw_queue_menu(const Ui2App &app, const NowState &st) {
 void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
   ui2_fill(0, 32, 359, 479, kQueueBg);
   const int count = app.pb.count > 0 ? app.pb.count : 0;
+  const bool loading = st.force_loading || (count == 0 && app.pb.state == HUI_ENG_LOADING);
   const int rows_top = st.toolbar_open ? kQueueToolbarRowsY : kQueueRowsY;
   const int top = (int)lroundf(page.list.list.scroll);
   const int band_y0 = hb.y;
   const int band_y1 = hb.y + hb.rows - 1;
-  for (int i = 0; i < count; i++) {
+  // While loading, show the loading words alone instead of over stale rows.
+  if (!loading) for (int i = 0; i < count; i++) {
     const int y = top + i * kQueueRowH;
     if (y + kQueueRowH - 1 < rows_top || y >= 480) continue;
     if (y + kQueueRowH - 1 < band_y0 || y > band_y1) continue;
@@ -598,7 +610,7 @@ void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
       ui2_tile_pic("bar_shadow", 0, 76, 360, 6);
     }
   }
-  if (st.force_loading || (count == 0 && app.pb.state == HUI_ENG_LOADING)) {
+  if (loading) {
     draw_queue_empty(true);
   } else if (count == 0) {
     draw_queue_empty(false);
@@ -789,7 +801,7 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
     draw_output_sheet(app, st);
     return;
   }
-  const bool with_cover = !st.no_cover_forced && g_np_show_cover && g_np_valid;
+  const bool with_cover = app.has_track && !st.no_cover_forced && g_np_show_cover && g_np_valid;
   draw_np_background(with_cover);
   const bool lyrics_dark = st.lyrics_open;
   draw_cover_frame(lyrics_dark, with_cover);
@@ -1639,7 +1651,7 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     const int mode = page.launch.mode;
     const int arg = page.launch.arg;
     if (arg & 1) st.no_cover_forced = true;
-    if (arg & 2) {
+    if (mode != UI2_NP_MODE_QUEUE && (arg & 2)) {
       st.output_open = true;
       st.output_anim = 1.0f;
       st.out_selected = port_to_option(app.pb.port);
@@ -1651,11 +1663,11 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     } else if (mode == UI2_NP_MODE_LYRICS || mode == UI2_NP_MODE_LYRICS_UNAVAILABLE) {
       st.lyrics_open = true;
       st.lyrics_force_loading = (arg & 4) != 0;
-      st.lyrics_force_unavailable = mode == UI2_NP_MODE_LYRICS_UNAVAILABLE &&
-                                    app.has_track && app.tr.has_lyrics != 0;
+      st.lyrics_force_unavailable = mode == UI2_NP_MODE_LYRICS_UNAVAILABLE;
       if (!st.lyrics_force_loading && !st.lyrics_force_unavailable) ui2_lyrics_start(app);
     } else if (mode == UI2_NP_MODE_QUEUE) {
-      st.toolbar_open = false;
+      // In-page queue: arg bit 2 opens the Edit/Clear toolbar (pull-down state).
+      st.toolbar_open = (arg & 2) != 0;
       st.edit_mode = false;
       queue_sync_list(app, page, st, true);
     }
@@ -1869,10 +1881,14 @@ int now_test_state(Ui2App &app, const char *name) {
     return test_open_np(app, UI2_NP_MODE_LYRICS, 0);
   }
   if (strcmp(name, "now_playing_lyrics_unavailable") == 0 ||
-      strcmp(name, "lyrics_unavailable") == 0 || strcmp(name, "lyrics_no_lyrics") == 0 ||
-      strcmp(name, "no_lyrics") == 0) {
+      strcmp(name, "lyrics_unavailable") == 0) {
     test_ensure_track_with_lyrics(app, false);
     return test_open_np(app, UI2_NP_MODE_LYRICS_UNAVAILABLE, 0);
+  }
+  if (strcmp(name, "lyrics_no_lyrics") == 0 || strcmp(name, "no_lyrics") == 0) {
+    // Track with no lyrics in the provider: exercises the "No lyrics" branch.
+    test_ensure_track_with_lyrics(app, false);
+    return test_open_np(app, UI2_NP_MODE_LYRICS, 0);
   }
   if (strcmp(name, "now_playing_lyrics_loading") == 0 || strcmp(name, "lyrics_loading") == 0) {
     test_ensure_track_with_lyrics(app, true);
@@ -1920,6 +1936,19 @@ const Ui2ScreenOps kQueueOps = {now_enter, now_update_queue, now_draw_queue, now
                                 now_event, nullptr, now_back_blocked};
 
 }  // namespace
+
+// App bar dim: output sheet darkens the whole Now Playing page including the
+// bar; queue row menu darkens the whole queue page including the bar.
+extern "C" int ui2_group_nowplaying_bar_dimmed(const Ui2App &app, const Ui2Page &page) {
+  (void)app;
+  if (page.screen != UI2_SCR_NOW_PLAYING && page.screen != UI2_SCR_QUEUE) return 0;
+  const NowState &st = *reinterpret_cast<const NowState *>(page.priv);
+  if (page.screen == UI2_SCR_NOW_PLAYING) {
+    if (page.launch.mode == UI2_NP_MODE_QUEUE) return st.menu_row >= 0 ? 1 : 0;
+    return (st.output_open || st.output_anim > 0.001f) ? 1 : 0;
+  }
+  return st.menu_row >= 0 ? 1 : 0;
+}
 
 const Ui2ScreenOps *ui2_group_nowplaying_ops(int screen) {
   if (screen == UI2_SCR_NOW_PLAYING) return &kNpOps;

@@ -18,6 +18,12 @@
 #include <stdio.h>
 #include <string.h>
 
+// Module overlays (row menu, queue menu, output sheet) darken the whole page
+// including the bar. The bar stays on top of the module draw, so ask the module
+// whether the current bar should be dimmed after it is drawn.
+extern "C" int ui2_group_library_bar_dimmed(const Ui2App &app, const Ui2Page &page) __attribute__((weak));
+extern "C" int ui2_group_nowplaying_bar_dimmed(const Ui2App &app, const Ui2Page &page) __attribute__((weak));
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -1843,6 +1849,23 @@ void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
   if (!dark) ui2_bar_shadow(32);
 }
 
+static bool page_bar_dimmed(Ui2App &app, Ui2Page &page) {
+  int dim = 0;
+  if (ui2_group_library_bar_dimmed) dim |= ui2_group_library_bar_dimmed(app, page);
+  if (ui2_group_nowplaying_bar_dimmed) dim |= ui2_group_nowplaying_bar_dimmed(app, page);
+  return dim != 0;
+}
+
+// Draw the system bar for a page. When a module overlay (row menu, output
+// sheet) darkens the page behind its sheet, dim the bar with the same 60 %
+// black fill so the whole page reads as one dark copy, not a bright bar over a
+// dark sheet. Touch handling is unchanged (a tap above the sheet closes it).
+static void draw_page_bar(Ui2App &app, Ui2Page &page) {
+  ui2_bar_draw(app, page);
+  if (hb.y >= UI2_BAR_H) return;
+  if (page_bar_dimmed(app, page)) ui2_fill_alpha(0, 0, HALO_W - 1, UI2_BAR_H - 1, 0x000000, 153);
+}
+
 // Draw a page content + bar into current hb (used for live draw and kept render).
 static void draw_page_full(Ui2App &app, Ui2Page &page) {
   const Ui2ScreenOps *ops = ops_for_screen(page.screen);
@@ -1850,7 +1873,7 @@ static void draw_page_full(Ui2App &app, Ui2Page &page) {
     ops->draw(app, page);
   else
     fallback_draw(app, page);
-  ui2_bar_draw(app, page);
+  draw_page_bar(app, page);
 }
 
 // Kept render. with_bar=false for sliding page content (bar stays live on top),
@@ -1875,7 +1898,7 @@ static void render_kept_chrome(Ui2App &app, int slot, Ui2Page &page, bool with_b
       ops->draw(app, page);
     else
       fallback_draw(app, page);
-    if (with_bar) ui2_bar_draw(app, page);
+    if (with_bar) draw_page_bar(app, page);
   }
   hb = saved;
 }
@@ -2196,11 +2219,9 @@ static void draw_keyboard(Ui2App &app) {
       int key = (unsigned char)row[i];
       bool pressed = app.kb_arm == key;
       ui2_key_draw(UI2_KEY_PAPER, x, y, 34, 46, pressed);
+      // UI2-SPEC v2 search keyboard keys show uppercase letters (Q W E ...).
+      // Typing semantics stay lowercase with shift off (kb_activate).
       char label[2] = {row[i], 0};
-      if (!g_kb.sym && g_kb.shift && label[0] >= 'a' && label[0] <= 'z')
-        label[0] = (char)(label[0] - 'a' + 'A');
-      if (!g_kb.sym && !g_kb.shift && label[0] >= 'A' && label[0] <= 'Z')
-        label[0] = (char)(label[0] - 'A' + 'a');
       ui2_text_style(UI2_TS_KEY, label, x + 17, y + 29, 1, 34);
     }
   }
@@ -2482,7 +2503,9 @@ static void ensure_kept_dark(Ui2App &app) {
   Ui2Page *top = ui2_nav_top();
   if (!g_dark_valid || g_dark_serial != marker || g_dark_depth != app.depth) {
     if (top) {
-      render_kept_chrome(app, UI2_KEEP_B, *top, true);
+      // Render the whole page (content + bar) straight into the dark slot, then
+      // darken that filled buffer. Dimming an untouched slot would show black.
+      render_kept_chrome(app, UI2_KEEP_DARK, *top, true);
       ui2_dim_page_buf(g_keep[UI2_KEEP_DARK], HALO_W, 0, 0, HALO_W, HALO_H, 0.395f);
       g_dark_valid = true;
       g_dark_serial = marker;
@@ -2724,6 +2747,7 @@ extern "C" void ui2_app_tick(float dt) {
   HaloFinger &f = halo_finger;
   app.frame_no++;
   bool changed = false;
+  bool anim_changed = false;
 
   hui_tick((uint32_t)(dt * 1000.0f + 0.5f));
 
@@ -2744,6 +2768,8 @@ extern "C" void ui2_app_tick(float dt) {
     }
   }
   if (app.volume_panel_anim != old_vol_anim) changed = true;
+  anim_changed = changed;
+  changed = false;
 
   // Scan status.
   hui_scan_status old_scan = app.scan;
@@ -2822,6 +2848,10 @@ extern "C" void ui2_app_tick(float dt) {
       changed = true;  // bar battery/sign
     }
   }
+
+  // Anything above may show in a row (title, cover, playing mark): pictures of rows made before are out of date.
+  if (changed) app.content_no++;
+  changed |= anim_changed;
 
   // Clock (bar/Home time).
   {
@@ -2927,7 +2957,7 @@ extern "C" void ui2_app_tick(float dt) {
 
   // Finger activity changes pressed visuals; damage each active touch frame.
   // (f.dragging stays set after release until the next press in Halo.) Home says itself what a finger changed.
-  const bool home_only = ui2_app_covers() && !app.kb_open && !ui2_confirm_is_open(app) && !ui2_battery_low_is_open(app);
+  const bool home_only = ui2_app_covers() && ui2_nav_top()->screen == UI2_SCR_HOME && !app.kb_open && !ui2_confirm_is_open(app) && !ui2_battery_low_is_open(app);
   if ((f.down || f.pressed || f.released) && !home_only) changed = true;
   if (app.dirty) changed = true;
   if (changed) {
@@ -2973,10 +3003,11 @@ extern "C" void ui2_app_draw(void) {
   (void)draw_overlays;
 }
 
-// Home at rest or while swiped paints every pixel itself: the black clear before it would be wasted.
+// Home (at rest or while swiped) and the library pages paint every pixel themselves: the black clear before it would be wasted.
 extern "C" int ui2_app_covers(void) {
   const Ui2Page *top = ui2_nav_top();
-  return g_app.inited && top && top->screen == UI2_SCR_HOME && g_app.trans_mode == UI2_TRANS_NONE;
+  return g_app.inited && top && g_app.trans_mode == UI2_TRANS_NONE &&
+         (top->screen == UI2_SCR_HOME || ui2_group_library_ops(top->screen));
 }
 
 extern "C" void ui2_app_loop(void) {}

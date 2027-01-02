@@ -166,11 +166,11 @@ static void group_sub_text(const hui_row &hr, char *out, size_t n) {
   if (!n) return;
   out[0] = 0;
   if (hr.subtitle[0] && hr.count > 0)
-    snprintf(out, n, "%s - %u songs", hr.subtitle, (unsigned)hr.count);
+    snprintf(out, n, "%s - %u %s", hr.subtitle, (unsigned)hr.count, hr.count == 1 ? "song" : "songs");
   else if (hr.subtitle[0])
     snprintf(out, n, "%s", hr.subtitle);
   else if (hr.count > 0)
-    snprintf(out, n, "%u songs", (unsigned)hr.count);
+    snprintf(out, n, "%u %s", (unsigned)hr.count, hr.count == 1 ? "song" : "songs");
 }
 
 static void settle_list_handle(uint32_t h, hui_row *out, int *count) {
@@ -1032,7 +1032,7 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
 static void draw_group_sub(Ui2Page &page, const hui_row &hr, int screen, char *out, size_t n) {
   if (screen == UI2_SCR_ARTISTS || screen == UI2_SCR_ALBUM_ARTISTS) {
     if (hr.missing) copy_str(out, n, "Missing");
-    else if (hr.count > 0) snprintf(out, n, "%u songs", (unsigned)hr.count);
+    else if (hr.count > 0) snprintf(out, n, "%u %s", (unsigned)hr.count, hr.count == 1 ? "song" : "songs");
     else out[0] = 0;
     return;
   }
@@ -1156,7 +1156,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   if (genre_layout) {
     char sub[64];
     if (missing) copy_str(sub, sizeof(sub), "Missing");
-    else snprintf(sub, sizeof(sub), "%u songs", (unsigned)hr.count);
+    else snprintf(sub, sizeof(sub), "%u %s", (unsigned)hr.count, hr.count == 1 ? "song" : "songs");
     ui2_text_fade(missing ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_SEL : UI2_TS_ROW), hr.title, 16, y + 27, 0, 306);
     ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 306);
     return;
@@ -1196,6 +1196,64 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   if (sub[0]) ui2_text_style(sel ? UI2_TS_SUB_SEL : UI2_TS_SUB, sub, 16, y + 50, 0, 306);
   (void)extra;
   (void)data_idx;
+}
+
+static inline bool row_in_band(int y) { return y < hb.y + hb.rows && y + UI2_ROW_H > hb.y; }
+
+// Rows as finished pictures. A list in motion only copies them: drawing text, covers and signs of every row again took
+// 25 ms per frame. One more row than fits is enough, plus one that is pressed.
+struct RowPic {
+  uint32_t handle, content, used;
+  int screen, v, look;
+  alignas(4) uint16_t px[HALO_W * UI2_ROW_H];
+};
+static RowPic g_rows[10];
+static uint32_t g_rows_clock;
+
+// draw(y) draws the row at y and returns false when its data is not there yet; then nothing is kept.
+template <class Draw>
+static void row_cached(Ui2App &app, Ui2Page &page, int v, int y, int look, Draw draw) {
+  if (!row_in_band(y)) return;
+  RowPic *r = nullptr, *old = g_rows;
+  for (RowPic &c : g_rows) {
+    if (c.used && c.v == v && c.look == look && c.screen == page.screen && c.handle == page.list.handle &&
+        c.content == app.content_no) {
+      r = &c;
+      break;
+    }
+    if (c.used < old->used) old = &c;
+  }
+  if (!r) {
+    const HaloBand saved = hb;
+    bool ok = true;
+    for (int at = 0; at < UI2_ROW_H && ok; at += HALO_ROWS) {
+      hb = {old->px + at * HALO_W, at, HALO_ROWS, 0, HALO_W - 1, 0, HALO_W};
+      ok = draw(0);
+    }
+    hb = saved;
+    old->used = 0;
+    if (!ok) {
+      ui2_row_white(y, false);
+      return;
+    }
+    r = old;
+    r->v = v; r->look = look; r->screen = page.screen; r->handle = page.list.handle; r->content = app.content_no;
+  }
+  r->used = ++g_rows_clock;
+  const int x0 = imax(hb.x0, 0), x1 = imin(hb.x1, HALO_W - 1);
+  for (int at = imax(y, hb.y); at < imin(y + UI2_ROW_H, hb.y + hb.rows); at++)
+    ui2_copy_px(halo_row(at) + x0, r->px + (at - y) * HALO_W + x0, x1 - x0 + 1);
+}
+
+static void draw_standard_row_kept(Ui2App &app, Ui2Page &page, LibPriv &pv, int screen, int v, int y, bool sel,
+                                   bool strip) {
+  const int first = v == 0 ? pv.aux_ready << 3 | pv.aux_count << 4 : 0;  // "All Songs" has the number of songs in it
+  row_cached(app, page, v, y, sel | strip << 1 | first, [&](int at) {
+    hui_row hr;
+    if (screen != UI2_SCR_MUSIC_MENU && v >= extra_rows(screen) && !get_row(page, screen, v, &hr, nullptr)) return false;
+    draw_standard_row(app, page, pv, screen, v, at, sel, strip);
+    return true;
+  });
 }
 
 static void draw_playlist_edit_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int v, int y,
@@ -1419,7 +1477,7 @@ static void draw_music_menu_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     int y = (int)lroundf(sc) + v * 64;
     if (y >= HALO_H) break;
     if (y + 64 <= 32) continue;
-    draw_standard_row(app, page, pv, page.screen, v, y, page.pressed_row == v, false);
+    draw_standard_row_kept(app, page, pv, page.screen, v, y, page.pressed_row == v, false);
   }
   draw_scroll_thumb(page.list.list, pv, page.screen, false);
 }
@@ -1475,7 +1533,12 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
       int y = (int)lroundf(sc) + i * 64;
       if (y >= HALO_H) break;
       if (y + 64 <= 32) continue;
-      draw_album_song_row(app, page, i, y, page.pressed_row == i);
+      row_cached(app, page, i, y, (page.pressed_row == i) | 4, [&](int at) {
+        hui_row hr;
+        if (!ui2_list_row(page.list, i, &hr)) return false;
+        draw_album_song_row(app, page, i, at, page.pressed_row == i);
+        return true;
+      });
     }
     draw_scroll_thumb(page.list.list, pv, screen, false);
     return;
@@ -1519,7 +1582,7 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
         int y = (int)lroundf(sc) + v * 64;
         if (y >= HALO_H) break;
         if (y + 64 <= 32) continue;
-        draw_standard_row(app, page, pv, screen, v, y, page.pressed_row == v, false);
+        draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, false);
       }
     }
     return;
@@ -1552,12 +1615,12 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     if (y >= HALO_H) break;
     if (y + 64 <= 32) continue;
     if (screen == UI2_SCR_PLAYLIST_SONGS && pv.edit_mode && !pv.pick_mode) {
-      draw_playlist_edit_row(app, page, pv, v, y, false);
+      if (row_in_band(y)) draw_playlist_edit_row(app, page, pv, v, y, false);
     } else if (screen == UI2_SCR_PLAYLIST_SONGS && pv.pick_mode) {
-      draw_playlist_pick_row(app, page, v, y);
+      if (row_in_band(y)) draw_playlist_pick_row(app, page, v, y);
     } else {
       // Layout for playlists toolbar items start at 84.
-      draw_standard_row(app, page, pv, screen, v, y, page.pressed_row == v, strip);
+      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, strip);
     }
   }
   if (strip) {
@@ -2347,6 +2410,17 @@ static void force_sync_top(Ui2App &app, Ui2Page &page) {
 // ---------------------------------------------------------------------------
 // Group entry points
 // ---------------------------------------------------------------------------
+// Row menu draws the page darkened behind its sheet; the app dims the bar too.
+extern "C" int ui2_group_library_bar_dimmed(const Ui2App &app, const Ui2Page &page) {
+  (void)app;
+  const int screen = page.screen;
+  if (!((screen >= UI2_SCR_MUSIC_MENU && screen <= UI2_SCR_SEARCH_RESULTS) ||
+        screen == UI2_SCR_ALBUM_PAGE))
+    return 0;
+  const LibPriv &pv = *reinterpret_cast<const LibPriv *>(page.priv);
+  return pv.menu_open != 0 ? 1 : 0;
+}
+
 const Ui2ScreenOps *ui2_group_library_ops(int screen) {
   if (screen >= UI2_SCR_MUSIC_MENU && screen <= UI2_SCR_SEARCH_RESULTS) return &kLibOps;
   if (screen == UI2_SCR_ALBUM_PAGE) return &kLibOps;

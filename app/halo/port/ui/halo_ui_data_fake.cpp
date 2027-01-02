@@ -274,24 +274,26 @@ uint32_t g_tmp_ids[kMaxQueue];
 // ---------------------------------------------------------------------------
 // Settings catalogue
 // ---------------------------------------------------------------------------
-const char *const kEqPresetNames[10] = {"Flat",   "Rock",  "Pop",   "Jazz", "Classical",
-                                        "Dance",  "Bass",  "Treble", "Vocal", "Custom"};
+// Preset order/names match UI2-SPEC v2 and app/core (eng_eq_preset_names/eng_eq_presets):
+// row 0 is the user's own, row 9 is Flat.
+const char *const kEqPresetNames[10] = {"Custom", "Pop", "Blues", "Classic", "Jazz",
+                                        "Rock",   "Dance", "Metal", "Voice", "Flat"};
 const int16_t kEqPresets[10][HUI_EQ_BANDS] = {
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-    {50, 40, 25, 10, -10, -15, 0, 25, 35, 45},
-    {-10, 0, 15, 30, 35, 20, 0, 5, 10, 15},
-    {30, 20, 10, 15, 25, 20, 10, 5, 0, 10},
-    {0, 0, 0, 0, 0, 0, 0, -10, -10, -20},
-    {45, 35, 20, 10, 0, 10, 20, 25, 30, 20},
-    {70, 55, 35, 15, 0, 0, 0, 0, 0, 0},
-    {0, 0, 0, 0, 0, 10, 25, 40, 50, 55},
-    {-20, -10, 0, 15, 35, 40, 25, 10, 0, -10},
+    {30, 10, 0, -20, -40, -40, -20, 0, 10, 20},
+    {-20, 0, 20, 10, 0, 0, 0, 0, -20, -40},
+    {0, 80, 80, 40, 0, 0, 0, 0, 20, 20},
+    {0, 0, 0, 40, 40, 40, 0, 20, 30, 40},
+    {-20, 0, 20, 40, -20, -20, 0, 0, 40, 40},
+    {-20, 30, 40, 10, -20, -20, 0, 0, 40, 40},
+    {-60, 0, 0, 0, 0, 0, 20, 0, 20, 0},
+    {-40, 0, 20, 10, 0, 0, 0, 0, -40, -60},
     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 };
-const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native DSD"};
+const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native"};
 const char *const kOptGain[2] = {"Low (-6 dB)", "High"};
-const char *const kOptFilter[4] = {"Fast filter Low latency", "Fast filter Phase compensated",
-                                   "Low filter Low latency", "Low filter Phase compensated"};
+const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
+                                   "Slow, low latency", "Slow, phase corrected"};
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};

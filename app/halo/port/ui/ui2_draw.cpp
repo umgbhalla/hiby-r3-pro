@@ -117,6 +117,8 @@ static void copy_words(uint16_t *d, const uint16_t *s, int n) {
   if (n & 1) *(uint16_t *)w = *s;
 }
 
+void ui2_copy_px(uint16_t *d, const uint16_t *s, int n) { copy_words(d, s, n); }
+
 // Opaque run with tint: 32-bit stores of tinted pairs still.
 static void copy_tinted(uint16_t *d, const uint16_t *s, int n, uint16_t tint, int amt) {
   if (n <= 0) return;

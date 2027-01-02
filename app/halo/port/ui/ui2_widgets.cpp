@@ -489,6 +489,9 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
   if (!fp) return 0;
   const HaloFont &f = *fp;
   const int top = baseline - f.ascent;
+  // Every draw runs once per band: skip pixels where the line does not reach, but still return its width (callers may
+  // use the return value from a band draw that happens to miss the text).
+  const bool in_band = !(top - 4 > band_y1() || top + f.line + 8 < band_y0());
   const bool has_shadow = sp.shadow_dy != 0 && sp.shadow_alpha > 0;
   const float sh_a = (sp.shadow_alpha / 255.0f) * alpha;
 
@@ -502,6 +505,7 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
     const bool cut = max_w > 0 && total > max_w;
     if (cut) vis = max_w;
     if (vis <= 0) return 0;
+    if (!in_band) return vis;
     int fx0;
     if (align == 1) fx0 = (int)floorf((float)x - vis * 0.5f + 0.5f);
     else if (align == 2) fx0 = x - vis;
@@ -554,20 +558,19 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
     TextCut tc;
     layout_tabular_cut(f, s, max_w, tc);
     if (tc.width <= 0) return 0;
+    if (!in_band) return tc.width;
     const int X = aligned_start(x, align, tc.width);
     if (has_shadow) draw_slots_mask(f, tc.slots, tc.n, tc.cut, X, top + sp.shadow_dy, sp.shadow_rgb, sh_a);
     draw_slots_mask(f, tc.slots, tc.n, tc.cut, X, top, sp.rgb, alpha);
     return tc.width;
   }
 
+  const int fw = max_w > 0 ? halo_text_fit_width(f, s, 0, (float)max_w) : halo_text_width(f, s, 0);
+  if (!in_band) return fw;
   if (has_shadow)
     halo_text(f, s, (float)x, (float)(top + sp.shadow_dy), sp.shadow_rgb, sh_a, align, 1.0f, 0, -1, (float)max_w);
   halo_text(f, s, (float)x, (float)top, sp.rgb, alpha, align, 1.0f, 0, -1, (float)max_w);
-  if (max_w > 0) {
-    const int fw = halo_text_fit_width(f, s, 0, (float)max_w);
-    return fw;
-  }
-  return halo_text_width(f, s, 0);
+  return fw;
 }
 
 int ui2_text_style(Ui2TextStyle st, const char *s, int x, int baseline, int align, int max_w) {
@@ -975,11 +978,11 @@ void ui2_dim_page_buf(uint16_t *fb, int stride_px, int x0, int y0, int w, int h,
   for (int j = 0; j < h; j++) {
     const int y = y0 + j;
     if (y < 0 || y >= HALO_H) continue;
-    uint16_t *row = fb + (size_t)j * (size_t)stride_px;
+    uint16_t *row = fb + (size_t)y * (size_t)stride_px;
     for (int i = 0; i < w; i++) {
       const int x = x0 + i;
       if (x < 0 || x >= HALO_W) continue;
-      const uint16_t v = HALO_PX(row[i]);
+      const uint16_t v = HALO_PX(row[x]);
       const int r5 = (v >> 11) & 31, g6 = (v >> 5) & 63, b5 = v & 31;
       const int r8 = (r5 << 3) | (r5 >> 2);
       const int g8 = (g6 << 2) | (g6 >> 4);
@@ -991,7 +994,7 @@ void ui2_dim_page_buf(uint16_t *fb, int stride_px, int x0, int y0, int w, int h,
       r = iclamp(r, 0, 31);
       g = iclamp(g, 0, 63);
       b = iclamp(b, 0, 31);
-      row[i] = HALO_PX((uint16_t)((r << 11) | (g << 5) | b));
+      row[x] = HALO_PX((uint16_t)((r << 11) | (g << 5) | b));
     }
   }
 }
