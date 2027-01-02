@@ -125,7 +125,8 @@ static void eject_done(svc_core *S, svc_job *j)
     svc_card_check(S, 0);
 }
 
-static void card_look(svc_core *S)
+/* again: the slow round. A card that was busy or asleep when it went in must not stay away until a restart. */
+static void card_look(svc_core *S, int again)
 {
     char m[SVC_TEXT];
     int had = S->st.cards, now = 0;
@@ -152,8 +153,8 @@ static void card_look(svc_core *S)
             now |= 1 << i;
             if (!(had >> i & 1)) { j.work = space_work; j.done = space_done; svc_job_add(S, &j); }
         } else if (!S->ejected[i] && S->st.usb_mode != USB_STORAGE && !S->usb_busy && S->have_sys) {
-            if (S->mount_tries[i] < TRIES) {
-                S->mount_tries[i]++;
+            if (S->mount_tries[i] < TRIES || (again && S->mount_tries[i] > TRIES)) {
+                if (S->mount_tries[i] < TRIES) S->mount_tries[i]++;
                 S->mounting[i] = 1;
                 j.work = mount_work;
                 j.done = mount_done;
@@ -184,15 +185,16 @@ void svc_card_init(svc_core *S)
     char m[SVC_TEXT];
     if (S->have_sys && S->os->read(S->os->ctx, "/proc/mounts", m, sizeof m) > 0)
         for (int i = 0; i < 2; i++) S->pulled[i] = (uint8_t)svc_mounted(m, slot[i].dir);
-    card_look(S);
+    card_look(S, 0);
 }
 
 void svc_card_tick(svc_core *S)
 {
     if ((S->card_check && S->now >= S->card_check) || S->now >= S->card_next) {
+        int again = S->now >= S->card_next;
         S->card_check = 0;
-        S->card_next = S->now + JACK_POLL;
-        card_look(S);
+        if (again) S->card_next = S->now + JACK_POLL;      /* looking because of an event must not put this off */
+        card_look(S, again);
     }
     svc_wake_at(S, S->card_check);
     svc_wake_at(S, S->card_next);

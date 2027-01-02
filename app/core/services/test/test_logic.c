@@ -363,16 +363,22 @@ static void t_card(void)
     CHECK_INT(evs(SVC_EV_CARD), 1);
     CHECK_INT(said("umount /mnt/sd_0 lazy"), 1);
 
-    /* a card that cannot be mounted: three tries, one message */
+    /* a card that cannot be mounted: three quick tries, one message, then a quiet try every 30 s */
     ev_clear();
     log_clear();
     F.mount_rc = CORE_ERR_IO;
     fake_put("/dev/mmcblk0", "");
     uevent("add@/x|ACTION=add|SUBSYSTEM=block|DEVNAME=mmcblk0");
-    run_for(300000);
-    CHECK_INT(said("mount /dev/mmcblk0 /mnt/sd_0"), 3);
+    run_for(10000);
+    int quick = said("mount /dev/mmcblk0 /mnt/sd_0");
+    CHECK(quick == 3 || quick == 4);                    /* a slow one may fall in between */
+    run_for(90000);
+    CHECK_INT(said("mount /dev/mmcblk0 /mnt/sd_0"), quick + 3);
     CHECK_INT(evs(SVC_EV_ERROR), 1);
+    CHECK_INT(status().cards, 0);
     F.mount_rc = 0;
+    run_for(31000);
+    CHECK_INT(status().cards, 1);
 
     CHECK_INT(svc_mounted("a /mnt/sd_01 x\nb /mnt/sd_0\n", "/mnt/sd_0"), 0);
     CHECK_INT(svc_mounted("a /mnt/sd_0 vfat", "/mnt/sd_0"), 1);
