@@ -18,6 +18,7 @@
 #define AIR_END     10000    /* AirPlay: paused for this long */
 #define TOLD_MS     10000    /* nobody opened it: tell again */
 #define DL_CHUNK    1024
+#define DL_NEXT_MS  700      /* dmrd names the next track well within this, if there is one */
 #define DL_OPEN_MS  15000    /* from the first byte to a decoder that knows the format */
 #define SOCK_DMR_OUT "/dmr_control"
 
@@ -191,7 +192,7 @@ static int dlna_read(live *l, void *dst, int max)
     pthread_mutex_lock(&S->mu);
     int stop = S->dl.active != l->gen, paused = S->dl.paused;
     int64_t seek = -1;
-    if (!stop) { seek = S->dl.seek; S->dl.seek = -1; }
+    if (!stop) { seek = r->io.seek ? S->dl.seek : -1; S->dl.seek = -1; }   /* not every server can jump */
     pthread_mutex_unlock(&S->mu);
     if (stop) return 0;
     if (paused) { l->os->pause(l->os->ctx, wait / 2); return silence(l, dst, max, r->frame); }
@@ -291,8 +292,8 @@ static int dlna_open(live *l, dec_info *info)
     r->frame = (size_t)info->fmt.channels * (info->fmt.sample == SAMPLE_DSD8 ? 1 : 4);
     if (!r->frame || fps < 4000 || fps > 1000000) { dlna_free(l); return CORE_ERR_UNSUPP; }
     l->rate = fps;
-    r->cap = fps * r->frame;                       /* one second, at most 512 KB */
-    if (r->cap > 524288) r->cap = 524288;
+    r->cap = 3 * fps * r->frame;                   /* three seconds, at most 1.5 MB: the engine holds only one */
+    if (r->cap > 1572864) r->cap = 1572864;
     if (r->cap < 2 * DL_CHUNK * r->frame) r->cap = 2 * DL_CHUNK * r->frame;
     r->cap -= r->cap % r->frame;
     r->buf = malloc(r->cap);
@@ -358,7 +359,7 @@ static void live_close(void *state)
         pthread_cond_destroy(&r->room);
         dlna_free(l);
         pthread_mutex_lock(&S->mu);
-        if (S->dl.active == l->gen) S->dl.active = 0;
+        if (S->dl.active == l->gen) { S->dl.active = 0; if (!l->ended) S->dl.say = 2; }
         pthread_mutex_unlock(&S->mu);
     }
     free(l);
@@ -397,7 +398,7 @@ int svc_live_open(svc_live kind, decoder *out)
         /* a track that still plays sees that it is not the active one any more, and ends */
         if (!++S->dl.gen) S->dl.gen = 1;
         l->gen = S->dl.active = S->dl.gen;
-        S->dl.finished = 0;
+        S->dl.finished = S->dl.asked = 0;
         S->dl.seek = -1;
         S->dl.pos = S->dl.dur = 0;
     }
@@ -418,9 +419,11 @@ int svc_live_open(svc_live kind, decoder *out)
     } else {
         rc = dlna_open(l, &in);
         pthread_mutex_lock(&S->mu);
+        if (S->dl.active == l->gen) S->dl.say = rc ? 2 : 1;
         if (rc) { if (S->dl.active == l->gen) S->dl.active = 0; S->live_open--; }
         else if (in.frames > 0) S->dl.dur = (int32_t)(in.frames / l->rate < INT32_MAX ? in.frames / l->rate : INT32_MAX);
         pthread_mutex_unlock(&S->mu);
+        svc_kick();
         if (rc) { free(l); return rc; }
     }
     out->ops = &live_ops;
@@ -506,11 +509,24 @@ static void dlna_tick(svc_core *S)
 {
     svc_job j = { .work = tell_work };
     pthread_mutex_lock(&S->mu);
-    int fin = S->dl.finished, dur = S->dl.dur && !S->dl.told ? S->dl.dur : 0;
-    S->dl.finished = 0;
+    int fin = S->dl.finished, say = S->dl.say, dur = S->dl.dur && !S->dl.told ? S->dl.dur : 0;
+    S->dl.finished = S->dl.say = 0;
     if (dur) S->dl.told = 1;
+    /* dmrd takes up a next track on "play_finish", but without one it goes on saying PLAYING */
+    if (fin) S->dl.stop_at = S->now + DL_NEXT_MS;
+    else if (S->dl.stop_at && S->now >= S->dl.stop_at) { S->dl.stop_at = 0; say = 2; }
+    if (say == 2) S->dl.on = 0;
+    int go = S->dl.active && S->dl.on && !fin && !say, pos = -1;
+    if (go && S->now >= S->dl.pos_at) { pos = S->dl.pos; S->dl.pos_at = S->now + 1000; }
+    int64_t next = go ? S->dl.pos_at : 0;
+    if (S->dl.stop_at && (!next || S->dl.stop_at < next)) next = S->dl.stop_at;
     pthread_mutex_unlock(&S->mu);
+    if (next) svc_wake_at(S, next);
+    /* the remote shows this time; dmrd does not count by itself */
+    if (pos >= 0) { snprintf(j.s1, sizeof j.s1, "set_position@%d@%d", pos, pos); svc_job_add(S, &j); }
     if (dur) { snprintf(j.s1, sizeof j.s1, "set_duration@%d", dur); svc_job_add(S, &j); }
+    /* Until "play" comes dmrd says TRANSITIONING to the remote, and refuses pause and the next play. */
+    if (say) { svc_copy(j.s1, sizeof j.s1, say == 1 ? "play" : "stop"); svc_job_add(S, &j); }
     if (fin) { svc_copy(j.s1, sizeof j.s1, "play_finish"); svc_job_add(S, &j); }
 }
 
@@ -533,19 +549,24 @@ void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
     S->now = S->os->now(S->os->ctx);
     pthread_mutex_lock(&S->mu);
     if (svc_starts(t, "set_uri:")) {
+        S->dl.stop_at = S->dl.pos_at = 0;
         S->dl.url[0] = 0;
         if (strlen(t + 8) < sizeof S->dl.url) svc_copy(S->dl.url, sizeof S->dl.url, t + 8);
         svc_live_drop(S);                          /* the old track ends here */
-        S->dl.pos = S->dl.dur = S->dl.paused = S->dl.told = 0;
+        S->dl.pos = S->dl.dur = S->dl.paused = S->dl.told = S->dl.say = 0;
         S->dl.seek = -1;
+        start = S->dl.url[0] && S->dl.on && !S->dl.asked;       /* while one plays, dmrd sends no "play" for the new one */
     } else if (svc_starts(t, "play")) {
-        start = S->dl.url[0] && !S->dl.active;
+        start = S->dl.url[0] && !S->dl.active && !S->dl.asked;
         S->dl.paused = 0;
+        S->dl.on = 1;
     } else if (svc_starts(t, "pause")) {
         S->dl.paused = 1;
+        S->dl.on = 0;
     } else if (svc_starts(t, "stop")) {
         svc_live_drop(S);
-        S->dl.paused = 0;
+        S->dl.paused = S->dl.on = S->dl.asked = 0;
+        S->dl.stop_at = 0;
         S->dl.pos = 0;
     } else if (svc_starts(t, "seek@")) {
         long s = svc_num(t + 5, -1);
@@ -555,6 +576,8 @@ void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
     } else if (svc_starts(t, "get_volume")) {
         snprintf(reply, cap, "%d", (int)cfg_get(CFG_VOLUME));
     }
+    if (start) S->dl.asked = 1;
     pthread_mutex_unlock(&S->mu);
     if (start) tell_live(S, LIVE_DLNA);
+    else svc_kick();                               /* the time goes on, or stops */
 }

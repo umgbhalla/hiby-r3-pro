@@ -355,7 +355,12 @@ static void t_dlna(void)
     dec_read(&d, pcm, 1024);
     run_for(0);
     CHECK_INT(said("play_finish"), 1);
+    CHECK(said("set_position@1@1\n") >= 1);              /* the time the remote shows */
+    CHECK_INT(said("dmr_control stop\n"), 0);            /* maybe a next track comes */
+    run_for(1000);
+    CHECK_INT(said("dmr_control stop\n"), 1);
     CHECK_INT(said("set_duration@1"), 1);
+    CHECK_INT(said("dmr_control play\n"), 1);            /* dmrd waits for this */
 
     /* the next track, while the old one is still open */
     svc_on_dmr(&svc_G, m, r, sizeof r);
@@ -365,6 +370,18 @@ static void t_dlna(void)
     CHECK_INT(dec_read(&d, pcm, 1024), 0);
     dec_close(&d);
     CHECK(dec_read(&e, pcm, 1024) > 0);
+    n = evs(SVC_EV_LIVE);
+    svc_on_dmr(&svc_G, m, r, sizeof r);                  /* a new one while it plays: dmrd sends no "play" */
+    CHECK_INT(evs(SVC_EV_LIVE), n + 1);
+    svc_on_dmr(&svc_G, "play@0", r, sizeof r);
+    CHECK_INT(evs(SVC_EV_LIVE), n + 1);                  /* told already */
+    CHECK_INT(dec_read(&e, pcm, 1024), 0);
+    dec_close(&e);
+    CHECK_INT(svc_live_open(LIVE_DLNA, &e), CORE_OK);
+    CHECK(dec_read(&e, pcm, 1024) > 0);
+    svc_on_dmr(&svc_G, "pause", r, sizeof r);
+    svc_on_dmr(&svc_G, m, r, sizeof r);
+    CHECK_INT(evs(SVC_EV_LIVE), n + 1);                  /* paused: it waits for "play" */
     svc_on_dmr(&svc_G, "stop", r, sizeof r);
     CHECK_INT(dec_read(&e, pcm, 1024), 0);
     dec_close(&e);
@@ -372,7 +389,10 @@ static void t_dlna(void)
     /* an address that is no music, and a server that stalls */
     snprintf(m, sizeof m, "set_uri:%s", url("/file.raw"));
     svc_on_dmr(&svc_G, m, r, sizeof r);
+    log_clear();
     CHECK_INT(svc_live_open(LIVE_DLNA, &d), CORE_ERR_UNSUPP);
+    run_for(0);
+    CHECK_INT(said("dmr_control stop\n"), 1);            /* or the remote can not play anything again */
     char *big = malloc(3000);
     if (big) {
         memset(big, 'a', 2999);

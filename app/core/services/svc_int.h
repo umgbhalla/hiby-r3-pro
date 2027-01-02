@@ -148,6 +148,7 @@ struct svc_core {
     int        worker_done;
     int        uac;                   /* USB DAC handle that waits for sound, -1 none */
     int        uac_lent;              /* 1: a live decoder reads the gadget, 2: and it must stop */
+    int        air_fresh;             /* this run of ours has started shairport itself */
     int        air_fd;                /* AirPlay sound socket that waits for sound, -1 none */
     int64_t    uac_told, air_told;    /* when SVC_EV_LIVE went out, 0 when nobody was told */
     int        live_open, live_pending, live_closed;
@@ -156,6 +157,9 @@ struct svc_core {
         unsigned gen, active;         /* each opened track has a number; 0 in active: none may go on */
         dec_io *opening;              /* the connection of a track that is being opened */
         int     paused, finished, told;
+        int     say;                  /* dmrd waits for it: 1 the sound began, 2 it is over and not by the remote */
+        int     on, asked;            /* the remote wants sound; the player was told and has not opened it yet */
+        int64_t stop_at, pos_at;      /* when to say that nothing follows, and the next "set_position" */
         int64_t seek;                 /* seconds, -1 none */
         int32_t pos, dur;             /* seconds */
     } dl;

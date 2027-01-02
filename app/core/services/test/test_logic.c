@@ -784,6 +784,7 @@ static void t_wifi(void)
     run_for(1500);
     CHECK_INT(status().wifi, LINK_CONNECTED);
     CHECK_INT(said("SHAIRPORT:TURN_ON:R3PRO"), 1);
+    CHECK_INT(said("SHAIRPORT:TURN_OFF"), 1);            /* an old one would not talk to us */
     CHECK_INT(said("DLNA:TURN_ON:R3PRO"), 1);
     CHECK_INT(status().airplay, 1);
     svc_wifi_forget("Home");

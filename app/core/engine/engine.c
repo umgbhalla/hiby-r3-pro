@@ -690,6 +690,12 @@ static int d_space(engine *e, dstate *D, uint32_t n)
 {
     for (;;) {
         uint32_t fill, max = RING_FRAMES - ld(&e->keep), low;
+        if (D->live && ld(&e->n_push)) {
+            /* Somebody elsewhere presses pause or jumps: no more than about a second may be on its way already. */
+            uint32_t cap = SEG(e, ld(&e->n_push) - 1)->rate + 2 * PIECE;
+            if (cap < n + PIECE) cap = n + PIECE;
+            if (max > cap) max = cap;
+        }
         if (ld(&e->quit) || job_waiting(e, D)) return -1;
         if (d_check(e, D)) return -1;
         fill = ld(&e->head) - ld(&e->tail);

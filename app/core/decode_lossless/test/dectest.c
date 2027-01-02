@@ -240,7 +240,7 @@ static int fuzz(const uint8_t *orig, size_t len, const char *ext, int rounds)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: dectest info|dump|seek|fuzz|time FILE ...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: dectest info|dump|stream|seek|fuzz|time FILE ...\n"); return 2; }
 #ifdef HAVE_HOOKS
     __sanitizer_install_malloc_and_free_hooks(hook_m, hook_f);
 #endif
@@ -270,7 +270,14 @@ int main(int argc, char **argv)
 #ifdef HAVE_HOOKS
     size_t before = __sanitizer_get_current_allocated_bytes();
 #endif
-    int e = open_any(&d, &io, ext_of(argv[2]));
+    int e;
+    if (!strcmp(argv[1], "stream")) {      /* like a web server that only sends from the start */
+        io.seek = NULL;
+        m.short_reads = 1;
+        e = dec_flac_ops.open(&io, &d.state, &d.info);
+        d.ops = &dec_flac_ops;
+        argv[1] = "dump";
+    } else e = open_any(&d, &io, ext_of(argv[2]));
     if (e) { fprintf(stderr, "open %s: %s\n", argv[2], core_strerror(e)); return 1; }
 #ifdef HAVE_HOOKS
     live_peak = __sanitizer_get_current_allocated_bytes() - before;

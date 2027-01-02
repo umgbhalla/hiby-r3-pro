@@ -65,11 +65,19 @@ static drflac_bool32 flac_on_seek(void *ud, int offset, drflac_seek_origin origi
     int64_t to = offset;
     if (origin == DRFLAC_SEEK_CUR) to += s->at;
     else if (origin == DRFLAC_SEEK_END) {
-        if (s->io.size < 0) return DRFLAC_FALSE;
+        if (s->io.size < 0 || !s->io.seek) return DRFLAC_FALSE;
         to += s->io.size;
     }
     if (to < 0 || (s->io.size >= 0 && to > s->io.size)) return DRFLAC_FALSE;
-    if (!s->io.seek || s->io.seek(s->io.ctx, to) < 0) return DRFLAC_FALSE;
+    if (!s->io.seek) {           /* a server that only sends from the start: read on to the place */
+        uint8_t skip[1024];
+        while (s->at < to) {
+            size_t n = to - s->at < (int64_t)sizeof skip ? (size_t)(to - s->at) : sizeof skip;
+            if (flac_on_read(s, skip, n) != n) return DRFLAC_FALSE;
+        }
+        return s->at == to;
+    }
+    if (s->io.seek(s->io.ctx, to) < 0) return DRFLAC_FALSE;
     s->at = to;
     return DRFLAC_TRUE;
 }
@@ -144,7 +152,7 @@ static int flac_open(const dec_io *io, void **state, dec_info *info)
     info->fmt.bits = f->bitsPerSample;
     info->fmt.sample = SAMPLE_S32;
     info->frames = s->frames;
-    if (info->frames < 0 && f->container == drflac_container_ogg) {
+    if (info->frames < 0 && io->seek && f->container == drflac_container_ogg) {
         /* a display length only: reads still run to the real end */
         int64_t at = s->at;
         info->frames = flac_ogg_length(&s->io);

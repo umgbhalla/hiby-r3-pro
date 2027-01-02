@@ -305,11 +305,23 @@ static void on_done(svc_core *S, svc_job *j)
 static void off_work(svc_core *S, svc_job *j) { j->rc = svc_ask_sys(S, j, "WIFI:OFF:wlan0"); }
 
 /* ---- receivers ---------------------------------------------------------- */
-static void recv_work(svc_core *S, svc_job *j) { j->rc = svc_ask_sys(S, j, j->s1); }
+static void recv_work(svc_core *S, svc_job *j)
+{
+    /* shairport connects to us once and never again: one that is older than we are plays into nothing */
+    if (j->b) {
+        svc_ask_sys(S, j, "SHAIRPORT:TURN_OFF");
+        S->os->pause(S->os->ctx, 2000);            /* the answer comes before the kill, which would take the new one too */
+    }
+    j->rc = svc_ask_sys(S, j, j->s1);
+}
 
 static void recv_done(svc_core *S, svc_job *j)
 {
-    if (!j->rc) return;
+    if (!j->rc) {
+        /* We may be new while dmrd is not, and it would wait for the end of a song nobody plays. */
+        if (!j->a) { pthread_mutex_lock(&S->mu); if (!S->dl.active && !S->dl.asked) S->dl.say = 2; pthread_mutex_unlock(&S->mu); }
+        return;
+    }
     if (j->a) S->st.airplay = 0; else S->st.dlna = 0;
     svc_error(S, j->rc, j->a ? "AirPlay did not start" : "DLNA did not start");
 }
@@ -322,7 +334,10 @@ static void recv_set(svc_core *S, int air, int on)
     /* sys_server puts the name into a shell command: it stays a fixed word without spaces */
     svc_copy(j.s1, sizeof j.s1, air ? (on ? "SHAIRPORT:TURN_ON:R3PRO" : "SHAIRPORT:TURN_OFF")
                                     : (on ? "DLNA:TURN_ON:R3PRO" : "DLNA:TURN_OFF"));
-    if (svc_job_add(S, &j) == CORE_OK) *st = (uint8_t)on;
+    j.b = air && on && !S->air_fresh;
+    if (svc_job_add(S, &j) != CORE_OK) return;
+    *st = (uint8_t)on;
+    if (air && on) S->air_fresh = 1;
 }
 
 static void receivers(svc_core *S)

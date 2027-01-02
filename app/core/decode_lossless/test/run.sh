@@ -81,6 +81,9 @@ for f in "$F"/*.wav "$F"/*.w64 "$F"/*.aiff "$F"/*.aifc "$F"/*.flac "$F"/*.oga "$
     s=$("$T" seek "$f" $seeks 2>&1) || { bad "seek $n: $s"; continue; }
     pass=$((pass + 1))
     printf '%-12s %s | %s\n' "$n" "$info" "$s"
+    case $n in *.flac|*.oga)               # the same samples from a server that cannot jump
+        s=$("$T" stream "$f" "$out/got.raw" 2>&1) && cmp -s "$out/ref.raw" "$out/got.raw" && pass=$((pass + 1)) || bad "stream $n: $s" ;;
+    esac
 done
 
 # 2. gapless: two halves decoded one after the other are the whole, for the formats with packets
