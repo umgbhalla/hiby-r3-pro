@@ -125,7 +125,7 @@ prepare_tree() {
   STAGE="$BUILD/stage/$1"
   rm -rf "$STAGE"
   mkdir -p "$STAGE/app/halo"
-  cp -R "$VENDOR" "$STAGE/app/halo/vendor"
+  cp -RL "$VENDOR" "$STAGE/app/halo/vendor"   # -L: VENDOR may be a link, and the original must not be patched through it
   STAGED_VENDOR="$STAGE/app/halo/vendor"
   HALO="$STAGED_VENDOR/Halo/src"
 

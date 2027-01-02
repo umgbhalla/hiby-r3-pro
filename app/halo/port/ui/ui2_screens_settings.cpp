@@ -16,6 +16,8 @@
 #include "ui2_app.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
+#include "ui3_clock.h"
+#include "ui3_wallpage.h"
 #include "halo_diagnostics.h"
 #include "halo_system.h"
 #include "halo_ui_data.h"
@@ -50,7 +52,8 @@ enum {
   SM_RESUME = 16,
   SM_TIMEZONE = 17,
   SM_SLIDER = 18,       // generic slider page over launch.arg hui_setting_id
-  SM_TONE = 19          // Listening Sliders (tone_on + 10 tone sliders)
+  SM_TONE = 19,         // Listening Sliders (tone_on + 10 tone sliders)
+  SM_IDLE_SCREEN = 20
 };
 
 // Row end elements.
@@ -431,11 +434,19 @@ const char *const kScreenOffOpts[5] = {"Off", "After 15 seconds", "After 30 seco
                                        "After 1 minute", "After 5 minutes"};
 const int kScreenOffMs[5] = {0, 15000, 30000, 60000, 300000};
 
+// Read by ui3_shade.cpp, which has the same numbers and defaults.
+const char *const kIdleScreenOpts[4] = {"Off", "Cover", "Clock", "Wall"};
+int g_idle_screen_choice = 1;
+int g_time_on_wake = 0, g_charge_clock = 0;
+
 void load_local_prefs() {
   if (g_local_prefs_loaded) return;
   g_local_prefs_loaded = true;
   int32_t v = 0;
   if (halo_prefs_get_i32("display/screen_off_choice", &v)) g_screen_off_choice = iclamp((int)v, 0, 4);
+  if (halo_prefs_get_i32("display/idle_screen", &v) && v >= 0 && v < 4) g_idle_screen_choice = (int)v;
+  if (halo_prefs_get_i32("display/time_on_wake", &v)) g_time_on_wake = v == 1;
+  if (halo_prefs_get_i32("display/charge_clock", &v)) g_charge_clock = v == 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,23 +1489,24 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
 // ---------------------------------------------------------------------------
 // Screen and Sleep subpage
 // ---------------------------------------------------------------------------
-void draw_brightness_card(const Ui2App &app) {
-  if (!band_touches(69, 72)) return;
-  ui2_nine("card_white", 4, 69, 352, 72);
-  if (band_touches(89, 32)) {
-    ui2_pic_draw_name("sign_sun_small", 16, 89);
-    ui2_pic_draw_name("sign_sun_big", 312, 89);
+void draw_brightness_card(const Ui2App &app, int s) {
+  if (!band_touches(69 - s, 72)) return;
+  ui2_nine("card_white", 4, 69 - s, 352, 72);
+  if (band_touches(89 - s, 32)) {
+    ui2_pic_draw_name("sign_sun_small", 16, 89 - s);
+    ui2_pic_draw_name("sign_sun_big", 312, 89 - s);
   }
-  if (band_touches(87, 38)) {
+  if (band_touches(87 - s, 38)) {
     Ui2Slider sl = ui2_slider_page();
+    sl.y -= s;
     float v = (float)iclamp(app.brightness, 0, 100) / 100.0f;
     ui2_slider_draw(sl, v);
   }
 }
 
 int screen_sleep_bottom() {
-  // Second card at row_y 316 with 2 rows: card bottom 448 + pad.
-  return 460;
+  // Third card at row_y 495 with 5 rows: card bottom 819 + pad.
+  return 831;
 }
 
 void player_off_value_text(const Ui2App &app, char *out, size_t n) {
@@ -1521,7 +1533,15 @@ void tz_value_text(int mins, char *out, size_t n) {
 
 void refresh_sleep(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
-  v.rows_n = 4;
+  v.rows_n = 9;
+  {
+    RowSnap &r = v.rows[8];
+    row_init(r, "Wallpaper");
+    r.end = END_ARROW;
+    char sub[40];
+    ui3_wallpage_value(sub, sizeof(sub));
+    row_sub(r, sub);
+  }
   {
     RowSnap &r = v.rows[0];
     row_init(r, "Screen Off");
@@ -1568,21 +1588,38 @@ void refresh_sleep(Ui2App &app) {
     row_flag(r, RF_DIS, dis);
     row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_LED) > 0);
   }
+  row_init(v.rows[4], "Clock Face");
+  v.rows[4].end = END_ARROW;
+  row_sub(v.rows[4], ui3_clock_face_name(ui3_clock_choice() / 16));
+  row_init(v.rows[5], "Time On Wake");
+  v.rows[5].end = END_SWITCH;
+  row_flag(v.rows[5], RF_ON, g_time_on_wake != 0);
+  row_init(v.rows[6], "Idle Screen");
+  v.rows[6].end = END_ARROW;
+  row_sub(v.rows[6], kIdleScreenOpts[iclamp(g_idle_screen_choice, 0, 3)]);
+  row_init(v.rows[7], "Clock While Charging");
+  v.rows[7].end = END_SWITCH;
+  row_flag(v.rows[7], RF_ON, g_charge_clock != 0);
 }
 
 void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
-  if (band_text(62)) ui2_text_style(UI2_TS_HEAD, "Brightness", 16, 62, 0, 300);
-  draw_brightness_card(app);
-  if (band_text(166)) ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166, 0, 300);
   const int s = sscroll(st);
+  if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Brightness", 16, 62 - s, 0, 300);
+  draw_brightness_card(app, s);
+  if (band_text(166 - s)) ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166 - s, 0, 300);
   card_group(177 - s, 2, [&](int i, RowSpec &r) {
     row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
   card_group(316 - s, 2, [&](int i, RowSpec &r) {
     row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i, &st, 2 + i);
+  });
+  if (band_text(484 - s)) ui2_text_style(UI2_TS_HEAD, "Clock and idle page", 16, 484 - s, 0, 300);
+  card_group(495 - s, 5, [&](int i, RowSpec &r) {
+    const int id = i == 0 ? 8 : 3 + i;  // Wallpaper, Clock Face, Time On Wake, Idle Screen, Clock While Charging
+    row_to_spec(v.rows[id], r, st.pressed_row == id, &st, id);
   });
 }
 
@@ -1598,7 +1635,7 @@ void brightness_drag_update(Ui2App &app, Ui2Page &page, SState &st, HaloFinger &
   Ui2Slider sl = ui2_slider_page();
   const float cur_frac = (float)iclamp(app.brightness, 0, 100) / 100.0f;
   if (f.pressed && !f.owner && f.y0 >= 44.0f && f.x0 >= 8.0f && f.x0 < 352.0f &&
-      f.y0 >= 73.0f && f.y0 < 137.0f) {
+      f.y0 + (float)sscroll(st) >= 73.0f && f.y0 + (float)sscroll(st) < 137.0f) {
     if (halo_finger_claim(&st)) {
       st.slider_held = true;
       ui2_slider_drag_begin(&st.sdrag, (int)f.x0, cur_frac);
@@ -1647,7 +1684,8 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
   scroll_press(st, f);
 
   // Slider claims first.
-  if (f.pressed && !f.owner && f.y0 >= 73.0f && f.y0 < 137.0f && f.y0 < 177.0f) {
+  const float card_y = f.y0 + (float)sscroll(st);
+  if (f.pressed && !f.owner && f.y0 >= 44.0f && card_y >= 73.0f && card_y < 137.0f) {
     brightness_drag_update(app, page, st, f);
     st.pressed_row = -1;
     return;
@@ -1668,6 +1706,7 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
     else {
       h = group_hit((int)f.x0, (int)f.y0, 316 - s, 2, 0);
       if (h >= 0) hit = 2 + h;
+      else if ((h = group_hit((int)f.x0, (int)f.y0, 495 - s, 5, 0)) >= 0) hit = h == 0 ? 8 : 3 + h;
     }
   }
   if (f.down && hit != st.pressed_row) {
@@ -1678,7 +1717,22 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
     if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
       int row = st.pressed_row;
       st.pressed_row = -1;
-      if (row == 0) {
+      if (row == 8) {
+        nav_row_push(page, row, UI2_SCR_WALLPAPER, nullptr, true);
+      } else if (row == 4) {
+        nav_row_push(page, row, UI2_SCR_CLOCK_FACE, nullptr, true);
+      } else if (row == 5) {
+        g_time_on_wake = !g_time_on_wake;
+        halo_prefs_put_i32("display/time_on_wake", g_time_on_wake);
+      } else if (row == 6) {
+        Ui2Launch l;
+        l.mode = SM_IDLE_SCREEN;
+        copy_str(l.title, sizeof(l.title), "Idle Screen");
+        nav_row_push(page, row, UI2_SCR_SETTINGS, &l, true);
+      } else if (row == 7) {
+        g_charge_clock = !g_charge_clock;
+        halo_prefs_put_i32("display/charge_clock", g_charge_clock);
+      } else if (row == 0) {
         Ui2Launch l;
         l.mode = SM_SCREEN_OFF;
         copy_str(l.title, sizeof(l.title), "Screen Off");
@@ -1763,8 +1817,11 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
           uint32_t dim = 0, off = 0, stby = 0;
           uint8_t dl = 0;
           halo_system_get_idle(&dim, &off, &stby, &dl);
-          halo_system_set_idle(dim, (uint32_t)(choice >= 0 && choice < 5 ? kScreenOffMs[choice] : 0),
-                               stby, dl);
+          off = (uint32_t)(choice >= 0 && choice < 5 ? kScreenOffMs[choice] : 0);
+          dim = off && off / 2 < 15000 ? off / 2 : 15000;  // it must dim before it is dark: UI3-SPEC.md 6.2
+          halo_system_set_idle(dim, off, stby, dl);
+        } else if (&choice == &g_idle_screen_choice) {
+          halo_prefs_put_i32("display/idle_screen", choice);
         } else {
           halo_prefs_put_i32("display/player_off_choice", choice);
         }
@@ -4817,15 +4874,9 @@ void draw_time_wheel_panel(const ViewSnap &v, int panel_y, const int cols[3], co
     // gradient (25 rows), 1 px dark line, 2 shadow rows. Clipped to card
     // interior x18..341 like the card art.
     ui2_fill_alpha(18, band_top, 341, band_top, 0xAFAFAF, 255);
-    for (int i = 0; i < kTimeBandHalf; i++) {
-      const int y = band_top + 1 + i;
-      ui2_fill_alpha(18, y, 341, y, lerp_rgb(0x7A7B7C, 0x68696A, i, kTimeBandHalf - 1), 255);
-    }
-    const int lower_n = kTimeBandHalf - 1;
-    for (int i = 0; i < lower_n; i++) {
-      const int y = center + 1 + i;
-      ui2_fill_alpha(18, y, 341, y, lerp_rgb(0x4F5051, 0x4A4B4D, i, lower_n - 1), 255);
-    }
+    // Dithered, or the dark half shows as green and blue stripes.
+    ui2_gradient_v(18, band_top + 1, 341, center, 0x7A7B7C, 0x68696A);
+    ui2_gradient_v(18, center + 1, 341, band_bot - 1, 0x4F5051, 0x4A4B4D);
     ui2_fill_alpha(18, band_bot, 341, band_bot, 0x565758, 255);
     for (int i = 1; i <= kTimeBandShadow; i++)
       ui2_fill_alpha(18, band_bot + i, 341, band_bot + i, 0x272727, 255);
@@ -5043,6 +5094,7 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
     else if (mode == SM_LIBRARY) refresh_library(app, false);
     else if (mode == SM_GENERAL) refresh_general(app);
     else if (mode == SM_SCREEN_OFF) refresh_local_choice(kScreenOffOpts, 5, g_screen_off_choice);
+    else if (mode == SM_IDLE_SCREEN) refresh_local_choice(kIdleScreenOpts, 4, g_idle_screen_choice);
     else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
       refresh_slider(app, page);
     else if (mode == SM_RESUME) refresh_choice(app, HUI_SET_RESUME);
@@ -5188,6 +5240,8 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
     else if (mode == SM_GENERAL) update_general_page(app, page, dt);
     else if (mode == SM_SCREEN_OFF)
       update_local_choice(app, page, kScreenOffOpts, 5, g_screen_off_choice);
+    else if (mode == SM_IDLE_SCREEN)
+      update_local_choice(app, page, kIdleScreenOpts, 4, g_idle_screen_choice);
     else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
       update_slider_page(app, page, dt);
     else if (mode == SM_RESUME)
@@ -5234,7 +5288,7 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
       else if (mode == SM_SCREEN_SLEEP) draw_screen_sleep_page(app, page);
       else if (mode == SM_LIBRARY) draw_library_info(app, page, false);
       else if (mode == SM_GENERAL) draw_general_page(app, page);
-      else if (mode == SM_SCREEN_OFF) draw_local_choice(app, page);
+      else if (mode == SM_SCREEN_OFF || mode == SM_IDLE_SCREEN) draw_local_choice(app, page);
       else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
         draw_slider_screen(app, page);
       else if (mode == SM_RESUME) draw_choice_page(app, page);

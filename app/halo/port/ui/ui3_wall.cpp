@@ -33,6 +33,8 @@ const Colour kColours[UI3_WALL_COLOURS] = {
 };
 const char *const kKinds[UI3_WALL_KINDS] = {"Graphite", "Plain", "Rays", "Dots", "Rings", "From Cover"};
 
+inline int imin(int a, int b) { return a < b ? a : b; }
+inline int imax(int a, int b) { return a > b ? a : b; }
 inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 inline int colour_ok(int c) { return c >= 0 && c < UI3_WALL_COLOURS ? c : 0; }
 
@@ -235,19 +237,22 @@ void field_from(const uint16_t *px, int size) {
     const int y0 = y * size / FH, y1 = (y + 1) * size / FH;
     for (int x = 0; x < FW; x++) {
       const int x0 = x * size / FW, x1 = (x + 1) * size / FW;
-      uint32_t s[3] = {0, 0, 0}, n = (uint32_t)((y1 - y0) * (x1 - x0));
+      uint32_t s[3] = {0, 0, 0}, n = 0;
       for (int yy = y0; yy < y1; yy++)
-        for (int xx = x0; xx < x1; xx++) {
+        for (int xx = x0; xx < x1; xx++) {  // strong colours count up to nine times: a plain mean of a cover is mud
           const uint16_t c = px[yy * size + xx];
-          s[0] += c >> 11;
-          s[1] += c >> 5 & 63;
-          s[2] += c & 31;
+          const int r = c >> 11, g = c >> 5 & 63, b = c & 31, hi = imax(2 * r, imax(g, 2 * b)), lo = imin(2 * r, imin(g, 2 * b));
+          const uint32_t w = (uint32_t)(1 + 8 * (hi - lo) / 63);
+          s[0] += w * (uint32_t)r;
+          s[1] += w * (uint32_t)g;
+          s[2] += w * (uint32_t)b;
+          n += w;
         }
       for (int i = 0; i < 3; i++) g_field[y][x][i] = (uint16_t)((s[i] * 256 + n / 2) / n);
     }
   }
-  // ten times one cell: a blur of about 47 px to either side on the screen
-  for (int pass = 0; pass < 10; pass++) {
+  // six times one cell: a blur of about 37 px to either side on the screen
+  for (int pass = 0; pass < 6; pass++) {
     int line[FH];
     for (int i = 0; i < 3; i++) {
       for (int y = 0; y < FH; y++) {
@@ -269,9 +274,12 @@ void field_from(const uint16_t *px, int size) {
       uint16_t *p = g_field[y][x];
       const int r = p[0] * 2, g = p[1], b = p[2] * 2, grey = (r + 2 * g + b) / 4;
       const int lift = (63 * 256 - grey) / 14;
-      p[0] = (uint16_t)iclamp((grey + (r - grey) * 5 / 4 + lift) / 2, 0, 31 * 256);
-      p[1] = (uint16_t)iclamp(grey + (g - grey) * 5 / 4 + lift, 0, 63 * 256);
-      p[2] = (uint16_t)iclamp((grey + (b - grey) * 5 / 4 + lift) / 2, 0, 31 * 256);
+      // pale colours up to twice as strong; those that are strong already only a little, or their hue would tip over
+      const int far = imax(imax(r, imax(g, b)) - grey, grey - imin(r, imin(g, b)));
+      const int k = far > 0 ? iclamp((grey + lift) * 256 / far, 320, 512) : 256;
+      p[0] = (uint16_t)iclamp((grey + (r - grey) * k / 256 + lift) / 2, 0, 31 * 256);
+      p[1] = (uint16_t)iclamp(grey + (g - grey) * k / 256 + lift, 0, 63 * 256);
+      p[2] = (uint16_t)iclamp((grey + (b - grey) * k / 256 + lift) / 2, 0, 31 * 256);
     }
 }
 

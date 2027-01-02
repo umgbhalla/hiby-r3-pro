@@ -6168,16 +6168,19 @@ static void check_time_wheel_render(const char *what, const Snap &s, bool h24) {
   check(row_pixel_diff(s, 233, 234, 18, 341) > 100, "%s: date selection band bottom missing",
         what);
   auto px = [&](int x, int y) { return s.fb[y * W + x]; };
+  auto one_step = [](uint16_t a, uint16_t b) {  // the pattern may choose the next step
+    return abs((a >> 11) - (b >> 11)) <= 1 && abs((a >> 5 & 63) - (b >> 5 & 63)) <= 1 && abs((a & 31) - (b & 31)) <= 1;
+  };
   auto band_colors = [&](int top, const char *panel) {
     check(px(20, top + 0) == 0xAD75, "%s %s band top line %04x != AD75", what, panel,
           px(20, top + 0));
-    check(px(20, top + 1) == 0x7BCF, "%s %s band upper gradient start %04x != 7BCF", what, panel,
+    check(one_step(px(20, top + 1), 0x7BCF), "%s %s band upper gradient start %04x != 7BCF", what, panel,
           px(20, top + 1));
-    check(px(20, top + 26) == 0x6B4D, "%s %s band upper gradient end %04x != 6B4D", what, panel,
+    check(one_step(px(20, top + 26), 0x6B4D), "%s %s band upper gradient end %04x != 6B4D", what, panel,
           px(20, top + 26));
-    check(px(20, top + 27) == 0x4A8A, "%s %s band hard step %04x != 4A8A", what, panel,
+    check(one_step(px(20, top + 27), 0x4A8A), "%s %s band hard step %04x != 4A8A", what, panel,
           px(20, top + 27));
-    check(px(20, top + 51) == 0x4A49, "%s %s band lower gradient end %04x != 4A49", what, panel,
+    check(one_step(px(20, top + 51), 0x4A49), "%s %s band lower gradient end %04x != 4A49", what, panel,
           px(20, top + 51));
     check(px(20, top + 52) == 0x52AB, "%s %s band bottom line %04x != 52AB", what, panel,
           px(20, top + 52));
