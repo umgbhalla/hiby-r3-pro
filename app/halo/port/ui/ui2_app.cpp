@@ -14,6 +14,7 @@
 #include "ui2_draw.h"
 #include "ui2_widgets.h"
 #include "ui3_clock.h"
+#include "ui3_panel.h"
 #include "ui3_shade.h"
 #include "ui3_wall.h"
 #include "ui3_wallpage.h"
@@ -2114,6 +2115,19 @@ static void render_kept_chrome(Ui2App &app, int slot, Ui2Page &page, bool with_b
   hb = saved;
 }
 
+uint16_t *ui2_kept_take(Ui2App &app, int slot, bool with_page) {
+  if (slot == UI2_KEEP_DARK) g_dark_valid = false;
+  if (Ui2Page *top = ui2_nav_top(); with_page && top) render_kept_chrome(app, slot, *top, true);
+  return g_keep[slot];
+}
+
+bool ui2_page_covered(Ui2App &app) {
+  Ui2Page *top = ui2_nav_top();
+  if (!top) return false;
+  const Ui2ScreenOps *ops = ops_for_screen(top->screen);
+  return page_bar_dimmed(app, *top) || (ops && ops->back_blocked && ops->back_blocked(app, *top));
+}
+
 // ---------------------------------------------------------------------------
 // Overlay drawing (toast, volume, dialog, keyboard)
 // ---------------------------------------------------------------------------
@@ -2660,7 +2674,7 @@ static void bar_input(Ui2App &app) {
 // Reset Settings: wallpaper, clock face, lock and idle page live in halo.prefs, which the player's own reset does not touch.
 static void forget_looks() {
   for (const char *key : {"display/wallpaper", "display/clock_face", "display/lock_screen", "display/time_on_wake",
-                          "display/idle_screen", "display/charge_clock"})
+                          "display/idle_screen", "display/charge_clock", "display/quick_panel"})
     if (int32_t v; halo_prefs_get_i32(key, &v)) halo_prefs_remove(key);  // every remove writes the file
   ui3_wall_load();
   ui3_clock_load();
@@ -3633,6 +3647,7 @@ extern "C" void ui2_app_loop(void) {}
 extern "C" void ui2_app_key(uint8_t mask) {
   Ui2App &app = g_app;
   if (!app.inited) return;
+  mask = ui3_panel_hold_keys(app, mask);
   if (!mask) return;
   if (ui3_shade_key(app, mask)) return;
   if (app.battery_low_open && halo_display_is_on()) {  // in the dark the key acts and the dialog waits

@@ -2,8 +2,8 @@
 // (docs/design/ui3/UI3-SPEC.md sections 1.3 and 2).
 //
 // While the state is not NONE the app draws ui3_shade_draw() and not the page, touches and keys come here first, and
-// the page below does not repaint. LOCK, CLOCK and IDLE have their real pages; PANEL, CHARGING and EMPTY still show a
-// plain one that can be left. The clock faces themselves are in ui3_clock.
+// the page below does not repaint. LOCK, CLOCK, IDLE and PANEL have their real pages; CHARGING and EMPTY still show a
+// plain one that can be left. The clock faces themselves are in ui3_clock, the quick panel in ui3_panel.
 #pragma once
 
 #include <stdint.h>
@@ -35,6 +35,7 @@ enum Ui3ShadeEvent {
   UI3_SHADE_EV_PULL,      // the quick panel is asked for
   UI3_SHADE_EV_REST,      // nobody touched the player for a while
   UI3_SHADE_EV_EMPTY,     // the battery is empty
+  UI3_SHADE_EV_LOCK,      // the lock tile of the panel. Without music or Lock Screen nothing: the caller darkens
   UI3_SHADE_EV_STAY,      // the 5 s of the charging page are over: may the clock follow? If not, the caller darkens
   UI3_SHADE_EV_COUNT
 };
@@ -74,5 +75,7 @@ bool ui3_shade_touch(Ui2App &app);
 // HALO_HIBY_KEY_* mask. True: the shade did what the key says, the page gets nothing.
 bool ui3_shade_key(Ui2App &app, uint8_t mask);
 void ui3_shade_draw(Ui2App &app);
+// The lock tile of the quick panel: the lock page, still lit, or the dark screen.
+void ui3_shade_lock(Ui2App &app);
 // PULL, REST and EMPTY come from outside in later rounds; tests use it too.
 void ui3_shade_event(int event);

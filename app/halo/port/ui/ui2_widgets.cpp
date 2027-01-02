@@ -469,6 +469,7 @@ static const Ui2TextSpec kStyles[UI2_TS_COUNT] = {
     /* TILE */        {"bold64", 0xFFFFFFu, 1, 0x000000u, 204, 0},
     /* HUGE */        {"bold40", 0xFFFFFFu, 1, 0x000000u, 230, 0},
     /* CLOCK */       {"reg76", 0xFFFFFFu, 1, 0x000000u, 179, 0},
+    /* TILE_NAME */   {"bold14", 0xFFFFFFu, 1, 0x000000u, 204, 0},
 };
 
 const Ui2TextSpec *ui2_text_spec(Ui2TextStyle st) {

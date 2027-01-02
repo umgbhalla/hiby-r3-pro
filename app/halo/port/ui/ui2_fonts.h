@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 // Lookup by name returns nullptr if unknown:
-//   bold22 bold19 bold16 reg20 reg16 bold40 bold64 reg76
+//   bold22 bold19 bold16 bold14 reg20 reg16 bold40 bold64 reg76
 const HaloFont *ui2_font(const char *name);
 
 #ifdef __cplusplus
@@ -20,6 +20,7 @@ const HaloFont *ui2_font(const char *name);
 extern const HaloFont ui2_font_bold22;  // ui-heros 22 px, 200 glyphs, line 25, ascent 22
 extern const HaloFont ui2_font_bold19;  // ui-heros 19 px, 200 glyphs, line 22, ascent 19
 extern const HaloFont ui2_font_bold16;  // ui-heros 16 px, 200 glyphs, line 18, ascent 16
+extern const HaloFont ui2_font_bold14;  // ui-heros 14 px, 200 glyphs, line 16, ascent 14
 extern const HaloFont ui2_font_reg20;  // ui-heros 20 px, 200 glyphs, line 23, ascent 20
 extern const HaloFont ui2_font_reg16;  // ui-heros 16 px, 200 glyphs, line 18, ascent 16
 extern const HaloFont ui2_font_bold40;  // ui-heros 40 px, 16 glyphs, line 46, ascent 40

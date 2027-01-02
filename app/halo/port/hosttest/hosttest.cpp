@@ -44,6 +44,7 @@
 #include "ui2_art2.h"
 #include "ui2_fonts.h"
 #include "ui3_clock.h"
+#include "ui3_panel.h"
 #include "ui3_shade.h"
 #include "ui3_wall.h"
 #include "ui3_wallpage.h"
@@ -2884,7 +2885,8 @@ static void ui2_test_widget_text(void) {
       {"bold16", 0xB4B9C0, 1, 0x000000, 204, 0},  // SCALE
       {"bold64", 0xFFFFFF, 1, 0x000000, 204, 0},  // TILE
       {"bold40", 0xFFFFFF, 1, 0x000000, 230, 0},  // HUGE
-      {"reg76", 0xFFFFFF, 1, 0x000000, 179, 0}};  // CLOCK
+      {"reg76", 0xFFFFFF, 1, 0x000000, 179, 0},   // CLOCK
+      {"bold14", 0xFFFFFF, 1, 0x000000, 204, 0}}; // TILE_NAME
   for (int i = 0; i < UI2_TS_COUNT; i++) {
     const Ui2TextSpec *sp = ui2_text_spec((Ui2TextStyle)i);
     check(sp && strcmp(sp->font, exp[i].font) == 0 && sp->rgb == exp[i].rgb &&
@@ -14223,7 +14225,7 @@ static void check_round13_fonts(void) {
             "ui2_font(%s) metrics size=%d line=%d ascent=%d count=%u", f.name, (int)fp->size,
             (int)fp->line, (int)fp->ascent, (unsigned)fp->count);
   }
-  static const char *const old_fonts[] = {"bold12", "bold14", "bold17", "bold20", "reg15", "reg17",
+  static const char *const old_fonts[] = {"bold12", "bold17", "bold20", "reg15", "reg17",
                                           "inter_18", "inter_23", "inter_28", "gl_r_t32", "bogus"};
   for (const char *nm : old_fonts)
     check(ui2_font(nm) == nullptr, "removed font name '%s' still resolves", nm);
@@ -20425,6 +20427,685 @@ static void check_hooks(void) {
   logf("states=%d\n", kStateCount);
 }
 
+// ---------------------------------------------------------------------------
+// Quick panel (UI3-SPEC 3)
+// ---------------------------------------------------------------------------
+static void panel_png(const char *name) { save_png(g_out + "/panel_" + name + ".png", take_snap().fb); }
+
+// The finger comes down at y0 and moves by way, 16 px a frame. It stays down.
+static void finger_pull(int x, int y0, int way) {
+  touch_down_xy(x, y0);
+  frame_once();
+  for (int y = 0; y != way;) {
+    y += way > 0 ? std::min(16, way - y) : std::max(-16, way - y);
+    touch_move_xy(x, y0 + y);
+    frame_once();
+  }
+  for (int i = 0; i < 6; i++) {  // it rests, so that the lift has no speed
+    touch_move_xy(x, y0 + way);
+    frame_once();
+  }
+}
+static void finger_up(int x, int y) {
+  touch_up_xy(x, y);
+  settle();
+}
+static bool panel_is(bool open) {
+  return open ? ui3_shade_state() == UI3_SHADE_PANEL && ui3_panel_edge() == 392 : ui3_shade_state() == UI3_SHADE_NONE;
+}
+static void panel_open(const char *state) {
+  state_ok(state);
+  finger_pull(200, 20, 200);
+  finger_up(200, 220);
+  check(panel_is(true), "%s: pulled 200 px and let go, the panel is not open (state %d, edge %d)", state, ui3_shade_state(), ui3_panel_edge());
+}
+static void panel_shut() {
+  if (ui3_shade_state() == UI3_SHADE_PANEL) tap(180, 440);
+  if (ui3_shade_state() == UI3_SHADE_PANEL) tap(180, 440);  // a sheet was open
+  check(panel_is(false), "a tap on the dark page did not close the panel (state %d)", ui3_shade_state());
+}
+static void hold(int x, int y, int ms) {
+  touch_down_xy(x, y);
+  for (int i = 0; i < ms * 60 / 1000; i++) frame_once();
+  finger_up(x, y);
+}
+static void key(uint16_t code, int ms) {
+  halo_input_set_now_us(g_now_us);
+  halo_input_inject_key(code, 1, g_now_us);
+  for (int i = 0; i < std::max(2, ms * 60 / 1000); i++) frame_once();
+  halo_input_set_now_us(g_now_us);
+  halo_input_inject_key(code, 0, g_now_us);
+  for (int i = 0; i < 4; i++) frame_once();
+}
+
+static void check_quick_panel(void) {
+  logf("\n// UI3 quick panel\n");
+  Ui2App &app = ui2_app();
+  halo_prefs_remove("display/quick_panel");
+  halo_prefs_put_i32("display/lock_screen", 1);
+  fake_restore_defaults();
+  hui_fake_set_output_bt(0, nullptr);
+  hui_bt_enable(0);
+  hui_wifi_enable(1);
+  ui2_refresh_services(app);
+  state_ok("now_playing");  // gives music
+  check(app.pb.state == HUI_ENG_PLAYING, "no music for the panel test");
+
+  // The edge follows the finger 1:1, half open, back, and with speed.
+  state_ok("albums");
+  const Snap page = take_snap();
+  finger_pull(200, 20, 180);
+  check(ui3_panel_edge() == 212, "pulled 180 px: the edge is at %d, not 212", ui3_panel_edge());
+  panel_png("half");
+  check_damage_clean("panel half open");
+  {
+    const Snap s = take_snap();
+    check(snap_diff_region(s, page, 0, 218, W, H) == 0, "the page below the edge changed while the panel is pulled");
+  }
+  for (int y = 200; y >= 100; y -= 10) {
+    touch_move_xy(200, y);
+    frame_once();
+  }
+  advance_frames(6);
+  check(ui3_panel_edge() == 112, "pushed back to 80 px: the edge is at %d, not 112", ui3_panel_edge());
+  check_damage_clean("panel pushed back");
+  finger_up(200, 100);
+  check(panel_is(false), "let go at 80 px, the panel did not go back");
+  check(snap_diff(take_snap(), page) == 0, "the page is not as it was after the panel went back");
+  touch_down_xy(200, 20);
+  frame_once();
+  for (int i = 1; i <= 5; i++) {
+    touch_move_xy(200, 20 + 12 * i);
+    frame_once();
+  }
+  {  // fast: on with the speed of the finger, no stop and no jump
+    touch_up_xy(200, 80);
+    int last = ui3_panel_edge(), most = 0;
+    for (int i = 0; i < 20; i++) {
+      frame_once();
+      most = std::max(most, ui3_panel_edge() - last);
+      check(ui3_panel_edge() >= last || ui3_shade_state() == 0, "the edge went back after a fast pull");
+      last = ui3_panel_edge();
+    }
+    settle();
+    check(panel_is(true), "a fast short pull did not open the panel");
+    check(most < 90, "a jump of %d px after a fast pull", most);
+  }
+
+  // The open panel
+  panel_png("open");
+  check_damage_clean("panel open");
+  {
+    int bands = 0;
+    for (int i = 0; i < 300; i++) bands += frame_once();
+    check(bands == 0, "panel at rest over Albums with music: %d bands in 300 frames", bands);
+  }
+  // Push up, and the same to close
+  finger_pull(180, 380, -60);
+  check(ui3_panel_edge() == 332, "pushed up 60 px: the edge is at %d, not 332", ui3_panel_edge());
+  check_damage_clean("panel pushed up");
+  finger_up(180, 320);
+  check(panel_is(true), "60 px up is not enough to close, but it closed");
+  check_damage_clean("panel open again");
+  finger_pull(45, 340, -150);  // from a tile row upwards too
+  finger_up(45, 190);
+  check(panel_is(false), "pushed up 150 px, the panel is still there");
+  check(snap_diff(take_snap(), page) == 0, "the page is not as it was after the panel closed");
+
+  // Every page that shows a bar; Now Playing with music below it rests too.
+  for (const char *st : {"home", "now_playing", "settings", "songs"}) {
+    panel_open(st);
+    int bands = 0;
+    for (int i = 0; i < 300; i++) bands += frame_once();
+    check(bands == 0, "panel at rest over %s: %d bands in 300 frames", st, bands);
+    check_damage_clean(st);
+    if (!strcmp(st, "now_playing")) panel_png("over_now_playing");
+    panel_shut();
+  }
+
+  // Not stolen: lists from y 44 down, sideways drags, and the lyrics below y 98
+  state_ok("songs");
+  finger_pull(150, 400, -200);
+  finger_up(150, 200);
+  const float scrolled = ui2_app_test_list_scroll();
+  finger_pull(150, 48, 120);
+  check(ui3_shade_state() == 0, "a list drag from y 48 opened the panel");
+  finger_up(150, 168);
+  check(ui2_app_test_list_scroll() != scrolled, "the list did not scroll down from y 48");
+  touch_down_xy(150, 20);
+  frame_once();
+  for (int i = 1; i < 10; i++) {
+    touch_move_xy(150 + 10 * i, 20 + 2 * i);
+    frame_once();
+  }
+  for (int i = 1; i < 10; i++) {
+    touch_move_xy(240, 38 + 12 * i);
+    frame_once();
+  }
+  check(ui3_shade_state() == 0, "a sideways drag on the bar became a pull");
+  finger_up(240, 146);
+  state_ok("lyrics");
+  finger_pull(180, 110, 150);
+  check(ui3_shade_state() == 0, "a drag on the lyrics opened the panel");
+  finger_up(180, 260);
+  state_ok("now_playing");
+  finger_pull(180, 90, 150);
+  check(ui3_shade_state() == UI3_SHADE_PANEL, "no panel from y 90 on Now Playing");
+  finger_up(180, 240);
+  panel_shut();
+  state_ok("confirm_power_off");
+  finger_pull(200, 20, 200);
+  check(ui3_shade_state() == 0, "the panel came over a question");
+  finger_up(200, 220);
+  halo_prefs_put_i32("display/quick_panel", 0);
+  state_ok("albums");
+  finger_pull(200, 20, 200);
+  check(ui3_shade_state() == 0, "the panel came although pulling is off");
+  finger_up(200, 220);
+  halo_prefs_remove("display/quick_panel");
+
+  // Touch areas: 44 px or more, none over another, each tap does its own thing (checked below).
+  // Press look: nothing at once, something after a rest, nothing while the finger moves.
+  panel_open("albums");
+  static const struct { const char *what; int x, y; } parts[] = {{"Bluetooth", 45, 80}, {"Output", 225, 80}, {"Home", 225, 172},
+      {"lock", 42, 308}, {"previous", 116, 308}, {"play", 180, 308}, {"next", 244, 308}, {"cover", 318, 308}};
+  for (const auto &p : parts) {
+    const Snap base = take_snap();
+    touch_down_xy(p.x, p.y);
+    int early = 0;
+    for (int i = 0; i < 4; i++) {
+      frame_once();
+      early += snap_diff(take_snap(), base) != 0;
+    }
+    check(early == 0, "%s: a touch changed the panel at once", p.what);
+    advance_frames(8);
+    const uint64_t lit = snap_diff(take_snap(), base);
+    check(lit > 200 && lit < 9000, "%s: a resting finger changed %d pixels", p.what, (int)lit);
+    check_damage_clean(p.what);
+    for (int i = 1; i <= 20; i++) {  // sideways off the part: no act, no look
+      touch_move_xy(p.x + (p.x > 180 ? -6 : 6) * i, p.y);
+      frame_once();
+    }
+    check(snap_diff(take_snap(), base) == 0, "%s: still looks pressed while the finger swipes", p.what);
+    finger_up(p.x > 180 ? p.x - 120 : p.x + 120, p.y);
+    check(panel_is(true) && !ui3_panel_child() && snap_diff(take_snap(), base) == 0, "%s: a swipe did something", p.what);
+  }
+
+  // Bluetooth: starts, works, fails, and never is blue before the service says so.
+  hui_fake_set_radio_start(1500, 1);
+  hui_bt_enable(0);
+  ui2_refresh_services(app);
+  settle();
+  const Snap off = take_snap();
+  touch_down_xy(45, 80);
+  frame_once();
+  touch_up_xy(45, 80);
+  advance_frames(20);
+  check(app.services.bt == HUI_LINK_STARTING, "a tap did not start Bluetooth (%d)", app.services.bt);
+  panel_png("busy");
+  check_damage_clean("busy tile");
+  {
+    int bands = 0, painted = 0;
+    for (int i = 0; i < 30; i++) {
+      const int b = frame_once();
+      bands += b;
+      painted += b != 0;
+    }
+    check(painted >= 5 && painted <= 8 && bands <= 3 * painted, "busy sign: %d bands in %d of 30 frames", bands, painted);
+    const Snap s = take_snap();
+    check(snap_diff_region(s, off, 90, 32, W, 340) == 0, "a busy tile changed more than itself");
+  }
+  advance_frames(70);
+  panel_png("bt_on");
+  check(app.services.bt == HUI_LINK_IDLE && snap_diff_region(take_snap(), off, 0, 32, 90, 126) > 2000, "Bluetooth is on and its tile is not blue");
+  check(snap_diff_region(take_snap(), off, 0, 340, W, 366) > 100, "no answer in the name line");
+  advance_frames(130);
+  check(snap_diff_region(take_snap(), off, 0, 340, W, 366) == 0, "the answer stayed longer than 2 s");
+  tap(45, 80);
+  check(app.services.bt == HUI_LINK_OFF && hui_setting_get(HUI_SET_BT_ON) == 0, "a second tap did not switch Bluetooth off");
+  hui_fake_set_radio_start(600, 0);
+  touch_down_xy(45, 80);
+  frame_once();
+  touch_up_xy(45, 80);
+  advance_frames(50);
+  panel_png("bt_failed");
+  check(app.services.bt == HUI_LINK_FAILED, "Bluetooth did not fail in the test");
+  check(snap_diff_region(take_snap(), off, 0, 32, 90, 126) == 0, "a failed Bluetooth does not look off");
+  check(snap_diff_region(take_snap(), off, 0, 340, W, 366) > 100, "a failed Bluetooth says nothing");
+  check_damage_clean("failed tile");
+  hui_fake_set_radio_start(60000, 1);  // never answers
+  tap(45, 80);
+  advance_frames(60 * 13);
+  const int before = snap_diff_region(take_snap(), off, 0, 32, 90, 126) != 0;
+  advance_frames(60 * 3);
+  check(before && snap_diff_region(take_snap(), off, 0, 32, 90, 126) == 0, "the busy sign does not end after 15 s");
+  hui_bt_enable(0);
+  hui_fake_set_radio_start(0, 1);
+  const int wifi = app.services.wifi != HUI_LINK_OFF;
+  tap(135, 80);
+  check((app.services.wifi != HUI_LINK_OFF) != wifi, "the Wi-Fi tile did nothing");
+  tap(135, 80);
+
+  hui_fake_set_output_bt(1, "Studio Headphones of the Night Ferry");
+  ui2_refresh_services(app);
+  settle(400);
+  touch_down_xy(225, 80);
+  advance_frames(12);
+  panel_png("long_name_pressed");  // the Output tile is held down here
+  for (int i = 1; i <= 8; i++) {
+    touch_move_xy(225 + 8 * i, 80);
+    frame_once();
+  }
+  finger_up(289, 80);
+  hui_fake_set_output_bt(0, nullptr);
+  hui_bt_enable(0);
+
+  // Gain: up only after a question, down at once.
+  hui_setting_set(HUI_SET_GAIN, 0);
+  settle();
+  tap(315, 80);
+  check(ui3_panel_child() != 0 && hui_setting_get(HUI_SET_GAIN) == 0, "High Gain came without a question");
+  panel_png("gain_question");
+  check_damage_clean("gain question");
+  tap(110, 290);
+  check(!ui3_panel_child() && hui_setting_get(HUI_SET_GAIN) == 0 && panel_is(true), "Cancel changed the gain or closed the panel");
+  tap(315, 80);
+  tap(250, 290);
+  check(!ui3_panel_child() && hui_setting_get(HUI_SET_GAIN) == 1, "High Gain was not set");
+  panel_png("gain_high");
+  tap(315, 80);
+  check(!ui3_panel_child() && hui_setting_get(HUI_SET_GAIN) == 0, "High to Low did not act at once");
+
+  // Equalizer, sleep
+  const int preset = (int)hui_setting_get(HUI_SET_EQ_PRESET), eq = (int)hui_setting_get(HUI_SET_EQ_ON);
+  tap(45, 172);
+  check(hui_setting_get(HUI_SET_EQ_ON) == !eq && hui_setting_get(HUI_SET_EQ_PRESET) == preset, "the EQ tile did not switch, or changed the preset");
+  tap(45, 172);
+  tap(135, 172);
+  panel_png("sleep_sheet");
+  check_damage_clean("sleep sheet");
+  {
+    int bands = 0;
+    for (int i = 0; i < 60; i++) bands += frame_once();
+    check(ui3_panel_child() && bands == 0, "sleep sheet at rest: %d bands", bands);
+    const Snap base = take_snap();
+    touch_down_xy(180, 222);
+    advance_frames(4);
+    check(snap_diff(take_snap(), base) == 0, "a sheet row lights up at once");
+    advance_frames(8);
+    panel_png("sleep_pressed");
+    check(snap_diff(take_snap(), base) > 5000, "a resting finger on a row shows nothing");
+    check_damage_clean("sheet row pressed");
+    slow_lift(180, 222, 120);
+    check(ui3_panel_child() && app.services.sleep_left_s <= 0, "a drag over the sheet chose a row");
+  }
+  tap(180, 222);
+  check(!ui3_panel_child() && app.services.sleep_left_s > 29 * 60, "30 minutes: %d s left", app.services.sleep_left_s);
+  panel_png("sleep_on");
+  tap(135, 172);
+  tap(180, 440);
+  check(!ui3_panel_child() && panel_is(true) && app.services.sleep_left_s > 0, "Cancel of the sheet");
+  tap(135, 172);
+  tap(180, 118);
+  check(app.services.sleep_left_s <= 0, "sleep timer not off");
+
+  // Output: nothing to choose, then a jack; Line Out asks when a plug is in the headphone jack.
+  tap(225, 80);
+  check(!ui3_panel_child(), "an output sheet with one row");
+  panel_png("nothing_plugged");
+  hui_fake_set_output_jacks(HUI_JACK_HEADSET | HUI_JACK_LINEOUT | HUI_JACK_BALANCED | HUI_JACK_SPDIF);
+  ui2_refresh_services(app);
+  settle();
+  tap(225, 80);
+  panel_png("output_sheet");
+  touch_down_xy(180, 274);  // Balanced: rows at 196, 248, 300, 352
+  frame_once();
+  touch_up_xy(180, 274);
+  advance_frames(10);
+  panel_png("output_working");
+  check_damage_clean("output working");
+  check(ui3_panel_child() != 0 && app.pb.port != HUI_PORT_BALANCED, "the sheet closed before the output changed");
+  advance_frames(30);
+  settle();
+  check(!ui3_panel_child() && app.pb.port == HUI_PORT_BALANCED, "Balanced is not in use (port %d)", app.pb.port);
+  tap(225, 80);
+  tap(180, 326);
+  check(ui3_panel_child() != 0 && app.pb.port == HUI_PORT_BALANCED, "Line Out did not ask");
+  panel_png("lineout_question");
+  tap(110, 290);
+  check(!ui3_panel_child() && app.pb.port == HUI_PORT_BALANCED, "Cancel of Line Out changed the output");
+  tap(225, 80);
+  tap(180, 326);
+  tap(250, 290);
+  advance_frames(40);
+  check(app.pb.port == HUI_PORT_LINEOUT, "Line Out is not in use (port %d)", app.pb.port);
+  hui_fake_set_output_result(HUI_ERR_IO);
+  tap(225, 80);
+  tap(180, 378);
+  advance_frames(40);
+  check(!ui3_panel_child() && app.pb.port == HUI_PORT_LINEOUT, "a failed output: sheet %d, port %d", ui3_panel_child(), app.pb.port);
+  panel_png("output_failed");
+  hui_fake_set_output_result(0);
+  hui_output(HUI_PORT_HEADPHONE);
+  advance_frames(40);
+  hui_fake_set_output_jacks(0);
+
+  // USB, when the player can do it. Without it Home moves up and there are seven tiles.
+  {
+    const Snap seven = take_snap();
+    hui_fake_set_usb_modes(1);
+    ui2_refresh_services(app);
+    settle();
+    check(snap_diff_region(take_snap(), seven, 180, 126, W, 220) > 1000, "no USB tile although the modes work");
+    panel_png("eight");
+    check_damage_clean("eight tiles");
+    tap(225, 172);
+    tap(180, 326);
+    check(ui3_panel_child() && app.services.usb_mode == HUI_USB_STORAGE, "a tap on a USB row acts before Set");
+    panel_png("usb_sheet");
+    check_damage_clean("usb sheet");
+    tap(260, 440);
+    check(!ui3_panel_child() && app.services.usb_mode == HUI_USB_DAC, "Set did not change the USB mode (%d)", app.services.usb_mode);
+    hui_fake_set_usb_modes(0);
+    ui2_refresh_services(app);
+    settle();
+  }
+
+  // Brightness: no jump, the floor, saved once the finger lifts.
+  advance_frames(130);  // the last answer is gone
+  {
+    app.brightness = 70;
+    halo_prefs_put_i32("display/brightness", 179);
+    settle();
+    const Snap base = take_snap();
+    touch_down_xy(100, 250);
+    advance_frames(20);
+    check(app.brightness == 70 && snap_diff(take_snap(), base) == 0, "a touch on the line moved the knob");
+    for (int i = 1; i <= 20; i++) {
+      touch_move_xy(100 - 5 * i, 250);
+      frame_once();
+    }
+    int32_t saved = 0;
+    halo_prefs_get_i32("display/brightness", &saved);
+    check(app.brightness < 40 && saved == 179, "brightness %d, saved %d while the finger is down", app.brightness, saved);
+    check_damage_clean("brightness");
+    finger_up(0, 250);
+    halo_prefs_get_i32("display/brightness", &saved);
+    check(saved == (app.brightness * 255 + 50) / 100, "brightness %d, saved as %d", app.brightness, saved);
+    for (int k = 0; k < 2; k++) {
+      finger_pull(340, 250, 1);
+      for (int i = 1; i <= 30; i++) {
+        touch_move_xy(340 - 11 * i, 250);
+        frame_once();
+      }
+      finger_up(10, 250);
+    }
+    halo_prefs_get_i32("display/brightness", &saved);
+    check(app.brightness == 5 && saved == 13, "the lowest step is %d %%, raw %d", app.brightness, saved);
+    panel_png("dark");
+    app.brightness = 70;
+    halo_system_brightness_set(179);
+    halo_prefs_put_i32("display/brightness", 179);
+  }
+
+  // Music keys on the panel
+  settle();
+  const uint32_t song = app.pb.track_id;
+  tap(244, 308);
+  check(app.pb.track_id != song, "Next on the panel did nothing");
+  tap(180, 308);
+  check(app.pb.state == HUI_ENG_PAUSED, "Pause on the panel did nothing");
+  panel_png("paused");
+  tap(180, 308);
+  {
+    const int64_t at = app.pb.position_ms;
+    const uint32_t id = app.pb.track_id;
+    hold(244, 308, 2000);
+    check(app.pb.track_id == id && app.pb.position_ms > at + 5000, "holding Next did not wind (%d ms)", (int)(app.pb.position_ms - at));
+  }
+
+  // Keys of the player: volume in the name line; Play and Previous act when they are let go.
+  ui2_app_key(HALO_HIBY_KEY_VOLUP);
+  settle();
+  check(!app.volume_panel_shown, "the large volume sign lies on the panel");
+  panel_png("volume");
+  key(KEY_PLAYPAUSE, 100);
+  check(app.pb.state == HUI_ENG_PAUSED, "a short Play did not pause");
+  key(KEY_PLAYPAUSE, 100);
+  key(KEY_PLAYPAUSE, 900);
+  settle();
+  check(panel_is(false) && app.pb.state == HUI_ENG_PLAYING, "holding Play did not close the panel, or paused (state %d)", app.pb.state);
+  key(KEY_PLAYPAUSE, 900);
+  settle();
+  check(panel_is(true) && app.pb.state == HUI_ENG_PLAYING, "holding Play did not open the panel, or paused (state %d)", app.pb.state);
+  check_damage_clean("opened by key");
+  {
+    const uint32_t id = app.pb.track_id;
+    tap(135, 172);
+    key(KEY_PREVIOUSSONG, 1000);
+    settle();
+    check(panel_is(true) && !ui3_panel_child(), "holding Previous did not close the sheet only");
+    key(KEY_PREVIOUSSONG, 1000);
+    settle();
+    check(panel_is(false) && app.pb.track_id == id, "holding Previous did not close the panel, or changed the song");
+    check(ui2_app_page_current() == UI2_SCR_ALBUMS, "the page below changed");
+  }
+
+  // Lock tile: lit lock page; with Lock Screen off the screen goes dark.
+  panel_open("albums");
+  tap(42, 308);
+  check(ui3_shade_state() == UI3_SHADE_LOCK && halo_display_is_on(), "the lock tile did not lock (state %d)", ui3_shade_state());
+  check_damage_clean("locked from the panel");
+  halo_display_on(false);
+  halo_display_on(true);
+  settle();
+  slow_lift(60, 440, 440);
+  ui3_shade_event(UI3_SHADE_EV_UNLOCK);
+  settle();
+  halo_prefs_put_i32("display/lock_screen", 0);
+  panel_open("albums");
+  tap(42, 308);
+  check(!halo_display_is_on() && ui3_shade_state() == UI3_SHADE_NONE, "Lock Screen off: the lock tile did not darken");
+  halo_display_on(true);
+  settle();
+  halo_prefs_put_i32("display/lock_screen", 1);
+
+  // Opening pages: panel first, then the page; one that is open is gone back to; a full stack begins at Home.
+  panel_open("albums");
+  tap(318, 308);
+  check(ui3_shade_state() == 0 && ui2_app_page_current() == UI2_SCR_NOW_PLAYING, "the cover did not open Now Playing (%d)", ui2_app_page_current());
+  check_damage_clean("page from the panel");
+  static const struct { const char *what; int x, y, page; } holds[] = {{"Bluetooth", 45, 80, UI2_SCR_BT}, {"Wi-Fi", 135, 80, UI2_SCR_WIFI},
+      {"Gain", 315, 80, UI2_SCR_SETTINGS}, {"Equalizer", 45, 172, UI2_SCR_EQ}};
+  for (const auto &h : holds) {
+    panel_open("albums");
+    const int bt = app.services.bt, on = (int)hui_setting_get(HUI_SET_EQ_ON);
+    hold(h.x, h.y, 700);
+    check(ui2_app_page_current() == h.page, "holding %s opened page %d", h.what, ui2_app_page_current());
+    check(app.services.bt == bt && hui_setting_get(HUI_SET_EQ_ON) == on, "holding %s also switched something", h.what);
+    if (h.page == UI2_SCR_SETTINGS) {
+      const Snap s = take_snap();
+      state_ok("settings_sound");
+      check(snap_diff_region(s, take_snap(), 0, 32, W, H) == 0, "holding Gain did not open the Sound page");
+    }
+  }
+  panel_open("albums");
+  hold(45, 172, 700);
+  const int depth = ui2_nav_depth();
+  ui2_nav_push(UI2_SCR_ABOUT, nullptr, false);
+  settle();
+  finger_pull(200, 20, 200);
+  finger_up(200, 220);
+  hold(45, 172, 700);
+  check(ui2_app_page_current() == UI2_SCR_EQ && ui2_nav_depth() == depth, "a page that is open was opened twice (page %d, depth %d, before %d)", ui2_app_page_current(), ui2_nav_depth(), depth);
+  state_ok("home");
+  while (ui2_nav_push(UI2_SCR_ABOUT, nullptr, false) == 0) {}
+  settle();
+  finger_pull(200, 20, 200);
+  finger_up(200, 220);
+  hold(45, 80, 700);
+  check(ui2_app_page_current() == UI2_SCR_BT, "with a full stack the page did not open (%d)", ui2_app_page_current());
+  panel_open("albums");
+  tap(225, 172);  // no USB here: Home is the seventh
+  check(ui2_app_page_current() == UI2_SCR_HOME && ui3_shade_state() == 0, "the Home tile did not go Home (%d)", ui2_app_page_current());
+  check_damage_clean("Home from the panel");
+
+  // Going dark with the panel, a sheet or half way leaves nothing behind.
+  for (const int way : {0, 1, 2}) {
+    state_ok("albums");
+    if (way == 2) finger_pull(200, 20, 100);
+    else panel_open("albums");
+    if (way == 1) tap(135, 172);
+    halo_display_on(false);
+    advance_frames(3);
+    if (way == 2) touch_up_xy(200, 120);
+    advance_frames(3);
+    halo_prefs_put_i32("display/lock_screen", 0);
+    halo_display_on(true);
+    settle();
+    ui3_shade_event(UI3_SHADE_EV_UNLOCK);
+    settle();
+    check(ui3_shade_state() == 0 && ui3_panel_child() == 0, "way %d: after the dark the state is %d", way, ui3_shade_state());
+    check_damage_clean("after the dark");
+    halo_prefs_put_i32("display/lock_screen", 1);
+  }
+
+  // A push up that begins on the brightness line closes the panel and leaves the light alone.
+  panel_open("albums");
+  {
+    const int light = app.brightness;
+    finger_pull(180, 250, -140);
+    check(ui3_panel_edge() == 252 && app.brightness == light, "push up from the brightness line: edge %d, light %d, was %d", ui3_panel_edge(), app.brightness, light);
+    finger_up(180, 110);
+    check(panel_is(false) && app.brightness == light, "the push up from the brightness line did not close the panel");
+  }
+
+  // Holding Play closes a sheet, as Previous does, and never pauses. "10 % battery left" opens on the panel.
+  panel_open("albums");
+  {
+    const int state = app.pb.state;
+    tap(135, 172);
+    key(KEY_PLAYPAUSE, 900);
+    settle();
+    check(panel_is(true) && !ui3_panel_child() && app.pb.state == state, "holding Play on a sheet: child %d, engine %d, was %d", ui3_panel_child(), app.pb.state, state);
+    for (int i = 0; i < 2; i++) {
+      ui2_battery_low_show(app, 10);
+      settle();
+      check(ui3_panel_child() != 0, "the battery warning waits on the open panel");
+      panel_png("battery");
+      check_damage_clean("battery warning on the panel");
+      if (i) key(KEY_PLAYPAUSE, 900);
+      else tap(180, 284);
+      settle();
+      check(panel_is(true) && !ui3_panel_child() && !ui2_battery_low_is_open(app) && app.pb.state == state, "way %d: the battery warning did not close alone", i);
+    }
+    panel_shut();
+  }
+
+  // The picture of the page below is the page as it was last: an icon that is lit under a resting finger goes out, a list
+  // that still runs while Play is held does not jump.
+  state_ok("home");
+  {
+    const Snap home = take_snap();
+    touch_down_xy(60, 62);
+    advance_frames(90);
+    check(snap_diff(take_snap(), home) > 0, "no icon is lit under the finger");
+    for (int y = 72; y <= 102; y += 10) {
+      touch_move_xy(60, y);
+      frame_once();
+    }
+    advance_frames(6);
+    check(ui3_panel_edge() >= 69 && snap_diff_region(take_snap(), home, 0, 78, W, H) == 0, "a pull from a lit icon leaves it lit below the panel (edge %d, %d pixels)",
+          ui3_panel_edge(), (int)snap_diff_region(take_snap(), home, 0, 78, W, H));
+    finger_up(60, 102);
+    check(snap_diff(take_snap(), home) == 0, "Home is not as it was");
+  }
+  state_ok("large_songs");
+  {
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_key(KEY_PLAYPAUSE, 1, g_now_us);
+    advance_frames(20);
+    touch_down_xy(150, 440);
+    frame_once();
+    for (int i = 1; i <= 5; i++) {
+      touch_move_xy(150, 440 - 14 * i);
+      frame_once();
+    }
+    touch_up_xy(150, 370);
+    Snap last = take_snap();
+    bool ran = false;
+    for (int i = 0; i < 30 && ui3_shade_state() == 0; i++) {
+      last = take_snap();
+      ran = ui2_app_test_list_flinging() != 0;
+      frame_once();
+    }
+    check(ran && ui3_shade_state() == UI3_SHADE_PANEL, "the list stood still (%d) or Play did not open the panel", ran);
+    check(snap_diff_region(take_snap(), last, 0, ui3_panel_edge() + 6, W, H) == 0, "the list jumped when Play opened the panel");
+    halo_input_set_now_us(g_now_us);
+    halo_input_inject_key(KEY_PLAYPAUSE, 0, g_now_us);
+    settle();
+    panel_shut();
+  }
+
+  // The 64 px cover was thrown out while the panel was away: the record, then the right one, never another one.
+  hui_fake_set_large_library(300, 2000);
+  hui_play_item(HUI_LIB_SONGS, 5, 0);
+  settle();
+  panel_open("albums");
+  {
+    const Snap right = take_snap();
+    panel_shut();
+    const auto others = [&app] {
+      for (uint32_t art = 1000; art < 1060; art++) {
+        if (art != app.tr.art) ui2_cover_get(app, art, 64);
+        frame_once();
+      }
+    };
+    others();
+    for (const bool gone : {true, false}) {
+      hui_fake_set_art_unavailable(gone);
+      hui_fake_set_delay_frames(15);
+      finger_pull(200, 20, 365);
+      const Snap now = take_snap();
+      panel_png(gone ? "cover_gone" : "cover_late");
+      check_damage_clean("late cover");
+      if (gone) check(count_region(now, 288, 282, 344, 338, [](uint16_t c) { return r8of(c) > 180 && b8of(c) < 90; }) > 20, "no cover, and the panel does not show the record");
+      else check(snap_diff_region(now, right, 288, 282, 344, 338) == 0, "a cover that came during the pull is not on the panel");
+      hui_fake_set_art_unavailable(0);
+      hui_fake_set_delay_frames(0);
+      finger_up(200, 385);
+      panel_shut();
+      others();
+    }
+  }
+  hui_fake_set_large_library(0, 0);
+
+  // Nothing plays: grey keys, the record, an empty line. AirPlay: its own words.
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(app);
+  panel_open("settings");
+  panel_png("no_music");
+  check_damage_clean("no music");
+  tap(42, 308);
+  check(!halo_display_is_on(), "nothing plays: the lock tile did not darken");
+  halo_display_on(true);
+  settle();
+  hui_fake_set_live_info(HUI_LIVE_AIRPLAY, 1, 1, 1, 1, 0, "Harbour Lights", "Night Ferry", "", 1000, 100000);
+  ui2_refresh_playback(app);
+  panel_open("settings");
+  panel_png("airplay");
+  panel_shut();
+  hui_fake_clear_live();
+
+  // Reset All Settings forgets the key.
+  check(ui3_shade_state() == 0, "panel test left the state %d", ui3_shade_state());
+  halo_prefs_remove("display/lock_screen");
+  hui_bt_enable(0);
+  fake_restore_defaults();
+  state_ok("home");
+}
+
 int main(int argc, char **argv) {
   g_out = (argc > 1) ? argv[1] : "halo-hosttest-out";
   mkdir_p(g_out);
@@ -20558,6 +21239,7 @@ int main(int argc, char **argv) {
   check_clock_face_page();
   check_press_look();
   check_reset_looks();
+  check_quick_panel();
   check_round14_art();
   check_round15_art_round2();
   check_round15_settings_round2();

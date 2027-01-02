@@ -140,6 +140,7 @@ enum Ui2TextStyle {
   UI2_TS_TILE,           // Bold 64 FFFFFF, black 80% below
   UI2_TS_HUGE,           // Bold 40 FFFFFF, black 90% below
   UI2_TS_CLOCK,          // Regular 76 FFFFFF, black 70% below
+  UI2_TS_TILE_NAME,      // Bold 14 FFFFFF, black 80% below (quick panel)
   UI2_TS_COUNT
 };
 #define UI2_TS_TINY UI2_TS_SCALE  // old name in the step-1 brief

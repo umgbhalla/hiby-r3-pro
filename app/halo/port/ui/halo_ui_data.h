@@ -621,6 +621,10 @@ void hui_fake_set_art_unavailable(int on);
  * 12000 ms of hui_tick() time has passed; scan_ms reports the remaining time
  * of an active search (0 when idle). */
 void hui_fake_set_radio_caps(int bt, int wifi);
+/* A radio switched on answers STARTING for ms, then IDLE, or FAILED with ok 0. ms 0: at once, as before.
+ * usb_modes: all three USB modes work and the setting is open. No-ops in the core adapter. */
+void hui_fake_set_radio_start(int ms, int ok);
+void hui_fake_set_usb_modes(int on);
 int  hui_fake_bt_scan_ms(void);
 int  hui_fake_wifi_scan_ms(void);
 /* Round 12 fake external source (AirPlay/DLNA/USB DAC): stores the snapshot

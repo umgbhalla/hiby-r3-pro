@@ -44,6 +44,7 @@ FONTS_SPEC = [
     ("bold22", BOLD, 22, ASCII + LATIN1 + EXTRA),
     ("bold19", BOLD, 19, ASCII + LATIN1 + EXTRA),
     ("bold16", BOLD, 16, ASCII + LATIN1 + EXTRA),
+    ("bold14", BOLD, 14, ASCII + LATIN1 + EXTRA),
     ("reg20", REG, 20, ASCII + LATIN1 + EXTRA),
     ("reg16", REG, 16, ASCII + LATIN1 + EXTRA),
     ("bold40", BOLD, 40, "0123456789% .:-+"),

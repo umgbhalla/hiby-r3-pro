@@ -300,6 +300,12 @@ void ui2_kept_dim(Ui2App &app, int dst, int src, int level); // level 0..256
 void ui2_kept_draw(int slot, int dx, int dy, int level = 256);
 void ui2_kept_draw_scaled(int slot, int dst_x, int dst_y, int dst_w, int dst_h);
 
+// The quick panel keeps its pictures in the same slots (ui3_panel.cpp). Gives the slot to write in; with_page: the page
+// of now with its bar is already in it.
+uint16_t *ui2_kept_take(Ui2App &app, int slot, bool with_page);
+// A sheet, menu or question lies on the page of now: no quick panel.
+bool ui2_page_covered(Ui2App &app);
+
 // Draw the app system bar for a page (used by app draw; exposed for tests).
 void ui2_bar_draw(Ui2App &app, const Ui2Page &page);
 

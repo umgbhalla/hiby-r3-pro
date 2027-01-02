@@ -246,6 +246,11 @@ int g_art_unavailable;
 int g_bt_supported = 1;
 int g_wifi_supported = 1;
 
+// Test hooks for the quick panel: radios that take time to start or fail, and working USB modes.
+int g_radio_start_ms, g_radio_start_ok = 1;
+uint64_t g_radio_due_ms[2];
+int g_usb_modes, g_usb_mode;
+
 int g_nTracks;
 TrackData g_tracks[kMaxTracks];
 int g_track_artist[kMaxTracks];
@@ -569,6 +574,12 @@ uint32_t lcg_next(void) {
 
 const hui_setting_def *def_ptr(uint8_t id) {
   if (id >= HUI_SET_COUNT) return nullptr;
+  if (id == HUI_SET_USB_MODE && g_usb_modes) {
+    static hui_setting_def usb;
+    usb = kDefs[id];
+    usb.disabled = 0;
+    return &usb;
+  }
   return &kDefs[id];
 }
 
@@ -957,6 +968,13 @@ void bt_clear_conn(void) {
   g_bt_conn_name[0] = g_bt_conn_addr[0] = g_bt_conn_codec[0] = 0;
 }
 
+// What a radio answers right after it was switched on.
+hui_link started(int radio) {
+  if (g_radio_start_ms <= 0) return HUI_LINK_IDLE;
+  g_radio_due_ms[radio] = g_uptime_ms + (uint64_t)g_radio_start_ms;
+  return HUI_LINK_STARTING;
+}
+
 void bt_apply(bool on, bool emit) {
   if (!g_bt_supported) {
     g_bt_scanning = 0;
@@ -994,7 +1012,7 @@ void bt_apply(bool on, bool emit) {
   }
   if (g_bt_link == HUI_LINK_OFF || g_bt_link == HUI_LINK_FAILED ||
       g_bt_link == HUI_LINK_UNAVAILABLE)
-    g_bt_link = HUI_LINK_IDLE;
+    g_bt_link = started(0);
   if (emit) {
     push_event(HUI_EV_BT_LIST, 0, bt_visible_count(), "");
     push_event(HUI_EV_SERVICES, 0, 0, "");
@@ -1156,7 +1174,7 @@ void wifi_apply(bool on, bool emit) {
   }
   if (g_wifi_link == HUI_LINK_OFF || g_wifi_link == HUI_LINK_FAILED ||
       g_wifi_link == HUI_LINK_UNAVAILABLE)
-    g_wifi_link = HUI_LINK_IDLE;
+    g_wifi_link = started(1);
   if (emit) {
     push_event(HUI_EV_WIFI_LIST, 0, wifi_visible_list(nullptr, 0), "");
     push_event(HUI_EV_SERVICES, 0, 0, "");
@@ -1189,6 +1207,9 @@ void services_reset(void) {
 }
 
 void services_tick(void) {
+  const hui_link then = g_radio_start_ok ? HUI_LINK_IDLE : HUI_LINK_FAILED;
+  if (g_bt_link == HUI_LINK_STARTING && g_uptime_ms >= g_radio_due_ms[0]) g_bt_link = then;
+  if (g_wifi_link == HUI_LINK_STARTING && g_uptime_ms >= g_radio_due_ms[1]) g_wifi_link = then;
   if (g_bt_scanning && (!bt_radio_on() || g_uptime_ms >= g_bt_scan_due_ms)) {
     if (bt_radio_on())
       bt_scan_complete();
@@ -2847,9 +2868,9 @@ void hui_get_caps(hui_caps *out) {
   out->wifi = (uint8_t)(g_wifi_supported ? 1 : 0);
   out->airplay = (uint8_t)(g_wifi_supported ? 1 : 0);
   out->dlna = (uint8_t)(g_wifi_supported ? 1 : 0);
-  out->usb_storage = 0;
-  out->usb_dac = (uint8_t)((g_out_jacks & HUI_JACK_USB_DAC) || g_live.kind == HUI_LIVE_USB ? 1 : 0);
-  out->usb_charge = 0;
+  out->usb_storage = (uint8_t)g_usb_modes;
+  out->usb_dac = (uint8_t)((g_out_jacks & HUI_JACK_USB_DAC) || g_live.kind == HUI_LIVE_USB || g_usb_modes ? 1 : 0);
+  out->usb_charge = (uint8_t)g_usb_modes;
   out->dsd_dop = 0;
   out->dsd_native = 0;
   out->lineout = (uint8_t)((g_out_jacks & HUI_JACK_LINEOUT) ? 1 : 0);
@@ -2874,7 +2895,7 @@ void hui_get_services(hui_services *out) {
   out->jacks = g_out_jacks;
   out->cards = 0;
   out->usb_connected = 0;
-  out->usb_mode = HUI_USB_STORAGE;
+  out->usb_mode = (hui_usb_mode)g_usb_mode;
   out->bt = g_bt_supported ? g_bt_link : HUI_LINK_UNAVAILABLE;
   out->wifi = g_wifi_supported ? g_wifi_link : HUI_LINK_UNAVAILABLE;
   out->airplay = fake_receiver_running(HUI_SET_AIRPLAY_ON) ? 1 : 0;
@@ -3072,7 +3093,11 @@ int hui_wifi_forget(const char *ssid) {
   return HUI_OK;
 }
 
-int hui_set_usb_mode(hui_usb_mode mode) { (void)mode; return HUI_ERR_UNSUPP; }
+int hui_set_usb_mode(hui_usb_mode mode) {
+  if (!g_usb_modes) return HUI_ERR_UNSUPP;
+  g_usb_mode = (int)mode;
+  return HUI_OK;
+}
 int hui_card_eject(int card) { (void)card; return HUI_ERR_UNSUPP; }
 
 int hui_sleep_timer(int minutes) {
@@ -3138,6 +3163,16 @@ void hui_fake_set_radio_caps(int bt, int wifi) {
   g_wifi_supported = nwifi;
   bt_apply(g_bt_supported && g_setting[HUI_SET_BT_ON] > 0, true);
   wifi_apply(g_wifi_supported && g_setting[HUI_SET_WIFI_ON] > 0, true);
+}
+
+void hui_fake_set_radio_start(int ms, int ok) {
+  g_radio_start_ms = ms;
+  g_radio_start_ok = ok;
+}
+
+void hui_fake_set_usb_modes(int on) {
+  g_usb_modes = on ? 1 : 0;
+  g_usb_mode = HUI_USB_STORAGE;
 }
 
 int hui_fake_bt_scan_ms(void) {

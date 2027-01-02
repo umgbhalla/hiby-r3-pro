@@ -1023,6 +1023,8 @@ void hui_fake_set_power_result(int rc) { (void)rc; }
 void hui_fake_set_reset_result(int rc) { (void)rc; }
 void hui_fake_set_art_unavailable(int on) { (void)on; }
 void hui_fake_set_radio_caps(int bt, int wifi) { (void)bt; (void)wifi; }
+void hui_fake_set_radio_start(int ms, int ok) { (void)ms; (void)ok; }
+void hui_fake_set_usb_modes(int on) { (void)on; }
 int  hui_fake_bt_scan_ms(void) { return 0; }
 int  hui_fake_wifi_scan_ms(void) { return 0; }
 void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_prev,

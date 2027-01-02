@@ -12,6 +12,7 @@
 #include "ui3_idle.h"
 #include "ui3_wallpage.h"
 #include "ui3_lockctl.h"
+#include "ui3_panel.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -60,6 +61,9 @@ Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f) {
       break;
     case UI3_SHADE_EV_PULL:
       if (!s.dark && !f.modal && s.state == UI3_SHADE_NONE) s.state = UI3_SHADE_PANEL;
+      break;
+    case UI3_SHADE_EV_LOCK:
+      if (s.state == UI3_SHADE_PANEL && f.music && f.lock_on) s.state = UI3_SHADE_LOCK;
       break;
     case UI3_SHADE_EV_REST:
       if (s.dark || f.modal || s.state != UI3_SHADE_NONE) break;
@@ -120,7 +124,7 @@ inline bool band_hits_y(int y0, int y1) { return !(y1 < hb.y || y0 > hb.y + hb.r
 enum KnobMotion { KNOB_REST = 0, KNOB_HELD, KNOB_BACK, KNOB_RUN };
 
 // Which picture the state has. Chosen once, when the state comes.
-enum Picture { PIC_PLAIN = 0, PIC_LOCK, PIC_COVER, PIC_FACE, PIC_WALL };  // WALL follows COVER when it is loaded
+enum Picture { PIC_PLAIN = 0, PIC_LOCK, PIC_COVER, PIC_FACE, PIC_WALL, PIC_PANEL };  // WALL follows COVER when it is loaded
 
 struct Shown {
   int picture;
@@ -550,6 +554,7 @@ void leave(Ui2App &app) {
   eat_finger();
   ui3_idle_wall_stop();
   ui3_lockctl_reset();
+  ui3_panel_leave();
   app.volume_panel_shown = false;
   app.volume_panel_anim = 0.0f;
   app.dirty = true;
@@ -566,6 +571,7 @@ int picture_of(int state) {
   switch (state) {
     case UI3_SHADE_LOCK: return PIC_LOCK;
     case UI3_SHADE_CLOCK: return PIC_FACE;
+    case UI3_SHADE_PANEL: return PIC_PANEL;
     case UI3_SHADE_IDLE:  // a clock that was never set: the cover instead
       return g_sm.charge || (g_idle_screen == IDLE_CLOCK && halo_system_clock_valid()) ? PIC_FACE : PIC_COVER;
     default: return PIC_PLAIN;
@@ -577,6 +583,7 @@ void enter(Ui2App &app, int state) {
   s.picture = picture_of(state);
   s.minute = -2;  // write time and date anew, the 12 or 24 hour choice may have changed
   g_hand_ms = (uint32_t)halo_system_monotonic_ms();
+  if (s.picture == PIC_PANEL) return ui3_panel_enter(app);
   if (s.picture == PIC_COVER && g_idle_screen == IDLE_WALL && !wall_grid_open(app)) ui3_idle_wall_start();
   if (s.picture == PIC_LOCK || s.picture == PIC_COVER) song_enter(app);
   if (s.picture != PIC_FACE) return;
@@ -789,6 +796,12 @@ int ui3_shade_state(void) { return g_sm.state; }
 bool ui3_shade_active(void) { return g_sm.state != UI3_SHADE_NONE; }
 void ui3_shade_event(int event) { feed(event); }
 
+void ui3_shade_lock(Ui2App &) {
+  read_prefs();
+  feed(UI3_SHADE_EV_LOCK);
+  if (g_sm.state != UI3_SHADE_LOCK) halo_display_on(false);
+}
+
 void ui3_shade_init(Ui2App &) {
   g_sm = Ui3ShadeSm{};
   g_sm.dark = !halo_display_is_on();
@@ -807,6 +820,7 @@ void ui3_shade_init(Ui2App &) {
 }
 
 void ui3_shade_tick(Ui2App &app, float dt) {
+  ui3_panel_keys_tick(app);
   const int state = g_sm.state;
   halo_system_cable_wake(!has_music(app));  // the charging page is for a player that plays nothing
   // The cover for the next wake. Only in the dark: with light it would make Now Playing wait for its own.
@@ -849,6 +863,7 @@ void ui3_shade_tick(Ui2App &app, float dt) {
   }
 
   Shown &s = g_shown;
+  if (s.picture == PIC_PANEL) return ui3_panel_tick(app, dt);
   sync_volume(app);
   if (s.picture == PIC_COVER || s.picture == PIC_WALL) {
     const int percent = app.diag.battery_percent_ok ? app.diag.battery_percent : app.services.battery;
@@ -875,14 +890,15 @@ void ui3_shade_tick(Ui2App &app, float dt) {
   knob_tick(dt);
 }
 
-bool ui3_shade_touch(Ui2App &) {
+bool ui3_shade_touch(Ui2App &app) {
   const HaloFinger &f = halo_finger;
   switch (g_sm.state) {
     case UI3_SHADE_LOCK: lock_touch(); break;
     case UI3_SHADE_CLOCK:
       if (f.down && fabsf(f.x - f.x0) >= (float)kClockDrag) feed(UI3_SHADE_EV_DRAG);
       break;
-    case UI3_SHADE_PANEL:
+    case UI3_SHADE_NONE: ui3_panel_pull(app); break;
+    case UI3_SHADE_PANEL: ui3_panel_touch(app); break;
     case UI3_SHADE_IDLE:
       if (f.pressed) feed(UI3_SHADE_EV_CLOSE);
       break;
@@ -895,6 +911,7 @@ bool ui3_shade_key(Ui2App &app, uint8_t mask) {
   if (!ui3_shade_active()) return false;
   if (g_sm.state == UI3_SHADE_EMPTY) return true;
   g_hand_ms = (uint32_t)halo_system_monotonic_ms();
+  if (g_sm.state == UI3_SHADE_PANEL) return ui3_panel_key(app, mask), true;
   if (mask & HALO_HIBY_KEY_PLAYPAUSE) ui2_do_toggle_play(app);
   if (mask & HALO_HIBY_KEY_NEXT) ui2_do_next(app);
   if (mask & HALO_HIBY_KEY_PREV) ui2_do_prev(app);
@@ -918,6 +935,7 @@ void ui3_shade_draw(Ui2App &) {
     case PIC_COVER: return draw_idle_cover();
     case PIC_FACE: return ui3_clock_draw(g_shown.clock);
     case PIC_WALL: return ui3_idle_wall_draw();
+    case PIC_PANEL: return ui3_panel_draw();
     default: return draw_plain(g_sm.state);
   }
 }
