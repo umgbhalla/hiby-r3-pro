@@ -53,6 +53,10 @@
 // pack565_dither / ui2_draw.cpp): t = (2B+1)*255/32, level5 = (v*31+t)/255, etc.
 static uint16_t r14_pack_dither(int r, int g, int b, int sx, int sy);
 
+// Round 15 hidden hook in ui2_screens_library.cpp: number of 64 -> 120 album
+// header fallback buffer builds (not in a public header).
+extern "C" uint32_t ui2_group_library_test_cover120_builds(void);
+
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -8682,8 +8686,104 @@ static int cover_nonwhite(const Snap &s, int x0, int y0, int x1, int y1) {
   return n;
 }
 
+// ---------------------------------------------------------------------------
+// ROUND 15: independent reference for ui2_cover64_scale (cover loading on demand)
+// ---------------------------------------------------------------------------
+// Written separately from the UI implementation from the contract: bilinear
+// centre-aligned sampling with clamped edges, 8-bit channel expansion
+// (r5*255/31, g6*255/63, b5*255/31), round-half weights / den^2, then fixed
+// 4x4 Bayer quantisation anchored to the final screen pixel (origin + x/y):
+// t = (2*B+1)*255/32, level5 = (v*31+t)/255, green level6 = (v*63+t)/255.
+static int r15_clamp_int(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static uint16_t r15_dither_expanded(int r8, int g8, int b8, int B) {
+  const int t = ((2 * B + 1) * 255) / 32;
+  int r5 = r15_clamp_int((r8 * 31 + t) / 255, 0, 31);
+  int g6 = r15_clamp_int((g8 * 63 + t) / 255, 0, 63);
+  int b5 = r15_clamp_int((b8 * 31 + t) / 255, 0, 31);
+  return HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+}
+
+static uint16_t r15_dither_rgb565(uint16_t c, int B) {
+  const int r8 = ((c >> 11) & 31) * 255 / 31;
+  const int g8 = ((c >> 5) & 63) * 255 / 63;
+  const int b8 = (c & 31) * 255 / 31;
+  return r15_dither_expanded(r8, g8, b8, B);
+}
+
+static void r15_cover64_ref(const uint16_t *src64, uint16_t *dst, int size, int origin_x,
+                            int origin_y) {
+  static const uint8_t kBay[4][4] = {
+      {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const int den = 2 * size;
+  int sx0[360], sx1[360], srem[360];
+  for (int x = 0; x < size; x++) {
+    const int num = (2 * x + 1) * 64 - size;
+    int s, rem;
+    if (num <= 0) {
+      s = 0;
+      rem = 0;
+    } else if (num >= 63 * den) {
+      s = 63;
+      rem = 0;
+    } else {
+      s = num / den;
+      rem = num % den;
+    }
+    sx0[x] = s;
+    sx1[x] = s < 63 ? s + 1 : 63;
+    srem[x] = rem;
+  }
+  const int tot = den * den;
+  const int half = tot / 2;
+  for (int y = 0; y < size; y++) {
+    const int num = (2 * y + 1) * 64 - size;
+    int sy, remy;
+    if (num <= 0) {
+      sy = 0;
+      remy = 0;
+    } else if (num >= 63 * den) {
+      sy = 63;
+      remy = 0;
+    } else {
+      sy = num / den;
+      remy = num % den;
+    }
+    const int sy1 = sy < 63 ? sy + 1 : 63;
+    const int wy0 = den - remy, wy1 = remy;
+    const uint16_t *r0 = src64 + sy * 64;
+    const uint16_t *r1 = src64 + sy1 * 64;
+    for (int x = 0; x < size; x++) {
+      const int x0 = sx0[x], x1 = sx1[x];
+      const int wx0 = den - srem[x], wx1 = srem[x];
+      const uint16_t a = r0[x0], b = r0[x1], c = r1[x0], d = r1[x1];
+      const int w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+      const int r =
+          ((((a >> 11) & 31) * 255 / 31) * w00 + (((b >> 11) & 31) * 255 / 31) * w01 +
+           (((c >> 11) & 31) * 255 / 31) * w10 + (((d >> 11) & 31) * 255 / 31) * w11 + half) /
+          tot;
+      const int g =
+          ((((a >> 5) & 63) * 255 / 63) * w00 + (((b >> 5) & 63) * 255 / 63) * w01 +
+           (((c >> 5) & 63) * 255 / 63) * w10 + (((d >> 5) & 63) * 255 / 63) * w11 + half) /
+          tot;
+      const int bl =
+          ((a & 31) * 255 / 31 * w00 + (b & 31) * 255 / 31 * w01 +
+           (c & 31) * 255 / 31 * w10 + (d & 31) * 255 / 31 * w11 + half) / tot;
+      const int B = kBay[(origin_y + y) & 3][(origin_x + x) & 3];
+      dst[y * size + x] = r15_dither_expanded(r, g, bl, B);
+    }
+  }
+}
+
+static int r15_buf_mismatch(const uint16_t *a, const uint16_t *b, int n) {
+  int bad = 0;
+  for (int i = 0; i < n; i++)
+    if (a[i] != b[i]) bad++;
+  return bad;
+}
+
 static void check_round11_covers(void) {
-  logf("\n// ROUND 11 late covers: default record picture then real art\n");
+  logf("\n// ROUND 11 late covers: 64 px ready at once then real art (R15)\n");
   auto clear_art_caches = []() {
     hui_fake_set_art_unavailable(1);
     hui_fake_set_art_unavailable(0);
@@ -8701,8 +8801,9 @@ static void check_round11_covers(void) {
   };
 
   // Delayed rows on Albums (y=96 first album row) and Artists (y=32, bar
-  // shadow rows 32..37 excluded): default cover_64 picture pixel-exact until
-  // art arrives, then real art pixels; row cache invalidates on HUI_EV_ART.
+  // shadow rows 32..37 excluded): the fake serves 64 px covers at once (like
+  // core lib_thumb), so rows answer at frame 8 with real 64 art and never draw
+  // the default record; art-unavailable below still checks the record fallback.
   auto run_row_delay = [&](int screen, int cell_y, int ystart_abs, const char *what) {
     fake_restore_defaults();
     state_ok("home");  // drain the library-reset event before timing frames
@@ -8728,7 +8829,8 @@ static void check_round11_covers(void) {
       check(nw > 1000, "%s: frame %d cover cell blank/white (%d px)", what, f, nw);
       if (def_bad == 0) {
         default_frames++;
-        check(real_at < 0, "%s: reverted to default record at frame %d", what, f);
+        check(false, "in no frame the record is drawn while a 64 cover is ready: %s frame %d",
+              what, f);
       } else {
         if (real_at < 0) {
           real_at = f;
@@ -8743,8 +8845,9 @@ static void check_round11_covers(void) {
     logf("// covers %s delay8: answered=%d default_frames=%d real_at=%d art=%u\n", what,
          answered_at, default_frames, real_at, (unsigned)art);
     check(answered_at == 8, "%s: rows answered at frame %d expected 8", what, answered_at);
-    check(default_frames == 8 && real_at == 16,
-          "%s: default_frames=%d real_at=%d expected 8/16", what, default_frames, real_at);
+    check(default_frames == 0 && real_at == 8,
+          "%s: default_frames=%d real_at=%d expected 0/8 (64 immediate)", what, default_frames,
+          real_at);
     settle();
     check_damage_clean(what);
     check_idle_static(what);
@@ -8752,60 +8855,120 @@ static void check_round11_covers(void) {
   run_row_delay(3, 96, 0, "Albums delayed art");
   run_row_delay(2, 32, 38, "Artists delayed art");
 
-  // Album page header cover_120 at 16,50: opened with art=0 (metadata resolves
-  // later, prefetch_art key refresh), default record picture then real art.
+  // Album page header cover_120 at 16,50: while the 120 px cover is pending
+  // (fake delay 8) the ready 64 px cover is enlarged once into the header's
+  // 120 x 120 fallback (independent bilinear + screen-anchored Bayer reference
+  // at origin 16,50) and the default record is never drawn; the real 120 cover
+  // replaces it once ready. Build counter: exactly one build while standing,
+  // none on idle frames.
   {
     fake_restore_defaults();
     state_ok("home");
     clear_art_caches();
     hui_fake_set_delay_frames(8);
+    uint32_t builds0 = ui2_group_library_test_cover120_builds();
     int rc = halo_music_ui_test_state("album_page");
     check(rc == 0, "album header delayed: test_state rc=%d", rc);
-    int answered_at = -1, default_frames = 0, real_at = -1;
+    int answered_at = -1, placeholder_frames = 0, real_at = -1, record_frames = 0;
+    int rebuild_frames = 0, pending_frames = 0, ref_missing = 0;
     uint32_t art = 0;
     const uint16_t *artpx = nullptr;
+    static uint16_t ref120[120 * 120];
+    bool ref_ready = false, saved_ph = false;
+    uint32_t builds_at_ph = builds0;
     for (int f = 1; f <= 40; f++) {
       frame_once();
       Ui2Page *top = ui2_nav_top();
+      Snap s = take_snap();
+      if (cover_pic_mismatch(s, "cover_120", 16, 50, 120, 120, 0) == 0) {
+        record_frames++;
+        check(false, "in no frame the record is drawn while a 64 cover is ready: album page frame %d",
+              f);
+      }
       if (!top || !top->list.answered) continue;
       if (answered_at < 0) answered_at = f;
       hui_row hr;
       memset(&hr, 0, sizeof hr);
       if (!ui2_list_row(top->list, 0, &hr)) continue;
       if (!art) art = hr.art;
-      Snap s = take_snap();
+      if (!ref_ready) {
+        const uint16_t *p64 = ui2_cover_get(ui2_app(), art, 64);
+        if (!p64) {
+          ref_missing++;
+        } else {
+          r15_cover64_ref(p64, ref120, 120, 16, 50);
+          ref_ready = true;
+        }
+      }
       int nw = cover_nonwhite(s, 16, 50, 136, 170);
       check(nw > 5000, "album header frame %d blank/white (%d px)", f, nw);
-      int def_bad = cover_pic_mismatch(s, "cover_120", 16, 50, 120, 120, 0);
-      if (def_bad == 0) {
-        default_frames++;
-        check(real_at < 0, "album header reverted to default at frame %d", f);
+      int ph_bad = ref_ready ? cover_art_mismatch(s, ref120, 120, 16, 50, 120, 120, 0) : 1000000;
+      uint32_t builds = ui2_group_library_test_cover120_builds();
+      if (ph_bad == 0) {
+        placeholder_frames++;
+        if (!saved_ph) {
+          save_png(g_out + "/r15_album_placeholder64.png", s.fb);
+          saved_ph = true;
+        }
+        if (placeholder_frames == 1) {
+          builds_at_ph = builds;
+          check(builds == builds0 + 1,
+                "album header placeholder builds delta=%u expected 1 (built once)",
+                (unsigned)(builds - builds0));
+        } else if (builds != builds_at_ph) {
+          rebuild_frames++;
+        }
+        if (hui_art_pending(art, 120) != 1) pending_frames++;
       } else {
         if (real_at < 0) {
           real_at = f;
           artpx = ui2_cover_get(ui2_app(), art, 120);
           check(artpx != nullptr, "album header real art %u unavailable at frame %d",
                 (unsigned)art, f);
+          check(builds == builds_at_ph,
+                "album header real 120 arrival rebuilt placeholder builds=%u expected %u",
+                (unsigned)builds, (unsigned)builds_at_ph);
         }
         int art_bad = cover_art_mismatch(s, artpx, 120, 16, 50, 120, 120, 0);
         check(art_bad == 0, "album header frame %d real art mismatch %d px", f, art_bad);
+        if (builds != builds_at_ph) rebuild_frames++;
       }
     }
-    logf("// covers album header delay8: answered=%d default_frames=%d real_at=%d art=%u\n",
-         answered_at, default_frames, real_at, (unsigned)art);
-    check(answered_at == 8 && default_frames == 8 && real_at == 16,
-          "album header default/real timing answered=%d default=%d real=%d", answered_at,
-          default_frames, real_at);
+    logf("// covers album header delay8: answered=%d placeholder_frames=%d real_at=%d builds=%u art=%u\n",
+         answered_at, placeholder_frames, real_at,
+         (unsigned)(ui2_group_library_test_cover120_builds() - builds0), (unsigned)art);
+    check(answered_at == 8 && placeholder_frames == 8 && real_at == 16,
+          "album header timing answered=%d placeholder=%d real=%d expected 8/8/16", answered_at,
+          placeholder_frames, real_at);
+    check(record_frames == 0,
+          "in no frame the record is drawn while a 64 cover is ready: album page rec_frames=%d",
+          record_frames);
+    check(ref_missing == 0, "album header 64 px cover missing while placeholder pending (%d)",
+          ref_missing);
+    check(rebuild_frames == 0, "album header fallback rebuilt while standing %d frames",
+          rebuild_frames);
+    check(pending_frames == 0, "album header placeholder shown with 120 not pending %d frames",
+          pending_frames);
+    check(builds_at_ph == builds0 + 1, "album header fallback build count %u expected 1",
+          (unsigned)(builds_at_ph - builds0));
+    {
+      uint32_t b_before = ui2_group_library_test_cover120_builds();
+      check_idle_static("album header delayed art");
+      check(ui2_group_library_test_cover120_builds() == b_before,
+            "album header idle frames rebuilt 64->120 fallback (%u -> %u)",
+            (unsigned)b_before, (unsigned)ui2_group_library_test_cover120_builds());
+    }
     settle();
     check_damage_clean("album header delayed art");
-    check_idle_static("album header delayed art");
   }
 
   // Art unavailable: rows and album header stay on the shipped default record
-  // picture every frame (never white/empty, no real art event).
+  // picture every frame (never white/empty, no real art event); with no 64
+  // cover either the 64->120 fallback is never built.
   {
     fake_restore_defaults();
     clear_art_caches();
+    uint32_t builds_unavail = ui2_group_library_test_cover120_builds();
     hui_fake_set_art_unavailable(1);
     int rc = halo_music_ui_screen_show(3);
     check(rc == 0, "art unavailable Albums rc=%d", rc);
@@ -8839,6 +9002,9 @@ static void check_round11_covers(void) {
             "art unavailable header frame %d blank", f);
     }
     check(hframes >= 6, "art unavailable album header checked %d frames", hframes);
+    check(ui2_group_library_test_cover120_builds() == builds_unavail,
+          "art unavailable album header built 64->120 fallback (%u -> %u)",
+          (unsigned)builds_unavail, (unsigned)ui2_group_library_test_cover120_builds());
     settle();
     check_damage_clean("art unavailable album header");
     hui_fake_set_art_unavailable(0);
@@ -9255,6 +9421,27 @@ static int np_cover_mapped_mismatch(const Snap &s, const uint16_t *src, int sw) 
   return bad;
 }
 
+// Visible NP cover rect (24,98..387) against the shipped default record
+// (cover_312 rows 11..300 + 1 px 30 % black edges): 0 when the record is shown.
+static int np_record_mismatch(const Snap &s) {
+  const Ui2Pic *p = ui2_pic("cover_312");
+  if (!p) return 1000000;
+  const uint16_t black = ui2_rgb565(0x000000u);
+  int bad = 0;
+  for (int ry = 11; ry <= 300; ry++) {
+    const int dy = 98 + (ry - 11);
+    for (int rx = 0; rx < 312; rx++) {
+      uint16_t c;
+      int a;
+      if (!u2ref_lookup(*p, ry, rx, &c, &a) || a < 128) continue;
+      const bool edge = ry == 11 || ry == 300 || rx == 0 || rx == 311;
+      const uint16_t want = edge ? w_blend(c, black, 77) : c;
+      if (s.fb[dy * W + 24 + rx] != want) bad++;
+    }
+  }
+  return bad;
+}
+
 static void check_round11_np_art312(void) {
   logf("\n// ROUND 11 312 cover art: fake hooks, NP old cover hold, fallback, startup, clear\n");
   Ui2App &app = ui2_app();
@@ -9421,7 +9608,9 @@ static void check_round11_np_art312(void) {
     check_idle_static("312 old cover decoded");
   }
 
-  // ---- Startup / no old cover: 240 placeholder via app cache, once upgraded to 312 ----
+  // ---- Startup / no old cover: 64 px cover scaled once into the NP cover
+  // (independent bilinear + Bayer reference at origin 24,87 -> crop rows 11..300
+  // at 24,98, edges 30 % darker), 312 requested only, upgraded once to exact 312 ----
   settings_reset_clean();
   fake_restore_defaults();
   clear_fake_caches();
@@ -9434,16 +9623,23 @@ static void check_round11_np_art312(void) {
     ui2_cover_cache_reset();
     clear_fake_caches();
     hui_fake_set_delay_frames(0);
+    static uint16_t r15_np_ref[312 * 312];
+    static uint16_t r15_p64[64 * 64];
+    const uint16_t *tmp64 = hui_art(art, 64);
+    check(tmp64 != nullptr, "312 startup: 64 art unavailable");
+    if (tmp64) memcpy(r15_p64, tmp64, sizeof r15_p64);
+    r15_cover64_ref(r15_p64, r15_np_ref, 312, 24, 87);
     const uint16_t *src240 = ui2_cover_get(app, art, 240);
     check(src240 != nullptr, "312 startup: preloading 240 failed");
-    // Clear fake caches (keep app 240 cache) and delay 312 only.
+    // Clear fake caches (keep app 240 cache, 64 not app-cached) and delay 312.
     clear_fake_caches();
     hui_fake_set_delay_frames(6);
     hui_fake_reset_stats();
     int rc = halo_music_ui_test_state("now_playing_paused");
     check(rc == 0 && app.tr.art == art, "312 startup: open NP rc=%d art=%u/%u", rc,
           (unsigned)app.tr.art, (unsigned)art);
-    check(hui_fake_art_requests() == 1, "312 startup: enter requests=%u expected 1 (312 only)",
+    check(hui_fake_art_requests() == 2,
+          "312 startup: enter requests=%u expected 2 (64 ready + 312 only; no 240)",
           hui_fake_art_requests());
     check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 0 &&
               hui_art_pending(art, 360) == 0,
@@ -9451,38 +9647,62 @@ static void check_round11_np_art312(void) {
           hui_art_pending(art, 240), hui_art_pending(art, 360));
     frame_once();
     Snap ph = take_snap();
-    check(hui_fake_art_requests() == 1, "312 startup: placeholder frame requests=%u",
+    save_png(g_out + "/r15_np_placeholder64.png", ph.fb);
+    check(hui_fake_art_requests() == 2, "312 startup: placeholder frame requests=%u",
           hui_fake_art_requests());
-    int bad240 = np_cover_mapped_mismatch(ph, src240, 240);
-    check(bad240 == 0, "312 startup: 240 placeholder pixels mismatch %d", bad240);
+    int bad64 = np_cover_312_mismatch(ph, r15_np_ref);
+    int edge64 = np_cover_crop_edge_mismatch(ph, r15_np_ref);
+    check(bad64 == 0, "312 startup: 64-scaled placeholder pixels mismatch %d", bad64);
+    check(edge64 == 0, "312 startup: 64-scaled placeholder edge pixels mismatch %d", edge64);
+    check(np_cover_mapped_mismatch(ph, src240, 240) > 0,
+          "312 startup: placeholder still looks like old 240 stretch");
     Snap dec_snap;
     bool decoded = false;
-    int wait_frames = 0;
+    int wait_frames = 0, record_frames = 0;
     for (int i = 1; i <= 20; i++) {
       frame_once();
       Snap sn = take_snap();
+      if (np_record_mismatch(sn) == 0) {
+        record_frames++;
+        check(false, "in no frame the record is drawn while a 64 cover is ready: NP startup frame %d",
+              i);
+      }
       if (snap_diff_region(sn, ph, 24, 98, 336, 388) > 0) {
         dec_snap = sn;
         decoded = true;
         break;
       }
       wait_frames++;
-      check(hui_fake_art_requests() == 1, "312 startup: wait frame %d requests=%u", i,
+      check(hui_fake_art_requests() == 2, "312 startup: wait frame %d requests=%u", i,
             hui_fake_art_requests());
       check(hui_art_pending(art, 312) == 1, "312 startup: 312 no longer pending at wait %d", i);
       check(snap_diff_region(sn, ph, 24, 98, 336, 388) == 0,
             "312 startup: placeholder changed at wait %d", i);
+      check(np_cover_312_mismatch(sn, r15_np_ref) == 0,
+            "312 startup: wait frame %d placeholder inner changed", i);
+      check(np_cover_crop_edge_mismatch(sn, r15_np_ref) == 0,
+            "312 startup: wait frame %d placeholder edge changed", i);
     }
-    logf("// NP 312 startup placeholder: wait_frames=%d requests=%u\n", wait_frames,
-         hui_fake_art_requests());
+    logf("// NP 312 startup placeholder (64 scaled): wait_frames=%d requests=%u record_frames=%d\n",
+         wait_frames, hui_fake_art_requests(), record_frames);
+    check(np_record_mismatch(ph) > 0,
+          "in no frame the record is drawn while a 64 cover is ready: NP startup placeholder");
+    check(record_frames == 0,
+          "in no frame the record is drawn while a 64 cover is ready: NP startup rec_frames=%d",
+          record_frames);
     check(decoded, "312 startup: never upgraded to 312");
-    check(hui_fake_art_requests() == 2, "312 startup: upgrade requests=%u expected 2",
+    check(hui_fake_art_requests() == 3,
+          "312 startup: upgrade requests=%u expected 3 (64 + 312 pending + 312 ready)",
           hui_fake_art_requests());
     check(hui_art_pending(art, 312) == 0, "312 startup: pending after upgrade");
     const uint16_t *src312 = ui2_cover_get(app, art, 312);
-    check(hui_fake_art_requests() == 2, "312 startup: app cache miss at upgrade");
+    check(hui_fake_art_requests() == 3, "312 startup: app cache miss at upgrade");
     int bad312 = np_cover_312_mismatch(dec_snap, src312);
+    int edge312 = np_cover_crop_edge_mismatch(dec_snap, src312);
     check(bad312 == 0, "312 startup: upgraded 312 pixels mismatch %d", bad312);
+    check(edge312 == 0, "312 startup: upgraded 312 edge pixels mismatch %d", edge312);
+    check(np_record_mismatch(dec_snap) > 0,
+          "in no frame the record is drawn while a 64 cover is ready: NP startup real 312");
     for (int i = 0; i < 6; i++) frame_once();
     Snap st1 = take_snap();
     uint32_t r0 = hui_fake_art_requests();
@@ -9493,7 +9713,8 @@ static void check_round11_np_art312(void) {
     check_idle_static("312 startup upgraded");
   }
 
-  // ---- Startup stock fake: 312+240 both pending, 312 handled first (240 unused) ----
+  // ---- Startup stock fake: delay 5, 64 px ready at once, 312 pending only
+  // (no 240 request); 64-scaled placeholder then exact 312 ----
   settings_reset_clean();
   fake_restore_defaults();
   clear_fake_caches();
@@ -9506,27 +9727,56 @@ static void check_round11_np_art312(void) {
     ui2_cover_cache_reset();
     clear_fake_caches();
     hui_fake_set_delay_frames(5);
+    static uint16_t r15_np2_ref[312 * 312];
+    static uint16_t r15_p64b[64 * 64];
+    hui_fake_reset_stats();
+    const uint16_t *tmp64 = hui_art(art, 64);
+    check(tmp64 != nullptr, "312 startup2: 64 art unavailable");
+    if (tmp64) memcpy(r15_p64b, tmp64, sizeof r15_p64b);
+    r15_cover64_ref(r15_p64b, r15_np2_ref, 312, 24, 87);
     hui_fake_reset_stats();
     int rc = halo_music_ui_test_state("now_playing_paused");
     check(rc == 0 && app.tr.art == art, "312 startup2: open NP rc=%d", rc);
-    check(hui_fake_art_requests() == 2, "312 startup2: enter requests=%u expected 2 (312+240)",
+    check(hui_fake_art_requests() == 2,
+          "312 startup2: enter requests=%u expected 2 (64 ready + 312 only; no 240)",
           hui_fake_art_requests());
-    check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 1 &&
+    check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 0 &&
               hui_art_pending(art, 360) == 0,
           "312 startup2: pending 312/240/360=%d/%d/%d", hui_art_pending(art, 312),
           hui_art_pending(art, 240), hui_art_pending(art, 360));
-    Snap dec_snap;
-    bool decoded = false;
-    int wait_frames = 0;
+    Snap dec_snap, ph;
+    bool decoded = false, have_ph = false;
+    int wait_frames = 0, record_frames = 0;
     for (int i = 1; i <= 20; i++) {
       frame_once();
       Snap sn = take_snap();
+      if (!have_ph) {
+        ph = sn;
+        have_ph = true;
+        check(np_cover_312_mismatch(sn, r15_np2_ref) == 0,
+              "312 startup2: first frame 64 placeholder mismatch");
+        check(np_cover_crop_edge_mismatch(sn, r15_np2_ref) == 0,
+              "312 startup2: first frame 64 placeholder edge mismatch");
+      }
+      if (np_record_mismatch(sn) == 0) {
+        record_frames++;
+        check(false,
+              "in no frame the record is drawn while a 64 cover is ready: NP startup2 frame %d",
+              i);
+      }
       if (i < 5) {
         wait_frames++;
         check(hui_fake_art_requests() == 2, "312 startup2: wait frame %d requests=%u", i,
               hui_fake_art_requests());
-        check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 1,
+        check(hui_art_pending(art, 312) == 1 && hui_art_pending(art, 240) == 0 &&
+                  hui_art_pending(art, 360) == 0,
               "312 startup2: pending flags at wait %d", i);
+        check(np_cover_312_mismatch(sn, r15_np2_ref) == 0,
+              "312 startup2: wait frame %d placeholder inner changed", i);
+        check(np_cover_crop_edge_mismatch(sn, r15_np2_ref) == 0,
+              "312 startup2: wait frame %d placeholder edge changed", i);
+        check(snap_diff_region(sn, ph, 24, 98, 336, 388) == 0,
+              "312 startup2: wait frame %d placeholder changed", i);
       } else {
         dec_snap = sn;
         decoded = true;
@@ -9534,16 +9784,22 @@ static void check_round11_np_art312(void) {
       }
     }
     check(decoded, "312 startup2: never decoded");
-    logf("// NP 312 startup both-pending: wait_frames=%d requests=%u\n", wait_frames,
-         hui_fake_art_requests());
-    check(hui_fake_art_requests() == 3, "312 startup2: decode requests=%u expected 3 (312 only)",
+    logf("// NP 312 startup both-pending: wait_frames=%d requests=%u record_frames=%d\n",
+         wait_frames, hui_fake_art_requests(), record_frames);
+    check(record_frames == 0,
+          "in no frame the record is drawn while a 64 cover is ready: NP startup2 rec_frames=%d",
+          record_frames);
+    check(hui_fake_art_requests() == 3,
+          "312 startup2: decode requests=%u expected 3 (64 + 312 pending + 312 ready)",
           hui_fake_art_requests());
     const uint16_t *src312 = ui2_cover_get(app, art, 312);
     check(hui_fake_art_requests() == 3, "312 startup2: 240 fetched despite 312 ready");
     int bad = np_cover_312_mismatch(dec_snap, src312);
+    int edge = np_cover_crop_edge_mismatch(dec_snap, src312);
     check(bad == 0, "312 startup2: 312 pixels mismatch %d", bad);
+    check(edge == 0, "312 startup2: 312 edge pixels mismatch %d", edge);
     for (int i = 0; i < 4; i++) frame_once();
-    check(hui_fake_art_requests() == 3, "312 startup2: late 240 event caused reads (%u)",
+    check(hui_fake_art_requests() == 3, "312 startup2: late idle frames caused reads (%u)",
           hui_fake_art_requests());
     check_damage_clean("312 startup both pending");
     check_idle_static("312 startup both pending");
@@ -9632,6 +9888,107 @@ static void check_round11_np_art312(void) {
           (unsigned long long)snap_diff_region(fail_snap, def, 24, 98, 336, 388));
     check_damage_clean("312 all fail default record");
     check_idle_static("312 all fail");
+  }
+
+  // ---- Startup no old cover with art unavailable everywhere: the 64 px
+  // cover is unavailable too, so the default record is shown (no placeholder). ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    clear_fake_caches();
+    ui2_cover_cache_reset();
+    state_ok("now_playing_paused");
+    uint32_t art = app.tr.art;
+    check(art != 0, "art unavailable startup: no art");
+    state_ok("now_playing_no_cover");
+    ui2_cover_cache_reset();
+    clear_fake_caches();
+    hui_fake_set_art_unavailable(1);
+    hui_fake_reset_stats();
+    int rc = halo_music_ui_test_state("now_playing_paused");
+    check(rc == 0 && app.tr.art == art,
+          "art unavailable startup: open NP rc=%d art=%u/%u", rc, (unsigned)app.tr.art,
+          (unsigned)art);
+    check(hui_fake_art_requests() == 4,
+          "art unavailable startup: enter requests=%u expected 4 (64/312/240/360 all fail)",
+          hui_fake_art_requests());
+    check(hui_art_pending(art, 312) == 0 && hui_art_pending(art, 240) == 0 &&
+              hui_art_pending(art, 360) == 0,
+          "art unavailable startup: pending 312/240/360=%d/%d/%d", hui_art_pending(art, 312),
+          hui_art_pending(art, 240), hui_art_pending(art, 360));
+    frame_once();
+    Snap sn = take_snap();
+    int rec_bad = np_record_mismatch(sn);
+    logf("// NP art-unavailable startup: requests=%u record_mismatch=%d\n",
+         hui_fake_art_requests(), rec_bad);
+    check(rec_bad == 0, "art unavailable startup: cover not default record (%d px)", rec_bad);
+    check(hui_fake_art_requests() == 4, "art unavailable startup: frame requests=%u",
+          hui_fake_art_requests());
+    hui_fake_set_art_unavailable(0);
+    check_damage_clean("art unavailable startup default record");
+    check_idle_static("art unavailable startup");
+  }
+
+  // ---- Startup no old cover, 64 px ready (preloaded app cache) but all
+  // larger sizes fail: the 64 px placeholder stays (never the default record). ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    clear_fake_caches();
+    ui2_cover_cache_reset();
+    state_ok("now_playing_paused");
+    uint32_t old_art = app.tr.art;
+    uint32_t art1 = choose_new_art();
+    check(art1 != 0 && art1 != old_art, "big fail keep64: choose new art failed (%u/%u)",
+          (unsigned)old_art, (unsigned)art1);
+    hui_fake_set_delay_frames(0);
+    ui2_cover_cache_reset();
+    const uint16_t *p64app = ui2_cover_get(app, art1, 64);
+    check(p64app != nullptr, "big fail keep64: preloading 64 failed");
+    static uint16_t r15_keep_ref[312 * 312];
+    static uint16_t r15_keep64[64 * 64];
+    if (p64app) memcpy(r15_keep64, p64app, sizeof r15_keep64);
+    r15_cover64_ref(r15_keep64, r15_keep_ref, 312, 24, 87);
+    state_ok("now_playing_no_cover");
+    check(app.tr.art == art1, "big fail keep64: app art=%u expected %u", (unsigned)app.tr.art,
+          (unsigned)art1);
+    Snap def = take_snap();
+    // Only the app 64 px cache for art1 is valid; the fake now fails every size
+    // (its unavailable flag clears fake slots/pending but not the app cache).
+    hui_fake_set_art_unavailable(1);
+    hui_fake_reset_stats();
+    int rc = halo_music_ui_test_state("now_playing_paused");
+    check(rc == 0 && app.tr.art == art1, "big fail keep64: open NP rc=%d art=%u/%u", rc,
+          (unsigned)app.tr.art, (unsigned)art1);
+    check(hui_fake_art_requests() == 3,
+          "big fail keep64: enter requests=%u expected 3 (312/240/360 fail; 64 from app cache)",
+          hui_fake_art_requests());
+    check(hui_art_pending(art1, 312) == 0 && hui_art_pending(art1, 240) == 0 &&
+              hui_art_pending(art1, 360) == 0,
+          "big fail keep64: pending 312/240/360=%d/%d/%d", hui_art_pending(art1, 312),
+          hui_art_pending(art1, 240), hui_art_pending(art1, 360));
+    frame_once();
+    Snap sn = take_snap();
+    int bad = np_cover_312_mismatch(sn, r15_keep_ref);
+    int badedge = np_cover_crop_edge_mismatch(sn, r15_keep_ref);
+    int rec_bad = np_record_mismatch(sn);
+    logf("// NP all-big-fail keeps 64 placeholder: inner_bad=%d edge_bad=%d record_mismatch=%d requests=%u\n",
+         bad, badedge, rec_bad, hui_fake_art_requests());
+    check(bad == 0, "big fail keep64: placeholder inner pixels mismatch %d", bad);
+    check(badedge == 0, "big fail keep64: placeholder edge pixels mismatch %d", badedge);
+    check(rec_bad > 0,
+          "in no frame the record is drawn while a 64 cover is ready: NP all-big-fail");
+    check(snap_diff_region(sn, def, 24, 98, 336, 388) > 10000,
+          "big fail keep64: kept default record instead of 64 placeholder (%llu px)",
+          (unsigned long long)snap_diff_region(sn, def, 24, 98, 336, 388));
+    check(hui_fake_art_requests() == 3, "big fail keep64: frame requests=%u expected 3",
+          hui_fake_art_requests());
+    for (int i = 0; i < 8; i++) frame_once();
+    check(hui_fake_art_requests() == 3 && snap_diff(take_snap(), sn) == 0,
+          "big fail keep64: idle frames changed/re-read cover");
+    hui_fake_set_art_unavailable(0);
+    check_damage_clean("big fail keep64");
+    check_idle_static("big fail keep64");
   }
 
   // ---- No track / no art clears the old cover ----
@@ -16260,6 +16617,489 @@ static void check_round13(void) {
   check_round13_ui();
 }
 
+// ===========================================================================
+// ROUND 15: covers load on demand - 64 px cover fallback / no record flash
+// ===========================================================================
+// Direct ui2_cover64_scale unit checks against the independent reference:
+// bilinear midpoint and edge clamp, screen-anchored Bayer phase by origin,
+// threshold samples, sizes 120 and 312 (plus 64/240/360), determinism, source
+// untouched and invalid inputs ignored.
+static void check_round15_cover64_unit(void) {
+  logf("\n// ROUND 15 ui2_cover64_scale unit checks (bilinear, clamp, anchored Bayer, 120/312)\n");
+  static uint16_t u_src[64 * 64], u_orig[64 * 64];
+  static uint16_t u_dst[360 * 360], u_dst2[360 * 360], u_ref[360 * 360];
+  static uint16_t u_solid[64 * 64];
+  for (int y = 0; y < 64; y++)
+    for (int x = 0; x < 64; x++) {
+      const int r5 = (x * 7 + y * 3 + 5) & 31;
+      const int g6 = (x * 5 + y * 11 + 9) & 63;
+      const int b5 = ((63 - x) * 5 + (63 - y) * 3 + 1) & 31;
+      u_src[y * 64 + x] = HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+    }
+  memcpy(u_orig, u_src, sizeof u_src);
+  struct Case {
+    int size, ox, oy;
+  };
+  static const Case cases[] = {{120, 16, 50}, {120, 0, 0}, {120, 24, 87}, {120, 37, 41},
+                               {312, 24, 87}, {312, 16, 50}, {312, 7, 9},  {64, 13, 14},
+                               {240, 37, 41}, {360, 7, 9}};
+  int ref_bad = 0, det_bad = 0, src_bad = 0;
+  for (const Case &c : cases) {
+    const int n = c.size * c.size;
+    for (int i = 0; i < n; i++) {
+      u_dst[i] = 0xA5A5;
+      u_dst2[i] = 0x5A5A;
+    }
+    ui2_cover64_scale(u_src, u_dst, c.size, c.ox, c.oy);
+    r15_cover64_ref(u_src, u_ref, c.size, c.ox, c.oy);
+    ref_bad += r15_buf_mismatch(u_dst, u_ref, n);
+    ui2_cover64_scale(u_src, u_dst2, c.size, c.ox, c.oy);
+    det_bad += r15_buf_mismatch(u_dst, u_dst2, n);
+    if (memcmp(u_src, u_orig, sizeof u_src) != 0) src_bad++;
+  }
+  check(ref_bad == 0, "ui2_cover64_scale reference mismatch %d pixels", ref_bad);
+  check(det_bad == 0, "ui2_cover64_scale non-deterministic %d pixels", det_bad);
+  check(src_bad == 0, "ui2_cover64_scale modified the 64 px source (%d cases)", src_bad);
+
+  // Bilinear midpoint: size 120, x=7 gives num=(2*7+1)*64-120=840, den=240,
+  // s=3 rem=120 = exactly half weight between source cols/rows 3 and 4.
+  ui2_cover64_scale(u_src, u_dst, 120, 16, 50);
+  {
+    const int den = 240;
+    const int num = (2 * 7 + 1) * 64 - 120;
+    check(num / den == 3 && num % den == 120,
+          "midpoint sample s=%d rem=%d expected 3/120", num / den, num % den);
+    const uint16_t a = u_src[3 * 64 + 3], b = u_src[3 * 64 + 4];
+    const uint16_t c = u_src[4 * 64 + 3], d = u_src[4 * 64 + 4];
+    const int w = 120 * 120;
+    const int tot = den * den, half = tot / 2;
+    const int r = ((((a >> 11) & 31) * 255 / 31) * w + (((b >> 11) & 31) * 255 / 31) * w +
+                   (((c >> 11) & 31) * 255 / 31) * w + (((d >> 11) & 31) * 255 / 31) * w + half) /
+                  tot;
+    const int g = ((((a >> 5) & 63) * 255 / 63) * w + (((b >> 5) & 63) * 255 / 63) * w +
+                   (((c >> 5) & 63) * 255 / 63) * w + (((d >> 5) & 63) * 255 / 63) * w + half) /
+                  tot;
+    const int bl = ((a & 31) * 255 / 31 * w + (b & 31) * 255 / 31 * w + (c & 31) * 255 / 31 * w +
+                    (d & 31) * 255 / 31 * w + half) /
+                   tot;
+    const int B = 6;  // screen (16+7, 50+7) = (23,57) -> row 1 col 3
+    const uint16_t want = r15_dither_expanded(r, g, bl, B);
+    check(u_dst[7 * 120 + 7] == want, "unit midpoint x7,y7 got %04x expected %04x",
+          u_dst[7 * 120 + 7], want);
+    logf("// r15 cover64 midpoint: src(3..4,3..4) -> channels %d/%d/%d B=%d want=%04x got=%04x\n",
+         r, g, bl, B, want, u_dst[7 * 120 + 7]);
+  }
+  // Edge clamp: dest (0,0) takes source (0,0) exactly; dest (119,119) takes
+  // source (63,63); screen-anchored Bayer phase at (16,50) and (135,169).
+  {
+    const uint16_t want_tl = r15_dither_rgb565(u_src[0], 3);  // B[2][0] at (16,50)
+    const uint16_t want_br = r15_dither_rgb565(u_src[63 * 64 + 63], 6);  // B[1][3] at (135,169)
+    check(u_dst[0] == want_tl, "unit clamp top-left got %04x expected %04x", u_dst[0],
+          want_tl);
+    check(u_dst[119 * 120 + 119] == want_br, "unit clamp bottom-right got %04x expected %04x",
+          u_dst[119 * 120 + 119], want_br);
+    logf("// r15 cover64 edge clamp: tl=%04x br=%04x\n", u_dst[0], u_dst[119 * 120 + 119]);
+  }
+  // Screen-anchored Bayer phase: origin shift by 4 is identical, by 1 changes
+  // pixels and each matches the reference for that origin.
+  {
+    static const uint8_t bay[4][4] = {
+        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    ui2_cover64_scale(u_src, u_dst, 120, 16, 50);
+    ui2_cover64_scale(u_src, u_dst2, 120, 20, 54);
+    const int period_bad = r15_buf_mismatch(u_dst, u_dst2, 120 * 120);
+    ui2_cover64_scale(u_src, u_ref, 120, 17, 50);
+    const int shift_x_diff = 120 * 120 - r15_buf_mismatch(u_dst, u_ref, 120 * 120);
+    r15_cover64_ref(u_src, u_dst2, 120, 17, 50);
+    const int shift_x_bad = r15_buf_mismatch(u_ref, u_dst2, 120 * 120);
+    const int want00 = r15_dither_rgb565(u_src[0], bay[(50 + 0) & 3][(17 + 0) & 3]);
+    check(u_ref[0] == want00, "origin x+1 top-left got %04x expected %04x", u_ref[0], want00);
+    ui2_cover64_scale(u_src, u_dst2, 120, 16, 51);
+    const int shift_y_diff = 120 * 120 - r15_buf_mismatch(u_dst, u_dst2, 120 * 120);
+    ui2_cover64_scale(u_src, u_ref, 120, 0, 0);
+    ui2_cover64_scale(u_src, u_dst2, 120, 4, 4);
+    const int origin0_bad = r15_buf_mismatch(u_ref, u_dst2, 120 * 120);
+    check(period_bad == 0, "origin +4 phase changed (%d pixels)", period_bad);
+    check(origin0_bad == 0, "origin (0,0) vs (4,4) changed (%d pixels)", origin0_bad);
+    check(shift_x_diff > 0, "origin x+1 did not change any dither pixel");
+    check(shift_y_diff > 0, "origin y+1 did not change any dither pixel");
+    check(shift_x_bad == 0, "origin x+1 does not follow shifted reference (%d px)", shift_x_bad);
+    logf("// r15 cover64 origin phase: period4_diff=%d origin0_diff=%d shift_x_diff=%d shift_y_diff=%d shift_ref_bad=%d\n",
+         period_bad, origin0_bad, shift_x_diff, shift_y_diff, shift_x_bad);
+  }
+  // Threshold samples on a solid colour: expanded 8-bit values r=82 g=129
+  // b=164; all 16 screen Bayer phases match the formula, B=0 -> 9/31/19,
+  // B=15 -> 10/32/20; white clamps to 0xFFFF.
+  {
+    static const uint8_t bay[4][4] = {
+        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    const int r5 = 10, g6 = 32, b5 = 20;
+    const uint16_t solid = HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+    for (int i = 0; i < 64 * 64; i++) u_solid[i] = solid;
+    ui2_cover64_scale(u_solid, u_dst, 120, 0, 0);
+    const int er = r5 * 255 / 31, eg = g6 * 255 / 63, eb = b5 * 255 / 31;
+    int phase_bad = 0;
+    for (int y = 0; y < 4; y++)
+      for (int x = 0; x < 4; x++) {
+        const int B = bay[y][x];
+        if (u_dst[y * 120 + x] != r15_dither_expanded(er, eg, eb, B)) phase_bad++;
+      }
+    const uint16_t w0 = r15_dither_expanded(er, eg, eb, 0);
+    const uint16_t w15 = r15_dither_expanded(er, eg, eb, 15);
+    const int l0r = ((w0 >> 11) & 31), l0g = ((w0 >> 5) & 63), l0b = (w0 & 31);
+    const int l15r = ((w15 >> 11) & 31), l15g = ((w15 >> 5) & 63), l15b = (w15 & 31);
+    check(phase_bad == 0, "solid threshold phase mismatches %d", phase_bad);
+    check(l0r == 9 && l0g == 31 && l0b == 19, "B0 threshold levels %d/%d/%d expected 9/31/19",
+          l0r, l0g, l0b);
+    check(l15r == 10 && l15g == 32 && l15b == 20, "B15 threshold levels %d/%d/%d expected 10/32/20",
+          l15r, l15g, l15b);
+    logf("// r15 cover64 threshold: expanded=%d/%d/%d B0=(%d,%d,%d) B15=(%d,%d,%d) phases_bad=%d\n",
+         er, eg, eb, l0r, l0g, l0b, l15r, l15g, l15b, phase_bad);
+    for (int i = 0; i < 64 * 64; i++) u_solid[i] = 0xFFFF;
+    ui2_cover64_scale(u_solid, u_dst, 120, 0, 0);
+    int white_bad = 0;
+    for (int i = 0; i < 120 * 120; i++)
+      if (u_dst[i] != 0xFFFF) white_bad++;
+    check(white_bad == 0, "white clamp mismatches %d pixels", white_bad);
+    logf("// r15 cover64 white clamp: bad=%d sample=%04x\n", white_bad, u_dst[0]);
+  }
+  // Invalid inputs are ignored without writing dst or touching src.
+  {
+    for (int i = 0; i < 120 * 120; i++) u_dst[i] = 0xCAFE;
+    ui2_cover64_scale(u_src, u_dst, 361, 0, 0);
+    ui2_cover64_scale(u_src, u_dst, 0, 0, 0);
+    ui2_cover64_scale(nullptr, u_dst, 120, 0, 0);
+    int bad = 0;
+    for (int i = 0; i < 120 * 120; i++)
+      if (u_dst[i] != 0xCAFE) bad++;
+    check(bad == 0, "invalid scale size/null wrote %d pixels", bad);
+    check(memcmp(u_src, u_orig, sizeof u_src) == 0, "reference source changed after units");
+  }
+}
+
+// ROUND 15 explicit no-record-flash checks over Queue and library rows, and
+// album header fallback rebuild on a new art. Album page and NP startup checks
+// live in check_round11_covers / check_round11_np_art312 above.
+static void check_round15_covers(void) {
+  logf("\n// ROUND 15 covers load on demand: no record while a 64 cover is ready\n");
+  auto clear_art_caches = [&]() {
+    hui_fake_set_art_unavailable(1);
+    hui_fake_set_art_unavailable(0);
+    ui2_cover_cache_reset();
+  };
+  auto check_idle_static = [](const char *what, int frames = 10) {
+    IdleRes id = idle_frames(frames);
+    g_idle_frames += (uint64_t)frames;
+    g_idle_static_states++;
+    if (id.dirty_frames) g_idle_static_dirty++;
+    check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 && id.display_presents == 0,
+          "%s: idle %df not clean bands=%u dirty=%u p=%u", what, frames, id.bands, id.dirty_frames,
+          id.presents);
+  };
+
+  check_round15_cover64_unit();
+
+  // ---- Queue rows with delay 8: 64-ready rows show the real 64 cover every
+  // frame (no default record frame). ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("home");
+    clear_art_caches();
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_test_state("queue");
+    check(rc == 0, "r15 queue delayed: test_state rc=%d", rc);
+    int first_rows_frame = -1, checked_frames = 0, cells = 0, record_frames = 0;
+    for (int f = 1; f <= 20; f++) {
+      frame_once();
+      Snap s = take_snap();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || top->screen != UI2_SCR_QUEUE) {
+        check(false, "r15 queue delayed: top screen=%d expected 16 at frame %d",
+              top ? top->screen : -9, f);
+        continue;
+      }
+      bool any = false;
+      for (int i = 0; i < 8; i++) {
+        const int y = 76 + i * 64;
+        if (y + 64 > H) break;
+        hui_row row;
+        memset(&row, 0, sizeof row);
+        if (hui_queue_rows(i, 1, &row) != 1) break;
+        any = true;
+        if (!row.art) continue;
+        const uint16_t *p64 = hui_art(row.art, 64);
+        if (!p64) continue;
+        // Row 0's top 6 px sit under bar_shadow (y76..81); every row's bottom
+        // pixel y+63 is the queue separator line drawn after the cover.
+        const int ymin = y < 82 ? 82 : y;
+        if (cover_pic_mismatch(s, "cover_64", 0, y, 64, 63, ymin) == 0) {
+          record_frames++;
+          check(false,
+                "in no frame the record is drawn while a 64 cover is ready: queue frame %d row %d",
+                f, i);
+        }
+        int art_bad = cover_art_mismatch(s, p64, 64, 0, y, 64, 63, ymin);
+        check(art_bad == 0, "r15 queue delayed: frame %d row %d 64 art mismatch %d", f, i,
+              art_bad);
+        cells++;
+      }
+      if (any) {
+        checked_frames++;
+        if (first_rows_frame < 0) {
+          first_rows_frame = f;
+          save_png(g_out + "/r15_queue_ready64.png", s.fb);
+        }
+      }
+    }
+    logf("// ROUND 15 no record while 64 ready: queue first_rows_frame=%d frames=%d cells=%d record_frames=%d\n",
+         first_rows_frame, checked_frames, cells, record_frames);
+    check(first_rows_frame == 1, "r15 queue delayed: rows first visible at frame %d expected 1",
+          first_rows_frame);
+    check(checked_frames >= 16 && cells >= 40, "r15 queue delayed: frames=%d cells=%d too few",
+          checked_frames, cells);
+    check(record_frames == 0, "in no frame the record is drawn while a 64 cover is ready: queue");
+    settle();
+    check_damage_clean("r15 queue delayed");
+    check_idle_static("r15 queue delayed");
+    hui_fake_set_delay_frames(0);
+  }
+
+  // ---- Queue rows with art unavailable: the shipped cover_64 record is drawn
+  // (and hui_art(art,64) is NULL) - check record fallback only. ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("home");
+    clear_art_caches();
+    hui_fake_set_art_unavailable(1);
+    int rc = halo_music_ui_test_state("queue");
+    check(rc == 0, "r15 queue art unavailable: test_state rc=%d", rc);
+    frame_once();
+    Snap s = take_snap();
+    int rows_checked = 0, rec_bad = 0, unavailable_bad = 0;
+    for (int i = 0; i < 8; i++) {
+      const int y = 76 + i * 64;
+      if (y + 64 > H) break;
+      hui_row row;
+      memset(&row, 0, sizeof row);
+      if (hui_queue_rows(i, 1, &row) != 1) break;
+      if (!row.art) continue;
+      rows_checked++;
+      const int ymin = y < 82 ? 82 : y;
+      rec_bad += cover_pic_mismatch(s, "cover_64", 0, y, 64, 63, ymin);
+      if (hui_art(row.art, 64) != nullptr) unavailable_bad++;
+    }
+    logf("// ROUND 15 queue art unavailable: rows=%d record_mismatch=%d unavailable_bad=%d\n",
+         rows_checked, rec_bad, unavailable_bad);
+    check(rows_checked > 0, "r15 queue art unavailable: no rows checked");
+    check(rec_bad == 0, "r15 queue art unavailable: cover_64 record fallback mismatch %d px",
+          rec_bad);
+    check(unavailable_bad == 0, "r15 queue art unavailable: hui_art(art,64) returned pixels");
+    settle();
+    check_damage_clean("r15 queue art unavailable");
+    hui_fake_set_art_unavailable(0);
+    check_idle_static("r15 queue art unavailable");
+  }
+
+  // ---- Library list rows (Albums / Artists) with delay 8: every frame from
+  // screen open (loading rows included) through 20 frames never draws the
+  // cover_64 record in a cover cell while the 64 px cover is ready; real 64
+  // art matches in every visible row. ----
+  auto scan_library = [&](int screen, int cell_y, int ystart_abs, const char *what) {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("home");
+    clear_art_caches();
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_screen_show(screen);
+    check(rc == 0, "%s: screen_show rc=%d", what, rc);
+    int first_answered = -1, checked_frames = 0, cells = 0, record_frames = 0;
+    for (int f = 1; f <= 20; f++) {
+      frame_once();
+      Snap s = take_snap();
+      Ui2Page *top = ui2_nav_top();
+      if (!top || top->screen != screen) {
+        check(false, "%s: top screen=%d expected %d at frame %d", what,
+              top ? top->screen : -9, screen, f);
+        continue;
+      }
+      if (!top->list.answered) {
+        if (cover_pic_mismatch(s, "cover_64", 0, cell_y, 63, 64, ystart_abs) == 0) {
+          record_frames++;
+          check(false,
+                "in no frame the record is drawn while a 64 cover is ready: %s frame %d loading",
+                what, f);
+        }
+        continue;
+      }
+      if (first_answered < 0) first_answered = f;
+      checked_frames++;
+      int rows = 0;
+      for (int v = 0; v < 8; v++) {
+        const int y = cell_y + v * 64;
+        if (y + 64 > H) break;
+        hui_row hr;
+        memset(&hr, 0, sizeof hr);
+        if (!ui2_list_row(top->list, v, &hr)) break;
+        if (!hr.art) continue;
+        const uint16_t *p64 = hui_art(hr.art, 64);
+        if (!p64) continue;
+        if (cover_pic_mismatch(s, "cover_64", 0, y, 63, 64, ystart_abs) == 0) {
+          record_frames++;
+          check(false,
+                "in no frame the record is drawn while a 64 cover is ready: %s frame %d row %d",
+                what, f, v);
+        }
+        int art_bad = cover_art_mismatch(s, p64, 64, 0, y, 63, 64, ystart_abs);
+        check(art_bad == 0, "%s: frame %d row %d real 64 art mismatch %d", what, f, v, art_bad);
+        cells++;
+        rows++;
+      }
+      check(rows > 0, "%s: no visible cover rows checked at frame %d", what, f);
+    }
+    logf("// ROUND 15 no record while 64 ready: %s first_answered=%d frames=%d cells=%d record_frames=%d\n",
+         what, first_answered, checked_frames, cells, record_frames);
+    check(first_answered == 8, "%s: rows answered at frame %d expected 8", what, first_answered);
+    check(record_frames == 0,
+          "in no frame the record is drawn while a 64 cover is ready: %s rec_frames=%d", what,
+          record_frames);
+    check(cells >= 40, "%s: only %d cover cells checked", what, cells);
+    settle();
+    check_damage_clean(what);
+    check_idle_static(what);
+    hui_fake_set_delay_frames(0);
+  };
+  scan_library(3, 96, 0, "r15 library Albums rows");
+  scan_library(2, 32, 38, "r15 library Artists rows");
+
+  // ---- Album page header 64->120 fallback on a new art: buffer invalidated by
+  // art, rebuilt exactly once for the new art while 120 is pending, never the
+  // record, real 120 replaces it; idle frames rebuild nothing. ----
+  {
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("home");
+    clear_art_caches();
+    ui2_app_set_transitions(false);
+    hui_fake_set_delay_frames(8);
+    int rc = halo_music_ui_screen_show(3);
+    check(rc == 0, "r15 album rebuild: screen_show Albums rc=%d", rc);
+    Ui2Page *top = nullptr;
+    int frames_to_rows = 0;
+    for (int f = 1; f <= 16; f++) {
+      frame_once();
+      top = ui2_nav_top();
+      if (top && top->screen == UI2_SCR_ALBUMS && top->list.answered) {
+        frames_to_rows = f;
+        break;
+      }
+    }
+    check(top && top->screen == UI2_SCR_ALBUMS && top->list.answered,
+          "r15 album rebuild: Albums rows not answered");
+    hui_row r0, r1;
+    memset(&r0, 0, sizeof r0);
+    memset(&r1, 0, sizeof r1);
+    bool got_rows = top && ui2_list_row(top->list, 0, &r0) && ui2_list_row(top->list, 1, &r1);
+    check(got_rows, "r15 album rebuild: album rows missing");
+    check(r0.art != 0 && r1.art != 0 && r0.art != r1.art,
+          "r15 album rebuild: album arts same/zero (%u/%u)", (unsigned)r0.art, (unsigned)r1.art);
+    uint32_t builds0 = ui2_group_library_test_cover120_builds();
+    tap_release_only(180, 160 + 32, 1);  // second album row y=192
+    top = ui2_nav_top();
+    check(top && top->screen == UI2_SCR_ALBUM_PAGE,
+          "r15 album rebuild: row1 tap did not open album page (top=%d)",
+          top ? top->screen : -9);
+    int answered_at = -1, placeholder_frames = 0, real_at = -1, record_frames = 0;
+    int rebuild_frames = 0, pending_frames = 0;
+    uint32_t art = 0, builds_at_ph = builds0;
+    bool ref_ready = false;
+    static uint16_t ref120b[120 * 120];
+    const uint16_t *artpx = nullptr;
+    for (int f = 1; f <= 40; f++) {
+      frame_once();
+      top = ui2_nav_top();
+      Snap s = take_snap();
+      if (cover_pic_mismatch(s, "cover_120", 16, 50, 120, 120, 0) == 0) {
+        record_frames++;
+        check(false,
+              "in no frame the record is drawn while a 64 cover is ready: album new art frame %d",
+              f);
+      }
+      if (!top || top->screen != UI2_SCR_ALBUM_PAGE) continue;
+      if (!top->list.answered) continue;
+      if (answered_at < 0) answered_at = f;
+      hui_row hr;
+      memset(&hr, 0, sizeof hr);
+      if (!ui2_list_row(top->list, 0, &hr)) continue;
+      if (!art) art = hr.art;
+      check(art == r1.art, "r15 album rebuild: page art=%u expected row1 art=%u",
+            (unsigned)art, (unsigned)r1.art);
+      if (!ref_ready) {
+        const uint16_t *p64 = ui2_cover_get(ui2_app(), art, 64);
+        check(p64 != nullptr, "r15 album rebuild: 64 art %u unavailable", (unsigned)art);
+        if (p64) {
+          r15_cover64_ref(p64, ref120b, 120, 16, 50);
+          ref_ready = true;
+        }
+      }
+      int ph_bad = ref_ready ? cover_art_mismatch(s, ref120b, 120, 16, 50, 120, 120, 0)
+                             : 1000000;
+      uint32_t builds = ui2_group_library_test_cover120_builds();
+      if (ph_bad == 0) {
+        placeholder_frames++;
+        if (placeholder_frames == 1) {
+          builds_at_ph = builds;
+          check(builds == builds0 + 1,
+                "r15 album rebuild: new art builds delta=%u expected 1", (unsigned)(builds - builds0));
+        } else if (builds != builds_at_ph) {
+          rebuild_frames++;
+        }
+        if (hui_art_pending(art, 120) != 1) pending_frames++;
+      } else {
+        if (real_at < 0) {
+          real_at = f;
+          artpx = ui2_cover_get(ui2_app(), art, 120);
+          check(artpx != nullptr, "r15 album rebuild: real 120 unavailable at frame %d", f);
+          check(builds == builds_at_ph,
+                "r15 album rebuild: builds changed at real 120 (%u -> %u)", (unsigned)builds_at_ph,
+                (unsigned)builds);
+        }
+        int art_bad = cover_art_mismatch(s, artpx, 120, 16, 50, 120, 120, 0);
+        check(art_bad == 0, "r15 album rebuild: real art mismatch %d at frame %d", art_bad, f);
+        if (builds != builds_at_ph) rebuild_frames++;
+      }
+    }
+    logf("// ROUND 15 album header art change: rows_at=%d answered=%d placeholder_frames=%d real_at=%d builds_delta=%u\n",
+         frames_to_rows, answered_at, placeholder_frames, real_at,
+         (unsigned)(ui2_group_library_test_cover120_builds() - builds0));
+    check(placeholder_frames == 8, "r15 album rebuild: placeholder_frames=%d expected 8",
+          placeholder_frames);
+    check(real_at > answered_at && real_at - answered_at == 8,
+          "r15 album rebuild: real_at=%d answered=%d expected +8", real_at, answered_at);
+    check(record_frames == 0,
+          "in no frame the record is drawn while a 64 cover is ready: album new art rec_frames=%d",
+          record_frames);
+    check(rebuild_frames == 0, "r15 album rebuild: fallback rebuilt while standing (%d frames)",
+          rebuild_frames);
+    check(pending_frames == 0, "r15 album rebuild: placeholder with 120 not pending (%d frames)",
+          pending_frames);
+    {
+      uint32_t b_before = ui2_group_library_test_cover120_builds();
+      for (int i = 0; i < 10; i++) frame_once();
+      check(ui2_group_library_test_cover120_builds() == b_before,
+            "r15 album rebuild: idle frames rebuilt fallback");
+    }
+    settle();
+    check_damage_clean("r15 album rebuild");
+    hui_fake_set_delay_frames(0);
+    ui2_app_set_transitions(true);
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("home");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Catalogue state tables and main
 // ---------------------------------------------------------------------------
@@ -17174,6 +18014,7 @@ int main(int argc, char **argv) {
   check_round11_covers();
   check_round11_sort();
   check_round11_np_art312();
+  check_round15_covers();
   check_round11_toast_timing();
   check_round11_home_dots();
   check_round11_back_swipe();

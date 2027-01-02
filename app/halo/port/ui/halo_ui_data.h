@@ -504,7 +504,9 @@ void hui_list_close(uint32_t list);            /* pl_list_close */
 
 /* ---- cover art (px one of 64,120,240,312,360; NULL while absent).  Core
  * pointer stays valid until the next pl_poll; fake pointer until a later
- * hui_art call for the same px. -------------------------------------------- */
+ * hui_art call for the same px.  64 px is served at once from lib_thumb (the
+ * small ready-made picture) whenever that cover has one; larger sizes decode
+ * on demand and report pending until HUI_EV_ART. ---------------------------- */
 const uint16_t *hui_art(uint32_t art, int px); /* pl_art */
 int  hui_art_pending(uint32_t art, int px);     /* 1: load in flight, event follows */
 

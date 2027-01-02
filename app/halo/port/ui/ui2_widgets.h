@@ -459,6 +459,13 @@ void ui2_index_tile_draw(const char *letter, bool visible = true);
 // 8A9098 at 60 %; caller hides it after 0.6 s.
 void ui2_scroll_thumb_draw(int y, int h);
 
+// Cover loading fallback: enlarge a ready 64 x 64 RGB565 cover into a square
+// size x size buffer once (bilinear, clamped edges), dithering each channel to
+// RGB565 with the fixed 4x4 Bayer pattern anchored to the final screen pixel
+// (origin_x + x, origin_y + y): t = (2*B+1)*255/32, level = (v*level_max+t)/255.
+// Source bytes stay untouched; size must be 1..360.
+void ui2_cover64_scale(const uint16_t *src64, uint16_t *dst, int size, int origin_x, int origin_y);
+
 // Cover shadows (9-slice frames; the cover itself is drawn by the caller with
 // ui2_pic_draw using its premade cover picture, stored at exact size).
 void ui2_cover_shadow_light_draw(int x, int y, int size);

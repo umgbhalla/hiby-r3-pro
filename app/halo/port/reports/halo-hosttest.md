@@ -3091,3 +3091,256 @@ app + NP arrays + soft field+scratch                   2,266,920 B = 2.162 MiB
 - Existing findings unchanged: Song Info translucent shadow y76..83 (309 px
   at scroll=626) and `ui2_dim_page_buf` ignoring nonzero x0/y0; `ui2_bar_draw`
   now hides bucket <= 0 (UI-FINDING updated accordingly).
+
+## R15. Covers load on demand hosttest coverage, final runs and gaps
+
+Role `ui3-r15-cover-hosttest`, base HEAD `bc08bba` + current uncommitted
+cover-on-demand working tree (`ui2_widgets.{h,cpp}` `ui2_cover64_scale`;
+`ui2_screens_library.cpp` 64->120 fallback + build hook; `ui2_screens_now.cpp`
+64 px NP placeholder; `halo_ui_data_fake.cpp` 64 px immediate; `halo_ui_data.h`
+comment). Owned and edited files only:
+
+- `app/halo/port/hosttest/hosttest.cpp`
+- `app/halo/port/reports/halo-hosttest.md` (this section)
+
+No edits to UI/data/art/core/vendor/build.sh/docs, no commit/push, no
+device/adb/emulator. Host only; `HIBY_CORE=1` was built/linked only (hosttest
+links the fake provider). `git diff --check: clean`.
+
+### R15.1 What the harness now covers
+
+**Intentionally changed old expectations (no record flash).** With the fake
+serving every 64 px cover at once like core `lib_thumb`, the old r11/r14
+expectations that delayed rows/headers/NP showed the default record for 8
+frames were replaced by the new intended behaviour; record fallback checks for
+art unavailable / art 0 / no cover remain:
+- Delayed Albums (y96) and Artists (y32, bar shadow rows 32..37 excluded) rows
+  with delay 8 now answer at frame 8 with **real 64 px art** pixel-exact
+  (`default_frames=0`, `real_at=8`, no default `cover_64` frame).
+- Album page header (16,50) with delay 8: rows/art resolve at frame 8; every
+  placeholder frame 8..15 is the **64 px cover scaled to 120x120** compared
+  pixel-exact against an independent harness reference (`r15_cover64_ref`,
+  bilinear + screen-anchored Bayer at origin 16,50), never `cover_120`; real
+  120 art appears at frame 16. Build counter hook
+  `ui2_group_library_test_cover120_builds()`: delta exactly 1 while the header
+  stands, 0 on 10 idle frames, 0 on real 120 arrival; art change (second album
+  row tapped with delay 8) builds exactly once more for the new art
+  (`builds_delta=1`, placeholder 8 frames, real 120 at +8); art unavailable
+  builds 0 and keeps the `cover_120` default record.
+- NP startup with delay 6 and no old cover: the 64 px cover is enlarged once
+  into `g_np_px` (`ui2_cover64_scale(src64, g_np_px, 312, 24, 87)`), shown at
+  (24,98) crop rows 11..300 with the usual 30 % edge darkening; every wait
+  frame pixel-exact against the independent reference (interior + crop edges),
+  never the default record. Enter requests 2 (`64 ready + 312` only; no 240
+  request even with app 240 preloaded), waits 4 frames unchanged, upgrades to
+  exact 312 at requests 3. Stock fake delay 5 startup: same 64 placeholder
+  (first frame + each wait frame), pending 312 only (240/360 0), requests 2 ->
+  3, exact 312. Old-cover-up wait unchanged (old cover held 19 frames, 1
+  request then 2 at decode, exact 312).
+- Larger-size fallback tests kept: 312 fail -> 240 (from app cache, old cover
+  up, requests 1) and 312+240 fail -> 360 (requests 2) unchanged; all sizes
+  unavailable with old cover -> default record (requests 3). New no-old-cover
+  art-unavailable startup: 64 also unavailable -> requests 4
+  (64/312/240/360), `record_mismatch=0` default record. New all-big-sizes-fail
+  keeps 64 placeholder: app 64 cache preloaded for the new art, fake then
+  unavailable so 312/240/360 all fail (3 requests, 64 from app cache); inner
+  + edge pixels match the 64-scaled reference, differs from default record
+  (>10000 px), `record_mismatch>0`, idle 8 frames stable. No-track still
+  clears to default record.
+- Queue rows delay 8: rows visible from frame 1, 20 frames x 6 rows = 120
+  cells match real 64 art every frame, `record_frames=0` (compare skips row 0
+  top 6 px under `bar_shadow` y76..81 and every row's bottom y+63 separator);
+  art unavailable draws `cover_64` record (6 rows mismatch 0,
+  `hui_art(art,64)==NULL`). Art 0/no-cover record path remains covered by NP
+  no-cover/no-track states.
+- Library list rows explicit scan: Albums and Artists with delay 8, every
+  frame from open (including loading rows) through 20 frames; rows answer at
+  frame 8, 13 answered frames, 78 cover cells each, real 64 art exact and
+  `record_frames=0`.
+- Explicit checks named `in no frame the record is drawn while a 64 cover is
+  ready` cover Album page, library Albums/Artists rows, NP startup/startup2/
+  all-big-fail and Queue; record is only allowed when no cover exists
+  (art unavailable / art 0 / no cover).
+- `ui2_cover64_scale` direct unit checks against the independent reference:
+  sizes 120 and 312 (plus 64/240/360), origins (16,50), (0,0), (24,87),
+  (37,41), (7,9), (13,14), (20,54), (4,4), (17,50), (16,51);
+  `ref_bad=0`, deterministic (`det_bad=0`), source untouched (`src_bad=0`).
+  Midpoint size 120 (x=y=7, num=840, den=240, s=3 rem=120 exactly half):
+  channels 65/133/172, B=6 screen (23,57), want=got=4435. Edge clamp top-left
+  =2939, bottom-right=df21. Origin phase: +4 period diff 0, (0,0) vs (4,4)
+  diff 0, shift x+1 diff 1821, y+1 diff 3229, shifted reference bad 0.
+  Threshold solid expanded 82/129/164: B0=(9,31,19), B15=(10,32,20),
+  16-phase bad 0; white clamps 0xFFFF (bad 0). Invalid size 361/0/null writes
+  0 px; source still equal after units.
+
+Key final log lines (identical in all 10 same-dir cycles):
+
+```text
+// covers album header delay8: answered=8 placeholder_frames=8 real_at=16 builds=1 art=1006
+// NP 312 old-cover wait: wait_frames=19 total_snap_requests=2
+// NP 312 startup placeholder (64 scaled): wait_frames=4 requests=3 record_frames=0
+// NP 312 startup both-pending: wait_frames=4 requests=3 record_frames=0
+// NP art-unavailable startup: requests=4 record_mismatch=0
+// ROUND 15 covers load on demand: no record while a 64 cover is ready
+// ROUND 15 ui2_cover64_scale unit checks (bilinear, clamp, anchored Bayer, 120/312)
+// r15 cover64 midpoint: src(3..4,3..4) -> channels 65/133/172 B=6 want=4435 got=4435
+// r15 cover64 edge clamp: tl=2939 br=df21
+// r15 cover64 origin phase: period4_diff=0 origin0_diff=0 shift_x_diff=1821 shift_y_diff=3229 shift_ref_bad=0
+// r15 cover64 threshold: expanded=82/129/164 B0=(9,31,19) B15=(10,32,20) phases_bad=0
+// r15 cover64 white clamp: bad=0 sample=ffff
+// ROUND 15 no record while 64 ready: queue first_rows_frame=1 frames=20 cells=120 record_frames=0
+// ROUND 15 queue art unavailable: rows=6 record_mismatch=0 unavailable_bad=0
+// ROUND 15 no record while 64 ready: r15 library Albums rows first_answered=8 frames=13 cells=78 record_frames=0
+// ROUND 15 no record while 64 ready: r15 library Artists rows first_answered=8 frames=13 cells=78 record_frames=0
+// ROUND 15 album header art change: rows_at=8 answered=8 placeholder_frames=8 real_at=16 builds_delta=1
+```
+
+### R15.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Scratch dir
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-cover/ht`
+(remote mirror `/Users/umang/hyp-build/scratch/ui3/r15-cover/ht`; logs,
+`cycles/`, `out/` copied back locally to the same path). Hosttest build:
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_HOSTTEST_WORK=/private/tmp/.../ui3/r15-cover/ht/work \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r15-cover/ht/build \
+    ./app/halo/port/hosttest/build.sh
+  patches 0001..0005; only pre-existing vendor Halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 32 sources for host
+build.sh: linked .../ui3/r15-cover/ht/work/halo-hosttest
+hosttest_build_rc=0
+```
+
+10 same-directory cycles into `.../ui3/r15-cover/ht/out` + 3 fresh dirs
+(`fresh1..3`, script logic in `final_cycles.log`; `OUT` mirror
+`/private/tmp/claude-501/.../hibybuild-r15-htout` copied back then copied to
+`.../ui3/r15-cover/ht/{out,cycles}`):
+
+```text
+cycle1..10 rc=0 states_rendered=221 pngs=249
+  damage: checks=2303 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=15664 static_states=261 static_dirty=0 live_states=34
+        live_dirty=19 live_presents=707
+  frames=66293 checks=11836 fails=0
+fresh1..3 rc=0 (same counts/summaries; fails=0)
+out:   pngs=249 bad=0 min_size=518983 max_size=518983 manifest_lines=249 manifest_missing=0
+fresh1..3: pngs=249 bad=0 min_size=518983 max_size=518983 manifest_lines=249 manifest_missing=0
+cycle_unique_log_sha=1
+fresh_unique_log_sha=3   (fresh logs differ only in embedded png= paths)
+all_unique_log_sha=4
+```
+
+Counts vs r14: checks 11351 -> 11836 (+485), PNGs 246 -> 249 (+3 new r15
+proofs), states_rendered 221 unchanged, frames 65979 -> 66293, damage checks
+2296 -> 2303, idle frames 15604 -> 15664, static_states 255 -> 261 (live
+34/19/707 unchanged). PNG validation checks signature, 360x480, depth 8,
+colour type 2, stored zlib inflate length 480*(1+360*3), filter byte 0 and
+CRC32; local copies of the 249 `out/*.png` re-validated locally (249 bad=0,
+all 518,983 B; `out/pngs.txt` 249 lines; manifest paths are the remote
+scratch mirror).
+
+PNG directory (final): `/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-cover/ht/out`
+
+New proof PNGs saved and viewed:
+
+```text
+r15_album_placeholder64.png  518,983 B 360x480  sha256 fe524e20f7754c4be4f5ff909d83fabfb38d7a8b012ba07452998be181a9232c
+r15_np_placeholder64.png     518,983 B 360x480  sha256 aba7175753377ef909b2ce3da8fe14146de95fc18b5e904331d3e29e711f37c8
+r15_queue_ready64.png        518,983 B 360x480  sha256 8f2833c5b4408a6532539837fd610e53e51fd13616f2e263c099b61669b2806f
+```
+
+Viewed: `r15_album_placeholder64.png` shows the Northbound album header with
+the scaled 64 px cover (not the record); `r15_np_placeholder64.png` shows Now
+Playing with the 64-scaled cover at (24,98) and 30 % dark edges (not the
+record); `r15_queue_ready64.png` shows Queue rows with their real 64 px covers
+and no record cells.
+
+### R15.3 Strict compiles and required builds (Hyperion, nice -n10)
+
+Strict host and strict MIPS compile of `hosttest.cpp` (`-std=gnu++17 -O2 -g
+-pthread -DHALO_BOARD_HIBY -DHALO_R3PRO -Wall -Wextra -Wpedantic
+-Wno-unknown-pragmas -Wno-ignored-pragmas`; staged Halo includes; host `c++`,
+MIPS `zig c++ -target mipsel-linux-musleabihf -mcpu=mips32r2+nomadd4
+-static`):
+
+```text
+host_rc=0 host_warnings=0 hosttest_host.o=4,893,768 B
+mips_rc=0 mips_warnings=0 hosttest_mips.o=5,326,792 B
+git diff --check: clean
+```
+
+Default build (fresh scratch output, Hyperion, nice -n10; base `bc08bba`
+therefore 32 sources for default, 31 for core: includes `lib_thumb.c` +
+`ui3_lockctl`):
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r15-cover/default \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 32 sources for host
+build.sh: linked .../ui3/r15-cover/default/host/halo_host
+build.sh: compiled 32 sources for mips
+build.sh: linked .../ui3/r15-cover/default/mips/hibyui
+default_rc=0
+default host/halo_host = 4,097,704 B
+default mips/hibyui    = 10,037,804 B
+```
+
+Core build (fresh scratch outputs, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=/private/tmp/.../ui3/r15-cover/core \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r15-cover/corebuild \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 31 sources for host
+build.sh: building app/core plain -> .../ui3/r15-cover/core/plain/libcore.a
+== plain: 263 objects, 8 programs
+build.sh: linked .../ui3/r15-cover/corebuild/host/halo_host
+build.sh: compiled 31 sources for mips
+build.sh: building app/core mips -> .../ui3/r15-cover/core/mips/libcore.a
+== mips: 263 objects, 8 programs
+build.sh: linked .../ui3/r15-cover/corebuild/mips/hibyui
+core_rc=0
+core host/halo_host     = 6,039,720 B
+core mips/hibyui        = 17,101,096 B
+core plain/libcore.a    = 2,872,992 B
+core mips/libcore.a     = 13,743,556 B
+```
+
+(The r14 size table was measured at `4f09b47`, before `bc08bba` added
+`lib_thumb.c` and `ui3_lockctl`; these are the current-tree sizes, not a pure
+cover-fix delta.)
+
+Memory note (measured `nm -S` on default MIPS
+`ui2_screens_library.cpp.o` + source): album 64->120 fallback buffer
+`g_cover120_fb` = 120*120*2 = **28,800 B** (`0x7080`); 11 B bookkeeping
+(art 4, builds 4, valid 1, ox/oy 1+1) beside it = 28,811 B module statics.
+`ui2_cover64_scale` stack scratch is `3 * 360 * 4 = 4,320 B` per call (source,
+not a static). NP reuses the existing `g_np_px` (194,688 B; no new NP array,
+`g_np_side_px`/`g_np_big_px` unchanged); fake provider unchanged (no new
+buffers).
+
+### R15.4 Limits / gaps
+
+- Host-only, same as previous rounds: no device/adb/touch/audio/panel timing.
+  `HIBY_CORE=1` was built/linked only, not run under hosttest.
+- The fake `hui_fake_set_art_unavailable(1)` is global (all sizes including
+  64), so the "all larger sizes fail while 64 ready" path is exercised by
+  preloading the app 64 px cache for the new art, then setting the fake
+  unavailable (only 312/240/360 hit the fake and fail; 64 is served from the
+  app cache). No UI edit was made for a per-size fake failure hook.
+- 240/360 startup fallback is no longer reachable with no old cover when 64 is
+  ready (intended: 64 placeholder sets old-cover-up and only 312 is requested);
+  the existing 240/360 fallback blocks remain covered with an old cover up and
+  preloaded app caches + art unavailable, and are unchanged.
+- NP `np_record_mismatch` checks the whole visible cover rect (interior +
+  darkened 1 px edges) against the shipped `cover_312` record; no screenshot/
+  OCR comparison is used. All cover checks compare against the independent
+  reference implemented in hosttest or exact source/output pixels.
+- No new UI bug/mismatch found in the cover-on-demand changes; all explicit
+  no-record-while-64-ready checks pass in every frame tested.

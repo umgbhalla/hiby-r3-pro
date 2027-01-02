@@ -485,13 +485,34 @@ bool ensure_np_dark() {
   return true;
 }
 
+// Startup / first song placeholder while 312 is arriving: enlarge the ready
+// 64 px cover into g_np_px once (bilinear, screen-anchored Bayer at the crop's
+// screen origin 24, 87). A real 240/312/360 cover replaces it later.
+bool np_show_cover64(Ui2App &app, uint32_t art, bool &changed) {
+  if (!art) return false;
+  if (g_np_valid && g_np_show_cover && g_np_disp_art == art && g_np_src_px == 64 &&
+      g_np_media_valid && !g_np_media_default && g_np_media_art == art)
+    return true;
+  const uint16_t *src = ui2_cover_get(app, art, 64);
+  if (!src) return false;
+  ui2_cover64_scale(src, g_np_px, kCoverSize, kCoverX, kCoverY - kCoverCrop);
+  g_np_src_px = 64;
+  g_np_valid = true;
+  g_np_show_cover = true;
+  g_np_disp_art = art;
+  build_np_media(art, false, g_np_px, kCoverSize);
+  changed = true;
+  return true;
+}
+
 // Store a fetched cover (312 exact, or 240/360 stretched once) and rebuild the
 // shared field and side strips. 312 always replaces 240/360; lower sizes never
-// downgrade an already displayed cover for the same art.
+// downgrade an already displayed cover for the same art, except the 64 px
+// startup placeholder which any real cover replaces.
 void np_store_cover(uint32_t art, int kind, const uint16_t *src, bool &changed) {
   np_clear_fail(art, 0);
   if (g_np_valid && g_np_show_cover && g_np_disp_art == art) {
-    if (g_np_src_px == 312 || kind != 312) {
+    if (g_np_src_px != 64 && (g_np_src_px == 312 || kind != 312)) {
       if (!(g_np_media_valid && !g_np_media_default && g_np_media_art == art)) {
         if (build_np_media(art, false, g_np_px, kCoverSize)) changed = true;
       }
@@ -532,7 +553,9 @@ void np_wait_placeholder(uint32_t art, bool old_cover_up, bool &changed) {
 }
 
 // No size available any more: drop a stale cover and use the default record.
+// A 64 px placeholder for this art is a real cover: keep it.
 void np_fail_to_default(uint32_t art, bool &changed) {
+  if (g_np_valid && g_np_show_cover && g_np_src_px == 64 && g_np_disp_art == art) return;
   const bool had = g_np_valid || g_np_show_cover || g_np_disp_art != 0;
   g_np_valid = false;
   g_np_show_cover = false;
@@ -601,7 +624,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
     g_np_wait_mask = 0;
     g_np_probe = true;
   }
-  const bool old_cover_up = g_np_valid && g_np_show_cover && g_np_disp_art != 0;
+  bool old_cover_up = g_np_valid && g_np_show_cover && g_np_disp_art != 0;
 
   if (g_np_wait_mask && g_np_wait_art != art) {
     g_np_wait_mask = 0;
@@ -638,6 +661,10 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   }
   g_np_probe = false;
   const uint8_t ready = np_ready_bits(art);
+
+  // No old cover up: while 312 (or the fallbacks) is still arriving show the
+  // ready 64 px cover enlarged once instead of flashing the default record.
+  if (!old_cover_up && np_show_cover64(app, art, changed)) old_cover_up = true;
 
   // 312 first, always. Skip the call while already waiting on 312 unless the
   // provider cleared it or an event says 312 arrived; a failed event lets the

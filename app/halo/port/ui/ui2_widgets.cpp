@@ -53,6 +53,70 @@ static inline uint16_t blend565(uint16_t dst, uint16_t src, int a255) {
   return (uint16_t)(((t | (t >> 16)) + (sp | (sp >> 16))) & 0xFFFFu);
 }
 
+// Cover fallback: 64 px cover enlarged with bilinear sampling and the fixed
+// screen-anchored 4x4 Bayer pattern (same table/formula as ui2_draw.cpp).
+void ui2_cover64_scale(const uint16_t *src64, uint16_t *dst, int size, int origin_x, int origin_y) {
+  if (!src64 || !dst || size <= 0 || size > 360) return;
+  static const uint8_t kBay[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  int sx0[360], sx1[360], sf[360];
+  const int den = 2 * size;
+  for (int x = 0; x < size; x++) {
+    int num = (2 * x + 1) * 64 - size;
+    int s, rem;
+    if (num <= 0) {
+      s = 0; rem = 0;
+    } else if (num >= 63 * den) {
+      s = 63; rem = 0;
+    } else {
+      s = num / den; rem = num % den;
+    }
+    sx0[x] = s;
+    sx1[x] = s < 63 ? s + 1 : 63;
+    sf[x] = rem;
+  }
+  for (int y = 0; y < size; y++) {
+    int num = (2 * y + 1) * 64 - size;
+    int sy, rem_y;
+    if (num <= 0) {
+      sy = 0; rem_y = 0;
+    } else if (num >= 63 * den) {
+      sy = 63; rem_y = 0;
+    } else {
+      sy = num / den; rem_y = num % den;
+    }
+    const int sy1 = sy < 63 ? sy + 1 : 63;
+    const int wy0 = den - rem_y, wy1 = rem_y;
+    const uint16_t *r0 = src64 + sy * 64;
+    const uint16_t *r1 = src64 + sy1 * 64;
+    uint16_t *drow = dst + y * size;
+    const int py = (origin_y + y) & 3;
+    for (int x = 0; x < size; x++) {
+      const int x0 = sx0[x], x1 = sx1[x];
+      const int wx0 = den - sf[x], wx1 = sf[x];
+      const uint16_t a = r0[x0], b = r0[x1], c = r1[x0], d = r1[x1];
+      const int w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+      const int tot = den * den, half = tot / 2;
+      const int r = (((a >> 11) & 31) * 255 / 31 * w00 + (((b >> 11) & 31) * 255 / 31) * w01 +
+                     (((c >> 11) & 31) * 255 / 31) * w10 + (((d >> 11) & 31) * 255 / 31) * w11 +
+                     half) / tot;
+      const int g = (((a >> 5) & 63) * 255 / 63 * w00 + (((b >> 5) & 63) * 255 / 63) * w01 +
+                     (((c >> 5) & 63) * 255 / 63) * w10 + (((d >> 5) & 63) * 255 / 63) * w11 +
+                     half) / tot;
+      const int bl = (((a & 31) * 255 / 31) * w00 + ((b & 31) * 255 / 31) * w01 +
+                      ((c & 31) * 255 / 31) * w10 + ((d & 31) * 255 / 31) * w11 + half) / tot;
+      const int B = kBay[py][(origin_x + x) & 3];
+      const int t = ((2 * B + 1) * 255) / 32;
+      int r5 = (r * 31 + t) / 255;
+      int g6 = (g * 63 + t) / 255;
+      int b5 = (bl * 31 + t) / 255;
+      if (r5 > 31) r5 = 31;
+      if (g6 > 63) g6 = 63;
+      if (b5 > 31) b5 = 31;
+      drow[x] = HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+    }
+  }
+}
+
 void ui2_fill_alpha(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha) {
   if (alpha <= 0 || x1 < x0 || y1 < y0) return;
   if (alpha >= 255) {

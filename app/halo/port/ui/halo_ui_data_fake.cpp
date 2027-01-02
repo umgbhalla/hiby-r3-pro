@@ -1964,7 +1964,9 @@ const uint16_t *fake_art(uint32_t art, int px) {
   if (!art || !art_px_valid(px)) return nullptr;
   g_art_requests++;
   if (g_art_unavailable) return nullptr;
-  if (g_delay_frames <= 0) {
+  // Round 14 follow-up: core lib_thumb serves every 64 px cover at once (made
+  // before during scan), so the fake never delays 64 either.
+  if (g_delay_frames <= 0 || px == 64) {
     int slot = 0;
     if (!art_cache_lookup(art, px, &slot)) return nullptr;
     // Recompute slot pointer directly.

@@ -218,6 +218,16 @@ static CoverRef g_covrefs[12];
 static int g_covrefs_n;
 static int g_covrefs_next;
 
+// Album header fallback while the 120 px cover is still arriving: the ready
+// 64 px cover enlarged once into a 120 x 120 buffer (bilinear, screen-anchored
+// Bayer). Rebuilt only for a new art or another origin phase (4 positions), so
+// a standing header does no per-frame work. 28,800 B.
+static uint16_t g_cover120_fb[120 * 120];
+static uint32_t g_cover120_fb_art;
+static uint8_t g_cover120_fb_valid;
+static uint8_t g_cover120_fb_ox, g_cover120_fb_oy;
+static uint32_t g_cover120_fb_builds;
+
 static void covref_reset() {
   g_covrefs_n = 0;
   g_covrefs_next = 0;
@@ -265,8 +275,31 @@ static void draw_thumb64(Ui2App &app, uint32_t art, int x, int y) {
 static void draw_cover120(Ui2App &app, uint32_t art, int x, int y) {
   const uint16_t *px = nullptr;
   if (art && !covref_find(art, 120, &px)) px = ui2_cover_get(app, art, 120);
-  if (px) draw_px_image_clipped(px, 120, 120, x, y);
-  else ui2_pic_draw_name("cover_120", x, y);
+  if (px) {
+    draw_px_image_clipped(px, 120, 120, x, y);
+    return;
+  }
+  // No 120 px cover yet: enlarge the ready 64 px cover instead of flashing the
+  // default record. The record is drawn only when there is no cover at all.
+  if (art) {
+    const uint16_t *p64 = nullptr;
+    if (!covref_find(art, 64, &p64)) p64 = ui2_cover_get(app, art, 64);
+    if (p64) {
+      const uint8_t ox = (uint8_t)(x & 3), oy = (uint8_t)(y & 3);
+      if (!(g_cover120_fb_valid && g_cover120_fb_art == art && g_cover120_fb_ox == ox &&
+            g_cover120_fb_oy == oy)) {
+        ui2_cover64_scale(p64, g_cover120_fb, 120, x, y);
+        g_cover120_fb_builds++;
+        g_cover120_fb_art = art;
+        g_cover120_fb_ox = ox;
+        g_cover120_fb_oy = oy;
+        g_cover120_fb_valid = 1;
+      }
+      draw_px_image_clipped(g_cover120_fb, 120, 120, x, y);
+      return;
+    }
+  }
+  ui2_pic_draw_name("cover_120", x, y);
 }
 
 // ---------------------------------------------------------------------------
@@ -2413,6 +2446,10 @@ static void prefetch_visible_covers(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     if (pv.album_art && hdr_y + 156 > 32 && hdr_y < HALO_H) {
       const uint16_t *p = ui2_cover_get(app, pv.album_art, 120);
       covref_put(pv.album_art, 120, p);
+      if (!p) {
+        const uint16_t *p64 = ui2_cover_get(app, pv.album_art, 64);
+        covref_put(pv.album_art, 64, p64);
+      }
     }
     return;
   }
@@ -2978,6 +3015,13 @@ void ui2_group_library_tick(Ui2App &app, float dt) {
 // Hidden test hook (read-only): returns the fading row v of the top library
 // page, or -1 when no return-row fade is active; *fade gets 1..0. Added for
 // host harness/hosttest timing checks without exposing LibPriv in a header.
+// Hidden read-only hook: number of times the 64 -> 120 header fallback buffer
+// was built (used by hosttest to check it is built once while the header
+// stands and only rebuilt on a new art or a 1 px sheet phase change).
+extern "C" uint32_t ui2_group_library_test_cover120_builds(void) {
+  return g_cover120_fb_builds;
+}
+
 extern "C" int ui2_group_library_test_selected_fade(float *fade) {
   if (fade) *fade = 0.0f;
   Ui2Page *top = ui2_nav_top();
