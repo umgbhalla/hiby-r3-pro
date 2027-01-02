@@ -45,20 +45,21 @@ A start takes about 0.4 s at a normal volume, not the 0.2 s that CORE-SPEC guess
 | volume written again at 300 and 1000 ms | every 50 ms for 1 s, then every second | a late job would otherwise play loud for up to 0.7 s, and one later than 1 s for good |
 | 255 written once after settling | every 10 ms while settling | the same |
 | Bluetooth config in `/data/hibyui/core/bt/` | `/tmp/hibyui-bt.conf` | no flash writes |
-| no lock across a device write | the stream lock is held for one bounded sink call, 20 ms at most | only a stop waits for it. Volume changes use another lock |
+| no lock across a device write | the stream lock is held for one bounded sink call, 20 ms at most | only a stop waits for it. `out_set_volume` never does: on every port it takes the volume lock alone |
 | USB is card 3 | the card whose driver is `USB-Audio` | the number is not certain (U3) |
 
 ## Limits
 
 - **Rates.** Analog 32 to 384 kHz, S/PDIF up to 192, Bluetooth 44.1 and 48. 88.2 and 96 for LDAC are not offered, because this layer does not know the codec. USB: what the DAC reports when it is routed.
-- **Periods.** Stock sizes, 4 periods, never more than 127.
+- **Periods.** Stock sizes, 4 periods, never more than 127. A digital port gets less sound queued ahead, so that a lower volume is heard soon. A stream with two periods used to wait for ever at its start; it now starts.
 - **Other DACs.** Only the ES9218/ES9219 driver is accepted, known by its controls. On a CS43131 player every jack is refused and no register is touched. USB and Bluetooth still work there.
 - **DoP** on the jacks is allowed but unproven (D2). On S/PDIF and USB it has no volume, so it starts only at volume 100, high gain, balance 0. Otherwise: `CORE_ERR_UNSAFE`, and the engine converts to PCM.
 - **Native DSD** is refused by `out_start` until D1. The sink can already do it: 8 bytes a frame from the engine, two 4-byte frames for the kernel. If D1 shows a different word size, change `unit` in `out_alsa.c`.
 - **S/PDIF, USB and Bluetooth have no register to silence them.** A stop waits for the running sink call and then drops the stream: up to about 20 ms, plus a process to end for Bluetooth.
 - **The USB DAC's own volume control is left alone.** We scale the samples.
 - **Bluetooth position** is a guess from the clock, with 0.2 s of delay assumed until B2.
-- **Crash handlers** need the program's own handlers to be installed first. `kill -9` cannot be caught: the kernel then closes the stream and mutes **(inferred, S7)**.
+- **A pause on S/PDIF, USB or Bluetooth cuts the sound at full level** and may click. Samples that are queued cannot be changed without rewinding the kernel's buffer, which nobody has tried on this kernel.
+- **Crash handlers** cover twelve signals, SIGXCPU among them: the kernel sends it to a real-time thread that runs for 3 s without a pause. They need the program's own handlers to be installed first. `kill -9` cannot be caught: the kernel then closes the stream and mutes **(inferred, S7)**.
 - **What no code can fix:** if every kernel call fails right after a port change, an ES9219 stays on at full level with nothing playing. The tests count these cases.
 
 - **A volume write that fails** makes the output quiet before anybody else can touch the volume (bus #589), in `out_set_volume` and between writes.
@@ -89,21 +90,25 @@ position                1636 checks, 0 failed
 rates                    821 checks, 0 failed
 digital                  136 checks, 0 failed
 dsd                      240 checks, 0 failed
+dopmarkers              1828 checks, 0 failed
+digitalqueue            1965 checks, 0 failed
+volumewaits               36 checks, 0 failed
+twoperiods               142 checks, 0 failed
 refusals                  51 checks, 0 failed
 wav                       33 checks, 0 failed
 paced                     13 checks, 0 failed
 bluetooth                 22 checks, 0 failed
-emergency                 22 checks, 0 failed
-random                 33900 checks, 0 failed
-threads: 243 writes, 24 cancelled, slowest halt 19.9 ms (host)
+emergency                 34 checks, 0 failed
+random                 33923 checks, 0 failed
+threads: 251 writes, 24 cancelled, slowest halt 20.4 ms (host)
 threads                   91 checks, 0 failed
-PASSED: 263137 checks, 0 failed
+PASSED: 267143 checks, 0 failed
 == host, ThreadSanitizer, the thread test
-threads: 233 writes, 24 cancelled, slowest halt 19.4 ms (host)
+threads: 214 writes, 24 cancelled, slowest halt 19.9 ms (host)
 threads                   91 checks, 0 failed
 PASSED: 91 checks, 0 failed
 == mips
--rwxr-xr-x@ 1 zeus  wheel  256840 Jan  2 01:10 WORKDIR/mips/test_output
+269236 bytes  WORKDIR/mips/test_output
 OK
 ```
 
@@ -126,7 +131,9 @@ Two checks outside this file found five more mistakes. All are fixed, and each f
 - The thread test failed once on a busy Mac. The 10 ms between two louder steps were counted from before the register write, so a thread that lost the CPU there could take the next step too early.
 - tla-output checked a model of the code (`docs/design/tla/Output.tla`). A failed volume write was counted as an underrun, so the engine started again. An unmute job in the last 0.2 ms of settling was missed at volume 0. One during the silence at the end of a track was corrected late. One more than 1 s after the start was never corrected.
 
-**From core-testkit**, on the final code, under ASan and UBSan on the Mac: `test_safety` passes (250 kernel calls, each made to fail once, 23807 checks) and so does `test_engine` (636 checks, the engine on top of this output).
+Four tests came with the review fixes of 2027-01-02, and each fails on the code before: `dopmarkers` (the two DoP markers take turns across every stop), `digitalqueue` (how much sound waits on a digital port), `volumewaits` (volume down returns at once while a write is held up) and `twoperiods`. `emergency` now has all twelve signals. `engine/test/test_hearing.c` runs the engine on this output and the mock kernel.
+
+**From core-testkit**, on the code before those fixes, under ASan and UBSan on the Mac: `test_safety` passes (250 kernel calls, each made to fail once, 23807 checks) and so does `test_engine` (636 checks, the engine on top of this output).
 
 **On mips:** an earlier build of the tests ran under `qemu-mipsel -cpu 24Kf`, in user mode. `volume`, `underrun`, `position`, `rates`, `digital`, `dsd`, `refusals`, `wav`, `bluetooth` and `emergency` passed. `latejob` ran out of its 100 s. `threads` failed two speed limits (no write got through, slowest stop 1.0 s), because the emulation was too slow on a busy Mac. Those limits are looser now. `start`, `faults` and `random` were not tried. **The final code has not run on mips at all:** it builds, but the sample copy loop, the ramp clock and the fixes above are newer than that run. Check T1 covers it.
 

@@ -21,10 +21,11 @@ for f in $THIRD; do
 done
 for f in $SRC; do
     n=$(basename "$f" .c)
-    clang -std=c11 $WARN $SAN $INC -c "$f" -o "$OUT/host/$n.o"
+    clang -std=c11 $WARN $SAN $INC -Dmalloc=t_malloc -Dcalloc=t_calloc -Drealloc=t_realloc -c "$f" -o "$OUT/host/$n.o"
     clang -std=c11 $WARN -O2 $INC -c "$f" -o "$OUT/fast/$n.o"
     zig cc -std=c11 $WARN $MIPS $INC -c "$f" -o "$OUT/mips/$n.o"
 done
+clang -std=c11 $WARN $SAN -c "$L/test/fail_alloc.c" -o "$OUT/host/fail_alloc.o"
 echo "compile host+mips: ok"
 
 clang -std=c11 $WARN $SAN $INC "$L/test/test_library.c" "$OUT"/host/*.o -lpthread -o "$OUT/test_library"

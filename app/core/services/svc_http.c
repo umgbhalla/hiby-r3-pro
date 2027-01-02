@@ -183,6 +183,32 @@ static const char *header(const char *line, const char *name)
     return line + strspn(line, " \t");
 }
 
+/* Where a Location header leads. It may be a whole address or only a part of one. */
+static int follow(http *h, const char *next)
+{
+    char full[2600];
+    size_t n = strcspn(next, ":/?#"), dir = strcspn(h->path, "?");
+    int v6 = strchr(h->host, ':') != NULL;
+    const char *l = v6 ? "[" : "", *r = v6 ? "]" : "";
+    if (next[n] == ':') return parse_url(h, next);
+    if (next[0] == '/' && next[1] == '/') {
+        snprintf(full, sizeof full, "http:%s", next);
+    } else if (next[0] == '/') {
+        snprintf(full, sizeof full, "http://%s%s%s:%s%s", l, h->host, r, h->port, next);
+    } else {
+        if (next[0] != '?') while (dir && h->path[dir - 1] != '/') dir--;      /* beside the page that said it */
+        for (;;) {
+            if (!strncmp(next, "./", 2)) { next += 2; continue; }
+            if (strncmp(next, "../", 3)) break;
+            next += 3;
+            if (dir > 1) dir--;
+            while (dir > 1 && h->path[dir - 1] != '/') dir--;
+        }
+        snprintf(full, sizeof full, "http://%s%s%s:%s%.*s%s", l, h->host, r, h->port, (int)dir, h->path, next);
+    }
+    return parse_url(h, full);
+}
+
 /* Connects and reads the headers for h->want. Follows redirects. */
 static int request(http *h)
 {
@@ -241,14 +267,7 @@ static int request(http *h)
         }
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             if (!next[0]) return CORE_ERR_CORRUPT;
-            if (next[0] == '/' && next[1] != '/') {
-                char full[1400];
-                snprintf(full, sizeof full, "http://%s%s%s:%s%s", v6 ? "[" : "", h->host, v6 ? "]" : "", h->port, next);
-                rc = parse_url(h, full);
-            } else {
-                rc = parse_url(h, next);
-            }
-            if (rc) return rc;
+            if ((rc = follow(h, next))) return rc;
             continue;
         }
         if (status == 404 || status == 410) return CORE_ERR_NOENT;

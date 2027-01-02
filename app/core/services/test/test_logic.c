@@ -26,11 +26,16 @@ static void t_battery(void)
     fake_start();
     CHECK_INT(status().battery, 80);
     CHECK_INT(status().charging, 0);
-    CHECK_INT(status().cards, 1);
+    CHECK_INT(status().cards, 0);                        /* whatever was mounted before us is mounted anew */
     CHECK_INT(status().jacks, JACK_HEADSET);
     CHECK_STR(fake_get(SYS_LED), "0");                   /* the boot light goes off */
     CHECK_INT(F.ev_n, 0);                                /* what is there at start is no news */
     CHECK_INT(said("axp"), 0);
+    run_for(1100);
+    CHECK_INT(said("umount /mnt/sd_0 lazy"), 1);
+    CHECK_INT(said("\nmount /dev/mmcblk0p1 /mnt/sd_0"), 1);
+    CHECK_INT(status().cards, 1);
+    ev_clear();
 
     fake_put(SYS_BATTERY "status", "Charging\n");
     fake_put(SYS_USB_ON, "1\n");
@@ -252,10 +257,20 @@ static void t_jack(void)
     CHECK_INT(evs(SVC_EV_JACK), 1);                      /* in the same call, no step needed */
     CHECK_INT(ev_last(SVC_EV_JACK)->value, 0);
     CHECK_INT(cfg_get(CFG_LINEOUT), 0);
+    cfg_set(CFG_LINEOUT, 1);                             /* with nothing plugged in: the next plug may be headphones */
+    uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=headset|SWITCH_STATE=1");
+    CHECK_INT(cfg_get(CFG_LINEOUT), 0);
+    cfg_set(CFG_LINEOUT, 1);
+    uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=headset|SWITCH_STATE=0");
+    CHECK_INT(cfg_get(CFG_LINEOUT), 0);
+    ev_clear();
+    uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=headset|SWITCH_STATE=1");
+    uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=headset|SWITCH_STATE=0");
+    ev_clear();
     uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=balance|SWITCH_STATE=1");
     CHECK_INT(status().jacks, JACK_BALANCED);
     uevent("c@/x|ACTION=change|SUBSYSTEM=switch|SWITCH_NAME=other|SWITCH_STATE=1");
-    CHECK_INT(evs(SVC_EV_JACK), 2);
+    CHECK_INT(evs(SVC_EV_JACK), 1);
     fake_put("/sys/class/switch/headset/state", "0");
     fake_put("/sys/class/switch/balance/state", "1");
     fake_put("/sys/class/switch/spdif/state", "1");      /* an event we missed */
@@ -291,7 +306,9 @@ static void t_card(void)
 {
     begin();
     fake_start();
-    run_for(0);
+    run_for(1100);
+    log_clear();
+    ev_clear();
     CHECK_INT(status().card_free, 1000);
     CHECK_INT(status().card_size, 5000);
 

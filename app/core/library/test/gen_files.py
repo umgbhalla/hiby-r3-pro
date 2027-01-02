@@ -50,7 +50,8 @@ big = put_root("big.ppm", b"P6\n2048 1536\n255\n" + bytes(c for row in pixels(20
 cj = shutil.which("cjpeg")
 if cj:
     for name, args, src in (("base.jpg", ["-baseline"], ppm), ("prog.jpg", ["-progressive"], ppm),
-                            ("progbig.jpg", ["-progressive"], big), ("gray.jpg", ["-grayscale"], ppm),
+                            ("progbig.jpg", ["-progressive"], big), ("big444.jpg", ["-baseline", "-sample", "1x2,1x2,1x2"], big),
+                            ("big420.jpg", ["-baseline", "-sample", "2x2,1x2,1x2"], big), ("gray.jpg", ["-grayscale"], ppm),
                             # as ffmpeg writes 4:4:4 and 4:2:2: legal, but tjpgd refuses chroma that is not 1x1
                             ("j444.jpg", ["-baseline", "-sample", "1x2,1x2,1x2"], ppm),
                             ("j422.jpg", ["-baseline", "-sample", "2x2,1x2,1x2"], ppm)):
@@ -150,6 +151,33 @@ put("Cue/Album/CDImage.cue", ('PERFORMER "刘德华"\r\nTITLE "忘情水"\r\nREM
     '  TRACK 03 AUDIO\r\n    TITLE "第三首歌"\r\n    INDEX 01 00:20:37\r\n').encode("gbk"))
 put("Cue/Album/folder.bmp", bmp(100, 100))
 put("Cue/Album/cover.png", png(200, 200))
+
+# ---- lengths that are easy to get wrong ----
+# no Xing header, and the first five seconds are 32 kbit/s, as silence is in a file with a variable bit rate: 52.2 s
+put("Lengths/vbr.mp3", (b"\xff\xfb\x10\x00" + bytes(100)) * 200 + (b"\xff\xfb\xb0\x00" + bytes(622)) * 1800)
+# a recorder that was switched off: the size in the data chunk is 0. 2 s
+put("Lengths/cut.wav", wav(0) + bytes(88200 * 4))
+
+def atom(t, *d): return be32(8 + sum(map(len, d))) + t + b"".join(d)
+def trak(handler, scale, dur, entry):
+    return atom(b"trak", atom(b"mdia", atom(b"mdhd", bytes(12) + be32(scale) + be32(dur) + bytes(4)),
+                              atom(b"hdlr", bytes(8) + handler + bytes(13)),
+                              atom(b"minf", atom(b"stbl", atom(b"stsd", bytes(4) + be32(1) + entry)))))
+alac = atom(b"alac", bytes(4) + be32(4096) + bytes([0, 16, 40, 10, 14, 2, 0, 255]) + bytes(8) + be32(44100))
+sound = atom(b"alac", bytes(6) + b"\x00\x01" + bytes(8) + struct.pack(">HHHHI", 2, 16, 0, 0, 44100 << 16), alac)
+# the sound is 10 s. The chapter names beside it have a clock of their own, and say 100 s
+put("Lengths/chapters.m4a", atom(b"ftyp", b"M4A " + bytes(4)) + atom(b"moov", atom(b"mvhd", bytes(12) + be32(1000) + be32(100000) + bytes(80)),
+    trak(b"soun", 44100, 441000, sound), trak(b"text", 1000, 100000, atom(b"text", bytes(40)))) + atom(b"mdat", bytes(100)))
+
+# ---- names and ids ----
+# "omar jackson" and "tina thornby" have the same 32-bit hash
+for who in ("Omar Jackson", "Tina Thornby"):
+    put("Twins/%s.mp3" % who, id3([id3_frame(b"TIT2", b"\x03Song of " + who.encode()), id3_frame(b"TPE1", b"\x03" + who.encode())]) + AUDIO)
+put("Hash/#1 hit.wav", wav(441))
+put("Hash/ lead.wav", wav(441))
+put("Cue/Twice/twice.wav", wav(44100 * 4))      # two tracks that begin at the same place
+put("Cue/Twice/twice.cue", b'TITLE "Twice"\r\nFILE "twice.wav" WAVE\r\n  TRACK 01 AUDIO\r\n    TITLE "Same A"\r\n    INDEX 01 00:00:00\r\n'
+    b'  TRACK 02 AUDIO\r\n    TITLE "Same B"\r\n    INDEX 01 00:02:00\r\n  TRACK 03 AUDIO\r\n    TITLE "Same C"\r\n    INDEX 01 00:02:00\r\n')
 
 # ---- natural order, playlists, lyrics, junk ----
 for i in (1, 2, 10):

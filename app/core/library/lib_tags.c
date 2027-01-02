@@ -24,7 +24,7 @@ void lib_col_set(lib_col *c, int field, const void *p, size_t n, lib_enc enc)
     bool any = false;
     for (size_t i = 0; i < n && !any; i++) any = s[i] > ' ' && !(s[i] >= 0xFE);
     if (!any) return;
-    uint8_t *q = malloc(n);
+    uint8_t *q = lib_alloc(n);
     if (!q) return;
     memcpy(q, p, n);
     c->f[field].p = q;
@@ -192,8 +192,8 @@ void lib_id3v2(lib_col *c, int64_t off, int64_t len_max)
     size_t raw_len = 0;
     if ((flags & 0x80) && ver < 4) {               /* whole tag unsynchronised */
         if (size > (int64_t)ID3_LOAD_MAX) return;
-        raw = malloc((size_t)size);
-        clean = malloc((size_t)size);
+        raw = lib_alloc((size_t)size);
+        clean = lib_alloc((size_t)size);
         if (!raw || !clean) goto done;
         raw_len = lib_pread(c->file, off + 10, raw, (size_t)size);
         memcpy(clean, raw, raw_len);
@@ -283,7 +283,7 @@ void lib_id3v2(lib_col *c, int64_t off, int64_t len_max)
             if (!(c->flags & LIB_WANT_TEXT)) continue;
         }
         size_t want = (uint64_t)n < max ? (size_t)n : max;
-        uint8_t *d = malloc(want);
+        uint8_t *d = lib_alloc(want);
         if (!d) continue;
         size_t got = src_read(&s, data, d, want);
         if (funsync) got = deunsync(d, got);
@@ -345,7 +345,7 @@ void lib_apev2(lib_col *c)
         } else if (((fl >> 1) & 3) == 0 && vl) {
             size_t max = lib_ieq(key, "lyrics") || lib_ieq(key, "cuesheet") ? LONG_MAX_BYTES : FIELD_MAX;
             size_t want = vl < max ? vl : max;
-            uint8_t *d = malloc(want);
+            uint8_t *d = lib_alloc(want);
             if (!d) continue;
             lib_col_key(c, key, kl, d, lib_pread(c->file, val, d, want), ENC_AUTO);
             free(d);
@@ -469,7 +469,7 @@ void lib_col_finish(lib_col *c)
         else if (i == F_COMPOSER) lib_convert(t->composer, CORE_TEXT, f->p, f->len, e, false);
         else if (i == F_LYRICS || i == F_CUE) {
             size_t cap = (size_t)f->len * 3 + 1;
-            text = malloc(cap);
+            text = lib_alloc(cap);
             if (text) lib_convert(text, cap, f->p, f->len, (lib_enc)f->enc, true);
             if (i == F_LYRICS) { free(c->m->lyrics); c->m->lyrics = text; }
             else { free(c->m->cuesheet); c->m->cuesheet = text; }

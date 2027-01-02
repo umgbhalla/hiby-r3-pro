@@ -226,6 +226,13 @@ static void export_list(core_id id)
         if (lib_list_rows(G.lib, l, i, 1, &row) == 1 && row.id == id) { memcpy(name, row.title, sizeof name); break; }
     }
     lib_list_free(l);
+    /* Without a card the folder is still there, in the player's own small memory. */
+    if (name[0] && !G.music[0]) {
+        svc_status s;
+        memset(&s, 0, sizeof s);
+        if (!G.wav) svc_get_status(&s);
+        if (!(s.cards & 1)) { pl_event_out(PL_EV_NOTICE, id, CORE_ERR_NOENT, "No card to export to"); return; }
+    }
     if (name[0]) {
         for (c = name; *c; c++) if ((unsigned char)*c < 32 || strchr("/\\:*?\"<>|", *c)) *c = '_';  /* what FAT does not allow */
         if (name[0] == '.') name[0] = '_';
@@ -410,7 +417,7 @@ static void *scan_main(void *arg)
         r = lib_scan(G.lib, roots, n, force);
         pl_art_forget();
         pl_event_out(PL_EV_LIBRARY, 0, r < 0 ? r : 0, NULL);
-        if (r < 0 && r != CORE_ERR_CANCEL) pl_event_out(PL_EV_NOTICE, 0, r, r == CORE_ERR_NOSPC ? "The library is full" : core_strerror(r));
+        if (r < 0 && r != CORE_ERR_CANCEL) pl_event_out(PL_EV_NOTICE, 0, r, r == CORE_ERR_NOSPC ? "Too many songs: some are not listed" : core_strerror(r));
         pthread_mutex_lock(&G.lk);
         again = G.scan_again && !atomic_load(&G.quit);
         if (again) lib_scan_arm(G.lib);   /* asked for after the last cancel */
@@ -422,7 +429,7 @@ static void *scan_main(void *arg)
 
 void pl_scan_start(int force)
 {
-    int join;
+    int join, ok;
     pthread_mutex_lock(&G.lk);
     G.scan_force |= force;
     if (G.lent) { G.scan_held = 1; pthread_mutex_unlock(&G.lk); return; }      /* after SVC_EV_RESUMED */
@@ -432,13 +439,18 @@ void pl_scan_start(int force)
     join = G.scan_joinable;
     pthread_mutex_unlock(&G.lk);
     if (join) pthread_join(G.t_scan, NULL);   /* it has ended, this does not wait */
-    G.scan_joinable = eng_thread(&G.t_scan, 256 * 1024, scan_main, NULL) >= 0;
-    if (!G.scan_joinable) { pthread_mutex_lock(&G.lk); G.scanning = 0; pthread_mutex_unlock(&G.lk); pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_NOMEM, core_strerror(CORE_ERR_NOMEM)); }
+    pthread_mutex_lock(&G.lk);           /* the next caller, on another thread, joins what we start here */
+    ok = G.scan_joinable = eng_thread(&G.t_scan, 256 * 1024, scan_main, NULL) >= 0;
+    if (!ok) G.scanning = 0;
+    pthread_mutex_unlock(&G.lk);
+    if (!ok) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_NOMEM, core_strerror(CORE_ERR_NOMEM));
 }
 
 void pl_scan_end(void)
 {
-    if (!G.scan_joinable) return;
+    int join;
+    pthread_mutex_lock(&G.lk); join = G.scan_joinable; pthread_mutex_unlock(&G.lk);
+    if (!join) return;
     lib_scan_cancel(G.lib);
     pthread_join(G.t_scan, NULL);
     G.scan_joinable = 0;

@@ -13,7 +13,6 @@
 #include <unistd.h>
 
 #define SCAN_DEPTH   10
-#define DIR_ENTRIES  6000u
 
 typedef struct fent {
     char    *name;
@@ -27,12 +26,14 @@ typedef struct scan {
     library        *l;
     lib_index      *x;
     const lib_index *old;     /* does not change during a scan: lib_add_file is refused */
-    uint8_t        *seen;     /* old tracks that were visited */
+    uint8_t        *seen;     /* of each old track: SEEN and so on */
     int             force;
     lib_buf         bad;      /* directories that could not be read, NUL separated */
     lib_scan_status st;
     uint64_t        last_ms;
 } scan;
+
+enum { SEEN = 1, TAKEN = 2, KEEP = 4 };   /* visited; its id belongs to a new one; could not be read, so keep what we knew */
 
 static bool cancelled(const scan *s) { return atomic_load(&s->l->cancel) != 0; }
 
@@ -100,13 +101,16 @@ typedef struct file_ctx {
     uint32_t old_at, old_n;   /* entries of this path in the old index */
 } file_ctx;
 
-static uint32_t new_id(scan *s, const file_ctx *f, int32_t start75)
+/* What we knew of this track. Each only once: two tracks of a CUE sheet may begin at the same place. */
+static const lib_trk *old_trk(scan *s, const file_ctx *f, int32_t start75)
 {
     for (uint32_t i = 0; i < f->old_n; i++) {
-        const lib_trk *o = &s->old->t[s->old->by_path[f->old_at + i].idx];
-        if (o->start75 == start75) return o->id;
+        uint32_t k = s->old->by_path[f->old_at + i].idx;
+        if (s->old->t[k].start75 != start75 || (s->seen[k] & TAKEN)) continue;
+        s->seen[k] |= TAKEN;
+        return &s->old->t[k];
     }
-    return s->l->next_id++;   /* nobody else takes ids while a scan runs */
+    return NULL;
 }
 
 static lib_trk *add_trk(scan *s, const file_ctx *f, int32_t start75)
@@ -121,13 +125,10 @@ static lib_trk *add_trk(scan *s, const file_ctx *f, int32_t start75)
     t->size_hi = (uint8_t)((uint64_t)f->size >> 32);
     t->stamp = f->stamp;
     t->mtime = f->mtime;
-    t->gen = s->x->gen;
     t->start75 = start75;
-    t->id = new_id(s, f, start75);
-    for (uint32_t i = 0; i < f->old_n; i++) {
-        const lib_trk *o = &s->old->t[s->old->by_path[f->old_at + i].idx];
-        if (o->start75 == start75) t->gen = o->gen;    /* it was added back then */
-    }
+    const lib_trk *o = old_trk(s, f, start75);
+    t->id = o ? o->id : s->l->next_id++;      /* nobody else takes ids while a scan runs */
+    t->gen = o ? o->gen : s->x->gen;          /* it was added back then */
     s->st.tracks++;
     return t;
 }
@@ -201,15 +202,26 @@ static int io_seek(void *ctx, int64_t pos)
     return CORE_OK;
 }
 
+/* The file is there but could not be read: a bad contact or no memory, not the end of the song. */
+static bool unread(scan *s, const file_ctx *f, int err)
+{
+    s->st.failed++;
+    if (err == CORE_ERR_NOMEM) s->x->nomem = true;
+    if (err == CORE_ERR_UNSUPP) return false;            /* it was read, and it is no music (any more) */
+    for (uint32_t i = 0; i < f->old_n; i++) s->seen[s->old->by_path[f->old_at + i].idx] |= KEEP;
+    return f->old_n > 0;
+}
+
 static void add_sacd(scan *s, const file_ctx *f)
 {
     io_ctx c = { .pos = 0 };
-    if (lib_fopen(&c.f, f->path) != CORE_OK) { s->st.failed++; return; }
+    int err = lib_fopen(&c.f, f->path);
+    if (err != CORE_OK) { (void)unread(s, f, err); return; }
     dec_io io = { &c, io_read, io_seek, c.f.size };
     dsd_iso_track *tr = calloc(LIB_CUE_TRACKS, sizeof *tr);
     char album[CORE_TEXT] = "";
     int n = tr ? dsd_iso_tracks(&io, tr, LIB_CUE_TRACKS, album) : CORE_ERR_NOMEM;
-    if (n <= 0) s->st.failed++;
+    if (n <= 0) (void)unread(s, f, n);
     for (int i = 0; i < n && i < LIB_CUE_TRACKS; i++) {
         lib_trk *t = add_trk(s, f, tr[i].start75);
         if (!t) break;
@@ -259,11 +271,11 @@ static bool reuse(scan *s, const file_ctx *f)
 
 static void mark_seen(scan *s, const file_ctx *f)
 {
-    for (uint32_t i = 0; i < f->old_n; i++) s->seen[s->old->by_path[f->old_at + i].idx] = 1;
+    for (uint32_t i = 0; i < f->old_n; i++) s->seen[s->old->by_path[f->old_at + i].idx] |= SEEN;
 }
 
 /* ---- one directory ---- */
-typedef struct node { const char *path; uint32_t idx; char art[64]; } node;
+typedef struct node { const char *path; uint32_t idx; char art[64]; bool lost; } node;   /* lost: a CUE sheet could not be read */
 
 static uint32_t folder_of(scan *s, node *d)
 {
@@ -313,8 +325,11 @@ static void do_cue(scan *s, node *d, fent *e, uint32_t n, const fent *sheet)
 {
     char cpath[CORE_PATH], apath[CORE_PATH];
     if (!lib_join(cpath, sizeof cpath, d->path, sheet->name)) return;
+    lib_read_failed = false;
     char *text = lib_load_text(cpath, 256u << 10);
+    if (!text && lib_read_failed) { d->lost = true; return; }
     lib_cue *q = malloc(sizeof *q);
+    if (!q) s->x->nomem = true;
     if (text && q && lib_cue_parse(text, q) > 0) {
         for (int k = 0; k < q->n_files; k++) {
             int i = find_audio(e, n, q->files[k]);
@@ -328,10 +343,14 @@ static void do_cue(scan *s, node *d, fent *e, uint32_t n, const fent *sheet)
             if (reuse(s, &f)) continue;
             uint32_t before = s->x->n;
             lib_meta m;
-            if (lib_meta_read(apath, &m, 0) == CORE_OK) add_cue_tracks(s, &f, q, k, &m);
-            else s->st.failed++;
+            int err = lib_meta_read(apath, &m, 0);
+            if (m.read_failed && f.old_n) err = CORE_ERR_IO;     /* what we have is better than half of it */
+            if (m.read_failed) f.stamp ^= 1;                     /* and a new one is read again by the next scan */
+            bool keep = false;
+            if (err == CORE_OK) add_cue_tracks(s, &f, q, k, &m);
+            else keep = unread(s, &f, err);
             lib_meta_free(&m);
-            if (s->x->n == before) { e[i].covered = 0; s->st.files--; }   /* a sheet that does not fit */
+            if (s->x->n == before && !keep) { e[i].covered = 0; s->st.files--; }   /* a sheet that does not fit */
         }
     }
     free(q);
@@ -345,12 +364,17 @@ static void do_audio(scan *s, node *d, const fent *e)
     if (!file_begin(s, d, e, path, &f, 0, 0)) return;
     s->st.files++;
     if (reuse(s, &f)) return;
+    if (d->lost && f.old_n) { (void)unread(s, &f, CORE_ERR_IO); return; }   /* it may be one that the sheet cuts up */
     if (lib_ieq(lib_ext(e->name), "iso")) { add_sacd(s, &f); return; }
     lib_meta m;
-    if (lib_meta_read(path, &m, LIB_WANT_TEXT) != CORE_OK) {
-        s->st.failed++;
+    int err = lib_meta_read(path, &m, LIB_WANT_TEXT);
+    if (m.read_failed && f.old_n) err = CORE_ERR_IO;             /* what we have is better than half of it */
+    if (m.read_failed) f.stamp ^= 1;                             /* and a new one is read again by the next scan */
+    if (err != CORE_OK) {
+        (void)unread(s, &f, err);
     } else {
         lib_cue *q = m.cuesheet ? malloc(sizeof *q) : NULL;
+        if (m.cuesheet && !q) s->x->nomem = true;
         uint32_t before = s->x->n;
         if (q && lib_cue_parse(m.cuesheet, q) > 1 && q->n_files <= 1) add_cue_tracks(s, &f, q, -1, &m);
         if (s->x->n == before) {
@@ -363,12 +387,12 @@ static void do_audio(scan *s, node *d, const fent *e)
 }
 
 /* "x.lrc" beside "x.flac". Looked up on every scan: the text may arrive later. */
-static void mark_lrc(scan *s, uint32_t from, const fent *e, uint32_t n, const char *audio)
+static void mark_lrc(scan *s, uint32_t from, const fent *e, uint32_t n, bool any, const char *audio)
 {
     const char *ext = lib_ext(audio);
     size_t stem = strlen(audio) - strlen(ext);          /* with the dot */
     bool have = false;
-    for (uint32_t i = 0; i < n && !have && *ext; i++)
+    for (uint32_t i = 0; i < n && any && !have && *ext; i++)
         have = e[i].kind == K_LRC && strlen(e[i].name) == stem + 3 && !strncmp(e[i].name, audio, stem);
     for (uint32_t i = from; i < s->x->n; i++) {
         s->x->t[i].flags &= (uint8_t)~TF_LRC;
@@ -387,7 +411,7 @@ static int walk(scan *s, const char *path, int depth)
     fent *e = NULL;
     uint32_t n = 0, cap = 0;
     int total = 0, best_art = 100;
-    node d = { path, LIB_NONE, "" };
+    node d = { path, LIB_NONE, "", false };
     struct dirent *de;
     bool broken = false;
     errno = 0;
@@ -412,14 +436,16 @@ static int walk(scan *s, const char *path, int depth)
         if (!kind) continue;
         if (n == cap) {
             uint32_t c = cap ? cap * 2 : 64;
-            fent *q = c <= DIR_ENTRIES * 2 && n < DIR_ENTRIES ? realloc(e, c * sizeof *e) : NULL;
-            if (!q) { s->x->full = true; break; }
+            if (n >= LIB_DIR_ENTRIES) { s->x->full = broken = true; break; }   /* what is left out is not gone */
+            if (c > LIB_DIR_ENTRIES) c = LIB_DIR_ENTRIES;
+            fent *q = realloc(e, c * sizeof *e);
+            if (!q) { s->x->nomem = true; break; }
             e = q;
             cap = c;
         }
         size_t len = strlen(name) + 1;
         e[n].name = malloc(len);
-        if (!e[n].name) { s->x->full = true; break; }
+        if (!e[n].name) { s->x->nomem = true; break; }
         memcpy(e[n].name, name, len);
         e[n].size = (int64_t)st.st_size;
         e[n].mtime = (uint32_t)st.st_mtime;
@@ -434,13 +460,15 @@ static int walk(scan *s, const char *path, int depth)
     if (n) qsort(e, n, sizeof *e, cmp_fent);
     lib_scopy(s->st.folder, sizeof s->st.folder, path);
 
+    bool lrc = false;
+    for (uint32_t i = 0; i < n; i++) lrc |= e[i].kind == K_LRC;
     for (uint32_t i = 0; i < n && !cancelled(s); i++)
         if (e[i].kind == K_CUE) do_cue(s, &d, e, n, &e[i]);
     for (uint32_t i = 0; i < n && !cancelled(s); i++) {
         if (e[i].kind == K_AUDIO && !e[i].covered) {
             uint32_t from = s->x->n;
             do_audio(s, &d, &e[i]);
-            mark_lrc(s, from, e, n, e[i].name);
+            mark_lrc(s, from, e, n, lrc, e[i].name);
         }
         else if (e[i].kind == K_M3U && folder_of(s, &d) != LIB_NONE) (void)lib_ix_add_pl(s->x, d.idx, e[i].name);
         report(s, false);
@@ -484,7 +512,7 @@ static void carry_over(scan *s, const char *const *roots, const bool *complete, 
     for (uint32_t i = 0; i < o->n; i++) {
         const lib_trk *t = &o->t[i];
         if (t->flags & TF_RADIO) continue;
-        if (s->seen[i]) continue;
+        if (s->seen[i] && !(s->seen[i] & KEEP)) continue;
         char path[CORE_PATH];
         if (!lib_ix_path(o, t, path)) continue;
         bool gone = false;
@@ -492,7 +520,7 @@ static void carry_over(scan *s, const char *const *roots, const bool *complete, 
             if (complete[r] && under(path, roots[r])) gone = true;
         for (size_t p = 0; p < s->bad.len; p += strlen((char *)s->bad.p + p) + 1)
             if (under(path, (char *)s->bad.p + p)) gone = false;
-        if (cancelled(s)) gone = false;
+        if (cancelled(s) || (s->seen[i] & KEEP)) gone = false;
         if (gone) continue;
         if (t->folder != dir_old) {
             dir_old = t->folder;
@@ -537,6 +565,7 @@ int lib_scan(library *l, const char *const *roots, int n_roots, int force)
     s->seen = calloc(s->old->n ? s->old->n : 1, 1);
     if (!s->x || !s->seen) goto out;
     s->x->gen = s->old->gen + 1;
+    s->x->salt = s->old->salt;
 
     for (int r = 0; r < n_roots && !cancelled(s); r++) {
         int seen = walk(s, roots[r], 0);
@@ -546,7 +575,8 @@ int lib_scan(library *l, const char *const *roots, int n_roots, int force)
 
     carry_over(s, roots, complete, n_roots);
     lib_load_radio(l, s->x);
-    if (lib_ix_finish(s->x, false) == CORE_OK) {
+    /* Without memory the new index has holes. The old one, here and on flash, is worth more. */
+    if (!s->x->nomem && !s->bad.fail && lib_ix_finish(s->x, false) == CORE_OK) {
         lib_index *old = l->ix;
         pthread_rwlock_wrlock(&l->lock);
         l->ix = s->x;
@@ -621,8 +651,7 @@ core_id lib_add_file(library *l, const char *path)
         t->id = l->next_id++;
         id = t->id;
         if (!t->name || lib_ix_finish(x, false) != CORE_OK) {
-            x->n--;
-            (void)lib_ix_finish(x, false);
+            x->n--;                            /* the lookups are still the ones from before */
             id = 0;
         }
     }

@@ -74,7 +74,7 @@ Fuzzing, no failures at the end:
 | DSD conversion | 25001 with seed 1, 2501 with seed 2 |
 | SACD | 50001, **nothing accepted**: `dsd_iso_tracks` is not built |
 
-After the integration: 40000 rounds of decoders, mp4 and tags, 20000 of SACD and the index, 10000 of playlists and settings, 1000 of DSD conversion with seed 11. No failures.
+After the integration, and again after the review fixes of 2027-01-02: 40000 rounds of decoders, mp4 and tags, 20000 of SACD and the index, 10000 of playlists and settings, 1000 of DSD conversion with seed 11. No failures.
 
 The 100000-round runs were made while other owners were still editing, so not all of them are against the final sources. `build.sh all` repeats a short run (2000 rounds) against what is there.
 
@@ -83,7 +83,7 @@ Found by this kit and since fixed by the owner: WavPack signed overflow on damag
 ## Open problems
 
 1. **AAC asks for 9.8 MB per decoder and writes to 1.2 to 1.35 MB of it** (host, 64-bit, 16 KiB pages). `decoder.h` allows 2 MiB. The check used to count what was asked for and failed. It now counts pages that were written to, because Linux gives no RAM to the others. The test prints both numbers. It holds only while nothing locks memory (`mlockall`). On a Mac the whole 9.8 MB becomes resident, because the code also reads those pages. Measured on the player by the coordinating agent: the whole app used 4.9 MB while playing AAC. One decoder is open at a time.
-2. **Size.** `corecli` for MIPS is 1.99 MB stripped; CORE-SPEC asks for under 1.5 MB for the core. libxaac is the largest part. The Halo UI is not included.
+2. **Size.** `corecli` for MIPS is 2.0 MB stripped; CORE-SPEC asks for under 1.5 MB for the core. libxaac is the largest part. The Halo UI is not included.
 3. WMA has no decoder. SACD ISO and DST are not built.
 4. After a crash or a pulled battery the track comes back from its start. Its place is saved on pause, stop and track change only.
 5. The library names an imported playlist `mine.m3u8`, with the extension.
@@ -103,14 +103,14 @@ Found by this kit and since fixed by the owner: WavPack signed overflow on damag
 |---|---|
 | libxaac | 1061646 |
 | libopus | 200894 |
-| library | 190395 |
+| library | 195658 |
 | libvorbis | 162969 |
-| services | 126998 (+57507 bss) |
+| services | 128366 (+57531 bss) |
 | dr_flac | 108210 |
-| engine | 105754 (+22280 bss) |
-| WavPack, lossy, lossless, output, ogg, stb, dsd, tjpgd | 65413, 65191, 57338, 40363, 24153, 22996, 17210, 8192 |
+| engine | 107844 (+22336 bss) |
+| WavPack, lossy, lossless, output, ogg, stb, dsd, tjpgd | 65413, 66591, 57338, 40931, 24153, 22996, 17210, 8192 |
 
-Whole core linked and stripped: 1999924 bytes. `corecli`: 1991348.
+Whole core linked and stripped: 2010664 bytes. `corecli`: 2002104.
 
 ## Memory and CPU
 

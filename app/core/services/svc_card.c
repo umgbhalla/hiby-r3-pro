@@ -20,8 +20,9 @@ void svc_jack_set(svc_core *S, int bit, int on)
 {
     int old = S->st.jacks, now = on ? old | bit : old & ~bit;
     if (now == old) return;
-    /* before the event: whoever reacts to it must not see line-out still on */
-    if (!on && (bit & (JACK_HEADSET | JACK_LINEOUT))) cfg_set(CFG_LINEOUT, 0);
+    /* Before the event: whoever reacts to it must not see line-out still on. Also when a plug goes in: it was
+     * chosen for the one before, and the next may be headphones on somebody's ears. */
+    if (bit & (JACK_HEADSET | JACK_LINEOUT)) cfg_set(CFG_LINEOUT, 0);
     S->st.jacks = (uint8_t)now;
     svc_event_out(S, SVC_EV_JACK, now, NULL);
 }
@@ -176,7 +177,15 @@ void svc_card_pulled(svc_core *S, const char *dev)
     if (svc_starts(dev, "sda")) S->pulled[1] = 1;
 }
 
-void svc_card_init(svc_core *S) { card_look(S); }
+/* What is mounted already was mounted by a player before us. The card may have been changed since, and no event
+ * tells us so: unmount it and mount what is there now. */
+void svc_card_init(svc_core *S)
+{
+    char m[SVC_TEXT];
+    if (S->have_sys && S->os->read(S->os->ctx, "/proc/mounts", m, sizeof m) > 0)
+        for (int i = 0; i < 2; i++) S->pulled[i] = (uint8_t)svc_mounted(m, slot[i].dir);
+    card_look(S);
+}
 
 void svc_card_tick(svc_core *S)
 {

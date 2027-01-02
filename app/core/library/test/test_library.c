@@ -3,6 +3,7 @@
 #include "lib_extra.h"
 #include "dsd.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,6 +14,8 @@ int dsd_iso_tracks(const dec_io *io, dsd_iso_track *out, int max, char album[COR
     (void)io; (void)out; (void)max; (void)album;
     return CORE_ERR_UNSUPP;
 }
+
+extern atomic_long fail_alloc_in;      /* fail_alloc.c */
 
 static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -95,6 +98,45 @@ static void test_text(void)
     CHECK(lib_letter("Éclair") == 'E' && lib_letter("1999") == '#' && lib_letter("Кино") == '#');
 }
 
+/* Western titles without a mark that says which encoding they are in: title and artist, as in an ID3v1 tag. */
+static void test_western(void)
+{
+    static const char *const s[] = {
+        "Canção do Mar Dulce Pontes", "Coração Vagabundo Caetano Veloso", "Construção Chico Buarque", "La fiancée créée Noël",
+        "Hääyö Värttinä", "Café Tacvba Julieta", "Fünf Größen Die Ärzte", "Für Elise Böhm", "São João João Gilberto",
+        "Águas de Março Elis", "Ágætis byrjun Sigur Rós", "Señorita Niña", "Não Tom Zé", "Último Romântico Lulu", "Björk Jóga",
+        "Déjà vu Beyoncé", "Motörhead Lemmy", "Ænima Tool", "Øl Røyksopp", "Ein Männlein Grün", "Blåbær Åge" };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof s / sizeof *s; i++) {
+        char raw[128], o[128];
+        size_t n = 0;
+        for (const uint8_t *p = (const uint8_t *)s[i]; *p; p++) {       /* all of it is in Latin-1 */
+            if (*p < 0x80) raw[n++] = (char)*p;
+            else { raw[n++] = (char)((p[0] & 3) << 6 | (p[1] & 63)); p++; }
+        }
+        lib_convert(o, sizeof o, raw, n, ENC_AUTO, false);
+        if (strcmp(o, s[i])) { wrong++; printf("  \"%s\" read as \"%s\"\n", s[i], o); }
+    }
+    CHECK(wrong == 0);
+}
+
+/* What the files of gen_files.py under Lengths are long. */
+static void test_lengths(void)
+{
+    static const struct { const char *name; uint32_t ms, off; } f[] = {
+        {"vbr.mp3", 52245, 7800}, {"cut.wav", 2000, 1}, {"chapters.m4a", 10000, 1} };
+    for (int i = 0; i < 3; i++) {
+        lib_meta m;
+        char rel[64];
+        snprintf(rel, sizeof rel, "Lengths/%s", f[i].name);
+        CHECK(lib_meta_read(at(music, rel), &m, 0) == CORE_OK);
+        uint32_t d = m.duration_ms > f[i].ms ? m.duration_ms - f[i].ms : f[i].ms - m.duration_ms;
+        if (d > f[i].off) printf("  %s: %u ms, not %u\n", rel, m.duration_ms, f[i].ms);
+        CHECK(d <= f[i].off);
+        lib_meta_free(&m);
+    }
+}
+
 static void test_tags(void)
 {
     static const struct { const char *dir, *title, *artist, *album; } leg[] = {
@@ -170,9 +212,9 @@ static bool red_blue(const uint16_t *p, int px)
 
 static void test_images(void)
 {
-    static const char *names[] = {"pic.png", "pic.bmp", "base.jpg", "prog.jpg", "progbig.jpg", "gray.jpg", "j444.jpg", "j422.jpg"};
+    static const char *names[] = {"pic.png", "pic.bmp", "base.jpg", "prog.jpg", "progbig.jpg", "gray.jpg", "j444.jpg", "j422.jpg", "big444.jpg", "big420.jpg"};
     uint16_t *out = malloc(360 * 360 * 2);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         size_t n = 0;
         uint8_t *d = lib_slurp(at(data, names[i]), LIB_ART_MAX_BYTES, &n);
         if (!d) { printf("  skipped: no %s\n", names[i]); continue; }
@@ -526,13 +568,154 @@ static void test_library(void)
     lib_close(l);
 }
 
+/* ---- a library of its own, for what goes wrong ---- */
+static char own[CORE_PATH], own_db[CORE_PATH];
+
+static int count(library *l, lib_kind k)
+{
+    lib_list *s = query(l, k, LIB_SONGS, 0, LIB_BY_NAME, "");
+    int n = lib_list_count(s);
+    lib_list_free(s);
+    return n;
+}
+
+static void test_ids(void)
+{
+    const char *roots[] = { music };
+    library *l = lib_open(own_db, NULL);
+    lib_row r;
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+
+    /* two artists whose names have the same hash are two artists */
+    static const char *const who[] = {"Omar Jackson", "Tina Thornby"};
+    core_id id[2] = {0, 0};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 2; i++) {
+            lib_list *s = query(l, LIB_ARTISTS, LIB_SONGS, 0, LIB_BY_NAME, "");
+            CHECK(find_row(l, s, who[i], &r) && r.count == 1);
+            lib_list_free(s);
+            if (pass) CHECK(r.id == id[i]);                  /* and the ids are the same after a start */
+            id[i] = r.id;
+            s = query(l, LIB_SONGS, LIB_ARTISTS, r.id, LIB_BY_NAME, "");
+            CHECK(lib_list_count(s) == 1);
+            lib_list_free(s);
+        }
+        CHECK(id[0] != id[1]);
+        lib_close(l);
+        l = lib_open(own_db, NULL);
+    }
+
+    /* two tracks of a CUE sheet that begin at the same place keep two ids, whatever is scanned again */
+    core_id b = song(l, "Same B"), c = song(l, "Same C");
+    CHECK(b && c && b != c);
+    for (int i = 0; i < 2; i++) {
+        CHECK(lib_scan(l, roots, 1, 1) == CORE_OK);
+        CHECK(song(l, "Same B") == b && song(l, "Same C") == c);
+    }
+
+    /* a playlist line that starts with # is a comment to every player, ours too */
+    core_id pl = lib_playlist_new(l, "odd"), t[2] = { song(l, "#1 hit.wav"), song(l, " lead.wav") };
+    CHECK(pl && t[0] && t[1] && lib_playlist_add(l, pl, t, 2) == CORE_OK);
+    CHECK(lib_playlist_export(l, pl, at(music, "Hash/odd.m3u8")) == CORE_OK);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    lib_list *s = query(l, LIB_PLAYLISTS, LIB_SONGS, 0, LIB_BY_NAME, "odd");
+    CHECK(lib_list_count(s) == 2);                           /* ours, and the one on the card */
+    for (int i = 0; i < lib_list_count(s); i++) CHECK(lib_list_rows(l, s, i, 1, &r) == 1 && r.count == 2);
+    lib_list_free(s);
+    unlink(at(music, "Hash/odd.m3u8"));
+    CHECK(lib_playlist_delete(l, pl) == CORE_OK);
+    lib_close(l);
+}
+
+static void test_trouble(void)
+{
+    char cmd[CORE_PATH * 3];
+    const char *roots[] = { own };
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'; mkdir -p '%s'; cp -R '%s/Tagged' '%s/Cue' '%s/Natural' '%s'", own, own_db, own, music, music, music, own);
+    CHECK(system(cmd) == 0);
+    library *l = lib_open(own_db, NULL);
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+    int all = count(l, LIB_SONGS);
+    core_id a = song(l, "Twenty Four"), b = song(l, "第二首歌");
+    CHECK(all > 8 && a && b);
+
+    /* files that are there but cannot be read for once: nothing is forgotten */
+    if (geteuid()) {
+        CHECK(chmod(at(own, "Tagged/v24.mp3"), 0) == 0 && chmod(at(own, "Cue/Album/CDImage.wav"), 0) == 0);
+        CHECK(lib_scan(l, roots, 1, 1) == CORE_OK);
+        CHECK(count(l, LIB_SONGS) == all && song(l, "Twenty Four") == a && song(l, "第二首歌") == b);
+        chmod(at(own, "Tagged/v24.mp3"), 0644);
+        chmod(at(own, "Cue/Album/CDImage.wav"), 0644);
+        CHECK(lib_scan(l, roots, 1, 1) == CORE_OK);
+        CHECK(count(l, LIB_SONGS) == all && song(l, "Twenty Four") == a && song(l, "第二首歌") == b);
+    }
+
+    /* each allocation of a scan fails once. The library in memory and the one on flash stay whole. */
+    int failed = 0, lost = 0;
+    size_t n0 = 0;
+    for (long k = 1; k < 4000; k++) {
+        uint8_t *before = lib_slurp(at(own_db, "library.bin"), 1u << 24, &n0);
+        atomic_store(&fail_alloc_in, k);
+        int err = lib_scan(l, roots, 1, 1);
+        bool over = atomic_load(&fail_alloc_in) > 0;
+        atomic_store(&fail_alloc_in, 0);
+        if (over) { free(before); CHECK(err == CORE_OK); break; }        /* there are not that many */
+        failed += err == CORE_ERR_NOMEM;
+        size_t n1 = 0;
+        uint8_t *after = lib_slurp(at(own_db, "library.bin"), 1u << 24, &n1);
+        bool good = count(l, LIB_SONGS) == all && song(l, "Twenty Four") == a && song(l, "第二首歌") == b;
+        if (err == CORE_ERR_NOMEM) good = good && before && after && n0 == n1 && !memcmp(before, after, n0);
+        if (!good) { lost++; if (lost < 4) printf("  allocation %ld: scan said %s, %d songs of %d\n", k, core_strerror(err), count(l, LIB_SONGS), all); }
+        free(before);
+        free(after);
+        if (!good) break;                                    /* from here on the ids are others */
+    }
+    printf("  %d scans ran out of memory\n", failed);
+    CHECK(failed > 20 && lost == 0);
+
+    /* and each one of adding a single file */
+    snprintf(cmd, sizeof cmd, "cp '%s/Natural/Track 1.wav' '%s/Natural/Track 7.wav'", own, own);
+    CHECK(system(cmd) == 0);
+    for (long k = 1; k < 200; k++) {
+        atomic_store(&fail_alloc_in, k);
+        core_id n = lib_add_file(l, at(own, "Natural/Track 7.wav"));
+        bool over = atomic_load(&fail_alloc_in) > 0;
+        atomic_store(&fail_alloc_in, 0);
+        CHECK(song(l, "Twenty Four") == a);
+        CHECK(n || count(l, LIB_SONGS) == all);
+        if (n || over) break;
+    }
+    lib_close(l);
+
+    /* one folder with more files than most cards have in all. Links: they take no room. */
+    CHECK(mkdir(at(own, "Flat"), 0755) == 0);
+    for (int i = 0; i < 7000; i++) {
+        char p[CORE_PATH];
+        snprintf(p, sizeof p, "%s/Flat/s%04d.wav", own, i);
+        if (link(at(own, "Natural/Track 1.wav"), p)) { CHECK(!"link"); break; }
+    }
+    l = lib_open(own_db, NULL);
+    int err = lib_scan(l, roots, 1, 0);
+    CHECK(err == CORE_OK && count(l, LIB_SONGS) == all + 1 + 7000);
+    if (err) printf("  7000 songs in a folder: %s, %d songs\n", core_strerror(err), count(l, LIB_SONGS));
+    lib_close(l);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", own, own_db);
+    CHECK(system(cmd) == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     snprintf(data, sizeof data, "%s", argv[1]);
     snprintf(music, sizeof music, "%s/music", data);
     snprintf(db, sizeof db, "%s/db", data);
+    snprintf(own, sizeof own, "%s/own", data);
+    snprintf(own_db, sizeof own_db, "%s/own_db", data);
     test_text();
+    test_western();
+    test_lengths();
+    test_ids();
+    test_trouble();
     test_tags();
     test_images();
     test_library();

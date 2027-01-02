@@ -379,6 +379,7 @@ typedef struct hui_setting_def {
 void hui_init(void);              /* pl_init(NULL) */
 void hui_shutdown(void);          /* pl_shutdown() */
 void hui_tick(uint32_t dt_ms);    /* advance fake clock; adapter drains pl_poll */
+void hui_screen(int on);          /* pl_screen: dark lets music be decoded in long bursts, lit in small pieces */
 int  hui_poll_event(hui_event *out); /* pl_poll */
 
 /* ---- playback ------------------------------------------------------------ */

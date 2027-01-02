@@ -45,7 +45,8 @@ typedef enum pl_msg_type {
 typedef struct pl_msg { pl_msg_type type; int a; svc_event ev; } pl_msg;
 
 enum {  /* pl_state.todo: things where only the last state counts */
-    DO_VOLUME = 1, DO_FILTER = 2, DO_ROUTE = 4, DO_TRACK = 8, DO_STATE = 16, DO_SAVE = 32, DO_UNFADE = 64
+    DO_VOLUME = 1, DO_FILTER = 2, DO_ROUTE = 4, DO_TRACK = 8, DO_STATE = 16, DO_SAVE = 32, DO_UNFADE = 64,
+    DO_LIVE = 128            /* the helper thread is done opening an outside source */
 };
 
 enum { ART_FREE = 0, ART_WANTED, ART_LOADING, ART_READY, ART_BAD };
@@ -67,7 +68,9 @@ typedef struct pl_state {
     output    *out;
     engine    *eng;
     library   *lib;
-    pthread_t  t_ctl, t_work, t_scan;
+    pthread_t  t_ctl, t_work, t_scan, t_live;
+    decoder    live_dec;     /* what the helper thread t_live opened: its own until DO_LIVE, then the control thread's */
+    int        live_rc, live_busy;
     eng_sig    s_ctl, s_work;
     _Atomic uint32_t quit;
     pthread_mutex_t lk;      /* everything below. Never held during a call into another part */

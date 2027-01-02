@@ -40,7 +40,7 @@ output *fake_new(double speed)
 }
 void out_free(output *o) { if (o) { pthread_mutex_destroy(&o->m); free(o->log); free(o->run); free(o); } }
 void fake_allow_dsd(int dop, int native) { allow_dop = dop; allow_native = native; }
-int64_t fake_heard(output *o, const int32_t **f) { *f = o->log; return o->n; }
+int64_t fake_heard(output *o, const int32_t **f) { int64_t n; pthread_mutex_lock(&o->m); *f = o->log; n = o->n; pthread_mutex_unlock(&o->m); return n; }
 int fake_runs(output *o, const fake_run **r) { *r = o->run; return o->n_run; }
 void fake_fail_write(output *o, int after, int err) { pthread_mutex_lock(&o->m); o->fail_after = after; o->fail_err = err; pthread_mutex_unlock(&o->m); }
 void fake_fail_start(output *o, int times, int err) { pthread_mutex_lock(&o->m); o->fail_start = times; o->fail_start_err = err; pthread_mutex_unlock(&o->m); }

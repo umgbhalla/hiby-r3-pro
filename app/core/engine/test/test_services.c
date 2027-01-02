@@ -19,7 +19,14 @@ static svc_hooks hk;
 static svc_status stat_now;
 static atomic_int released, bad_release, ejected, powered;
 
-/* ---- the output, without a device ---- */
+/* ---- the output, without a device: a mixer that remembers ---- */
+static atomic_int reg_att, reg_port;
+static int m_open(void **s) { *s = &reg_att; return CORE_OK; }
+static int m_att(void *s, int l, int r) { (void)s; atomic_store(&reg_att, l < r ? l : r); return CORE_OK; }
+static int m_port(void *s, core_port p) { (void)s; atomic_store(&reg_port, (int)p); return CORE_OK; }
+static int m_filter(void *s, int c) { (void)s; (void)c; return CORE_OK; }
+static void m_close(void *s) { (void)s; }
+static const out_mixer_ops mixer = { m_open, m_att, m_port, m_filter, m_close };
 output *t_out_new(const out_config *c);
 void t_guard(void);
 #undef out_new
@@ -27,7 +34,7 @@ output *out_new(const out_config *c);
 output *t_out_new(const out_config *c)
 {
     out_config o = *c;
-    o.mixer = &out_mixer_null;
+    o.mixer = &mixer;
     o.test_sink = &out_sink_paced;
     return out_new(&o);
 }
@@ -58,9 +65,17 @@ int  svc_led(int on) { (void)on; return CORE_OK; }
 int  svc_usb_set_mode(svc_usb_mode m) { (void)m; return CORE_OK; }
 int  svc_airplay(int on) { (void)on; return CORE_OK; }
 int  svc_dlna(int on) { (void)on; return CORE_OK; }
-int  svc_live_open(svc_live k, decoder *d) { (void)k; (void)d; return CORE_ERR_NOENT; }
+static atomic_int live_opens, live_stop;
+int  svc_live_open(svc_live k, decoder *d)      /* a phone's media server that says nothing for three seconds */
+{
+    (void)d;
+    live_opens++;
+    for (int i = 0; k == LIVE_DLNA && i < 300 && !live_stop; i++) usleep(10000);
+    return CORE_ERR_TIMEOUT;
+}
 int  svc_http_open(const char *u, dec_io *o) { (void)u; (void)o; return CORE_ERR_UNSUPP; }
 void svc_http_close(dec_io *io) { (void)io; }
+void svc_http_cancel(dec_io *io) { (void)io; }
 int  svc_bt_enable(int on) { (void)on; return CORE_OK; }
 int  svc_bt_scan(int on) { (void)on; return CORE_OK; }
 int  svc_bt_devices(svc_bt_device *o, int m) { (void)o; (void)m; return 0; }
@@ -85,9 +100,17 @@ static void tell(svc_event_type t, int v)
     hk.event(hk.ctx, &e);
 }
 
+static void jack(int bit, int on)               /* what svc_jack_set does */
+{
+    cfg_set(CFG_LINEOUT, 0);
+    stat_now.jacks = (uint8_t)(on ? stat_now.jacks | bit : stat_now.jacks & ~bit);
+    tell(SVC_EV_JACK, stat_now.jacks);
+}
+
 /* ---- the UI ---- */
 static int seen[32];
-static void pump(void) { pl_event ev; while (pl_poll(&ev)) if (ev.type < 32) seen[ev.type]++; }
+static pl_event notice;
+static void pump(void) { pl_event ev; while (pl_poll(&ev)) if (ev.type < 32) { seen[ev.type]++; if (ev.type == PL_EV_NOTICE) notice = ev; } }
 static int playing(void) { pl_status s; pl_get_status(&s); return s.play.state == ENG_PLAYING; }
 #define WAIT(cond) do { for (int w_ = 0; w_ < 2000 && !(cond); w_++) { pump(); usleep(2000); } CHECK(cond); } while (0)
 
@@ -161,6 +184,76 @@ int main(int argc, char **argv)
     tell(SVC_EV_JACK, JACK_HEADSET);
     usleep(200000);
     CHECK(!playing());
+
+    /* Line out is full level for an amplifier. Chosen with nothing in the socket, it would wait for the next plug,
+     * and that may be headphones: it is refused, and a plug that comes in starts as headphones. */
+    {
+        pl_status s;
+        int quiet;
+        pl_set_volume(10);
+        jack(JACK_HEADSET, 0);
+        usleep(200000);
+        k = seen[PL_EV_NOTICE];
+        CHECK(pl_set_setting(CFG_LINEOUT, 1) == 0);
+        (void)pl_output(PORT_LINEOUT);
+        WAIT(seen[PL_EV_NOTICE] > k);
+        CHECK(cfg_get(CFG_LINEOUT) == 0);
+        CHECK(pl_play() == CORE_OK);
+        WAIT(playing());
+        jack(JACK_HEADSET, 1);
+        usleep(600000); pump();
+        pl_get_status(&s);
+        quiet = out_volume_att(10, cfg_get(CFG_GAIN));
+        CHECK(s.port == PORT_HEADPHONE && reg_port == PORT_HEADPHONE && reg_att >= quiet);
+        /* with the cable in it is there, until the plug moves */
+        CHECK(pl_set_setting(CFG_LINEOUT, 1) == 1);
+        WAIT(reg_port == PORT_LINEOUT);
+        pl_get_status(&s);
+        CHECK(s.port == PORT_LINEOUT && s.volume_fixed);
+        jack(JACK_HEADSET, 0);
+        jack(JACK_HEADSET, 1);
+        WAIT(reg_port == PORT_HEADPHONE);
+        CHECK(cfg_get(CFG_LINEOUT) == 0);
+        CHECK(pl_play() == CORE_OK);
+        WAIT(playing());
+        usleep(600000);
+        CHECK(reg_port == PORT_HEADPHONE && reg_att >= quiet);
+    }
+
+    /* a media server that hangs: the volume still goes down, and pause still works */
+    tell(SVC_EV_LIVE, LIVE_DLNA);
+    WAIT(live_opens == 1);
+    k = out_volume_att(5, cfg_get(CFG_GAIN));
+    pl_set_volume(5);
+    for (i = 0; i < 50 && reg_att < k; i++) usleep(10000);
+    CHECK(i < 50);
+    CHECK(pl_pause() == CORE_OK);
+    for (i = 0; i < 50 && playing(); i++) usleep(10000);
+    CHECK(i < 50);
+    tell(SVC_EV_LIVE, LIVE_NONE);
+    usleep(50000);
+    live_stop = 1;
+
+    /* export without a card: a folder of that name is there, but in the player's own small memory */
+    {
+        char keep[sizeof pl_G.music];
+        memcpy(keep, pl_G.music, sizeof keep);
+        k = seen[PL_EV_LIBRARY];
+        CHECK(pl_playlist_new("Out") == CORE_OK);
+        WAIT(seen[PL_EV_LIBRARY] > k);
+        memset(&q, 0, sizeof q);
+        q.kind = LIB_PLAYLISTS;
+        k = seen[PL_EV_LIST];
+        uint32_t p = pl_list_open(&q);
+        WAIT(seen[PL_EV_LIST] > k);
+        CHECK(pl_list_rows(p, 0, 1, &row) == 1);
+        pl_list_close(p);
+        pl_G.music[0] = 0;
+        CHECK(pl_playlist_export(row.id) == CORE_OK);
+        WAIT(notice.type == PL_EV_NOTICE && notice.id == row.id);
+        CHECK(notice.value == CORE_ERR_NOENT);
+        memcpy(pl_G.music, keep, sizeof keep);
+    }
 
     /* eject in the middle of a scan */
     CHECK(pl_play() == CORE_OK);

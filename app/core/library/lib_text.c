@@ -62,6 +62,37 @@ static bool russian_shape(const uint8_t *s, size_t n)
     return high >= 3 && long_run >= 3 && low * 2 >= high;
 }
 
+/* Western words: ASCII letters with high letters among them, singly or two together ("Canção", "Größe").
+ * Inside a word these are lower case, or the word is in capitals. Russian and Chinese characters stand beside
+ * their own kind, not beside ASCII letters. */
+static bool is_ascii_letter(uint8_t c) { return (c | 32) >= 'a' && (c | 32) <= 'z'; }
+static bool western_shape(const uint8_t *s, size_t n)
+{
+    size_t joined = 0;
+    for (size_t i = 0; i < n;) {
+        size_t from = i, ascii = 0, ascii_low = 0;
+        if (s[i] < 0x80 && !is_ascii_letter(s[i])) { i++; continue; }
+        for (; i < n && (s[i] >= 0x80 || is_ascii_letter(s[i])); i++)
+            if (s[i] < 0x80) { ascii++; ascii_low += s[i] >= 'a'; }
+        for (size_t k = from; k < i; k++) {
+            if (s[k] < 0x80) continue;
+            size_t run = 1;
+            while (k + run < i && s[k + run] >= 0x80) run++;
+            if (run > 2 || (run == 2 && !ascii)) return false;
+            bool inside = k > from && k + run < i;
+            for (size_t j = k; j < k + run; j++) {
+                uint8_t c = s[j];
+                bool letter = c >= 0xC0 && c != 0xD7 && c != 0xF7;
+                if (!letter && run > 1) return false;
+                if (letter && c < 0xDF && j > from && (ascii_low || (run > 1 && !inside))) return false;
+                joined += letter && ascii;
+            }
+            k += run - 1;
+        }
+    }
+    return joined > 0;
+}
+
 /* How well the bytes read as each encoding. The tells:
  *  - Japanese text has kana: lead 0x82 or 0x83, which the other three hardly use.
  *  - Common Chinese characters have leads B0..D7; Russian lower case is E0..FF.
@@ -107,6 +138,7 @@ lib_enc lib_detect(const uint8_t *s, size_t n)
     }
     if (!sj_bad && kana && kana * 4 >= sj_pairs) return ENC_SJIS;
     if (lone == high && beside_ascii * 2 >= lone) return ENC_CP1252;
+    if (western_shape(s, n)) return ENC_CP1252;
     if (russian_shape(s, n)) return ENC_CP1251;
     if (!gb_bad && gb_pairs && gb_common * 2 >= gb_pairs) return ENC_GBK;
     if ((cyr_low + cyr_up) * 10 >= high * 8 && cyr_low * 2 >= high) return ENC_CP1251;

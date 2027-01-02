@@ -20,6 +20,9 @@ typedef struct lib_file { int fd; int64_t size; } lib_file;
 int    lib_fopen(lib_file *f, const char *path);           /* regular files only */
 void   lib_fclose(lib_file *f);
 size_t lib_pread(const lib_file *f, int64_t off, void *dst, size_t n);  /* bytes got */
+/* Set when the card gave an error (not at the end of a file) or there was no memory: what was read may have holes. */
+extern _Thread_local bool lib_read_failed;
+void  *lib_alloc(size_t n);                                 /* malloc that sets it */
 bool   lib_pread_all(const lib_file *f, int64_t off, void *dst, size_t n);
 /* Whole file, NUL added. NULL when missing, larger than max, or out of memory. */
 uint8_t *lib_slurp(const char *path, size_t max, size_t *len);
@@ -62,7 +65,7 @@ typedef struct lib_meta {
     uint32_t     duration_ms, bitrate;
     lib_art_kind art_kind;
     uint32_t     art_off, art_len;   /* in the file; for ART_OGG_B64 unused */
-    uint8_t      has_lyrics;
+    uint8_t      has_lyrics, read_failed;   /* read_failed: what is here may have holes */
     char        *lyrics, *cuesheet;  /* UTF-8, only when asked for */
 } lib_meta;
 #define LIB_WANT_TEXT 1              /* keep lyrics and cuesheet */

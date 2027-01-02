@@ -27,6 +27,15 @@ void lib_fclose(lib_file *f)
     f->fd = -1;
 }
 
+_Thread_local bool lib_read_failed;
+
+void *lib_alloc(size_t n)
+{
+    void *p = malloc(n);
+    if (!p) lib_read_failed = true;
+    return p;
+}
+
 size_t lib_pread(const lib_file *f, int64_t off, void *dst, size_t n)
 {
     size_t got = 0;
@@ -34,6 +43,7 @@ size_t lib_pread(const lib_file *f, int64_t off, void *dst, size_t n)
     while (got < n) {
         ssize_t r = pread(f->fd, (uint8_t *)dst + got, n - got, (off_t)(off + (int64_t)got));
         if (r < 0 && errno == EINTR) continue;
+        if (r < 0) lib_read_failed = true;
         if (r <= 0) break;
         got += (size_t)r;
     }
@@ -52,7 +62,7 @@ uint8_t *lib_slurp(const char *path, size_t max, size_t *len)
     uint8_t *p = NULL;
     if (f.size >= 0 && (uint64_t)f.size <= max) {
         size_t n = (size_t)f.size;
-        p = malloc(n + 1);
+        p = lib_alloc(n + 1);
         if (p && !lib_pread_all(&f, 0, p, n)) { free(p); p = NULL; }
         if (p) { p[n] = 0; if (len) *len = n; }
     }
@@ -133,7 +143,7 @@ void lib_buf_add(lib_buf *b, const void *p, size_t n)
             cap *= 2;
         }
         uint8_t *q = realloc(b->p, cap);
-        if (!q) { b->fail = true; return; }
+        if (!q) { b->fail = lib_read_failed = true; return; }
         b->p = q;
         b->cap = cap;
     }

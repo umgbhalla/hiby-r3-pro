@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -676,6 +677,162 @@ static void test_dsd(void)
     EQ(mock_fds(), 0);
 }
 
+/* The caller pauses after any frame and goes on with the one after the last that was heard: the two
+ * markers must still take turns. */
+static void test_dop_markers(void)
+{
+    mock_cfg m = { MOCK_ES9219, MOCK_JOB_LOUDEST, 0, 0, 0, 0, 0, 0 };
+    output *o = make(&m);
+    static int32_t d[3000 * 2];
+    int64_t at = 0, before = 0, n, i;
+    int k, twice = 0, gone = 0;
+    const int32_t *h;
+    now_in = "dop markers";
+    EQ(out_set_volume(o, 100, 1, 0), 0);
+    EQ(out_route(o, PORT_SPDIF, NULL), 0);
+    for (k = 0; k < 12; k++) {
+        out_params p = pcm(176400, 24);
+        int unheard = 0, c, j;
+        p.mode = OUT_DOP;
+        EQ(out_start(o, &p), 0);
+        for (j = 0; j < 150; j++) {
+            c = 2001 + k * 13 + j % 7;
+            for (i = 0; i < c; i++) d[i * 2] = d[i * 2 + 1] = (int32_t)(((at + i) & 1 ? 0xfa000000u : 0x05000000u) | 0x123400u);
+            EQ(out_write(o, d, c), c);
+            at += c;
+            if (j % 5 == 4) at++;                          /* a gap in the source: as at a track of odd length */
+        }
+        EQ(out_halt(o, &unheard), 0);
+        at -= unheard;
+        n = mock_heard(&h);
+        for (i = before + 1; i < n; i++) twice += (h[i * 2] ^ h[i * 2 - 2]) >= 0;
+        for (i = before; i < n; i++) gone += (h[i * 2] & 0xffff00) == 0x123400;
+        before = n;
+    }
+    EQ(twice, 0);
+    CHECK(gone > 100000);
+    out_free(o);
+}
+
+/* ---- the volume and a sink that blocks ---- */
+static atomic_int S_in, S_stop;
+static int sl_open(void **st, const char *t) { (void)t; *st = &S_in; return 0; }
+static int sl_conf(void *st, out_params *p) { (void)st; (void)p; return 0; }
+static int sl_write(void *st, const void *f, int n)
+{
+    struct timespec t = { 0, atomic_load(&S_stop) ? 0 : 400000000 };
+    (void)st; (void)f;
+    if (atomic_load(&S_in) >= 0) { atomic_fetch_add(&S_in, 1); nanosleep(&t, NULL); }
+    return n;
+}
+static int sl_delay(void *st) { (void)st; return 0; }
+static int sl_drop(void *st) { (void)st; return 0; }
+static void sl_close(void *st) { (void)st; }
+static const out_sink_ops slow_sink = { "slow", sl_open, sl_conf, sl_write, sl_delay, sl_drop, sl_drop, sl_close };
+
+static void *slow_audio(void *arg)
+{
+    static int32_t b[64 * 2];
+    while (!atomic_load(&S_stop)) if (out_write(arg, b, 64) < 0) break;
+    return NULL;
+}
+
+/* The audio thread holds its lock all the time while it plays. No volume change may wait for that. */
+static void test_volume_waits(void)
+{
+    static const core_port ports[] = { PORT_SPDIF, PORT_USB_DAC, PORT_BLUETOOTH, PORT_HEADPHONE };
+    mock_cfg m = { MOCK_ES9219, MOCK_JOB_LOUDEST, 0, 1, 0, 0, 0, 0 };
+    int k, i;
+    now_in = "volume waits";
+    for (k = 0; k < 4; k++) {
+        out_config c;
+        out_params p = pcm(44100, 24);
+        pthread_t th;
+        output *o;
+        int64_t worst = 0;
+        mock_reset(&m);
+        memset(&c, 0, sizeof c);
+        c.mixer = &out_mixer_null;
+        c.test_sink = &slow_sink;
+        o = out_new(&c);
+        if (!o) abort();
+        EQ(out_set_volume(o, 60, 1, 0), 0);
+        EQ(out_route(o, ports[k], "00:11:22:33:44:55"), 0);
+        atomic_store(&S_in, -1);                          /* quick while it starts */
+        atomic_store(&S_stop, 0);
+        EQ(out_start(o, &p), 0);
+        atomic_store(&S_in, 0);
+        pthread_create(&th, NULL, slow_audio, o);
+        while (atomic_load(&S_in) < 1) mock_sleep(1000);
+        for (i = 0; i < 5; i++) {
+            int64_t t = out_kern_cur->now_us();
+            EQ(out_set_volume(o, 50 - i * 10, 1, 0), 0);
+            t = out_kern_cur->now_us() - t;
+            if (t > worst) worst = t;
+            mock_sleep(70000);
+        }
+        CHECK(worst < 100000);                            /* one write takes 400 ms */
+        atomic_store(&S_stop, 1);
+        pthread_join(th, NULL);
+        out_free(o);
+    }
+}
+
+/* What is queued on a digital port keeps the volume it was made with: it must be short. */
+static void test_digital_queue(void)
+{
+    static const core_port ports[] = { PORT_SPDIF, PORT_USB_DAC };
+    int k, i;
+    now_in = "digital queue";
+    for (k = 0; k < 2; k++) for (i = 0; i < OUT_NRATES; i++) {
+        mock_cfg m = { MOCK_ES9219, MOCK_JOB_LOUDEST, 0, 0, 1, 0, 0, 0 };
+        output *o = make(&m);
+        out_params p = pcm(out_rates[i], 24);
+        static int32_t b[1024 * 2];
+        int64_t at, n;
+        int j;
+        const int32_t *h;
+        for (j = 0; j < 2048; j++) b[j] = 0x40000000;
+        p.period_frames = out_default_period(p.rate);     /* as the engine asks */
+        p.periods = 4;
+        EQ(out_set_volume(o, 100, 1, 0), 0);
+        EQ(out_route(o, ports[k], NULL), 0);
+        if (out_pick_rate(ports[k], p.rate) == p.rate) {
+            EQ(out_start(o, &p), 0);
+            CHECK((int64_t)p.period_frames * p.periods * 1000 / p.rate <= (p.rate == 32000 ? 256 : 190));
+            for (at = 0; at < p.rate; at += 1024) EQ(out_write(o, b, 1024), 1024);
+            at = mock_play_pos();
+            EQ(out_set_volume(o, 10, 1, 0), 0);
+            for (n = 0; n < p.rate; n += 1024) EQ(out_write(o, b, 1024), 1024);
+            EQ(out_finish(o), 0);
+            n = mock_heard(&h);
+            while (n > 0 && h[n * 2 - 2] < 0x20000000) n--;
+            CHECK((n - at) * 1000 / p.rate <= (p.rate == 32000 ? 260 : 195));
+        }
+        out_free(o);
+    }
+}
+
+/* A USB DAC whose buffer holds two periods only: it has to start all the same. */
+static void test_two_periods(void)
+{
+    mock_cfg m = { MOCK_ES9219, MOCK_JOB_LOUDEST, 0, 0, 1, 0, 0, 0 };
+    out_params p = pcm(96000, 24);
+    static int32_t b[1024 * 2];
+    void *st;
+    int i, n = 0;
+    now_in = "two periods";
+    mock_reset(&m);
+    p.period_frames = 8192;
+    p.periods = 4;
+    EQ(out_sink_alsa.open(&st, "2,0"), 0);
+    EQ(out_sink_alsa.configure(st, &p), 0);
+    EQ(p.periods, 2);
+    for (i = 0; i < 400 && n < 96000; i++) { int r = out_sink_alsa.write(st, b, 1024); CHECK(r >= 0); n += r; }
+    CHECK(n >= 96000);
+    out_sink_alsa.close(st);
+}
+
 /* ---- 10. the wrong DAC, and refusals ---- */
 static void test_refusals(void)
 {
@@ -941,7 +1098,7 @@ static int crash_ioctl(int fd, uint32_t req, void *arg)
 
 static void test_emergency(void)
 {
-    static const int sigs[] = { SIGTERM, SIGSEGV, SIGABRT, SIGINT, SIGBUS };
+    static const int sigs[] = { SIGTERM, SIGSEGV, SIGABRT, SIGINT, SIGBUS, SIGXCPU, SIGSYS, SIGQUIT, SIGTRAP };
     mock_cfg m = { MOCK_ES9219, MOCK_JOB_LOUDEST, 0, 0, 0, 0, 0, 0 };
     output *o = make(&m);
     out_params p = pcm(44100, 24);
@@ -962,7 +1119,7 @@ static void test_emergency(void)
     out_free(o);
     out_emergency_quiet();                         /* nothing open: harmless */
 
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < (int)(sizeof sigs / sizeof *sigs); i++) {
         int fd[2], st;
         int32_t rec[3], got[8][3], k = 0;
         pid_t pid;
@@ -975,6 +1132,7 @@ static void test_emergency(void)
             close(fd[0]);
             memset(&dfl, 0, sizeof dfl);
             dfl.sa_handler = SIG_DFL;              /* not the sanitizer's own handler */
+            { struct rlimit none = { 0, 0 }; setrlimit(RLIMIT_CORE, &none); }
             sigaction(sigs[i], &dfl, NULL);
             o = make(&m);
             out_install_guard();
@@ -1227,6 +1385,10 @@ int main(int argc, char **argv)
     RUN("rates", test_rates());
     RUN("digital", test_digital());
     RUN("dsd", test_dsd());
+    RUN("dopmarkers", test_dop_markers());
+    RUN("digitalqueue", test_digital_queue());
+    RUN("volumewaits", test_volume_waits());
+    RUN("twoperiods", test_two_periods());
     RUN("refusals", test_refusals());
     RUN("wav", test_wav());
     RUN("paced", test_paced());

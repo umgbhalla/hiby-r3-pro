@@ -68,13 +68,15 @@ int svc_airplay(int on);
 int svc_dlna(int on);
 
 /* ---- live sound ---- */
-/* Call after SVC_EV_LIVE, then hand the result to eng_play_live. read() waits at most 200 ms and
+/* Call after SVC_EV_LIVE, then hand the result to eng_play_live. For LIVE_DLNA this asks a server and may take
+ * 20 s, less when the remote or svc_stop ends it: not for a thread that others wait for. read() waits at most 200 ms and
  * then gives silence; it returns 0 when the source stops or changes its rate (a new
  * SVC_EV_LIVE follows). The engine closes it. */
 int svc_live_open(svc_live kind, decoder *out);
 /* Byte stream for an http:// address (radio, DLNA). https gives CORE_ERR_UNSUPP. Blocks up to 5 s. */
 int  svc_http_open(const char *url, dec_io *out);
 void svc_http_close(dec_io *io);
+void svc_http_cancel(dec_io *io);          /* any thread: a read that waits gives up, and so do all later ones */
 
 /* ---- USB and storage ---- */
 int svc_usb_set_mode(svc_usb_mode mode);   /* raises SVC_EV_RELEASE_AUDIO first when it must */

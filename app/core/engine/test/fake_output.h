@@ -7,7 +7,8 @@
 typedef struct fake_run { out_params p; int64_t at; } fake_run;  /* one out_start: where its frames begin */
 
 output  *fake_new(double speed);         /* 0: no clock, delay is always 0. 20: twenty times real time */
-/* frames that were really heard, in order. The caller holds no lock: use after the engine is gone or stopped. */
+/* frames that were really heard, in order. The number may be asked for at any time, the
+ * frames may be read only after the engine is gone or stopped. */
 int64_t  fake_heard(output *o, const int32_t **frames);
 int      fake_runs(output *o, const fake_run **r);
 void     fake_fail_write(output *o, int after_writes, int err);

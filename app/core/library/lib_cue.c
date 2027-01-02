@@ -9,7 +9,7 @@ char *lib_load_text(const char *path, size_t max)
     uint8_t *raw = lib_slurp(path, max, &n);
     if (!raw) return NULL;
     size_t cap = n * 3 + 1;
-    char *out = malloc(cap);
+    char *out = lib_alloc(cap);
     if (out) {
         lib_enc e = ENC_AUTO;
         if (n >= 2 && !((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) &&

@@ -2,7 +2,9 @@
 #include "fake.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static char dir[64] = "/tmp/core_cfg_XXXXXX", file[96], tmp[96];
@@ -40,6 +42,18 @@ static void *writer(void *arg)
     for (int i = 0; i < 20000; i++) cfg_set(CFG_EQ_B0, (int32_t)(i % 100) * (arg ? 1 : -1));
     return NULL;
 }
+
+/* Takes the place of the C library's: a flash that can be slow. */
+static atomic_int flash_us, flash_busy;
+int fsync(int fd)
+{
+    (void)fd;
+    flash_busy = 1;
+    usleep((useconds_t)flash_us);
+    flash_busy = 0;
+    return 0;
+}
+static void *flusher(void *arg) { cfg_flush(1); return arg; }
 
 int main(void)
 {
@@ -174,6 +188,23 @@ int main(void)
     chmod(dir, 0700);
     get(b, sizeof b);
     CHECK(strstr(b, "repeat=0\n") != NULL);
+
+    /* While one thread writes to slow flash, the services loop asks how long to wait. It must not stand still. */
+    {
+        pthread_t w;
+        struct timespec a, z;
+        cfg_set(CFG_REPEAT, 1);
+        flash_us = 600000;
+        pthread_create(&w, NULL, flusher, NULL);
+        for (int i = 0; i < 1000 && !flash_busy; i++) usleep(1000);
+        CHECK(flash_busy);
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        (void)svc_cfg_wait();
+        clock_gettime(CLOCK_MONOTONIC, &z);
+        CHECK((z.tv_sec - a.tv_sec) * 1000 + (z.tv_nsec - a.tv_nsec) / 1000000 < 200);
+        pthread_join(w, NULL);
+        flash_us = 0;
+    }
 
     pthread_t th[2];
     pthread_create(&th[0], NULL, writer, NULL);

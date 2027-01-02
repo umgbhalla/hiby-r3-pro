@@ -88,6 +88,8 @@ int  eng_play_live(engine *e, svc_live kind, const decoder *live);
 int  eng_set_modes(engine *e, int shuffle, eng_repeat repeat, int gapless, int fade_ms);
 int  eng_set_dsp(engine *e, const eng_dsp *dsp);
 int  eng_set_dsd_mode(engine *e, out_mode mode);   /* falls back to PCM when out_dsd_ok says no */
+/* 1, as at the start: decode in small pieces, so that drawing is not held up. 0: in long bursts, which saves battery. */
+void eng_set_screen(engine *e, int lit);
 /* The port changed or vanished: halts, reroutes, resumes only when resume is 1. */
 int  eng_reroute(engine *e, core_port port, const char *target, int resume);
 /* Releases the audio device and keeps the place. For USB DAC mode, suspend and card removal. */

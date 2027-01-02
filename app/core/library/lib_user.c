@@ -421,7 +421,10 @@ int lib_playlist_export(library *l, core_id pl, const char *m3u_path)
         lib_buf_str(&b, "#EXTM3U\n");
         for (int i = 0; i < it.n; i++) {
             const char *p = it.v[i].path;
-            if (dir[0] && !strncmp(p, dir, strlen(dir))) p += strlen(dir);
+            if (dir[0] && !strncmp(p, dir, strlen(dir))) {
+                p += strlen(dir);
+                if (*p == '#' || *p == ' ' || *p == '\t') lib_buf_str(&b, "./");   /* else a comment, or trimmed */
+            }
             lib_buf_str(&b, p);
             lib_buf_str(&b, "\n");
         }

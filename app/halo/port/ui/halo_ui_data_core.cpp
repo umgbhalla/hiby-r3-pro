@@ -312,6 +312,8 @@ void hui_shutdown(void) {
   pl_shutdown();
 }
 
+void hui_screen(int on) { pl_screen(on); }
+
 void hui_tick(uint32_t dt_ms) {
   // The engine advances on its own; events are drained by hui_poll_event. In silent mode log
   // the dropout count every 10 s of playing.

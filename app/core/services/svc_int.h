@@ -153,6 +153,7 @@ struct svc_core {
     struct {
         char    url[512];
         unsigned gen, active;         /* each opened track has a number; 0 in active: none may go on */
+        dec_io *opening;              /* the connection of a track that is being opened */
         int     paused, finished, told;
         int64_t seek;                 /* seconds, -1 none */
         int32_t pos, dur;             /* seconds */
@@ -227,7 +228,7 @@ void svc_wifi_sys(svc_core *S, const char *text);
 
 void svc_live_tick(svc_core *S);
 void svc_live_stop_usb(svc_core *S);              /* the gadget is about to go */
-void svc_http_cancel(dec_io *io);                 /* any thread: a waiting read gives up */
+void svc_live_drop(svc_core *S);                  /* mu held: the DLNA track ends, also one that is being opened */
 
 /* ---- settings.c ---- */
 int svc_cfg_wait(void);

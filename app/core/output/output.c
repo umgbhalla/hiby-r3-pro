@@ -38,6 +38,7 @@ struct output {
     atomic_int      halt_pending, state, port;
     atomic_uint     underruns;
     atomic_int      dig_l, dig_r;        /* attenuation the digital gain moves to */
+    atomic_int      dop;                 /* a stream that can carry no volume runs or is about to, on a digital port */
 
     /* set once */
     const out_mixer_ops *mx;
@@ -185,6 +186,7 @@ static void stop_stream(output *o, out_state final, int qerr)
 {
     if (o->active && o->sk->drop(o->sk_st) < 0) final = OUT_FAULT;
     o->active = 0;
+    atomic_store(&o->dop, 0);
     if (qerr < 0) {
         final = OUT_FAULT;
         pthread_mutex_lock(&o->mix);
@@ -413,9 +415,20 @@ int out_start(output *o, out_params *p)
     }
     if (!rate_ok(port, p->rate)) { r = CORE_ERR_UNSUPP; goto done; }
     if (p->mode != OUT_PCM && !out_dsd_ok(port, p->mode, p->rate * 16)) { r = CORE_ERR_UNSUPP; goto done; }
-    if (p->mode == OUT_DOP && is_digital(port) &&
-        (atomic_load(&o->dig_l) != 0 || atomic_load(&o->dig_r) != 0)) { r = CORE_ERR_UNSAFE; goto done; }
+    if (p->mode == OUT_DOP && is_digital(port)) {
+        /* The flag first, then the look. out_set_volume writes the volume first and then looks at the
+         * flag, so one of the two always sees the other. */
+        atomic_store(&o->dop, 1);
+        if (atomic_load(&o->dig_l) != 0 || atomic_load(&o->dig_r) != 0) { atomic_store(&o->dop, 0); r = CORE_ERR_UNSAFE; goto done; }
+    }
     o->want = *p;
+    if (is_digital(port) && !virtual_sink(o->sk)) {
+        /* The volume of these ports is worked into the samples, so what is queued stays as loud as it
+         * was. Half of the stock size: a turn down is heard after 0.19 s at most. */
+        uint32_t most = out_default_period(p->rate) / (p->rate > 96000 ? 4 : 2);
+        if (!o->want.period_frames || o->want.period_frames > most) o->want.period_frames = most;
+        if (!o->want.periods || o->want.periods > 4) o->want.periods = 4;
+    }
     r = arm(o);
     if (r == CORE_OK) *p = o->got;
     else if (r == CORE_ERR_CANCEL) r = yield_to_halt(o);
@@ -552,6 +565,11 @@ int out_write(output *o, const void *frames, int n)
         const void *b = in + (size_t)done * 8;
         if (o->late_ramp && c > 256) c = 256;                /* come back often enough to raise it */
         r = volume_service(o);
+        /* After a stop the caller may go on with either marker. Two equal ones in a row can make a DAC
+         * drop out of DSD, so one idle frame goes between. */
+        if (r >= 0 && done == 0 && o->got.mode == OUT_DOP && !o->raw &&
+            (((const int32_t *)frames)[0] < 0) != (int)(o->dop_odd & 1))
+            r = feed_idle(o, 1);
         if (r >= 0) {
             b = shape(o, b, c);
             r = feed(o, b, c, 1, &taken);
@@ -683,13 +701,10 @@ int out_set_volume(output *o, int percent, int high_gain, int balance)
     pthread_mutex_unlock(&o->mix);
     if (r < 0) { (void)halt(o, OUT_FAULT, NULL); return r; }
 
-    if (is_digital(cur_port(o)) && atomic_load(&o->state) == OUT_RUNNING) {
-        pthread_mutex_lock(&o->io);
-        if (o->active && o->got.mode == OUT_DOP && (atomic_load(&o->dig_l) || atomic_load(&o->dig_r)))
-            r = CORE_ERR_UNSAFE;
-        pthread_mutex_unlock(&o->io);
-    }
-    return r < 0 ? r : CORE_OK;
+    /* Never io here: the audio thread holds it nearly all the time while it plays, and on one core the
+     * volume would wait for seconds. */
+    if (atomic_load(&o->dop) && (atomic_load(&o->dig_l) || atomic_load(&o->dig_r))) return CORE_ERR_UNSAFE;
+    return CORE_OK;
 }
 
 int out_set_filter(output *o, int choice)
@@ -838,7 +853,9 @@ void out_emergency_quiet(void)
     out_alsa_emergency_drop();
 }
 
-static const int guard_sig[] = { SIGTERM, SIGINT, SIGHUP, SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE };
+/* SIGXCPU: the kernel sends it to a real-time thread that runs for 3 s without a pause. */
+static const int guard_sig[] = { SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP,
+                                 SIGSYS, SIGXCPU };
 #define GUARDS (int)(sizeof guard_sig / sizeof *guard_sig)
 static struct sigaction guard_old[sizeof guard_sig / sizeof *guard_sig];
 

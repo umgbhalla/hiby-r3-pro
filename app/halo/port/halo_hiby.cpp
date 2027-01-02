@@ -323,6 +323,7 @@ static void port_register_commands(void) {
 static void sync_display_state(void) {
   const bool on = halo_display_is_on();
   if (on == disp_on_seen) return;
+  hui_screen(on);
   if (on) {
     // Wake: light returns with the next present; owe both kernel buffers everything.
     hiby_display_sleep(0);

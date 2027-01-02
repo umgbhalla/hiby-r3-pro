@@ -29,6 +29,13 @@ file -> dec_io -> dec_lossy[] (table.c)
 - MPEG Surround, USAC and eSBR transposer sources are left out (`hiby_stubs.c`).
 - A damaged unit is skipped; 64 in a row ends the track.
 
+**Seek in a long MP3.** With one bit rate the place is calculated, and the frame there is the right one. With a
+variable bit rate the frame headers are counted, up to 16 MB from the nearest known place. Farther away the
+table in the Xing header is used: then the place, and the time shown after it, are about right (`exact_seek` is 0).
+A file without that table is counted to the end, which takes long on a card.
+
+**Junk in an Ogg file.** 1 MB without a page, or 8 MB of pages of other streams, ends the track.
+
 ## Limits
 
 - **AAC asks for more than the 2 MiB of `decoder.h`:** 9.8 MB (host, 64-bit). It writes
@@ -61,6 +68,10 @@ CORE_OUT=<scratch> app/core/build.sh host                    # and mips
 ```
 
 - Own tests: 20 files, 0 failures. Files come from ffmpeg, LAME and Apple `afconvert`.
+- Four tests for long and damaged files, made in memory: a 43 minute MP3 with one bit rate (a seek reads less
+  than 1 MB and lands on the exact frame), a 53 MB one with a variable bit rate (less than 18 MB), silence at the start of a
+  file without an info header, and 30 MB of junk in an Ogg file. Each fails on the code of before.
+- Fuzzing after the review fixes: 1500 inputs per file, seed 77, 0 failures.
 - Fuzzing: seeds 1, 5, 7, 99, 4242, 12345 at 150 inputs per file, 0 failures. One hang
   after a failed seek was found this way and fixed.
 - `test_decoders` (testkit): 4416 checks, 7 failed, all the AAC memory limit.

@@ -97,11 +97,12 @@ static uint32_t fold_hash(const char *s, uint32_t h)
     return h;
 }
 
+static bool is_group_kind(lib_kind k) { return k == LIB_ALBUMS || k == LIB_ARTISTS || k == LIB_ALBUM_ARTISTS || k == LIB_GENRES || k == LIB_COMPOSERS || k == LIB_FORMATS; }
+
 static const char *aartist_of(const lib_index *x, const lib_trk *t) { return x->s + (t->album_artist ? t->album_artist : t->artist); }
 
-static uint32_t group_key(const lib_index *x, const lib_trk *t, lib_kind k)
+static uint32_t key_from(const lib_index *x, const lib_trk *t, lib_kind k, uint32_t h)
 {
-    uint32_t h = 2166136261u;
     switch (k) {
     case LIB_ALBUMS:
         if (!t->album) return 1;
@@ -119,6 +120,34 @@ static uint32_t group_key(const lib_index *x, const lib_trk *t, lib_kind k)
     default:                return 0;
     }
     return h ? h : 1;
+}
+
+static uint32_t group_key(const lib_index *x, const lib_trk *t, lib_kind k) { return key_from(x, t, k, 2166136261u ^ x->salt); }
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The id of an album or an artist is a hash of the name, and with thousands of them two may share one: they
+ * would be one row with the songs of both. Looks for that with a second hash, and starts the first one from
+ * another number until there is none. Usually the first try is good. */
+void lib_group_salt(lib_index *x)
+{
+    uint64_t *v = x->n ? malloc(x->n * sizeof *v) : NULL;
+    bool bad = true;
+    for (int tries = 0; v && bad && tries < 16; tries++) {
+        bad = false;
+        for (lib_kind k = LIB_ALBUMS; k <= LIB_COMPOSERS && !bad; k++) {
+            if (!is_group_kind(k)) continue;
+            for (uint32_t i = 0; i < x->n; i++) v[i] = (uint64_t)group_key(x, &x->t[i], k) << 32 | key_from(x, &x->t[i], k, 0x5bd1e995u);
+            qsort(v, x->n, sizeof *v, cmp_u64);
+            for (uint32_t i = 1; i < x->n && !bad; i++) bad = v[i] >> 32 == v[i - 1] >> 32 && v[i] != v[i - 1];
+        }
+        if (bad) x->salt = (x->salt + 1) & 0xFFFFFFu;
+    }
+    free(v);
 }
 
 static const char *codec_name(unsigned c)
@@ -264,8 +293,6 @@ static bool matches(const words *w, const char *const *texts, int nt)
     }
     return true;
 }
-
-static bool is_group_kind(lib_kind k) { return k == LIB_ALBUMS || k == LIB_ARTISTS || k == LIB_ALBUM_ARTISTS || k == LIB_GENRES || k == LIB_COMPOSERS || k == LIB_FORMATS; }
 
 static bool list_alloc(lib_list *s, int n, int ng)
 {

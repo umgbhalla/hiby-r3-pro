@@ -16,8 +16,8 @@ uint32_t out_underruns(const output *o);
  * safe in a signal handler. Does nothing before the DAC was opened. */
 void out_emergency_quiet(void);
 
-/* Calls out_emergency_quiet on SIGTERM, SIGINT, SIGHUP, SIGSEGV, SIGABRT, SIGBUS, SIGILL and SIGFPE,
- * then lets the signal do what it did before. Install the program's own handlers first. */
+/* Calls out_emergency_quiet on SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGSEGV, SIGABRT, SIGBUS, SIGILL,
+ * SIGFPE, SIGTRAP, SIGSYS and SIGXCPU, then lets the signal do what it did before. Install the program's own handlers first. */
 int out_install_guard(void);
 
 /* out_config.settle_ms = OUT_SETTLE_NONE: no leading silence, no fade, no waiting. For exact

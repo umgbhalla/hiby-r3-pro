@@ -36,6 +36,9 @@ control thread: commands, out_route, out_halt, events
 - **Queue edits** while the next track is already decoded: the decode thread asks the audio thread to give those frames back. It stays gapless. If the track is already being written it is heard, and the player moves on from there.
 - **Seek, skip, jump** are halt, refill, start. Playback starts once a quarter of a second is ready. Several quick skips count as one.
 - **The audio thread** takes no lock, allocates nothing and opens no file.
+- **What must get through.** Pause, stop, a change of port and the release of the device are taken even when 32 commands wait, and they end a skip that is still fading. Other commands get `CORE_ERR_BUSY` a little earlier.
+- **The screen and the decoder.** The decoder runs before the thread that draws (nice -10). While the screen is lit it tops the ring up 4096 frames at a time, so it never holds the CPU for long, and the ring stays nearly full. With the screen off it waits until half is empty and fills it in one go: fewer wake-ups. The UI says which with `pl_screen`; lit is the default. At 24/96 on a Mac with a fake decoder: 5,000 frames in one go instead of 115,000, and never less than 223,000 frames ready instead of 114,000. A start, a skip and a seek still fill the first half of the ring in one go, about 70 ms at 24/96 by the count in [../ui2/DRAW-BUDGET.md](../ui2/DRAW-BUDGET.md).
+- **Slow servers.** A radio address that gives nothing useful for 15 s is given up. Any command ends the wait at once.
 - **Errors.** A bad file is skipped, and ten in a row stop the player. If the card is gone, it pauses and keeps the place. An underrun restarts through the output's full quiet start. An output fault gets one new try after 1 s, then a pause and a notice.
 
 ## What the player part decides
@@ -46,10 +49,14 @@ control thread: commands, out_route, out_halt, events
 | Plug of the port in use pulled | pause is sent from the services' own thread, before anything else. The port then changes, and sound stays off until Play |
 | Bluetooth, USB DAC or 2.5 mm appears while playing | sound goes on there, after a full quiet start |
 | Line out chosen while playing | pauses first, because the level jumps to -6 dB fixed |
+| Line out chosen with nothing in the 3.5 mm socket | refused, with a notice |
+| A plug goes in | the port is headphones, never line out |
+| A DLNA phone starts a track | opened on a thread of its own: volume and pause work while the server is slow. Leaving the player can wait about 5 s for it |
+| Playlist export without a card | refused, with a notice |
 | Sleep timer ends | 10 s fade, pause, save, power off. A touch or key cancels it and brings the volume back |
 | End of an album or folder | goes on into the next one if `folder_skip` is on and something was heard |
 | EQ band moved while a preset is active | the preset is copied into the user's own bands. **The old own bands are lost** |
-| Saved | on pause, stop and track change: 200 bytes. The queue only when it changed |
+| Saved | on pause, stop and track change: 200 bytes. The queue only when it changed, with a copy of the place, for a loss of power between the two files |
 | Killed or battery pulled while playing | the queue and the track come back, from the start of that track. The place inside it is known only if it was paused |
 | Start | the queue and place come back, silent |
 | Services need the sound device (power off, suspend, USB, eject) | halt, wait up to 2 s for a scan to end, then let go. Play is refused with `CORE_ERR_BUSY` until they are done |
@@ -82,7 +89,7 @@ The plain biquad was not good enough for low bands. With all ten bands at +6 dB,
 
 ## Limits
 
-- **EQ, tone and width stop above 96 kHz** and for DoP and native DSD. `dsp_bypassed` says so.
+- **EQ, tone and width stop above 96 kHz.** `dsp_bypassed` says so. The pre-gain that the EQ needs stays on, so the level does not jump between tracks. With a pre-gain or a ReplayGain below 1, DSD goes out as PCM, because DoP and native DSD cannot be made quieter.
 - **Speed** works up to 48 kHz.
 - **EQ shape is ours.** The gains of the presets come from the stock program. The names follow the stock menu order **(inferred)**. The stock band width was not found, so Q is 1.41, one octave.
 - **Tone sliders:** the bands come from p37. One step of ours is half a stock step **(inferred)**.
@@ -95,8 +102,8 @@ The plain biquad was not good enough for low bands. With all ten bands at +6 dB,
 ## Tests
 
 ~~~sh
-app/core/engine/test/run.sh          # host + mips objects, test_dsp, test_engine (ASan, UBSan)
-app/core/engine/test/run.sh tsan     # test_engine under ThreadSanitizer
+app/core/engine/test/run.sh          # host + mips objects, test_dsp, test_engine, test_hearing (ASan, UBSan)
+app/core/engine/test/run.sh tsan     # test_engine and test_hearing under ThreadSanitizer
 app/core/engine/test/run.sh player   # the whole player, real parts, WAV sink (needs ffmpeg once)
 app/core/engine/test/run.sh bench    # cost of each step; leaves bench_dsp.mips
 ~~~
@@ -104,10 +111,11 @@ app/core/engine/test/run.sh bench    # cost of each step; leaves bench_dsp.mips
 | Test | Result on the Mac |
 |---|---|
 | `test_dsp` | 630 checks, 0 failed |
-| `test_engine` | 2149 checks, 0 failed. It compares every heard frame with the source. Its part `model` repeats the faults that `docs/design/tla/Engine.md` found |
+| `test_engine` | 3201 checks, 0 failed. It compares every heard frame with the source. Its part `model` repeats the faults that `docs/design/tla/Engine.md` found |
+| `test_hearing` | 20 checks, 0 failed. The engine on the real output and the mock sound kernel: level from a 44.1 to a 192 kHz track with EQ, pause in a fade, pause and port change with a full queue |
 | `test_engine stress` | random commands for 12 s: 16 runs under ASan and 16 under ThreadSanitizer, no failure |
-| `test_player` | 98 checks, 0 failed, under ASan |
-| `test_services` | 151 checks, 0 failed, under ASan and ThreadSanitizer. `player.c` with a services part that the test plays: the sound device and the card are asked back 60 times in the middle of scans and key presses |
+| `test_player` | 114 checks, 0 failed, under ASan |
+| `test_services` | 176 checks, 0 failed, under ASan. Line out with and without a plug, a DLNA server that hangs, export without a card. `player.c` with a services part that the test plays: the sound device and the card are asked back 60 times in the middle of scans and key presses |
 | core-testkit's `test_engine` (real decoders and output) | 636 checks, 0 failed |
 
 Numbers from `test_dsp`:
@@ -116,7 +124,7 @@ Numbers from `test_dsp`:
 - Resampler: flat within 0.001 dB up to 0.40 of the rate. Errors are at -105 dBFS or lower. Aliases are at -95 dB where the source has room for them. Between 0.46 and 0.54 of the rate the filter is still falling.
 - Speed: length within 3%, a 440 Hz tone keeps its pitch.
 
-**Not covered by a kept test:** what `player.c` does with Bluetooth, live sources, the sleep fade and a card that is pulled. I ran it once with a fake services part. Each case did what the table above says, and pulling the plug paused after 29 ms under ThreadSanitizer. The models in `docs/design/tla/` cover the state machines.
+**Not covered by a kept test:** what `player.c` does with Bluetooth, live sound that works, the sleep fade and a card that is pulled. I ran it once with a fake services part. Each case did what the table above says, and pulling the plug paused after 29 ms under ThreadSanitizer. The models in `docs/design/tla/` cover the state machines.
 
 Bugs the tests found, now fixed: frames lost on pause, a wrong track index for a moment at a track change, a deadlock with many very short tracks, and the EQ noise above.
 

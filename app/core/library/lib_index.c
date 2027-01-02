@@ -22,7 +22,7 @@ void lib_ix_free(lib_index *x)
     free(x);
 }
 
-static bool grow(void **p, uint32_t *cap, uint32_t need, uint32_t max, size_t size)
+static bool grow(lib_index *x, void **p, uint32_t *cap, uint32_t need, uint32_t max, size_t size)
 {
     if (need <= *cap) return true;
     if (need > max) return false;
@@ -30,7 +30,7 @@ static bool grow(void **p, uint32_t *cap, uint32_t need, uint32_t max, size_t si
     if (c < need) c = need;
     if (c > max) c = max;
     void *q = realloc(*p, (size_t)c * size);
-    if (!q) return false;
+    if (!q) { x->nomem = true; return false; }
     *p = q;
     *cap = c;
     return true;
@@ -40,7 +40,7 @@ static bool hash_grow(lib_index *x)
 {
     uint32_t cap = x->hcap ? x->hcap * 2 : 1024;
     uint32_t *h = calloc(cap, sizeof *h);
-    if (!h) return false;
+    if (!h) { x->nomem = true; return false; }
     for (uint32_t i = 0; i < x->hcap; i++) {
         uint32_t off = x->hash[i];
         if (!off) continue;
@@ -64,7 +64,7 @@ uint32_t lib_ix_str(lib_index *x, const char *s)
         if (!strcmp(x->s + x->hash[j], s)) return x->hash[j];
         j = (j + 1) & (x->hcap - 1);
     }
-    if (n + 1 > LIB_MAX_POOL - x->slen || !grow((void **)&x->s, &x->scap, x->slen + (uint32_t)n + 1, LIB_MAX_POOL, 1)) {
+    if (n + 1 > LIB_MAX_POOL - x->slen || !grow(x, (void **)&x->s, &x->scap, x->slen + (uint32_t)n + 1, LIB_MAX_POOL, 1)) {
         x->full = true;
         return 0;
     }
@@ -90,7 +90,7 @@ uint32_t lib_ix_dir(lib_index *x, const char *path, uint32_t art)
         for (uint32_t i = x->nd; i-- > 0;)
             if (!strcmp(x->s + x->d[i].path, up)) { parent = i; break; }
     }
-    if (!grow((void **)&x->d, &x->dcap, x->nd + 1, LIB_MAX_DIRS, sizeof *x->d)) { x->full = true; return LIB_NONE; }
+    if (!grow(x, (void **)&x->d, &x->dcap, x->nd + 1, LIB_MAX_DIRS, sizeof *x->d)) { x->full = true; return LIB_NONE; }
     lib_dir *d = &x->d[x->nd];
     d->path = lib_ix_str(x, path);
     if (!d->path) return LIB_NONE;
@@ -98,12 +98,17 @@ uint32_t lib_ix_dir(lib_index *x, const char *path, uint32_t art)
     d->art = art;
     d->id = (uint32_t)lib_hash64(path, strlen(path), LIB_HASH_INIT);
     if (!d->id) d->id = 1;
+    for (uint32_t i = 0; i < x->nd;) {             /* two paths with one hash: the next number that is free */
+        if (x->d[i].id != d->id) { i++; continue; }
+        if (!++d->id) d->id = 1;
+        i = 0;
+    }
     return x->nd++;
 }
 
 lib_trk *lib_ix_add(lib_index *x)
 {
-    if (!grow((void **)&x->t, &x->cap, x->n + 1, LIB_MAX_TRACKS + 512, sizeof *x->t)) { x->full = true; return NULL; }
+    if (!grow(x, (void **)&x->t, &x->cap, x->n + 1, LIB_MAX_TRACKS + 512, sizeof *x->t)) { x->full = true; return NULL; }
     lib_trk *t = &x->t[x->n++];
     memset(t, 0, sizeof *t);
     t->len75 = -1;
@@ -113,7 +118,7 @@ lib_trk *lib_ix_add(lib_index *x)
 
 bool lib_ix_add_pl(lib_index *x, uint32_t folder, const char *name)
 {
-    if (!grow((void **)&x->pl, &x->plcap, x->npl + 1, 1000, sizeof *x->pl)) return false;
+    if (!grow(x, (void **)&x->pl, &x->plcap, x->npl + 1, 1000, sizeof *x->pl)) return false;
     uint32_t off = lib_ix_str(x, name);
     if (!off) return false;
     x->pl[x->npl].folder = folder;
@@ -154,13 +159,15 @@ static int cmp_key(const void *a, const void *b)
 
 int lib_ix_finish(lib_index *x, bool ranked)
 {
+    size_t n = x->n ? x->n : 1;
+    uint32_t *by_id = malloc(n * sizeof *by_id);
+    lib_key *by_path = malloc(n * sizeof *by_path);
+    if (!by_id || !by_path) { free(by_id); free(by_path); return CORE_ERR_NOMEM; }
     free(x->by_id); free(x->by_path); free(x->hash);
+    x->by_id = by_id;
+    x->by_path = by_path;
     x->hash = NULL;
     x->hcap = x->hn = 0;
-    size_t n = x->n ? x->n : 1;
-    x->by_id = malloc(n * sizeof *x->by_id);
-    x->by_path = malloc(n * sizeof *x->by_path);
-    if (!x->by_id || !x->by_path) return CORE_ERR_NOMEM;
     /* In one folder and album, a song without an album artist takes the one the others agree
      * on; otherwise the album would show twice. */
     for (uint32_t i = 0, end; i < x->n; i = end) {
@@ -204,6 +211,7 @@ int lib_ix_finish(lib_index *x, bool ranked)
         }
     }
     qsort(x->by_path, x->n, sizeof *x->by_path, cmp_key);
+    if (!ranked) lib_group_salt(x);
     return CORE_OK;
 }
 
@@ -252,7 +260,7 @@ int lib_ix_save(const lib_index *x, uint32_t next_id, const char *dir)
     uint32_t n = 0;
     for (uint32_t i = 0; i < x->n; i++)
         if (!(x->t[i].flags & TF_RADIO)) n++;
-    ix_head h = { {'H','L','I','B'}, IX_VERSION, sizeof(lib_trk), n, x->nd, x->npl, x->slen, next_id, x->gen, 0 };
+    ix_head h = { {'H','L','I','B'}, IX_VERSION | x->salt << 8, sizeof(lib_trk), n, x->nd, x->npl, x->slen, next_id, x->gen, 0 };
     size_t total = sizeof h + (size_t)n * sizeof *x->t + (size_t)x->nd * sizeof *x->d + (size_t)x->npl * sizeof *x->pl + x->slen;
     if (total > IX_FILE_MAX) return CORE_ERR_NOSPC;
     uint8_t *buf = malloc(total);
@@ -302,7 +310,7 @@ lib_index *lib_ix_load(const char *dir, uint32_t *next_id)
     memcpy(&h, buf, sizeof h);
     uint32_t crc = h.crc;
     h.crc = 0;
-    if (memcmp(h.magic, "HLIB", 4) || h.version != IX_VERSION || h.trk_size != sizeof(lib_trk) ||
+    if (memcmp(h.magic, "HLIB", 4) || (h.version & 0xFF) != IX_VERSION || h.trk_size != sizeof(lib_trk) ||
         h.n > LIB_MAX_TRACKS + 512 || h.nd > LIB_MAX_DIRS || h.npl > 1000 || !h.slen || h.slen > LIB_MAX_POOL) goto bad;
     size_t nt = (size_t)h.n * sizeof(lib_trk), nd = (size_t)h.nd * sizeof(lib_dir), np = (size_t)h.npl * sizeof(lib_pl);
     if (len != sizeof h + nt + nd + np + h.slen) goto bad;
@@ -318,7 +326,7 @@ lib_index *lib_ix_load(const char *dir, uint32_t *next_id)
     memcpy(x->pl, buf + sizeof h + nt + nd, np);
     memcpy(x->s, buf + sizeof h + nt + nd + np, h.slen);
     x->n = x->cap = h.n; x->nd = x->dcap = h.nd; x->npl = x->plcap = h.npl;
-    x->slen = x->scap = h.slen; x->gen = h.gen;
+    x->slen = x->scap = h.slen; x->gen = h.gen; x->salt = h.version >> 8;
     if (!ix_valid(x, h.next_id)) goto bad;
     *next_id = h.next_id;
     free(buf);

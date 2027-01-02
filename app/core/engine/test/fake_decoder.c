@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 _Atomic int fake_open_count;
+_Atomic uint32_t fake_read_frames;   /* all frames that were ever decoded */
 
 typedef struct fd { unsigned rate, ch, bits, id, slow, kind; long long frames, err_at, pos; const dec_io *io; } fd;
 
@@ -75,6 +76,7 @@ static int f_read(void *s, void *dst, int max)
             }
         }
     f->pos += max;
+    atomic_fetch_add(&fake_read_frames, (uint32_t)max);
     return max;
 }
 static int f_seek(void *s, int64_t fr) { fd *f = s; if (f->kind == 3) return CORE_ERR_UNSUPP; f->pos = fr > f->frames ? f->frames : fr; return CORE_OK; }

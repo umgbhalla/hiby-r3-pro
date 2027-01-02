@@ -109,7 +109,10 @@ void    out_free(output *o);
 /* Stops the stream, goes quiet, switches, goes quiet again. target: MAC for Bluetooth, else NULL. */
 int  out_route(output *o, core_port port, const char *target);
 /* 0..100 after the cap (CFG_VOLUME_MAX) was applied by the caller. Anything else gives silence.
- * Quieter is at once. Louder moves at most 4 dB per 10 ms. */
+ * Louder moves at most 4 dB per 10 ms. Quieter is at once on the jacks. S/PDIF, USB and Bluetooth
+ * carry the volume in the samples: there it is heard after what is queued, 0.19 s at most on S/PDIF
+ * and USB. Never waits for the audio thread. CORE_ERR_UNSAFE: a DoP stream on a digital port cannot
+ * carry this volume; it goes silent and has to be started again as PCM. */
 int  out_set_volume(output *o, int percent, int high_gain, int balance);
 int  out_set_filter(output *o, int choice);
 /* Quiet at once, stop, drop what is queued. Used for pause, seek, skip and unplug.

@@ -28,7 +28,9 @@ Both are built with `-fwrapv` (`build.flags`).
 **Index.** One array of 100-byte records, a folder table, and one pool of interned strings. Artist,
 album and genre text is stored once. Lookups by id and by path are sorted arrays. The title order
 is computed after a scan and saved, so a start does not sort. Albums, artists and other groups are
-computed per query; their ids are hashes of the folded names, so they survive rescans and restarts.
+computed per query; their ids are hashes of the folded names, so they survive rescans and restarts. After a
+scan the names are checked for two with the same hash. If there are any, the hash starts from another number,
+which is saved in `library.bin`.
 
 **Incremental scan.** There is no inotify. A scan lists every folder, and a file is not opened when
 its size and modification time (and those of its CUE sheet) are unchanged. Ids are kept. Ids of
@@ -61,6 +63,8 @@ A start cannot tell a missing file from a damaged one, and the next change overw
   The sheet may name `.flac` or `.wav` while the file has another extension.
 - A card that is not there (no root, or an empty mount point) keeps its tracks, marked `missing`.
   So does a cancelled scan and an unreadable folder.
+- A file that is there but gives a read error keeps what we knew of it. It is not "gone".
+- A scan that runs out of memory changes nothing: the old index stays, in RAM and on flash.
 - A cancel that comes just before a scan begins stops that scan. `lib_scan_arm` (`lib_extra.h`) forgets an old one.
 - "Recently added" orders by the scan that first saw a file, then by file time. "Recently played" is a
   counter. Neither depends on the clock.
@@ -72,7 +76,7 @@ A start cannot tell a missing file from a damaged one, and the next change overw
 | What | Limit |
 |---|---|
 | Tracks, folders, string pool | 30000, 8000, 4 MiB. Over: the rest is not indexed, `lib_scan` returns `CORE_ERR_NOSPC` |
-| Folder depth, entries in one folder | 10, 6000 |
+| Folder depth, entries in one folder | 10, 40000. Over: what is left out is not counted as deleted |
 | Path | 511 bytes; longer files are counted as failed |
 | `library.bin` | 10 MB |
 | Playlists, entries in one, file size | 500, 10000, 1 MiB |
@@ -97,7 +101,7 @@ Measured on the host with 20,000 generated tracks in 2,085 folders (short ASCII 
 
 - **Peak during a rescan is two indexes, about 8 MB** at 20,000 tracks. CORE-SPEC allows 8 MiB, so
   30,000 tracks would go over it while a scan runs. Long or CJK tags grow the pool.
-- Art decode: the compressed picture, plus at most 2 MB of sums at 360 px; baseline JPEG adds 16 KB,
+- Art decode: the compressed picture, plus at most 2 MB of sums at 360 px; baseline JPEG adds 16 KB (one with an odd chroma layout that is too big for stb_image is decoded at a quarter of its size),
   PNG about 32 KB and two lines. Progressive JPEG uses stb_image under a 6 MiB cap (about 0.75 megapixel);
   above that only its DC values are decoded (1/8 size, soft at 240 px). The cap is above the 4 MiB
   in CORE-SPEC.
@@ -112,15 +116,19 @@ Measured on the host with 20,000 generated tracks in 2,085 folders (short ASCII 
 sh app/core/library/test/build.sh <outdir>      # FUZZ_ITERS, BENCH_TRACKS set the sizes
 ~~~
 
-`FUZZ_ITERS=200000` was run before the last changes. The last run was with 3000, after the cover code and the cancel were changed:
+The last run, 2027-01-02, after the review fixes:
 
 ~~~text
 compile host+mips: ok
 link host+mips: ok
-  998 of 1500 altered indexes with a good checksum passed the checks and were browsed
-test_library: 26422 checks, 0 failures
-fuzz_library: 3000 runs over 50 seed files, 1203 parsed as audio, 342 as pictures, no sanitizer report
+  36 scans ran out of memory
+  974 of 1500 altered indexes with a good checksum passed the checks and were browsed
+test_library: 26798 checks, 0 failures
+fuzz_library: 3000 runs over 59 seed files, 1202 parsed as audio, 537 as pictures, no sanitizer report
 ~~~
+
+`test_trouble` makes each allocation of a scan fail once (`test/fail_alloc.c`), takes the right to read files away,
+and scans a folder with 7000 songs. The limit of 40000 entries itself is not reached by a test.
 
 - `test_library` covers the four legacy encodings, each tag format, real files written by ffmpeg
   (FLAC, Vorbis, Opus, AAC, ALAC, MP3, AIFF, WavPack), baseline and progressive JPEG from cjpeg (also 4:4:4 and 4:2:2 as ffmpeg lays them out), PNG,

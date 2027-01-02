@@ -502,7 +502,7 @@ int svc_bt_list_parse(const char *text, size_t n, svc_bt_device *out, int max)
         return x.n;
     }
     while (p < end) {                      /* one device on each line */
-        char line[160];
+        char line[320], *at = NULL;
         size_t o = 0;
         while (p < end && *p != '\n') { if (o < sizeof line - 1 && *p) line[o++] = *p; p++; }
         if (p < end) p++;
@@ -510,12 +510,17 @@ int svc_bt_list_parse(const char *text, size_t n, svc_bt_device *out, int max)
         bt_node nd;
         memset(&nd, 0, sizeof nd);
         nd.audio = -1;
-        if (!svc_find_mac(line, nd.d.addr)) continue;
-        /* the name is what is left without the address and the brackets round it */
+        /* "name (address)", and a name may look like an address itself: the one that ends the line counts.
+         * Else the first one: "address name". */
         for (char *m = line; *m; m++) {
             char t[18];
-            if (mac_at(m, 1, t)) { memmove(m, m + 17, strlen(m + 17) + 1); break; }
+            if (!mac_at(m, 1, t) || (at && m[17 + strspn(m + 17, " \t\r)]")])) continue;
+            at = m;
+            memcpy(nd.d.addr, t, sizeof t);
         }
+        if (!at) continue;
+        /* the name is what is left without the address and the brackets round it */
+        memmove(at, at + 17, strlen(at + 17) + 1);
         for (char *m = line; *m; m++) if (*m == '(' || *m == ')' || *m == '[' || *m == ']') *m = ' ';
         char *s = line;
         while (*s == ' ' || *s == '\t') s++;

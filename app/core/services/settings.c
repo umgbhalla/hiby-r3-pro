@@ -29,7 +29,8 @@ static const cfg_info info[CFG_COUNT] = {
 
 static _Atomic int32_t value[CFG_COUNT];   /* all 0 before cfg_init: volume 0 is silent */
 static atomic_uint     changes;            /* counts cfg_set calls that changed something */
-static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;  /* one writer. Taken before file_lock */
+static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;   /* what follows. Never held while the flash is written */
 static char     dir_path[192];
 static char     extra[EXTRA_MAX + 1];
 static size_t   extra_len;
@@ -135,6 +136,7 @@ static void load(void)
 int cfg_init(const char *dir)
 {
     if (!dir || !*dir || strlen(dir) >= sizeof dir_path) return CORE_ERR_ARG;
+    pthread_mutex_lock(&write_lock);
     pthread_mutex_lock(&file_lock);
     strcpy(dir_path, dir);
     defaults();
@@ -149,6 +151,7 @@ int cfg_init(const char *dir)
     first_ms = retry_ms = 0;
     ready = 1;
     pthread_mutex_unlock(&file_lock);
+    pthread_mutex_unlock(&write_lock);
     return CORE_OK;
 }
 
@@ -193,26 +196,36 @@ static int write_all(int fd, const char *p, size_t n)
     return CORE_OK;
 }
 
-static int save(void)
+static char file_text[FILE_MAX + 1];       /* under write_lock */
+
+/* file_lock held: the whole file as it should be now, at *from in file_text. Returns its length. */
+static size_t compose(size_t *from)
 {
-    static char buf[FILE_MAX + 1], old[FILE_MAX + 2];
-    char path[224], tmp[224], head[48];
+    char *buf = file_text, head[48];
     size_t at = sizeof head, n = at;                  /* room for the first line */
     for (int i = 0; i < CFG_COUNT; i++)
-        n += (size_t)snprintf(buf + n, sizeof buf - n, "%s=%d\n", info[i].name, (int)get(i));
+        n += (size_t)snprintf(buf + n, sizeof file_text - n, "%s=%d\n", info[i].name, (int)get(i));
     if (n + extra_len <= FILE_MAX) { memcpy(buf + n, extra, extra_len); n += extra_len; }
     int h = snprintf(head, sizeof head, HEAD "%08x len=%zu\n", (unsigned)svc_crc32(0, buf + at, n - at), n - at);
     at -= (size_t)h;
     memcpy(buf + at, head, (size_t)h);
-    n -= at;
-    if (read_file(old, sizeof old) == (int)n && !memcmp(old, buf + at, n)) return CORE_OK;  /* spare the flash */
+    *from = at;
+    return n - at;
+}
+
+/* write_lock held. cfg_init, the only one that changes dir_path, takes it too. */
+static int save(const char *text, size_t n)
+{
+    static char old[FILE_MAX + 2];
+    char path[224], tmp[224];
+    if (read_file(old, sizeof old) == (int)n && !memcmp(old, text, n)) return CORE_OK;  /* spare the flash */
 
     snprintf(path, sizeof path, "%s/settings.txt", dir_path);
     snprintf(tmp, sizeof tmp, "%s/settings.txt.new", dir_path);
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return errno == ENOSPC ? CORE_ERR_NOSPC : CORE_ERR_IO;
-    int rc = write_all(fd, buf + at, n);
+    int rc = write_all(fd, text, n);
     if (!rc && fsync(fd)) rc = CORE_ERR_IO;
     if (close(fd) && !rc) rc = CORE_ERR_IO;
     if (!rc && rename(tmp, path)) rc = CORE_ERR_IO;
@@ -224,19 +237,26 @@ static int save(void)
 
 int cfg_flush(int now)
 {
-    int rc = CORE_OK;
+    int rc = CORE_OK, due = 0;
+    size_t at = 0, n = 0;
+    int64_t t = now_ms();
+    pthread_mutex_lock(&write_lock);
     pthread_mutex_lock(&file_lock);
     unsigned c = atomic_load(&changes);
     if (ready && c != saved) {
-        int64_t t = now_ms();
         if (!first_ms) first_ms = t;
-        if (now || (t - first_ms >= SAVE_AFTER && t >= retry_ms)) {
-            rc = save();
-            if (rc) retry_ms = t + RETRY;
-            else { saved = c; first_ms = retry_ms = 0; }
-        }
+        due = now || (t - first_ms >= SAVE_AFTER && t >= retry_ms);
+        if (due) n = compose(&at);
     }
     pthread_mutex_unlock(&file_lock);
+    if (due) {
+        rc = save(file_text + at, n);
+        pthread_mutex_lock(&file_lock);
+        if (rc) retry_ms = t + RETRY;
+        else { saved = c; first_ms = retry_ms = 0; }
+        pthread_mutex_unlock(&file_lock);
+    }
+    pthread_mutex_unlock(&write_lock);
     return rc;
 }
 

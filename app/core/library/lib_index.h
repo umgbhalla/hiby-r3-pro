@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 
 #define LIB_MAX_TRACKS 30000u
+#define LIB_DIR_ENTRIES 40000u       /* looked at in one folder: a card may have all its songs in one */
 #define LIB_MAX_DIRS   8000u
 #define LIB_MAX_POOL   (4u << 20)
 #define LIB_NONE       UINT32_MAX
@@ -36,7 +37,9 @@ typedef struct lib_index {
     char    *s;  uint32_t slen, scap;
     uint32_t *hash; uint32_t hcap, hn;   /* string interning, only while building */
     uint32_t gen;
-    bool     full;
+    bool     full;                       /* something was left out because of the limits above */
+    bool     nomem;                      /* ... or because there was no memory: never replace a good index by this one */
+    uint32_t salt;                       /* start of the hash behind album and artist ids: no two may share one */
     /* derived */
     uint32_t *by_id;
     lib_key  *by_path;                   /* hash of the path, sorted */
@@ -65,7 +68,8 @@ uint32_t   lib_ix_dir(lib_index *x, const char *path, uint32_t art); /* found or
 lib_trk   *lib_ix_add(lib_index *x);                                 /* zeroed, or NULL when full */
 bool       lib_ix_add_pl(lib_index *x, uint32_t folder, const char *name);
 /* rank, art ids, lookups. ranked: rank is already set (a loaded file), do not sort again */
-int        lib_ix_finish(lib_index *x, bool ranked);
+int        lib_ix_finish(lib_index *x, bool ranked);   /* < 0: x is as it was before */
+void       lib_group_salt(lib_index *x);              /* lib_query.c */
 bool       lib_ix_path(const lib_index *x, const lib_trk *t, char out[CORE_PATH]);
 const lib_trk *lib_ix_by_id(const lib_index *x, core_id id);
 /* first track with this path; *count gets how many follow (CUE) */

@@ -18,6 +18,8 @@
 #define VORBIS_PREROLL 16384
 #define HEADER_PAGES 4096             /* pages of headers, comment included */
 #define BAD_PAGES 64
+#define JUNK_LIMIT (1 << 20)          /* bytes without a page before we call it the end */
+#define FOREIGN_LIMIT (8 << 20)       /* bytes of pages that are not ours, as of a film */
 
 typedef struct packet {
     const uint8_t *data;
@@ -94,13 +96,15 @@ static void pages_restart(ogg *s, int64_t off)
     s->eos_seen = s->done = 0;
 }
 
-/* The next page of any stream. *at is its file offset. */
+/* The next page of any stream. *at is its file offset. Gives up after JUNK_LIMIT: a damaged file of 500 MB
+ * must not be read to its end while the player waits. */
 static int next_page(ogg *s, ogg_page *og, int64_t *at)
 {
-    for (;;) {
+    for (int64_t from = s->off;;) {
         long r = ogg_sync_pageseek(&s->sync, og);
         if (r < 0) {
             s->off += -r;
+            if (s->off - from > JUNK_LIMIT) return 0;
             continue;
         }
         if (r > 0) {
@@ -168,9 +172,9 @@ static int next_packet(ogg *s, packet *p, int skip)
             return 1;
         }
         if (s->eos_seen) return 0;
-        int64_t at;
+        int64_t at, from = s->off;
         do {
-            if (!next_page(s, &s->page, &at)) return 0;
+            if (s->off - from > FOREIGN_LIMIT || !next_page(s, &s->page, &at)) return 0;
         } while (ogg_page_serialno(&s->page) != s->serial);
         take_page(s);
         if (ogg_page_eos(&s->page)) {

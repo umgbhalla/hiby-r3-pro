@@ -330,8 +330,9 @@ static const dec_ops raw_ops = { "raw", NULL, NULL, raw_read, raw_seek, raw_clos
 
 int dec_open(decoder *d, const dec_io *io, const char *ext)
 {
-    char m[4];
+    char m[4096];
     memset(d, 0, sizeof *d);
+    if (!strcmp(ext, "slow") && dec_io_full(io, m, sizeof m) < 0) return CORE_ERR_IO;   /* the real one reads as much first */
     if (dec_io_full(io, m, 4) != 4 || memcmp(m, "RAW1", 4) || strcmp(ext, "raw")) return CORE_ERR_UNSUPP;
     raw *s = malloc(sizeof *s);
     if (!s) return CORE_ERR_NOMEM;

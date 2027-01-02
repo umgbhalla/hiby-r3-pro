@@ -17,6 +17,7 @@
 #define PREROLL_BYTES 2048                  /* covers the 511-byte bit reservoir */
 #define RESYNC_LIMIT (1 << 20)              /* junk bytes in one run before we call it the end */
 #define ID3_SCAN_LIMIT (16 << 20)
+#define WALK_LIMIT (16 << 20)               /* a seek reads at most this much to count frames: about a second from a card */
 
 typedef struct hdr {
     uint32_t rate, bitrate; /* bitrate in bit/s */
@@ -34,6 +35,11 @@ typedef struct mp3 {
     int64_t  limit;         /* playable frames known from the header, or -1 */
     int64_t  want;          /* next output sample, counted from the first decoded one */
     uint32_t stride, count; /* index[i] is the offset of frame i * stride */
+    int      even;          /* every frame has the same bit rate: where frame n is can be worked out */
+    int      near;          /* the last seek went by the table of contents: frame_no is about right, not exact */
+    uint8_t  toc[100];      /* toc[p]: how far into the file p percent of the time are, in 256ths */
+    int      has_toc;
+    int64_t  toc_start, toc_len, toc_frames;
     int      bad, pcm_n, pcm_pos;
     uint8_t  out_ch;
     int64_t  pcm_at;        /* decoded-sample number of pcm[0] */
@@ -108,7 +114,7 @@ static int find_frame(mp3 *s, int64_t *off, const hdr *lock, hdr *h)
 
 static void index_add(mp3 *s, int64_t frame, int64_t off)
 {
-    if (frame != (int64_t)s->count * s->stride) return;
+    if (s->near || frame != (int64_t)s->count * s->stride) return;
     if (s->count == IDX_MAX) {
         for (uint32_t i = 0; i < IDX_MAX / 2; i++) s->index[i] = s->index[i * 2];
         s->count = IDX_MAX / 2;
@@ -155,7 +161,7 @@ static int mp3_read(void *state, void *dst, int max_frames)
     int done = 0;
     if (!dst || max_frames <= 0) return CORE_ERR_ARG;
     while (done < max_frames) {
-        if (s->limit >= 0 && s->want >= s->skip + s->limit) break;
+        if (s->limit >= 0 && s->want >= s->skip + s->limit && !s->near) break;     /* near: play to the last byte */
         if (s->pcm_pos >= s->pcm_n) {
             int r = next_frame(s);
             if (r <= 0) {
@@ -170,10 +176,10 @@ static int mp3_read(void *state, void *dst, int max_frames)
             s->pcm_pos = d >= s->pcm_n - s->pcm_pos ? s->pcm_n : s->pcm_pos + (int)d;
             continue;
         }
-        if (s->limit >= 0 && at >= s->skip + s->limit) break; /* the position ran past the end */
+        if (s->limit >= 0 && at >= s->skip + s->limit && !s->near) break; /* the position ran past the end */
         int n = s->pcm_n - s->pcm_pos;
         if (n > max_frames - done) n = max_frames - done;
-        if (s->limit >= 0 && n > s->skip + s->limit - at) n = (int)(s->skip + s->limit - at);
+        if (s->limit >= 0 && !s->near && n > s->skip + s->limit - at) n = (int)(s->skip + s->limit - at);
         const float *in = s->pcm + (size_t)s->pcm_pos * s->out_ch;
         for (int i = 0; i < n * s->out_ch; i++) out[(size_t)done * s->out_ch + i] = dec_f2s(in[i]);
         s->pcm_pos += n;
@@ -181,6 +187,34 @@ static int mp3_read(void *state, void *dst, int max_frames)
         done += n;
     }
     return done;
+}
+
+/* The place of frame no when all have the same bit rate. An encoder pads single frames by a byte so that the sum
+ * stays right, so this is off by a byte or two at most, and the frame found there is that very one. */
+static int jump_even(mp3 *s, int64_t no, int64_t *off)
+{
+    hdr h;
+    int64_t at = s->data_start + (int64_t)((double)no * s->lock.spf / 8 * s->lock.bitrate / s->lock.rate) - 3;
+    if (s->lock.layer == 1 || at <= s->data_start) return 0;       /* layer I pads by four bytes */
+    int64_t was = at;
+    if (!find_frame(s, &at, &s->lock, &h) || at - was > 6 || h.bitrate != s->lock.bitrate) return 0;
+    *off = at;
+    return 1;
+}
+
+/* Frame no by the table of contents, between two percent marks. May be a second or so away. */
+static int jump_toc(mp3 *s, int64_t *no, int64_t *off)
+{
+    hdr h;
+    double p = (double)*no * 100.0 / (double)s->toc_frames;
+    int i = (int)p;
+    if (i > 99) i = 99;
+    double a = s->toc[i], b = i < 99 ? s->toc[i + 1] : 256.0;
+    int64_t at = s->toc_start + (int64_t)((a + (b - a) * (p - i)) / 256.0 * (double)s->toc_len);
+    if (at < s->data_start) at = s->data_start;
+    if (!find_frame(s, &at, &s->lock, &h)) return 0;
+    *off = at;
+    return 1;
 }
 
 static int mp3_seek(void *state, int64_t frame)
@@ -201,6 +235,14 @@ static int mp3_seek(void *state, int64_t frame)
     int64_t no = s->count ? (int64_t)i * s->stride : 0;
     int64_t off = s->count ? s->index[i] : s->data_start;
     int64_t from = target - (PREROLL_BYTES / (s->lock.len ? s->lock.len : 1)) - (int64_t)PREROLL_FRAMES;
+    s->near = 0;
+    /* Counting frames means reading them all. That is exact, but a whole hour of it takes many seconds. */
+    if (from - no > 64) {
+        int64_t at, n = from;
+        if (s->even && jump_even(s, from, &at)) { off = at; no = from; }
+        else if (s->has_toc && (from - no) * s->toc_len / s->toc_frames > WALK_LIMIT && jump_toc(s, &n, &at)) { off = at; no = n; s->near = 1; }
+        if (s->rd.err) return CORE_ERR_IO;
+    }
     while (no < from) { /* walk headers only */
         hdr h;
         if (!find_frame(s, &off, &s->lock, &h)) break;
@@ -226,7 +268,7 @@ static uint32_t be32(const uint8_t *p)
 /* The Xing/Info or VBRI frame. Returns 1 when the first frame is such a header
  * (it holds no audio). */
 static int parse_info_frame(const uint8_t *p, size_t len, const hdr *h,
-                            int64_t *frames, int *delay, int *padding)
+                            int64_t *frames, int *delay, int *padding, const uint8_t **toc, int64_t *bytes)
 {
     if (h->layer != 3) return 0;
     size_t side = h->ver == 3 ? (h->ch == 1 ? 17 : 32) : (h->ch == 1 ? 9 : 17);
@@ -240,8 +282,14 @@ static int parse_info_frame(const uint8_t *p, size_t len, const hdr *h,
             if (n > 0) *frames = n;
             q += 4;
         }
-        if (flags & 2) q += 4;
-        if (flags & 4) q += 100;
+        if (flags & 2) {
+            if (q + 4 <= len) *bytes = be32(p + q);
+            q += 4;
+        }
+        if (flags & 4) {
+            if (q + 100 <= len) *toc = p + q;
+            q += 100;
+        }
         if (flags & 8) q += 4;
         if (q + 24 <= len && (!memcmp(p + q, "LAME", 4) || !memcmp(p + q, "Lavc", 4) ||
                               !memcmp(p + q, "Lavf", 4))) {
@@ -347,11 +395,14 @@ static int mp3_open(const dec_io *io, void **state, dec_info *info)
     s->lock = h;
     s->out_ch = h.ch;
 
-    int64_t nframes = -1;
+    int64_t nframes = -1, xbytes = 0;
     int delay = -1, padding = 0;
+    const uint8_t *toc = NULL;
     const uint8_t *p = dec_rd_at(&s->rd, off, h.len, &avail);
     if (!p || avail < h.len) goto fail;
-    if (parse_info_frame(p, h.len, &h, &nframes, &delay, &padding)) off += h.len;
+    int64_t info_at = off;
+    if (parse_info_frame(p, h.len, &h, &nframes, &delay, &padding, &toc, &xbytes)) off += h.len;
+    if (toc) memcpy(s->toc, toc, sizeof s->toc);
     s->data_start = s->off = off;
 
     int64_t total = -1; /* decoded samples in the file */
@@ -359,6 +410,22 @@ static int mp3_open(const dec_io *io, void **state, dec_info *info)
         total = nframes * h.spf;
         /* a header that claims more than the bytes can hold is a lie */
         if (s->data_end >= 0 && nframes > (s->data_end - off) / 8 + 1) total = -1;
+    }
+    if (total >= 0 && io->seek && s->data_end >= 0) {
+        int64_t room = s->data_end - info_at;
+        /* so many frames of this size fill the file to the byte: they all have this size */
+        hdr f;
+        int64_t at = off;
+        if (find_frame(s, &at, &s->lock, &f)) {
+            double each = (double)f.spf / 8 * f.bitrate / f.rate, d = (double)(s->data_end - off) - each * (double)nframes;
+            s->even = f.layer == 3 && d > -2 * each && d < 2 * each;
+            if (s->even) s->lock.bitrate = f.bitrate;
+        }
+        s->toc_start = info_at;
+        s->toc_len = xbytes > 0 && xbytes <= room ? xbytes : room;
+        s->toc_frames = nframes;
+        s->has_toc = toc != NULL && s->toc_len > 0;
+        for (int i = 1; i < 100 && s->has_toc; i++) if (s->toc[i] < s->toc[i - 1]) s->has_toc = 0;
     }
     if (total >= 0) {
         if (delay > 0 || padding > 0) {
@@ -386,6 +453,14 @@ static int mp3_open(const dec_io *io, void **state, dec_info *info)
             at += f.len;
             n++;
         }
+        /* silence at the start has one bit rate in a file with many: look further on too */
+        for (int i = 1; i < 9 && n == 64 && !vbr; i++) {
+            int64_t far = off + (s->data_end - off) / 9 * i;
+            for (int k = 0; k < 4 && !vbr && find_frame(s, &far, &s->lock, &f); k++) {
+                vbr = f.bitrate != h.bitrate;
+                far += f.len;
+            }
+        }
         if (vbr) {
             while (find_frame(s, &at, &s->lock, &f)) {
                 index_add(s, n, at);
@@ -398,6 +473,7 @@ static int mp3_open(const dec_io *io, void **state, dec_info *info)
         } else {
             double samples = (double)(s->data_end - off) * 8.0 * h.rate / h.bitrate;
             total = (int64_t)(samples / h.spf + 0.5) * h.spf;
+            s->even = 1;
         }
         if (smpb[3] && smpb[1] < 16384 && smpb[3] <= (uint64_t)total) {
             s->skip = (int64_t)smpb[1] + DECODER_DELAY;
@@ -419,7 +495,7 @@ static int mp3_open(const dec_io *io, void **state, dec_info *info)
     info->frames = s->limit >= 0 ? s->limit : total;
     info->bitrate = (total > 0 && s->data_end >= 0) ? dec_avg_bitrate(s->data_end - s->data_start, total, h.rate)
                                                     : h.bitrate;
-    info->exact_seek = io->seek != NULL;
+    info->exact_seek = io->seek != NULL && (s->even || !s->has_toc || s->toc_len <= WALK_LIMIT);
     *state = s;
     return CORE_OK;
 fail:

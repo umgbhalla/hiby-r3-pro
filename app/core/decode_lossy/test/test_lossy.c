@@ -35,6 +35,8 @@ static long live;
 /* ---- a file in memory ---- */
 typedef struct mem { const uint8_t *p; int64_t n, at; int max_read, fail_after, reads; } mem;
 
+static int64_t bytes_read;      /* in all, by every file */
+
 static int64_t mem_read(void *ctx, void *dst, size_t n)
 {
     mem *m = ctx;
@@ -44,6 +46,7 @@ static int64_t mem_read(void *ctx, void *dst, size_t n)
     if (m->max_read && n > (size_t)m->max_read) n = (size_t)m->max_read;
     if (n) memcpy(dst, m->p + m->at, n);
     m->at += (int64_t)n;
+    bytes_read += (int64_t)n;
     return (int64_t)n;
 }
 
@@ -496,6 +499,133 @@ static int dump(const char *path, const char *to)
     return 0;
 }
 
+/* ---- long files, made here: silent frames with honest headers ---- */
+static size_t put_frame(uint8_t *p, int kbps, int pad)   /* MPEG 1 layer III, 44.1 kHz stereo */
+{
+    static const int rate[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
+    int i = 1;
+    while (i < 15 && rate[i] != kbps) i++;
+    size_t n = (size_t)(144000 * kbps / 44100 + pad);
+    memset(p, 0, n);
+    p[0] = 0xff; p[1] = 0xfb; p[2] = (uint8_t)(i << 4 | pad << 1);
+    return n;
+}
+
+static int64_t count_rest(decoder *d)
+{
+    static int32_t b[4096 * 2];
+    int64_t all = 0;
+    int n;
+    while ((n = dec_read(d, b, 4096)) > 0) all += n;
+    return n < 0 ? n : all;
+}
+
+static void test_long_cbr(void)
+{
+    const int64_t frames = 100000;                       /* 43 minutes */
+    uint8_t *p = malloc((size_t)frames * 418);
+    if (!p) { CHECK(0, "no memory"); return; }
+    size_t n = 0;
+    for (int64_t i = 1; i <= frames; i++) n += put_frame(p + n, 128, (size_t)((double)i * 1152 * 16000 / 44100) - n > 417);
+    mem m = { p, (int64_t)n, 0, 0, 0, 0 };
+    dec_io io = mem_io(&m, 0);
+    decoder d;
+    int64_t from = bytes_read;
+    CHECK(open_any(&io, "mp3", p, n, &d) == CORE_OK, "long cbr: open");
+    CHECK(bytes_read - from < 1 << 20, "long cbr: open read %lld bytes", (long long)(bytes_read - from));
+    CHECK(llabs(d.info.frames - frames * 1152) <= 1152 && d.info.exact_seek, "long cbr: %lld frames", (long long)d.info.frames);
+    for (int i = 1; i < 5; i++) {
+        int64_t left = 50000 * i + 77 * i;
+        from = bytes_read;
+        CHECK(dec_seek(&d, d.info.frames - left) == CORE_OK, "long cbr: seek");
+        CHECK(bytes_read - from < 1 << 20, "long cbr: a seek read %lld bytes", (long long)(bytes_read - from));
+        int64_t got = count_rest(&d);                    /* one frame off at the landing would show here */
+        CHECK(got == left, "long cbr: %lld left, want %lld", (long long)got, (long long)left);
+        CHECK(dec_seek(&d, 0) == CORE_OK, "long cbr: back");
+    }
+    dec_close(&d);
+    free(p);
+}
+
+static void test_long_vbr(void)
+{
+    const int64_t quiet = 30000, loud = 45000, frames = quiet + loud;
+    uint8_t *p = malloc(1044 + (size_t)(quiet * 208 + loud * 1044));
+    size_t *at = malloc((size_t)frames * sizeof *at);
+    if (!p || !at) { CHECK(0, "no memory"); free(p); free(at); return; }
+    size_t n = put_frame(p, 128, 0);
+    for (int64_t i = 0; i < frames; i++) { at[i] = n; n += put_frame(p + n, i < quiet ? 64 : 320, 0); }
+    uint8_t *x = p + 36;
+    memcpy(x, "Xing", 4);
+    x[7] = 7;                                            /* frames, bytes, table */
+    for (int i = 0; i < 4; i++) { x[8 + i] = (uint8_t)(frames >> (24 - 8 * i)); x[12 + i] = (uint8_t)(n >> (24 - 8 * i)); }
+    for (int i = 0; i < 100; i++) x[16 + i] = (uint8_t)((double)at[frames * i / 100] * 256 / (double)n);
+    mem m = { p, (int64_t)n, 0, 0, 0, 0 };
+    dec_io io = mem_io(&m, 0);
+    decoder d;
+    CHECK(open_any(&io, "mp3", p, n, &d) == CORE_OK, "long vbr: open");
+    CHECK(llabs(d.info.frames - frames * 1152) <= 1152 && !d.info.exact_seek, "long vbr: %lld frames, exact %d", (long long)d.info.frames, d.info.exact_seek);
+    for (int i = 0; i < 3; i++) {
+        int64_t left = frames * 1152 / 20 * (i + 1), from = bytes_read;
+        CHECK(dec_seek(&d, d.info.frames - left) == CORE_OK, "long vbr: seek");
+        CHECK(bytes_read - from < 18 << 20, "long vbr: a seek read %lld bytes", (long long)(bytes_read - from));
+        int64_t got = count_rest(&d);                    /* about right, and to the last byte */
+        CHECK(llabs(got - left) < frames * 1152 / 100, "long vbr: %lld left, want %lld", (long long)got, (long long)left);
+        CHECK(dec_seek(&d, 0) == CORE_OK, "long vbr: back");
+    }
+    dec_close(&d);
+    free(p);
+    free(at);
+}
+
+/* No Xing header and five seconds of silence in front: that is not a constant bit rate. */
+static void test_quiet_start(void)
+{
+    const int64_t frames = 2000;
+    uint8_t *p = malloc((size_t)frames * 627);
+    if (!p) { CHECK(0, "no memory"); return; }
+    size_t n = 0;
+    for (int64_t i = 0; i < frames; i++) n += put_frame(p + n, i < 200 ? 32 : 192, 0);
+    mem m = { p, (int64_t)n, 0, 0, 0, 0 };
+    dec_io io = mem_io(&m, 0);
+    decoder d;
+    CHECK(open_any(&io, "mp3", p, n, &d) == CORE_OK, "quiet start: open");
+    CHECK(llabs(d.info.frames - frames * 1152) <= 1152, "quiet start: %lld frames, want %lld", (long long)d.info.frames, (long long)(frames * 1152));
+    CHECK(dec_seek(&d, 1500 * 1152) == CORE_OK, "quiet start: seek");
+    int64_t got = count_rest(&d);
+    CHECK(llabs(got - 500 * 1152) <= 1152, "quiet start: %lld left", (long long)got);
+    dec_close(&d);
+    free(p);
+}
+
+/* An Ogg file that turns into 30 MB of something else. A little of it is skipped, all of it is not read. */
+static void test_ogg_junk(const char *dir)
+{
+    size_t n;
+    uint8_t *v = slurp(dir, "v.ogg", &n);
+    if (!v) { printf("skip ogg junk (no v.ogg)\n"); return; }
+    static const size_t junk[2] = { 100000, 30u << 20 };
+    size_t cut = n / 2;
+    for (int i = 0; i < 2; i++) {
+        uint8_t *p = malloc(n + junk[i]);
+        if (!p) { CHECK(0, "no memory"); break; }
+        memcpy(p, v, cut);
+        memset(p + cut, 'O', junk[i]);
+        memcpy(p + cut + junk[i], v + cut, n - cut);
+        mem m = { p, (int64_t)(n + junk[i]), 0, 0, 0, 0 };
+        dec_io io = mem_io(&m, 0);
+        decoder d;
+        CHECK(open_any(&io, "ogg", p, n + junk[i], &d) == CORE_OK, "ogg junk: open");
+        int64_t from = bytes_read, got = count_rest(&d);
+        CHECK(bytes_read - from < (int64_t)n + (3 << 20), "ogg junk: read %lld bytes", (long long)(bytes_read - from));
+        if (i == 0) CHECK(got > 200000, "ogg junk: %lld frames after a small hole", (long long)got);
+        else CHECK(got > 60000, "ogg junk: %lld frames before a big one", (long long)got);
+        dec_close(&d);
+        free(p);
+    }
+    free(v);
+}
+
 typedef struct job { const char *dir; int fuzz; } job;
 
 static void *run_all(void *arg)
@@ -504,6 +634,12 @@ static void *run_all(void *arg)
     for (size_t i = 0; i < sizeof specs / sizeof *specs; i++) {
         if (j->fuzz) fuzz_file(j->dir, specs[i].file, j->fuzz);
         else test_file(j->dir, &specs[i]);
+    }
+    if (!j->fuzz) {
+        test_long_cbr();
+        test_long_vbr();
+        test_quiet_start();
+        test_ogg_junk(j->dir);
     }
     return NULL;
 }

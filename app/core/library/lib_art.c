@@ -154,7 +154,8 @@ static int jpeg_baseline(const uint8_t *p, size_t n, int px, uint16_t *out)
     return err;
 }
 
-/* ---- progressive JPEG, DC values only ---- */
+/* ---- big JPEGs without the memory for all of it ---- progressive: DC values only, an eighth of the size.
+ * Baseline: the lowest two by two values of each block, a quarter of the size. */
 typedef struct dht { uint8_t count[16], sym[256]; bool set; } dht;
 typedef struct bits { const uint8_t *p; size_t n, pos; uint32_t acc; int have; } bits;
 
@@ -193,11 +194,35 @@ static int huff(bits *b, const dht *t)
 
 typedef struct pcomp { uint8_t id, h, v, q; int pred, bw, bh; int16_t *dc; bool done; } pcomp;
 
-static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
+static int huff_value(bits *b, int t)   /* the t bits behind a symbol, t <= 15 */
 {
-    uint16_t q0[4] = {0};
-    dht dc[4];
+    int v = 0;
+    for (int k = 0; k < t; k++) v = v << 1 | bit(b);
+    return t && v < (1 << (t - 1)) ? v - ((1 << t) - 1) : v;
+}
+
+/* The rest of a baseline block. Keeps the values at 1, 2 and 4 in zigzag order: across, down, both. */
+static bool block_ac(bits *b, const dht *t, int16_t *lo)
+{
+    for (int k = 1; k < 64; k++) {
+        int s = huff(b, t);
+        if (s < 0) return false;
+        if (!(s & 15)) { if (s != 0xF0) break; k += 15; continue; }
+        k += s >> 4;
+        int v = huff_value(b, s & 15);
+        if (k == 1 || k == 2) lo[k] = (int16_t)v;
+        if (k == 4) lo[3] = (int16_t)v;
+    }
+    return true;
+}
+
+static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out, bool base)
+{
+    uint16_t q0[4][4] = {{0}};              /* for the values kept: 0, 1, 2 and 4 in zigzag order */
+    dht dc[4], ac[4];
+    const int keep = base ? 4 : 1, cell = base ? 4 : 8;   /* values kept of a block; picture points for one of ours */
     memset(dc, 0, sizeof dc);
+    memset(ac, 0, sizeof ac);
     pcomp c[3];
     memset(c, 0, sizeof c);
     int nc = 0, w = 0, h = 0, hmax = 1, vmax = 1, mx = 0, my = 0, restart = 0, done = 0, err = CORE_ERR_CORRUPT;
@@ -218,7 +243,10 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
                 int wide = s[0] >> 4, id = s[0] & 3;
                 size_t k = wide ? 129 : 65;
                 if (sl < k) break;
-                q0[id] = wide ? (uint16_t)(s[1] << 8 | s[2]) : s[1];
+                for (int i = 0; i < 4; i++) {
+                    int z = i == 3 ? 4 : i;
+                    q0[id][i] = wide ? (uint16_t)(s[1 + 2 * z] << 8 | s[2 + 2 * z]) : s[1 + z];
+                }
                 s += k; sl -= k;
             }
         } else if (m == 0xC4) {
@@ -227,16 +255,17 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
                 size_t np = 0;
                 for (int i = 0; i < 16; i++) np += s[1 + i];
                 if (np > 256 || sl - 17 < np) break;
-                if (cls == 0) {
-                    memcpy(dc[id].count, s + 1, 16);
-                    memcpy(dc[id].sym, s + 17, np);
-                    dc[id].set = true;
+                if (cls == 0 || (cls == 1 && base)) {
+                    dht *t = cls ? &ac[id] : &dc[id];
+                    memcpy(t->count, s + 1, 16);
+                    memcpy(t->sym, s + 17, np);
+                    t->set = true;
                 }
                 s += 17 + np; sl -= 17 + np;
             }
         } else if (m == 0xDD && sl >= 2) {
             restart = s[0] << 8 | s[1];
-        } else if (m == 0xC2) {
+        } else if (m == (base ? 0xC0u : 0xC2u)) {
             if (nc || sl < 6 || s[0] != 8) goto done;
             h = s[1] << 8 | s[2];
             w = s[3] << 8 | s[4];
@@ -256,7 +285,7 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
             for (int i = 0; i < nc; i++) {
                 c[i].bw = mx * c[i].h;
                 c[i].bh = my * c[i].v;
-                c[i].dc = calloc((size_t)c[i].bw * (size_t)c[i].bh, sizeof *c[i].dc);
+                c[i].dc = calloc((size_t)c[i].bw * (size_t)c[i].bh * (size_t)keep, sizeof *c[i].dc);
                 if (!c[i].dc) { err = CORE_ERR_NOMEM; goto done; }
             }
         } else if (m == 0xDA) {
@@ -264,15 +293,17 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
             int ns = s[0];
             if (ns < 1 || ns > nc || sl < 1 + 2 * (size_t)ns + 3) goto done;
             int ss = s[1 + 2 * ns], ah = s[3 + 2 * ns] >> 4, al = s[3 + 2 * ns] & 15;
-            if (ss != 0 || ah != 0) continue;        /* entropy data is skipped by the marker search */
+            if (base) al = 0;
+            else if (ss != 0 || ah != 0) continue;        /* entropy data is skipped by the marker search */
             pcomp *sc[3];
-            const dht *tb[3];
+            const dht *tb[3], *ta[3];
             for (int i = 0; i < ns; i++) {
                 sc[i] = NULL;
                 for (int k = 0; k < nc; k++)
                     if (c[k].id == s[1 + 2 * i]) sc[i] = &c[k];
                 tb[i] = &dc[(s[2 + 2 * i] >> 4) & 3];
-                if (!sc[i] || !tb[i]->set || sc[i]->done) goto done;
+                ta[i] = &ac[s[2 + 2 * i] & 3];
+                if (!sc[i] || !tb[i]->set || sc[i]->done || (base && !ta[i]->set)) goto done;
                 sc[i]->pred = 0;
             }
             int ux = mx, uy = my;
@@ -298,14 +329,13 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
                             for (int u = 0; u < bh; u++) {
                                 int t = huff(&b, tb[i]);
                                 if (t < 0 || t > 15) goto done;
-                                int diff = 0;
-                                for (int k = 0; k < t; k++) diff = diff << 1 | bit(&b);
-                                if (t && diff < (1 << (t - 1))) diff -= (1 << t) - 1;
-                                int val = sc[i]->pred + diff;
+                                int val = sc[i]->pred + huff_value(&b, t);
                                 if (val < -32768) val = -32768;
                                 if (val > 32767) val = 32767;
                                 sc[i]->pred = val;
-                                sc[i]->dc[(size_t)(y * bv + v) * (size_t)sc[i]->bw + (size_t)(x * bh + u)] = (int16_t)(val * (1 << (al & 3)));
+                                int16_t *at = sc[i]->dc + ((size_t)(y * bv + v) * (size_t)sc[i]->bw + (size_t)(x * bh + u)) * (size_t)keep;
+                                at[0] = (int16_t)(val * (1 << (al & 3)));
+                                if (base && !block_ac(&b, ta[i], at)) goto done;
                             }
                     }
                 }
@@ -319,14 +349,22 @@ static int jpeg_dc(const uint8_t *p, size_t n, int px, uint16_t *out)
     }
     if (nc && done == nc) {
         sink sk;
-        int ow = (w + 7) / 8, oh = (h + 7) / 8;
+        int ow = (w + cell - 1) / cell, oh = (h + cell - 1) / cell, per = 8 / cell;
         if (!sink_init(&sk, ow, oh, px)) { err = CORE_ERR_NOMEM; goto done; }
         for (int y = 0; y < oh; y++)
             for (int x = 0; x < ow; x++) {
                 int v[3] = {0, 128, 128};
                 for (int i = 0; i < nc; i++) {
                     int bx = x * c[i].h / hmax, by = y * c[i].v / vmax;
-                    int val = c[i].dc[(size_t)by * (size_t)c[i].bw + (size_t)bx] * q0[c[i].q] / 8 + 128;
+                    const int16_t *at = c[i].dc + ((size_t)(by / per) * (size_t)c[i].bw + (size_t)(bx / per)) * (size_t)keep;
+                    const uint16_t *q = q0[c[i].q];
+                    int64_t sum = (int64_t)at[0] * q[0] * 256;
+                    if (base) {                 /* the mean of each basis function over a quarter of the block, in 256ths */
+                        int a = (int)at[1] * q[1], d = (int)at[2] * q[2];
+                        int64_t e = (int64_t)at[3] * q[3];
+                        sum += ((int64_t)(bx & 1 ? -a : a) + (by & 1 ? -d : d)) * 232 + ((bx ^ by) & 1 ? -e : e) * 210;
+                    }
+                    int val = (int)(sum / 2048 + 128);
                     v[i] = val < 0 ? 0 : val > 255 ? 255 : val;
                 }
                 int cb = v[1] - 128, cr = v[2] - 128;
@@ -375,8 +413,8 @@ static int jpeg(const uint8_t *p, size_t n, int px, uint16_t *out)
         if (err == CORE_OK || err == CORE_ERR_NOMEM) return err;
         /* tjpgd knows three chroma layouts and wants chroma at 1x1. Others are legal: ffmpeg writes 4:4:4 as 1x2. */
     }
-    /* stb needs about 8 bytes a pixel for a progressive picture */
-    if ((uint64_t)w * h * 8 <= IMG_BUDGET && n <= INT32_MAX) {
+    /* stb needs about 8 bytes a pixel for a progressive picture, 6 for another one */
+    if ((uint64_t)w * h * (sof == 0xC2 ? 8 : 6) <= IMG_BUDGET && n <= INT32_MAX) {
         int sw = 0, sh = 0;
         unsigned char *rgb = lib_stbi_jpeg(p, (int)n, &sw, &sh);
         if (rgb) {
@@ -394,7 +432,7 @@ static int jpeg(const uint8_t *p, size_t n, int px, uint16_t *out)
             if (err == CORE_OK) return err;
         }
     }
-    return sof == 0xC2 ? jpeg_dc(p, n, px, out) : CORE_ERR_UNSUPP;
+    return sof == 0xC2 || sof == 0xC0 ? jpeg_dc(p, n, px, out, sof == 0xC0) : CORE_ERR_UNSUPP;
 }
 
 /* ---- PNG: a streaming inflate feeding a scanline filter ---- */

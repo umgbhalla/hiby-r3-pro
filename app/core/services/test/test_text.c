@@ -88,6 +88,9 @@ static void lists(void)
     CHECK_INT(svc_bt_list_parse(a, strlen(a), d, 4), 2);
     CHECK_STR(d[0].name, "Head  x  phones");
     CHECK_STR(d[1].name, "AA:BB:CC:00:00:04");
+    a = "Link to 11:22:33:44:55:66 (AA:BB:CC:00:00:06)\n";       /* a name that holds an address: the last one is it */
+    CHECK_INT(svc_bt_list_parse(a, strlen(a), d, 4), 1);
+    CHECK_STR(d[0].addr, "AA:BB:CC:00:00:06");
     CHECK_INT(svc_bt_list_parse("", 0, d, 4), 0);
     a = "[{\"Address\":\"AA:BB:CC:00:00:05\",\"Name\":\"\\ud83d\\ude00\\u0000\\n\\ud800\"}]";
     CHECK_INT(svc_bt_list_parse(a, strlen(a), d, 4), 1);

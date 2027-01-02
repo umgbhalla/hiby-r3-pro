@@ -93,6 +93,7 @@ static void t_bad_calls(void)
     CHECK(pl_play_item((lib_kind)99, 1, 0) == CORE_ERR_ARG);
     CHECK(pl_enqueue(LIB_SONGS, 1, (pl_where)7) == CORE_ERR_ARG);
     CHECK(pl_seek(-5) == CORE_ERR_ARG && pl_queue_jump(99999) == CORE_ERR_ARG);
+    CHECK(pl_screen(0) == CORE_OK && pl_screen(1) == CORE_OK);
     CHECK(pl_art(0, 64) == NULL && pl_art(1, 63) == NULL);
     CHECK(pl_set_setting((cfg_id)9999, 1) == CORE_ERR_STATE && pl_setting((cfg_id)-1) == 0);
     CHECK(pl_eq_preset_name(10) == NULL && pl_eq_preset_name(-1) == NULL && pl_eq_preset_name(9) != NULL);
@@ -125,6 +126,22 @@ static long file_size(const char *work, const char *name)
     if (!f) return -1;
     fseek(f, 0, SEEK_END); n = ftell(f); fclose(f);
     return n;
+}
+
+/* Puts a file of the data folder aside, and back. */
+static void keep_file(const char *work, const char *name, int back)
+{
+    char a[600], b[600], t[8192];
+    FILE *f, *g;
+    size_t n;
+    snprintf(a, sizeof a, "%s/data/core/%s", work, name);
+    snprintf(b, sizeof b, "%s/%s.kept", work, name);
+    f = fopen(back ? b : a, "rb");
+    g = fopen(back ? a : b, "wb");
+    CHECK(f && g);
+    while (f && g && (n = fread(t, 1, sizeof t, f)) > 0) fwrite(t, 1, n, g);
+    if (f) fclose(f);
+    if (g) fclose(g);
 }
 
 int main(int argc, char **argv)
@@ -229,6 +246,23 @@ int main(int argc, char **argv)
     CHECK(llabs(st.play.position_ms - place) <= 1);
     k = seen[PL_EV_TRACK];
     CHECK(pl_play() == CORE_OK && wait_ev(PL_EV_TRACK, k, 10));
+    pl_shutdown();
+
+    /* The power goes after the new queue is written and before the new place is: the new queue comes back whole. */
+    keep_file(argv[2], "resume.txt", 0);
+    start(argv[1], argv[2], "d.wav");
+    k = seen[PL_EV_LIST];
+    h = open_list(LIB_SONGS, LIB_SONGS, 0, "", &n);
+    CHECK(pl_play_list(h, 1, 0) == CORE_OK);
+    CHECK(wait_state(ENG_PLAYING, 10));
+    CHECK(pl_pause() == CORE_OK && wait_state(ENG_PAUSED, 5));
+    pl_list_close(h);
+    pl_shutdown();
+    keep_file(argv[2], "resume.txt", 1);
+    start(argv[1], argv[2], "e.wav");
+    pl_get_status(&st);
+    printf("  after a loss of power between the two files: %d songs, at %d\n", (int)st.play.count, (int)st.play.index);
+    CHECK(st.play.count == n && st.play.index == 1 && st.play.id == rows[1].id);
     pl_shutdown();
 
     start(argv[1], argv[2], "c.wav");

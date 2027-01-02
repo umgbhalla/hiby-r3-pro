@@ -7,8 +7,9 @@ The player's USB driver sometimes freezes on a transfer, repeatably for the same
 65536 bytes froze 4 times out of 4 while its first 65535 bytes went through. adb then hangs until the
 cable is pulled. This sends pieces of 48 kB, and after a freeze resets the USB device from here and
 sends that piece as two halves. REMOTE is replaced only after the whole file's md5 matches.
+Large files travel compressed (xz, unpacked on the player with a 1 MiB window) through /tmp, which is RAM.
 """
-import argparse, hashlib, os, subprocess, sys, tempfile, time
+import argparse, hashlib, lzma, os, subprocess, sys, tempfile, time
 
 ADB = os.environ.get("ADB", os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "../../third_party/platform-tools-dl/platform-tools/adb"))
@@ -74,18 +75,25 @@ def main():
     p.add_argument("local"), p.add_argument("remote"), p.add_argument("--mode", default="644")
     a = p.parse_args()
     data, part = open(a.local, "rb").read(), a.remote + ".part"
+    want, full, final = hashlib.md5(data).hexdigest(), len(data), part
+    if full > 200000:
+        packed = lzma.compress(data, check=lzma.CHECK_CRC32, filters=[{"id": lzma.FILTER_LZMA2, "preset": 9, "dict_size": 1 << 20}])
+        if len(packed) < full * 0.9:
+            data, part = packed, "/tmp/.adbput.xz"
     if adb("shell", "echo up", t=5)[1] != "up":
         reset()
     adb("shell", f"mkdir -p {q(os.path.dirname(a.remote))}; : > {q(part)}")
     for i in range(0, len(data), PIECE):
         send(data[i:i + PIECE], i, part)
-    want = hashlib.md5(data).hexdigest()
+    if part != final:
+        adb("shell", f"rm -f {TMP}; xz -dc {part} > {q(final)}; rm -f {part}", t=120)
+        part = final
     got = adb("shell", f"rm -f {TMP}; md5sum < {q(part)} | cut -c1-32", t=60)[1]
     if got != want:
         sys.exit(f"md5 differs: {got} {want}")
     if adb("shell", f"chmod {a.mode} {q(part)} && mv {q(part)} {q(a.remote)} && sync && echo ok", t=60)[1] != "ok":
         sys.exit("could not put the file in place")
-    print(f"{a.remote}: {len(data)} bytes, {resets} USB resets")
+    print(f"{a.remote}: {full} bytes ({len(data)} sent), {resets} USB resets")
 
 
 main()

@@ -3,7 +3,7 @@
 Date: 2027-01-01. Owner: core-contract. This covers `app/core/`, the engine under the Halo UI.
 It replaces the FFmpeg, LVGL and `audio.h` parts of [ARCHITECTURE.md](ARCHITECTURE.md). Its safety rules S1 to S14 still hold.
 
-**Status.** Only the headers in `app/core/include/` exist. They compile. Nothing here has run on the device. Kernel facts come from static reading of firmware 2.2 (`docs/re/`), so they are *observed in code*, not *seen on hardware*, unless a line says measured. The words **(inferred)** and **(proposed)** mark the rest. Every open hardware question has a number in [DEVICE-CHECKS.md](DEVICE-CHECKS.md), for example S1.
+**Status (2027-01-02).** All parts are written. They build without warnings for the Mac and for the device, and their tests pass on a Mac against made-up kernels, cards and servers. Section 12 says this for each feature. None of these tests has run on the device, and nothing here says that sound works there. The one figure from the device is the memory of a run with AAC, in [core/testkit.md](core/testkit.md). Kernel facts come from static reading of firmware 2.2 (`docs/re/`), so they are *observed in code*, not *seen on hardware*, unless a line says measured. The words **(inferred)** and **(proposed)** mark the rest. Every open hardware question has a number in [DEVICE-CHECKS.md](DEVICE-CHECKS.md), for example S1.
 
 ## 1. Shape
 
@@ -125,7 +125,7 @@ Further limits:
 
 - **ALSA pause is not used.** Its release also triggers the kernel job, with real music in the buffer. Pause is a halt; resume is a start plus a seek to the last heard frame. Cost: about 200 ms **(inferred)**.
 - Process start: saved volume is cut to `CFG_VOLUME_BOOT_MAX` (30). Defaults: volume 15, cap 70, low gain.
-- The process installs handlers for SIGTERM, SIGINT, SIGSEGV, SIGABRT and SIGBUS. Each makes one prepared ioctl per channel that writes 255, then exits. A SIGKILL cannot be caught: closing the PCM stops the stream and the kernel mutes.
+- The process installs handlers for twelve signals: the ones that end or crash a program, and SIGXCPU, which the kernel sends to a real-time thread that runs for 3 s without a pause. Each makes one prepared ioctl per channel that writes 255, then exits. A SIGKILL cannot be caught: closing the PCM stops the stream and the kernel mutes.
 - No amplifier gain exists in software. "Gain" is a 6 dB offset in the volume curve, as in stock.
 - Before the first sound from new code on the device: ask the owner, headphones out, WAV sink proven first.
 
@@ -138,7 +138,9 @@ Further limits:
 | S/PDIF, USB, Bluetooth | digital gain, ramped in the audio thread, same dB as the register curve | 0 dB |
 | DoP over S/PDIF or USB | none is possible | refused unless the cap is off; DSD goes out as PCM instead |
 
-Line out needs the user to choose it in settings. The choice ends when the plug is pulled and at every restart **(proposed)**, because headphones on a fixed line level would be a shock. `cfg_init` clears it, and the jack event clears it.
+Line out needs the user to choose it in settings, because headphones on a fixed line level would be a shock. It can be chosen only while something is in the 3.5 mm socket. The choice ends when a plug goes in or out, and at every restart. `svc_jack_set`, `cfg_init` and `player.c` see to that. If the headset switch does not report a line cable (K2), line out cannot be chosen at all: that fails to the quiet side.
+
+Turning the volume down never waits for the sound device: `out_set_volume` takes only the volume lock. On S/PDIF, USB and Bluetooth the volume is worked into the samples, so sound that is already queued goes on at the old level. The queue there is kept short for that reason.
 
 ## 5. Audio path
 
@@ -150,7 +152,7 @@ file -> read-ahead -> decoder -> mix to stereo -> ReplayGain -> tone -> EQ
 - Samples are `int32_t`, left-justified. 16- and 24-bit files reach the DAC unchanged when no stage is on; `bit_perfect` says so.
 - DSP runs in `float` with 32-bit filters. Every stage that is off costs nothing.
 - Positive gain is never given away: ReplayGain is limited by the peak tag, EQ and tone take a pre-gain of minus their highest boost minus 3 dB, as stock does.
-- **EQ and tone are bypassed above 96 kHz** and `dsp_bypassed` is set. Rockbox reports nearly 100% CPU at 192 kHz with everything on, on the same chip. L3 decides whether this limit can move.
+- **EQ and tone are bypassed above 96 kHz** and `dsp_bypassed` is set. The pre-gain stays, also for DSD, which then goes out as PCM: otherwise the next track would be 6 dB and more louder by itself. Rockbox reports nearly 100% CPU at 192 kHz with everything on, on the same chip. L3 decides whether this limit can move.
 - Speed works up to 48 kHz only, as stock.
 
 ### Rates
@@ -214,14 +216,15 @@ A file is opened by content first. The extension only breaks ties. Each decoder 
 | `/data/hibyui/core/settings.txt` | settings | 8 KB |
 | `/data/hibyui/core/library.bin` | index, favourites, play counts | 10 MB |
 | `/data/hibyui/core/playlists/*.m3u8` | playlists | 1 MB |
-| `/data/hibyui/core/resume.txt` | queue, track, position | 200 KB |
+| `/data/hibyui/core/queue.txt` | the queue, and a copy of the place in case the power goes between the two files | 340 KB |
+| `/data/hibyui/core/resume.txt` | track, position | 1 KB |
 | `/data/hibyui/core/bt/` | ALSA config for the Bluetooth child | 4 KB |
 
 - `/data` is flash and its free space is unknown (L5). When it is full, keep the index in RAM and say so. Write only on change, never on a timer: settings 2 s after a change, resume on pause, stop, track change and power off.
 - Always write a temporary file, `fsync`, `rename`, `fsync` the directory. A reader treats any bad length or checksum as "no file".
 - We never write stock files. A factory reset of the stock firmware wipes `/data`, so these files are never the only copy of something precious. Playlists can be exported to the card.
 - Scan: `/mnt/sd_0`, `/mnt/sd_1`, `/mnt/udisk_0`. Depth 10. Covers: the tag, then `cover`, `folder`, `front` with jpg, jpeg, png or bmp. Lyrics: `.lrc` beside the file, then the tag.
-- The kernel has no inotify. Card changes come from kernel uevents and a check of `/proc/mounts`. We do not mount cards ourselves; stock `early_mount` and `sys_server` do **(inferred that this still works without the stock player, C1)**.
+- The kernel has no inotify. Card changes come from kernel uevents and a check of `/proc/mounts`. We mount cards ourselves, see [core/services.md](core/services.md). A card that is mounted when we start is mounted anew, because it may have been changed since **(C1)**.
 
 ## 8. Services
 
@@ -318,69 +321,72 @@ Needed on the host before anything goes to the device: the seven volume rules in
 
 ## 12. Feature table
 
-Every stock feature except the pedometer and the book reader, which are left out on purpose. **Contract** means the header covers it and no code existed when this was written. Owners update the last column.
+Every stock feature except the pedometer and the book reader, which are left out on purpose. Owners update the last column.
+
+- **Mac-tested**: written, and its tests pass on a Mac. It builds for the device and has **not** been tried there.
+- **Against a fake**: the same, but the test plays the part of the stock program or the kernel from our notes. If the notes are wrong, the test is wrong too. A name like B1 is the device check that decides.
 
 | Feature | Where | Status |
 |---|---|---|
-| Play, pause, next, previous, seek | engine | contract |
-| Queue: play next, add, move, remove | engine | contract |
-| Shuffle, repeat all, repeat one | engine | contract |
-| Gapless; fade on skip | engine, decoders | contract |
-| Resume track and position | engine, services | contract |
-| Carry on into the next folder or album | engine | contract |
-| ReplayGain, track and album | engine, library | contract |
-| 10-band EQ with presets | engine | contract |
-| Listening sliders (stock: MSEB) | engine | contract; the filter values come from p37 |
-| Sound field (width), balance | engine, output | contract |
-| Playback speed 50 to 200% | engine | contract; up to 48 kHz |
-| DAC filter, 4 choices | output | contract |
-| High and low gain | output | contract |
-| Volume cap, start volume | output, settings | contract |
-| 3.5 mm, 2.5 mm, line out | output | contract; S1 to S5 first |
-| S/PDIF out | output | contract; O2 |
-| USB out to an external DAC | output | contract; U3 |
-| USB DAC (for a computer) | services, engine | contract; U2 |
-| USB storage | services | contract; C2 |
+| Play, pause, next, previous, seek | engine | Mac-tested. Seek in a long MP3 with a variable bit rate is about right, not exact |
+| Queue: play next, add, move, remove | engine | Mac-tested |
+| Shuffle, repeat all, repeat one | engine | Mac-tested |
+| Gapless; fade on skip | engine, decoders | Mac-tested |
+| Resume track and position | engine, services | Mac-tested. After a crash while playing, the track starts from its beginning |
+| Carry on into the next folder or album | engine | Mac-tested |
+| ReplayGain, track and album | engine, library | Mac-tested |
+| 10-band EQ with presets | engine | Mac-tested. The bands stop above 96 kHz, the level does not change there |
+| Listening sliders (stock: MSEB) | engine | Mac-tested; one step is half a stock step (inferred) |
+| Sound field (width), balance | engine, output | Mac-tested |
+| Playback speed 50 to 200% | engine | Mac-tested; up to 48 kHz |
+| DAC filter, 4 choices | output | against a fake |
+| High and low gain | output | against a fake |
+| Volume cap, start volume | output, settings | Mac-tested |
+| 3.5 mm, 2.5 mm, line out | output | against a fake; S1 to S5 first. Line out needs a plug in the socket (K2) |
+| S/PDIF out | output | against a fake; O2. A pause or stop cuts the sound off at once and may click |
+| USB out to an external DAC | output | against a fake; U3. A pause may click, as on S/PDIF |
+| USB DAC (for a computer) | services, engine | against a fake; U2 |
+| USB storage | services | against a fake; C2 |
 | Dock mode | none | not built: it is adb under another name |
-| FLAC, WAV, AIFF, ALAC, APE | decode_lossless | contract |
-| MP3, MP2, MP1, Ogg, Opus | decode_lossy | contract |
-| AAC | decode_lossy | contract; decoder licence open |
-| WMA | decode_lossy | contract; decoder licence open |
-| DSF, DFF, SACD ISO | dsd | contract; DST open |
-| DSD as PCM | dsd | contract; L3 |
-| DSD over DoP; native DSD | dsd, output | contract; D2; off until D1 |
+| FLAC, WAV, AIFF, ALAC, APE | decode_lossless | Mac-tested; APE in its owner's tests only |
+| MP3, MP2, MP1, Ogg, Opus | decode_lossy | Mac-tested |
+| AAC | decode_lossy | Mac-tested; libxaac, Apache 2.0. Asks for 9.8 MB of address space |
+| WMA | decode_lossy | not built: no decoder with an allowed licence |
+| DSF, DFF, SACD ISO | dsd | DSF and DFF Mac-tested. SACD ISO and DST not built |
+| DSD as PCM | dsd | Mac-tested; L3 |
+| DSD over DoP; native DSD | dsd, output | DoP against a fake; D2. Native DSD off until D1 |
 | DTS | none | not built: no allowed decoder |
 | MQA unfolding | none | not built: proprietary. Files play as FLAC |
-| CUE sheets | library, engine | contract |
-| Browse: songs, albums, artists, album artists, genres, formats, folders | library | contract; composers added |
-| Recently played, recently added, favourites | library | contract |
-| Playlists, M3U import and export | library | contract; the stock `.hiby` format is not read |
-| Search | library | contract; no pinyin search |
-| Sort by name or date | library | contract |
-| Cover art, lyrics | library | contract |
-| Scan: manual and automatic | library | contract |
+| CUE sheets | library, engine | Mac-tested |
+| Browse: songs, albums, artists, album artists, genres, formats, folders | library | Mac-tested; composers added |
+| Recently played, recently added, favourites | library | Mac-tested |
+| Playlists, M3U import and export | library | Mac-tested; export needs a card. The stock `.hiby` format is not read |
+| Search | library | Mac-tested; no pinyin search |
+| Sort by name or date | library | Mac-tested |
+| Cover art, lyrics | library | Mac-tested; time on the device unknown |
+| Scan: manual and automatic | library | Mac-tested up to 20,000 songs; time on the device unknown (L5) |
 | Delete a file from the player | none | not in the contract; ask if wanted |
-| Bluetooth: pair, connect, SBC, AAC, LDAC, UAT | services, output | contract; B1 to B3 |
+| Bluetooth: pair, connect, SBC, AAC, LDAC, UAT | services, output | against a fake; B1 to B3 |
 | Bluetooth aptX | none | not built: a library is missing in the stock image |
-| Bluetooth remote keys and track names | services | contract; B4 |
+| Bluetooth remote keys and track names | services | against a fake; B4 |
 | Bluetooth receiver; HiByLink phone remote | none | not built; the phone protocol is only partly known |
-| Wi-Fi: scan, join, forget | services | contract; W1 |
-| AirPlay, DLNA receiver | services, engine | contract; W2 |
-| Internet radio | services, engine | contract; HTTP only, no HLS yet |
+| Wi-Fi: scan, join, forget | services | against a fake; W1 |
+| AirPlay, DLNA receiver | services, engine | against a fake; W2 |
+| Internet radio | services, engine | Mac-tested against a small web server; HTTP only, no HLS |
 | Network folders (SMB) | none | not built: the stock helper puts passwords on a shell command line |
 | Wi-Fi file manager | none | not built: it is an open root service |
 | Tidal, Qobuz, Sony | none | not built: they need the vendor's keys |
 | Update over Wi-Fi | none | not built: plain HTTP, no signature. Card updates stay |
-| Sleep timer, idle power off | services | contract |
-| Battery, charging state | services | contract; the UI has its own reader today |
-| Slow charging | services | contract; P3 |
-| Suspend | services | contract; off until P1 |
+| Sleep timer, idle power off | services | against a fake |
+| Battery, charging state | services | against a fake; the UI has its own reader today |
+| Slow charging | services | not built: the setting does nothing until P3 |
+| Suspend | services | against a fake; off until P1 |
 | Screen brightness, dim, off | UI (`halo_system`) | not core |
-| Clock, date, time zone | services (set), UI (show) | contract; P6 |
-| Indicator light | services | contract; P5 |
-| Headset button | services | contract; K1 |
-| Keys with the screen off | UI reads keys, setting here | contract |
+| Clock, date, time zone | services (set), UI (show) | against a fake; P6 |
+| Indicator light | services | against a fake; P5 |
+| Headset button | services | against a fake; K1 |
+| Keys with the screen off | UI reads keys, setting here | the setting only |
 | Rotation sensor, themes, languages, fonts, screensaver | UI | not core |
 | Car mode (power on with USB power) | none | not in the contract; decide after P2 |
-| Factory reset | settings (`pl_settings_reset`) | contract; only our own settings |
-| Start the card updater | services | contract; R1 first |
+| Factory reset | settings (`pl_settings_reset`) | Mac-tested; only our own settings |
+| Start the card updater | services | against a fake; off until R1 |

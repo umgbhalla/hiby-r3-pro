@@ -28,6 +28,10 @@
 #define PIECE       4096u              /* most frames decode writes into the ring in one go */
 #define MAX_FAILS   10                 /* bad tracks in a row before it stops */
 #define STARVE_MS   60                 /* less than this left in the output: stop cleanly */
+#define NORMAL      (CMDS - 8)         /* commands that may wait. The places behind are for those that must get through */
+#ifndef URL_OPEN_MS
+#define URL_OPEN_MS 15000              /* a server that sends its first bytes slower than this is given up */
+#endif
 
 /* Counted by the output itself. In output/out_extra.h until it moves to output.h. */
 extern uint32_t out_underruns(const output *o);
@@ -62,7 +66,7 @@ typedef struct job { int type; int64_t ms; decoder live; } job;
 enum { PW_GEN = 0, PW_SEG, PW_LO, PW_HI, PW_TLO, PW_THI, PW_AHEAD, PW_RUN, PW_COUNT };
 #define PLAN_WORDS ((sizeof(eng_dsp_plan) + 3) / 4)
 
-typedef struct stream { dec_io src; uint8_t head[4096]; size_t n, at; } stream;
+typedef struct stream { dec_io src; uint8_t head[4096]; size_t n, at; struct engine *e; uint64_t until; } stream;
 
 /* Everything that only the decode thread touches. */
 typedef struct dstate {
@@ -80,6 +84,7 @@ typedef struct dstate {
     eng_pipe *pipe;
     uint8_t  *fbuf, *in, *out;
     uint32_t  job;
+    uint32_t  burst;                 /* frames written since the last sleep */
     eng_source src;
 } dstate;
 
@@ -88,6 +93,7 @@ struct engine {
     eng_hooks hooks;
     int     (*url_open)(const char *, dec_io *);
     void    (*url_close)(dec_io *);
+    void    (*url_cancel)(dec_io *);
     pthread_t ta, td, tc;
     pthread_mutex_t lk;
     eng_sig   sa, sd, sc;
@@ -98,6 +104,7 @@ struct engine {
     _Atomic uint32_t head, tail;     /* frames, free running */
     _Atomic uint32_t eof;            /* nothing follows head */
     _Atomic uint32_t keep;           /* frames behind tail that are not overwritten: what the output may give back */
+    _Atomic uint32_t dark;           /* the screen is off: decode may work in long bursts */
     _Atomic uint32_t sleepy;         /* decode waits until the ring has drained to this fill + 1 */
     seg       seg[SEGS];
     _Atomic uint32_t n_push, n_heard, n_ctl;
@@ -121,6 +128,9 @@ struct engine {
     int32_t   cur;
     int32_t   dec_idx, end_x;        /* queue index being decoded; the track that was tried last at the end */
     int32_t   go_idx;                /* where a jump goes that control has not made yet */
+    uint32_t  n_go;                  /* jumps to another track so far */
+    dec_io   *url_io;                /* the address being read: control may cancel it */
+    float     pre;                   /* how much quieter the EQ makes everything, to have room for its boosts */
     int       curgone;               /* C_CURGONE commands on their way */
     int32_t   segq[SEGS], segx[SEGS];/* queue index of each segment; the index that was tried first for it */
     int       plan_dirty;
@@ -329,7 +339,7 @@ static void a_plan(engine *e, astate *a)
     a->plan_have = 1;
     if (a->started && a->mode == OUT_PCM) {
         eng_dsp_plan p = a->plan;
-        if (a->rate > ENG_DSP_MAX_RATE) { p.n = 0; p.pre = 1.0f; p.width = 1.0f; }
+        if (a->rate > ENG_DSP_MAX_RATE) { p.n = 0; p.width = 1.0f; }   /* see a_start */
         eng_dsp_change(&e->fx, &p);
     }
     a->rg = eng_rg_gain(&SEG(e, a->sw)->rg, a->plan.replaygain);
@@ -339,6 +349,7 @@ static void a_fail(engine *e, astate *a, int err)
 {
     a->started = 0;
     a->parked = 1;
+    if (a->fading) { a->fading = 0; st32(&e->a_ack, a->req); }   /* control waits for the end of the fade */
     atomic_store(&e->a_err, err);
     a_flag(e, F_FAILED);
 }
@@ -417,7 +428,9 @@ static void a_start(engine *e, astate *a)
     a->rg = eng_rg_gain(&s->rg, a->plan.replaygain);
     if (a->mode == OUT_PCM) {
         eng_dsp_plan pl = a->plan;
-        if (a->rate > ENG_DSP_MAX_RATE) { pl.n = 0; pl.pre = 1.0f; pl.width = 1.0f; }
+        /* No filters at this rate, but what they take off for safety stays off: otherwise a track at
+         * 192 kHz would be up to 15 dB louder than the one before it. */
+        if (a->rate > ENG_DSP_MAX_RATE) { pl.n = 0; pl.width = 1.0f; }
         a->in_all = a->in_left = (uint32_t)((uint64_t)a->in_ms * a->rate / 1000u);
         a->in_ms = 0;
         eng_dsp_reset(&e->fx, &pl, a->rate, a->in_left ? 0.0f : a->rg);
@@ -577,6 +590,8 @@ static void *audio_main(void *arg)
 
 /* ======================= decode thread ======================= */
 
+static int job_waiting(engine *e, const dstate *D) { return ld(&e->job_seq) != D->job; }
+
 static int64_t s_read(void *ctx, void *dst, size_t n)
 {
     stream *s = ctx;
@@ -586,14 +601,19 @@ static int64_t s_read(void *ctx, void *dst, size_t n)
         s->at += n;
         return (int64_t)n;
     }
+    /* A server that sends a byte now and then never makes a single read fail, but it must not keep the
+     * next command waiting. */
+    if (ld(&s->e->quit) || job_waiting(s->e, &s->e->D)) return CORE_ERR_CANCEL;
+    if (s->until && eng_now_us() > s->until) return CORE_ERR_TIMEOUT;
     return s->src.read(s->src.ctx, dst, n);
 }
 
-static int job_waiting(engine *e, const dstate *D) { return ld(&e->job_seq) != D->job; }
+static void d_url(engine *e, dec_io *io) { lock(e); e->url_io = io; unlock(e); }
 
 static void d_close(engine *e, dstate *D)
 {
     if (D->open) dec_close(&D->d);
+    if (D->url) d_url(e, NULL);
     if (D->url && e->url_close) e->url_close(&D->s.src);
     else if (D->open && !D->live) eng_file_close(&D->f);
     D->open = D->url = D->live = 0;
@@ -619,6 +639,14 @@ static int d_cut(engine *e, uint32_t k, uint32_t at)
     return r == 1;
 }
 
+/* lk held. How a DSD file goes out. Not as DSD when EQ or ReplayGain make the other tracks quieter:
+ * nothing can be taken off a DSD stream, so it would jump out of the queue, louder than all the rest. */
+static out_mode dsd_out(const engine *e, uint32_t rate, const core_replaygain *rg)
+{
+    if (e->dop_no || e->pre < 1.0f || eng_rg_gain(rg, e->dsp.replaygain) < 1.0f) return OUT_PCM;
+    return e->dsd_mode != OUT_PCM && out_dsd_ok(e->port, e->dsd_mode, rate) == 1 ? e->dsd_mode : OUT_PCM;
+}
+
 /* The queue or a mode changed: is what comes next in the ring still right? 1: no, and it was
  * taken out; the phase is then P_NEXT. */
 static int d_check(engine *e, dstate *D)
@@ -635,6 +663,7 @@ again:
     for (; k < n; k++) {
         if (e->segq[(k - 1) % SEGS] < 0) { unlock(e); return 0; }  /* the control thread jumps away */
         if (eng_q_next(&e->q, e->segq[(k - 1) % SEGS], e->rep, 0) != e->segx[k % SEGS]) break;
+        if (SEG(e, k)->mode != OUT_PCM && dsd_out(e, SEG(e, k)->file.rate, &SEG(e, k)->rg) != SEG(e, k)->mode) break;
     }
     if (k == n && (D->phase != P_END || e->segq[(n - 1) % SEGS] < 0 ||
                    eng_q_next(&e->q, e->segq[(n - 1) % SEGS], e->rep, 0) == e->end_x)) { unlock(e); return 0; }
@@ -664,14 +693,23 @@ static int d_space(engine *e, dstate *D, uint32_t n)
         if (ld(&e->quit) || job_waiting(e, D)) return -1;
         if (d_check(e, D)) return -1;
         fill = ld(&e->head) - ld(&e->tail);
-        if (fill + n <= max) return 0;
-        /* Sleep until half the ring is empty: few wake-ups, and the card is read in bursts. */
-        low = max / 2;
+        if (fill + n <= max) {
+            /* This thread goes before the one that draws. Once half the ring is full there is time: give way after each
+             * piece, for an eighth of what the piece plays. Below half it runs flat out, lit or not. */
+            uint32_t s = ld(&e->n_push), ms = s ? PIECE * 125u / SEG(e, s - 1)->rate : 0;
+            if (ld(&e->dark) || fill <= max / 2 || D->burst < PIECE) return 0;
+            D->burst = 0;
+            eng_sig_wait(&e->sd, ms ? (int)ms : 1);
+            continue;
+        }
+        /* Dark: sleep until half the ring is empty. Few wake-ups, and the card is read in bursts. Lit: top up piece by piece. */
+        low = ld(&e->dark) ? max / 2 : max - PIECE;
         if (low + n > max) low = max - n;
         atomic_store(&e->sleepy, low + 1u);
         fill = ld(&e->head) - atomic_load(&e->tail);
         if (fill > low) eng_sig_wait(&e->sd, -1);
         atomic_store(&e->sleepy, 0u);
+        D->burst = 0;
     }
 }
 
@@ -679,6 +717,7 @@ static void d_pushed(engine *e, uint32_t n)
 {
     uint32_t h = atomic_load_explicit(&e->head, memory_order_relaxed), old = h - ld(&e->tail), s;
     st32(&e->head, h + n);
+    e->D.burst += n;
     /* The audio thread sleeps when it has nothing, or too little to start. */
     s = ld(&e->n_push);
     if (s && old < SEG(e, s - 1)->rate / 4u + 8192u) eng_sig_post(&e->sa);
@@ -708,12 +747,12 @@ static int d_drain_pipe(engine *e, dstate *D)
     return 0;
 }
 
-static int d_choose(engine *e, const core_format *f, int live, eng_pipe_key *k)
+static int d_choose(engine *e, const core_format *f, const core_replaygain *rg, int live, eng_pipe_key *k)
 {
     core_port port; out_mode want; int speed;
     lock(e);
     port = e->port;
-    want = e->dop_no ? OUT_PCM : e->dsd_mode;
+    want = f->sample == SAMPLE_DSD8 ? dsd_out(e, f->rate, rg) : OUT_PCM;
     speed = live ? 100 : e->dsp.speed;
     unlock(e);
     memset(k, 0, sizeof *k);
@@ -723,7 +762,7 @@ static int d_choose(engine *e, const core_format *f, int live, eng_pipe_key *k)
     k->speed = 100;
     k->mode = OUT_PCM;
     if (f->sample == SAMPLE_DSD8) {
-        if (want != OUT_PCM && out_dsd_ok(port, want, f->rate) == 1) {
+        if (want != OUT_PCM) {
             k->mode = (uint8_t)want;
             k->out_rate = f->rate / (want == OUT_DOP ? 16 : 32);
         } else {
@@ -753,19 +792,23 @@ static int d_open(engine *e, dstate *D, core_id id, int64_t ms)
         eng_file_ext(D->src.path, ext);
         atomic_fetch_add(&e->opens, 1u);
         if (!strncmp(D->src.path, "http://", 7) || !strncmp(D->src.path, "https://", 8)) {
-            int64_t got;
+            int64_t got = 0;
             if (!e->url_open) return CORE_ERR_UNSUPP;
+            D->s.n = D->s.at = 0;
+            D->s.e = e;
+            D->s.until = eng_now_us() + URL_OPEN_MS * 1000u;
             if ((r = e->url_open(D->src.path, &D->s.src)) < 0) return r;
             D->url = 1;
-            got = dec_io_full(&D->s.src, D->s.head, sizeof D->s.head);
-            if (got < 0) { d_close(e, D); return (int)got; }
-            D->s.n = (size_t)got;
-            D->s.at = 0;
+            d_url(e, &D->s.src);
             memset(&D->io, 0, sizeof D->io);
             D->io.ctx = &D->s;
             D->io.read = s_read;
             D->io.size = -1;
+            got = dec_io_full(&D->io, D->s.head, sizeof D->s.head);
+            if (got < 0) { d_close(e, D); return (int)got; }
+            D->s.n = (size_t)got;
             r = eng_dec_open_head(&D->d, &D->io, ext, D->s.head, D->s.n);
+            D->s.until = 0;
         } else {
             if ((r = eng_file_open(&D->f, D->src.path, D->fbuf, &D->io)) < 0) return r;
             r = dec_open(&D->d, &D->io, ext);
@@ -813,7 +856,7 @@ static int d_attach(engine *e, dstate *D, int first)
     uint32_t n, p, c, keep;
     int r, same, gapless, fresh;
     seg *s;
-    if ((r = d_choose(e, f, D->live, &k)) < 0) return r;
+    if ((r = d_choose(e, f, &D->src.rg, D->live, &k)) < 0) return r;
     lock(e); gapless = e->gapless; unlock(e);
     same = D->pipe && !memcmp(eng_pipe_get_key(D->pipe), &k, sizeof k);
     if (!same || !gapless) {
@@ -1193,12 +1236,40 @@ static void c_job(engine *e, int type, int64_t ms, const decoder *live)
     if (live) e->job.live = *live;
     e->n_n = 0;
     st32(&e->job_seq, s);
+    if (e->url_io && e->url_cancel) e->url_cancel(e->url_io);   /* or a silent server holds it up for seconds */
     unlock(e);
     atomic_fetch_add(&e->restarts, 1u);
     eng_sig_post(&e->sd);
     /* It answers before it opens anything; only a read that hangs can hold it up. */
     while (ld(&e->job_done) != s) eng_sig_wait(&e->sc, 50);
     eng_sig_post(&e->sc);
+}
+
+/* These make it quiet, or must reach the output in any case: a fade does not hold them up, and a full
+ * list of commands does not turn them away. */
+static int must_pass(int type) { return type == C_PAUSE || type == C_STOP || type == C_ROUTE || type == C_RELEASE || type == C_QUIT; }
+
+/* Fades out before a skip, and gives up at once when a command comes that wants silence now or a
+ * different source: a pulled plug must not wait for the end of a fade of up to 3 s. */
+static void c_fade(engine *e, int ms)
+{
+    uint32_t r = ((ld(&e->a_req) >> 2) + 1u) << 2 | A_FADE;
+    uint64_t end = eng_now_us() + (uint64_t)(ms + 2500) * 1000u, now;
+    st32(&e->a_fade_ms, (uint32_t)ms);
+    st32(&e->a_req, r);
+    eng_sig_post(&e->sa);
+    while (ld(&e->a_ack) != r && (now = eng_now_us()) < end) {
+        int i, hurry = 0;
+        lock(e);
+        for (i = 0; i < e->c_n; i++) {
+            int t = e->cmds[(e->c_at + i) % CMDS].type;
+            hurry |= must_pass(t) || t == C_LIVE || t == C_NEWQ;
+        }
+        unlock(e);
+        if (hurry) break;
+        eng_sig_wait(&e->sc, (int)((end - now) / 1000u) + 1);
+    }
+    eng_sig_post(&e->sc);       /* the wait may have taken the post of a command or a flag */
 }
 
 static void c_end_live(engine *e, cstate *c)
@@ -1347,7 +1418,7 @@ static void c_retry(engine *e, cstate *c)
     c_run(e);
 }
 
-static void c_go(engine *e, cstate *c)
+static void c_go(engine *e, cstate *c, int hurry)
 {
     eng_state s;
     int fade, newq;
@@ -1361,7 +1432,9 @@ static void c_go(engine *e, cstate *c)
     /* With a new queue the index means another track. Its C_NEWQ is next and stops everything. */
     if (e->newq || (s == ENG_STOPPED && idx < 0)) { unlock(e); return; }
     if (s == ENG_STOPPED) {
-        idx = e->cur = idx < e->q.n ? idx : e->q.n - 1;
+        idx = idx < e->q.n ? idx : e->q.n - 1;
+        e->n_go += idx != e->cur;
+        e->cur = idx;
         e->dec_idx = -1;
         e->hold_ms = c->go_ms;
         if (idx >= 0) id = e->q.it[idx].id;
@@ -1372,9 +1445,8 @@ static void c_go(engine *e, cstate *c)
         return;
     }
     unlock(e);
-    if (s == ENG_PLAYING && c->go_fade && fade > 0) {
-        st32(&e->a_fade_ms, (uint32_t)fade);
-        c_audio(e, A_FADE, fade + 2500);
+    if (s == ENG_PLAYING && c->go_fade && fade > 0 && !hurry) {
+        c_fade(e, fade);
     } else {
         fade = 0;
     }
@@ -1383,7 +1455,9 @@ static void c_go(engine *e, cstate *c)
     newq = e->newq;
     idx = e->go_idx;              /* read again: an edit may have moved it during the fade */
     if (!newq && idx >= 0) {
-        e->cur = idx < e->q.n ? idx : e->q.n - 1;
+        idx = idx < e->q.n ? idx : e->q.n - 1;
+        e->n_go += idx != e->cur;
+        e->cur = idx;
         e->dec_idx = -1;          /* decode may still be busy with the old place and must not write cur */
     }
     unlock(e);
@@ -1407,16 +1481,22 @@ static void c_dsp(engine *e, cstate *c)
     int64_t ms = 0;
     eng_state s;
     memset(&u, 0, sizeof u);
+    lock(e); d = e->dsp; unlock(e);
+    eng_dsp_make_plan(&u.p, &d);
     lock(e);
-    d = e->dsp;
     s = e->st;
+    e->pre = u.p.pre;
+    e->plan_dirty = 1;          /* a DSD track that is ready may have to go out in another way now */
+    if (!e->live && s != ENG_STOPPED && e->now.rate && e->now.file.sample == SAMPLE_DSD8 && !c->need_job &&
+        dsd_out(e, e->now.file.rate, &e->now.rg) != e->now.mode) restart = 1;
     if (!e->live && s != ENG_STOPPED && e->now.rate && e->now.file.sample == SAMPLE_S32 && e->now.file.rate <= 48000 &&
         e->now.speed != d.speed && !c->need_job) restart = 1;
     unlock(e);
-    eng_dsp_make_plan(&u.p, &d);
+    eng_sig_post(&e->sd);
+    /* Quieter first when the stream stops anyway, or the last piece of it would get the new plan late. */
+    if (restart) c_stop_audio(e, c);
     words_put(&e->plan_seq, e->plan_w, u.w, PLAN_WORDS);
-    if (restart) {  /* the speed is worked into the ring */
-        c_stop_audio(e, c);
+    if (restart) {  /* the speed, or PCM instead of DSD, is worked into the ring */
         lock(e); ms = where(e, 0); unlock(e);
         c_start(e, c, ms, s != ENG_PAUSED, 0);
     }
@@ -1445,7 +1525,7 @@ static void c_route(engine *e, cstate *c, const cmd *m)
     if (!e->live) e->hold_ms = ms;
     now = e->now;
     unlock(e);
-    stale = !now.rate || d_choose(e, &now.file, e->live, &k) < 0 || k.out_rate != now.rate || k.mode != now.mode;
+    stale = !now.rate || d_choose(e, &now.file, &now.rg, e->live, &k) < 0 || k.out_rate != now.rate || k.mode != now.mode;
     if (stale || ld(&e->n_push) > ld(&e->n_ctl)) c->need_job = 1;
     else if (!c->need_job) { lock(e); e->hold_ms = -1; unlock(e); }   /* need_job from before: hold_ms is the only record of the place */
     if (r < 0) {
@@ -1566,8 +1646,10 @@ static void c_do(engine *e, cstate *c, cmd *m)
         e->newq--;
         unlock(e);
         break;
-    case C_CURGONE:
-        lock(e); e->curgone--; unlock(e);
+    case C_CURGONE: {
+        int moved;
+        lock(e); e->curgone--; moved = (uint32_t)m->v != e->n_go; unlock(e);
+        if (moved) break;       /* a jump went to another track since then. That one plays on */
         if (live || s == ENG_STOPPED) {
             lock(e);
             if (!live) { e->hold_ms = 0; if (e->cur >= 0) e->now.id = e->q.it[e->cur].id; }
@@ -1578,6 +1660,7 @@ static void c_do(engine *e, cstate *c, cmd *m)
         lock(e); e->go_idx = e->cur; unlock(e);
         c->go = 1; c->go_fade = 0; c->go_ms = 0;
         break;
+    }
     case C_DSP: c_dsp(e, c); break;
     case C_DSDMODE:
         lock(e);
@@ -1661,19 +1744,23 @@ static void *control_main(void *arg)
             unlock(e);
             if (!have) break;
             /* A jump waits for the commands behind it, unless one of them needs its result. */
-            if (c.go && m.type != C_NEXT && m.type != C_PREV && m.type != C_JUMP && m.type != C_SEEK && m.type != C_NEWQ) c_go(e, &c);
+            if (c.go && m.type != C_NEXT && m.type != C_PREV && m.type != C_JUMP && m.type != C_SEEK && m.type != C_NEWQ)
+                c_go(e, &c, must_pass(m.type) || m.type == C_LIVE);
             c_do(e, &c, &m);
             n_done++;
             if (c.quit) break;
         }
         if (c.quit) break;
-        if (c.go) c_go(e, &c);
+        if (c.go) c_go(e, &c, 0);
         if (c.retry_at && eng_now_us() >= c.retry_at) c_retry(e, &c);
         lock(e); s = e->st; unlock(e);
         if (s != c.told) { c.told = s; c_event(e, ENG_EV_STATE, 0, (int32_t)s); }
         atomic_fetch_add(&e->c_done, (uint32_t)n_done);
     }
     st32(&e->quit, 1);
+    lock(e);
+    if (e->url_io && e->url_cancel) e->url_cancel(e->url_io);
+    unlock(e);
     eng_sig_post(&e->sa);
     eng_sig_post(&e->sd);
     return NULL;
@@ -1681,20 +1768,54 @@ static void *control_main(void *arg)
 
 /* ======================= public calls ======================= */
 
+static cmd *pending(engine *e, int i) { return &e->cmds[(e->c_at + i) % CMDS]; }
+
+/* lk held. Every place is taken, and the new command must get in: takes out the one that is missed least.
+ * First a play, then another step in the queue: the new command is behind them and stops what they start.
+ * Else there are more of these commands than kinds of them, and the older of two equal ones goes. */
+static void make_room(engine *e, int *resume)
+{
+    int i, j, at = -1;
+    for (i = 0; i < e->c_n && at < 0; i++) if (pending(e, i)->type == C_PLAY) at = i;
+    for (i = 0; i < e->c_n && at < 0; i++) {
+        int t = pending(e, i)->type;
+        if (t == C_NEXT || t == C_PREV || t == C_JUMP || t == C_SEEK) at = i;
+    }
+    for (i = 0; i < e->c_n && at < 0; i++)
+        for (j = i + 1; j < e->c_n && at < 0 && must_pass(pending(e, i)->type); j++)
+            if (pending(e, j)->type == pending(e, i)->type) at = i;
+    if (at < 0) return;
+    if (pending(e, at)->type == C_ROUTE && !pending(e, at)->b) *resume = 0;
+    for (; at + 1 < e->c_n; at++) *pending(e, at) = *pending(e, at + 1);
+    e->c_n--;
+}
+
 static int put(engine *e, const cmd *m)   /* lk is held */
 {
-    if (e->c_n) {  /* only the last of several seeks or slider moves counts */
-        cmd *l = &e->cmds[(e->c_at + e->c_n - 1) % CMDS];
-        if (l->type == m->type && (m->type == C_SEEK || m->type == C_JUMP || m->type == C_DSP || m->type == C_DSDMODE)) {
+    int i, lim, resume = 1, room = 1;
+    if (e->c_n) {  /* only the last of several seeks counts, and a second pause right behind the first is the same */
+        cmd *l = pending(e, e->c_n - 1);
+        if (l->type == m->type && (m->type == C_SEEK || m->type == C_JUMP || must_pass(m->type))) {
+            int b = l->b;
             *l = *m;
+            if (m->type == C_ROUTE) l->b &= b;   /* one of them wanted it to stay quiet */
             return CORE_OK;
         }
     }
-    /* One place stays free for the command that must not be lost. */
-    if (e->c_n >= CMDS - (m->type != C_QUIT)) return CORE_ERR_BUSY;
+    if (m->type == C_DSP || m->type == C_DSDMODE)   /* they carry nothing, control looks up the newest values */
+        for (i = 0; i < e->c_n; i++) if (pending(e, i)->type == m->type) return CORE_OK;
+    lim = m->type == C_QUIT ? CMDS : must_pass(m->type) || m->type == C_DSP || m->type == C_DSDMODE ? CMDS - 1 : NORMAL;
+    if (e->c_n >= lim) {
+        if (!must_pass(m->type)) return CORE_ERR_BUSY;
+        i = e->c_n;
+        make_room(e, &resume);
+        if (e->c_n == i) return CORE_ERR_BUSY;
+        room = 0;                 /* it takes the other one's place in the count too */
+    }
     e->cmds[(e->c_at + e->c_n) % CMDS] = *m;
+    if (!resume) pending(e, e->c_n)->b &= m->type != C_ROUTE;
     e->c_n++;
-    atomic_fetch_add(&e->c_posted, 1u);
+    if (room) atomic_fetch_add(&e->c_posted, 1u);
     return CORE_OK;
 }
 
@@ -1740,6 +1861,7 @@ engine *eng_new(output *out, const eng_hooks *hooks)
     for (i = 0; i < SEGS; i++) e->segq[i] = e->segx[i] = -1;
     e->gapless = 1;
     e->dsp.speed = e->dsp.width = 100;
+    e->pre = 1.0f;
     e->hold_ms = 0;
     e->now.dur_ms = -1;
     e->port = out_get_port(out);
@@ -1785,10 +1907,11 @@ void eng_free(engine *e)
     free(e);
 }
 
-void eng_set_url_opener(engine *e, int (*open)(const char *, dec_io *), void (*close)(dec_io *))
+void eng_set_url_opener(engine *e, int (*open)(const char *, dec_io *), void (*close)(dec_io *), void (*cancel)(dec_io *))
 {
     e->url_open = open;
     e->url_close = close;
+    e->url_cancel = cancel;
 }
 
 /* ---- queue ---- changed at once, in the caller's thread. The decode thread then checks whether
@@ -1820,7 +1943,7 @@ int eng_set_queue(engine *e, const core_id *ids, int n, int start)
     cmd m;
     if (!e || n < 0 || (n && (start < 0 || start >= n))) return CORE_ERR_ARG;
     lock(e);
-    if (e->c_n >= CMDS - 2) { unlock(e); return CORE_ERR_BUSY; }
+    if (e->c_n >= NORMAL) { unlock(e); return CORE_ERR_BUSY; }
     r = eng_q_set(&e->q, ids, n);
     if (r >= 0) {
         for (i = 0; i < SEGS; i++) e->segq[i] = e->segx[i] = -1;
@@ -1869,7 +1992,7 @@ int eng_remove(engine *e, int index)
     cmd m;
     if (!e) return CORE_ERR_ARG;
     lock(e);
-    if (e->c_n >= CMDS - 2) { unlock(e); return CORE_ERR_BUSY; }
+    if (e->c_n >= NORMAL) { unlock(e); return CORE_ERR_BUSY; }
     refs(e, &rf);
     gone_now = index == e->cur;
     go_gone = index == e->go_idx;
@@ -1885,6 +2008,7 @@ int eng_remove(engine *e, int index)
         e->cur = after;
         memset(&m, 0, sizeof m);
         m.type = C_CURGONE;
+        m.v = (int64_t)e->n_go;
         e->curgone++;
         put(e, &m);
     }
@@ -1990,6 +2114,13 @@ int eng_set_dsd_mode(engine *e, out_mode mode)
     return simple(e, C_DSDMODE, 0, 0, 0);
 }
 
+void eng_set_screen(engine *e, int lit)
+{
+    if (!e) return;
+    atomic_store(&e->dark, lit ? 0u : 1u);
+    eng_sig_post(&e->sd);            /* it may sleep until the ring is half empty */
+}
+
 int eng_reroute(engine *e, core_port port, const char *target, int resume)
 {
     cmd m;
@@ -2034,8 +2165,9 @@ void eng_get_status(engine *e, eng_status *o)
     }
     shaped |= e->dsp.width != 100;
     o->dsp_bypassed = s->rate && shaped && (s->rate > ENG_DSP_MAX_RATE || s->mode != OUT_PCM);
+    /* Above the limit of the EQ its filters are out, but what it takes off for its boosts is not. */
     o->bit_perfect = s->rate && s->straight && (!shaped || o->dsp_bypassed) &&
-                     (s->mode != OUT_PCM || eng_rg_gain(&s->rg, e->dsp.replaygain) == 1.0f);
+                     (s->mode != OUT_PCM || (eng_rg_gain(&s->rg, e->dsp.replaygain) == 1.0f && e->pre == 1.0f));
     o->shuffle = (uint8_t)e->shuffle_on;
     o->repeat = e->rep;
     unlock(e);

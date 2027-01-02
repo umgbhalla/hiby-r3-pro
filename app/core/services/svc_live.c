@@ -18,13 +18,15 @@
 #define AIR_END     10000    /* AirPlay: paused for this long */
 #define TOLD_MS     10000    /* nobody opened it: tell again */
 #define DL_CHUNK    1024
+#define DL_OPEN_MS  15000    /* from the first byte to a decoder that knows the format */
 #define SOCK_DMR_OUT "/dmr_control"
 
 typedef struct ring {        /* DLNA: decoded ahead by a thread of its own */
     pthread_t th;
     pthread_mutex_t mu;
     pthread_cond_t  more, room;
-    dec_io   io;
+    dec_io   io, top;        /* the connection; the same with a limit, for the decoder */
+    int64_t  open_until;     /* 0: open */
     decoder  d;
     uint8_t *buf, *chunk;
     size_t   cap, head, fill, frame;
@@ -242,6 +244,21 @@ static void dlna_free(live *l)
     free(r->chunk);
 }
 
+void svc_live_drop(svc_core *S)
+{
+    S->dl.active = 0;
+    if (S->dl.opening) svc_http_cancel(S->dl.opening);
+}
+
+/* A server that sends a byte now and then would keep dec_open busy for ever. */
+static int64_t top_read(void *ctx, void *dst, size_t n)
+{
+    ring *r = ctx;
+    if (r->open_until && mono() > r->open_until) return CORE_ERR_TIMEOUT;
+    return r->io.read(r->io.ctx, dst, n);
+}
+static int top_seek(void *ctx, int64_t pos) { ring *r = ctx; return r->io.seek(r->io.ctx, pos); }
+
 static int dlna_open(live *l, dec_info *info)
 {
     svc_core *S = &svc_G;
@@ -253,11 +270,21 @@ static int dlna_open(live *l, dec_info *info)
     if (!url[0]) return CORE_ERR_STATE;
     int rc = svc_http_open(url, &r->io);
     if (rc) return rc;
+    pthread_mutex_lock(&S->mu);
+    if (S->dl.active != l->gen) svc_http_cancel(&r->io);      /* the remote did not wait */
+    else S->dl.opening = &r->io;
+    pthread_mutex_unlock(&S->mu);
+    r->top = (dec_io){ .ctx = r, .read = top_read, .seek = r->io.seek ? top_seek : NULL, .size = r->io.size };
+    r->open_until = mono() + DL_OPEN_MS;
     url[strcspn(url, "?#")] = 0;
     const char *dot = strrchr(url, '.');
     if (dot && strlen(dot + 1) < sizeof ext && !strchr(dot, '/'))
         for (int i = 0; dot[1 + i]; i++) ext[i] = (char)(dot[1 + i] >= 'A' && dot[1 + i] <= 'Z' ? dot[1 + i] + 32 : dot[1 + i]);
-    rc = dec_open(&r->d, &r->io, ext);
+    rc = dec_open(&r->d, &r->top, ext);
+    r->open_until = 0;
+    pthread_mutex_lock(&S->mu);
+    if (S->dl.opening == &r->io) S->dl.opening = NULL;
+    pthread_mutex_unlock(&S->mu);
     if (rc < 0) { svc_http_close(&r->io); return rc; }
     *info = r->d.info;
     uint32_t fps = core_frames_per_sec(&info->fmt);
@@ -508,7 +535,7 @@ void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
     if (svc_starts(t, "set_uri:")) {
         S->dl.url[0] = 0;
         if (strlen(t + 8) < sizeof S->dl.url) svc_copy(S->dl.url, sizeof S->dl.url, t + 8);
-        S->dl.active = 0;                          /* the old track ends here */
+        svc_live_drop(S);                          /* the old track ends here */
         S->dl.pos = S->dl.dur = S->dl.paused = S->dl.told = 0;
         S->dl.seek = -1;
     } else if (svc_starts(t, "play")) {
@@ -517,7 +544,7 @@ void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
     } else if (svc_starts(t, "pause")) {
         S->dl.paused = 1;
     } else if (svc_starts(t, "stop")) {
-        S->dl.active = 0;
+        svc_live_drop(S);
         S->dl.paused = 0;
         S->dl.pos = 0;
     } else if (svc_starts(t, "seek@")) {

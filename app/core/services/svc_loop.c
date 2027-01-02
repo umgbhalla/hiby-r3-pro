@@ -345,6 +345,7 @@ static void halt_core(svc_core *S)
     pthread_mutex_lock(&S->mu);
     S->running = 0;
     S->quit = 1;
+    svc_live_drop(S);                              /* somebody may still wait for a server */
     pthread_cond_broadcast(&S->cond);
     pthread_mutex_unlock(&S->mu);
     svc_kick();

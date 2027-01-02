@@ -53,6 +53,31 @@ static bool mp_parse(const uint8_t *p, mp_hdr *h)
     return h->len > 4;
 }
 
+/* Without a Xing header only the frames tell the length, and the first ones may be silence at 32 kbit/s. Looks at
+ * sixteen places, and when they differ at 64 in all. Returns bits per second, 0 when it found nothing. */
+static uint32_t mpeg_rate(const lib_file *f, int64_t start, uint64_t bytes, const mp_hdr *first)
+{
+    uint8_t b[4096];
+    uint64_t len = 0, frames = 0;
+    bool same = true;
+    for (int k = 0; k < 64 && (k < 16 || !same); k++) {
+        unsigned place = k < 16 ? (unsigned)k * 4 : (unsigned)(k - 16) / 3 * 4 + 1 + (unsigned)(k - 16) % 3;   /* of 64 */
+        size_t n = lib_pread(f, start + (int64_t)(bytes / 64 * place), b, sizeof b), i = 0;
+        mp_hdr h, h2;
+        for (; i + 4 <= n; i++)
+            if (mp_parse(b + i, &h) && h.rate == first->rate && h.layer == first->layer && i + h.len + 4 <= n &&
+                mp_parse(b + i + h.len, &h2) && h2.rate == h.rate && h2.layer == h.layer) break;
+        while (i + 4 <= n && mp_parse(b + i, &h) && h.rate == first->rate && h.layer == first->layer) {
+            same &= h.bitrate == first->bitrate;
+            len += h.len;
+            frames++;
+            i += h.len;
+        }
+    }
+    if (same) return first->bitrate;
+    return frames ? (uint32_t)(len * 8 * first->rate / (frames * first->spf)) : 0;
+}
+
 static void mpeg_info(lib_col *c, int64_t start)
 {
     uint8_t b[8192];
@@ -80,8 +105,8 @@ static void mpeg_info(lib_col *c, int64_t start)
         set_dur(m, (uint64_t)frames * h.spf, h.rate);
         if (m->duration_ms) m->bitrate = (uint32_t)(bytes * 8000 / m->duration_ms);
     } else {
-        m->bitrate = h.bitrate;
-        set_dur(m, bytes * 8, h.bitrate);
+        m->bitrate = mpeg_rate(c->file, start + (int64_t)i, bytes, &h);
+        set_dur(m, bytes * 8, m->bitrate);
     }
 }
 
@@ -128,7 +153,7 @@ static void flac(lib_col *c, int64_t start)
             if (c->m->duration_ms) c->m->bitrate = (uint32_t)((uint64_t)c->file->size * 8000 / c->m->duration_ms);
         } else if (type == 4) {
             size_t want = len < (1u << 20) ? len : (1u << 20);
-            uint8_t *d = malloc(want ? want : 1);
+            uint8_t *d = lib_alloc(want ? want : 1);
             if (d) { lib_vorbis(c, d, lib_pread(c->file, pos, d, want)); free(d); }
             if (c->m->art_kind == ART_OGG_B64) c->m->art_kind = c->art_rank ? ART_RAW : ART_NONE;
         } else if (type == 6) {
@@ -246,7 +271,7 @@ static void ogg(lib_col *c, int64_t start)
 
     /* length: the granule position of the last page */
     size_t tail = 65536 + 512;
-    uint8_t *t = malloc(tail);
+    uint8_t *t = lib_alloc(tail);
     if (!t) return;
     int64_t at = c->file->size > (int64_t)tail ? c->file->size - (int64_t)tail : 0;
     size_t n = lib_pread(c->file, at, t, tail);
@@ -265,8 +290,8 @@ static void ogg(lib_col *c, int64_t start)
 typedef struct mp4w {
     lib_col *c;
     int boxes;
-    uint32_t timescale;
-    uint64_t duration;
+    uint32_t timescale, trk_scale;   /* trk: of the track that is being read. Its kind is known only later */
+    uint64_t duration, trk_dur;
     int is_audio, have_audio;
 } mp4w;
 
@@ -303,7 +328,7 @@ static void mp4_item(mp4w *w, const uint8_t *type, int64_t pos, int64_t end)
             }
             size_t max = f == F_LYRICS ? (256u << 10) : 4096;
             size_t want = (uint64_t)n < max ? (size_t)n : max;
-            uint8_t *d = malloc(want ? want : 1);
+            uint8_t *d = lib_alloc(want ? want : 1);
             if (!d) return;
             size_t got = lib_pread(c->file, at, d, want);
             if (!memcmp(type, "trkn", 4) || !memcmp(type, "disk", 4)) {
@@ -348,7 +373,7 @@ static void mp4_walk(mp4w *w, int64_t pos, int64_t end, int depth, const uint8_t
             if (!memcmp(type, "moov", 4) || !memcmp(type, "mdia", 4) || !memcmp(type, "minf", 4) ||
                 !memcmp(type, "stbl", 4) || !memcmp(type, "udta", 4))
                 mp4_walk(w, body, stop, depth + 1, type);
-            else if (!memcmp(type, "trak", 4)) { w->is_audio = 0; mp4_walk(w, body, stop, depth + 1, type); }
+            else if (!memcmp(type, "trak", 4)) { w->is_audio = 0; w->trk_scale = 0; w->trk_dur = 0; mp4_walk(w, body, stop, depth + 1, type); }
             else if (!memcmp(type, "meta", 4)) {
                 uint8_t v[8];   /* ISO meta has version and flags, QuickTime meta does not */
                 int64_t skip = lib_pread_all(c->file, body, v, 8) && !memcmp(v + 4, "hdlr", 4) ? 0 : 4;
@@ -364,7 +389,7 @@ static void mp4_walk(mp4w *w, int64_t pos, int64_t end, int depth, const uint8_t
             if (g >= 32 && d[0] == 1) { scale = be32(d + 20); dur = be64(d + 24); }
             else if (g >= 20 && d[0] == 0) { scale = be32(d + 12); dur = be32(d + 16); }
             if (type[1] == 'v') { if (!w->have_audio) { w->timescale = scale; w->duration = dur; } }
-            else { w->timescale = scale; w->duration = dur; }
+            else { w->trk_scale = scale; w->trk_dur = dur; }
         } else if (!memcmp(type, "hdlr", 4)) {
             if (parent && !memcmp(parent, "mdia", 4) && lib_pread_all(c->file, body + 8, d, 4)) w->is_audio = !memcmp(d, "soun", 4);
         } else if (!memcmp(type, "stsd", 4) && w->is_audio && !w->have_audio) {
@@ -381,6 +406,7 @@ static void mp4_walk(mp4w *w, int64_t pos, int64_t end, int depth, const uint8_t
                 }
                 set_pcm(c->m, codec, rate, ch, bits);
                 w->have_audio = 1;
+                if (w->trk_scale) { w->timescale = w->trk_scale; w->duration = w->trk_dur; }
             }
         }
         pos = stop;
@@ -423,6 +449,7 @@ static void wave(lib_col *c)
             set_pcm(c->m, CODEC_PCM, rate, le16(h + 2), le16(h + 14));
         } else if (!memcmp(h, "data", 4)) {
             if (len == UINT32_MAX && ds64_data) real = ds64_data;
+            if (!len) real = (uint64_t)(c->file->size - body);      /* never finalised: to the end, as the decoder does */
             data = body;
             data_len = real;
         } else if (!memcmp(h, "LIST", 4) && len >= 4) {

@@ -202,7 +202,9 @@ static int negotiate(alsa *a, const out_params *p)
     s.period_step = 1;
     s.avail_min = period;
     s.xfer_align = 1;
-    s.start_threshold = period * 2;         /* the two periods of silence start the stream */
+    /* The two periods of silence start the stream. A device with room for only two periods takes one:
+     * it says "no room" before the second is full, and nothing would ever start it. */
+    s.start_threshold = h.iv[K_PERIODS].min > 2 ? period * 2 : period;
     s.stop_threshold = a->buffer;           /* empty: stop, never play old sound again */
     s.silence_size = bound;                 /* the kernel blanks every frame once it was played */
     s.boundary = bound;

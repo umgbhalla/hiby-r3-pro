@@ -146,6 +146,8 @@ int     pl_eq_preset_bands(int preset, int16_t out[CFG_EQ_BANDS]);
 /* ---- system ---- */
 void pl_get_services(svc_status *out);
 int pl_activity(void);                                   /* call on touch or key: restarts the idle timer */
+int pl_screen(int on);                                   /* call when the screen goes on or off. On after pl_init.
+                                                          * Off lets music be decoded in long bursts: saves battery */
 int pl_output(core_port port);                           /* PORT_OFF: choose by what is plugged in */
 
 int pl_bt_enable(int on);

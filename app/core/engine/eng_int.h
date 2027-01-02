@@ -173,8 +173,9 @@ int  eng_dec_open_head(decoder *d, const dec_io *io, const char *ext, const uint
 
 /* ======== private engine calls, for player.c ======== */
 
-/* How to open http:// addresses. Without it they are CORE_ERR_UNSUPP. Set before playing. */
-void eng_set_url_opener(engine *e, int (*open)(const char *url, dec_io *io), void (*close)(dec_io *io));
+/* How to open http:// addresses. Without it they are CORE_ERR_UNSUPP. Set before playing.
+ * cancel: from any thread, makes a read that waits give up. May be NULL. */
+void eng_set_url_opener(engine *e, int (*open)(const char *url, dec_io *io), void (*close)(dec_io *io), void (*cancel)(dec_io *io));
 /* Waits until every command posted so far has been carried out. Not for the UI thread. */
 int  eng_sync(engine *e, int ms);
 /* The queue as it is without shuffle, and where the current track is in it (-1: none). */

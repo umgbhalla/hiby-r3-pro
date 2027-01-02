@@ -11,6 +11,7 @@ int lib_meta_read(const char *path, lib_meta *m, int flags)
     int err = lib_fopen(&f, path);
     if (err != CORE_OK) return err;
     lib_col c = { .m = m, .file = &f, .flags = flags };
+    lib_read_failed = false;
     lib_parse_formats(&c, lib_ext(path));
     lib_col_finish(&c);
     if (m->art_kind == ART_RAW || m->art_kind == ART_UNSYNC) {
@@ -19,7 +20,8 @@ int lib_meta_read(const char *path, lib_meta *m, int flags)
     /* only bytes as they are can be described in core_tags */
     if (m->art_kind == ART_RAW) { m->tags.art_offset = m->art_off; m->tags.art_size = m->art_len; }
     lib_fclose(&f);
-    return m->codec == CODEC_NONE ? CORE_ERR_UNSUPP : CORE_OK;
+    m->read_failed = lib_read_failed;
+    return m->codec != CODEC_NONE ? CORE_OK : m->read_failed ? CORE_ERR_IO : CORE_ERR_UNSUPP;
 }
 
 void lib_meta_free(lib_meta *m)

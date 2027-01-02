@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -82,6 +83,18 @@ static void *serve_one(void *arg)
         says(fd, "ICY 200 OK\r\nicy-name: x\r\n\r\nhello");
     } else if (svc_starts(r, "GET /go")) {
         says(fd, "HTTP/1.1 302 Found\r\nLocation: /file?a=1\r\n\r\n");
+    } else if (svc_starts(r, "GET /rel/")) {
+        static const char *const to[] = { "file?r=0", "../file?r=1", "./../file?r=2", "?a", "../../file?r=4" };
+        int k = atoi(r + 9);
+        if (svc_starts(r, "GET /rel/3?a")) says(fd, "HTTP/1.1 302 Found\r\nLocation: /file?r=3\r\n\r\n");
+        else if (k < 0 || k > 5) says(fd, "HTTP/1.1 404 No\r\n\r\n");
+        else if (k == 5) { snprintf(h, sizeof h, "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:%d/file?r=5\r\n\r\n", port); says(fd, h); }
+        else if (k == 0 && strncmp(r, "GET /rel/file", 13)) { snprintf(h, sizeof h, "HTTP/1.1 302 Found\r\nLocation: %s\r\n\r\n", to[0]); says(fd, h); }
+        else if (!strncmp(r, "GET /rel/file", 13)) says(fd, "HTTP/1.1 302 Found\r\nLocation: /file?r=0\r\n\r\n");
+        else { snprintf(h, sizeof h, "HTTP/1.1 302 Found\r\nLocation: %s\r\n\r\n", to[k]); says(fd, h); }
+    } else if (svc_starts(r, "GET /trickle")) {
+        says(fd, "HTTP/1.1 200 OK\r\n\r\n");
+        for (int i = 0; i < 250 && send(fd, "x", 1, MSG_NOSIGNAL) == 1; i++) nap(100);
     } else if (svc_starts(r, "GET /loop")) {
         says(fd, "HTTP/1.1 302 Found\r\nLocation: /loop\r\n\r\n");
     } else if (svc_starts(r, "GET /tls")) {
@@ -186,6 +199,17 @@ static void t_http(void)
     CHECK_INT(svc_http_open(url("/go"), &io), CORE_OK);
     CHECK_INT(io.size, BODY);
     svc_http_close(&io);
+    for (int i = 0; i < 6; i++) {                        /* an address without the server's name in it */
+        char p[16], want[40];
+        snprintf(p, sizeof p, "/rel/%d", i);
+        CHECK_INT(svc_http_open(url(p), &io), CORE_OK);
+        CHECK_INT(io.size, BODY);
+        svc_http_close(&io);
+        snprintf(want, sizeof want, "GET /file?r=%d ", i);
+        pthread_mutex_lock(&req_mu);
+        CHECK(svc_starts(last_req, want));
+        pthread_mutex_unlock(&req_mu);
+    }
     CHECK_INT(svc_http_open(url("/loop"), &io), CORE_ERR_IO);
     CHECK_INT(svc_http_open(url("/tls"), &io), CORE_ERR_UNSUPP);
     CHECK_INT(svc_http_open(url("/big"), &io), CORE_ERR_CORRUPT);
@@ -205,6 +229,41 @@ static void t_http(void)
 }
 
 /* ---- live sound --------------------------------------------------------- */
+static atomic_int open_done, open_rc;
+static void *dlna_opener(void *arg)
+{
+    decoder d;
+    memset(&d, 0, sizeof d);
+    open_rc = svc_live_open(LIVE_DLNA, &d);
+    if (open_rc >= 0) dec_close(&d);
+    open_done = 1;
+    return arg;
+}
+
+/* A server that sends a byte now and then. Stop must end the wait for it, and it does not last for ever. */
+static void t_dlna_slow(void)
+{
+    char r[64], m[200];
+    pthread_t t;
+    fake_reset();
+    fake_start();
+    for (int k = 0; k < 2; k++) {
+        open_done = 0;
+        snprintf(m, sizeof m, "set_uri:%s", url("/trickle.slow"));
+        svc_on_dmr(&svc_G, m, r, sizeof r);
+        pthread_create(&t, NULL, dlna_opener, NULL);
+        nap(500);
+        CHECK(!open_done);
+        int64_t from = ms();
+        if (k == 0) svc_on_dmr(&svc_G, "stop", r, sizeof r);
+        for (int i = 0; i < 2000 && !open_done; i++) nap(10);
+        from = ms() - from;
+        CHECK(open_done && open_rc < 0 && from < (k ? 16500 : 1000));
+        pthread_join(t, NULL);
+    }
+    svc_G.running = 0;
+}
+
 static void t_airplay(void)
 {
     int s[2];
@@ -540,6 +599,7 @@ int main(void)
     t_http();
     t_airplay();
     t_dlna();
+    t_dlna_slow();
     cfg_set(CFG_BT_ON, 0);
     t_loop();
     cfg_close();

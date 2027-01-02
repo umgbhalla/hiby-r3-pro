@@ -35,10 +35,11 @@ Both run at nice 5. When nothing happens the thread wakes every 10 s.
 ## Rules that protect something
 
 - **Hearing.** An unplug event goes out in the same call that reads it from the kernel. Line-out is
-  switched off before that event. Volume is 0 until the settings are loaded. A reset never raises the volume. A
+  switched off before that event, when a plug goes out and also when one goes in. Volume is 0 until the settings are loaded. A reset never raises the volume. A
   volume command from a DLNA phone is ignored.
 - **The card.** The worker mounts it itself with `mount(2)` (vfat, then exfat), because the stock `sys_server`
   answers OK when a mount is only queued. So when the job is done the mount is done.
+  A card found mounted at start was mounted by a program before us and may have been changed since: it is unmounted and mounted anew.
   It is never mounted here and lent to a computer at the same time. `lun/file` is set only
   after a real unmount. We mount only after it reads back empty. This also holds when our program died in storage mode.
   A card that was pulled is unmounted even if it is back before we look. An eject tries the unmount five times, 0.3 s apart.
@@ -106,7 +107,7 @@ The guard looks for `r3pro.upt`, then `update.upt`, on `/mnt/sd_0`, in the same 
 - AirPlay titles and covers are thrown away. Their format is unknown.
 - DLNA titles are not read either.
 - While we are a USB DAC and the computer plays, a new live event follows 0.25 s after the engine closes the stream.
-- Opening a DLNA track can block the caller for 5 s or more.
+- Opening a DLNA track can block the caller: 5 s for the server to answer and 15 s for the first sound. `stop` or a new address from the phone ends it at once.
 
 ## Tests
 
@@ -114,11 +115,11 @@ The guard looks for `r3pro.upt`, then `update.upt`, on `/mnt/sd_0`, in the same 
 
 | Test | What it covers | Result |
 |---|---|---|
-| `test_settings` | every single-byte damage and every cut length, 20000 random files, a failed save, two writers | 23061 checks, 0 failed |
-| `test_text` | hashes against published values, list and name readers with damaged and random input | 202793 checks, 0 failed |
-| `test_logic` | every service against a fake device, and 30000 random steps | 30299 checks, 0 failed (release build: 30293) |
+| `test_settings` | every single-byte damage and every cut length, 20000 random files, a failed save, two writers, slow flash | 23063 checks, 0 failed |
+| `test_text` | hashes against published values, list and name readers with damaged and random input | 202795 checks, 0 failed |
+| `test_logic` | every service against a fake device, and 30000 random steps | 30304 checks, 0 failed (release build: 30298) |
 | `test_update` | packages made by the test, each parsed byte changed, 4000 random damages | 7645 checks, 0 failed |
-| `test_net` | real sockets and threads: HTTP, AirPlay, DLNA, the services loop | 289 checks, 0 failed. Also clean under ThreadSanitizer |
+| `test_net` | real sockets and threads: HTTP with redirects of every form, AirPlay, DLNA with a server that trickles, the services loop | 311 checks, 0 failed. Also clean under ThreadSanitizer |
 
 Three stock packages were tried. Version 2.2 is accepted. Version 1.2 is refused as too old. Our copy of 1.7 is refused as cut short.
 
@@ -132,11 +133,11 @@ device). They compile for MIPS without warnings, and that is all we know.
 
 | | |
 |---|---|
-| Code and constants, MIPS | 124 KB before unused parts are dropped |
+| Code and constants, MIPS | 125 KB before unused parts are dropped |
 | Fixed memory | 57 KB |
 | Thread stacks | two of 96 KB reserved. Only touched pages count |
 | DLNA while playing | one second of sound, 345 KB for 44.1 kHz stereo, at most 512 KB, plus the decoder |
-| Idle, host | 62 wakeups in 10 minutes, under 1 ms of processor time in 3 s |
+| Idle, host | 81 wakeups in 10 minutes (fake device), under 1 ms of processor time in 3 s |
 | Wi-Fi key, host with sanitizers | 7 to 9 ms. On the player perhaps 0.1 s (a guess) |
 | Checking a 50 MB package on the player | perhaps 5 s, mostly reading the card (a guess) |
 

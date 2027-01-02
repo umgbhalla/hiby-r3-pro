@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 extern _Atomic int fake_open_count;
+extern _Atomic uint32_t fake_read_frames;
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d %s: %s\n", __FILE__, __LINE__, __func__, #c); } } while (0)
 
@@ -727,9 +728,160 @@ static void t_dsp_limit(void)
     eng_set_dsp(r->e, &d);
     eng_play(r->e);
     CHECK(wait_ev(r, ENG_EV_END, 1, 5000));
-    CHECK(expect(r, 0, 1, 0, 400000) == 400000);        /* above 96 kHz the EQ stays out */
-    CHECK(st(r).dsp_bypassed == 1 && st(r).bit_perfect == 1);
+    {   /* above 96 kHz the bands stay out, and the room below full scale that a band 5 dB up needs (5 and 3 dB) stays in: no jump in loudness */
+        const int32_t *f;
+        int64_t n = fake_heard(r->o, &f), i;
+        double k = pow(10.0, -8.0 / 20.0), worst = 0;
+        CHECK(n == 400000);
+        for (i = 0; i < n; i++) worst = fmax(worst, fabs(f[2 * i] - k * pat(1, i)));
+        if (worst > 600) printf("  off by %.0f\n", worst);
+        CHECK(worst <= 600);                             /* 24 bits and dither */
+    }
+    CHECK(st(r).dsp_bypassed == 1 && st(r).bit_perfect == 0);
     rig_free(r);
+}
+
+/* A skip fades for seconds. Whoever presses pause, or pulls the plug, must not wait for the end of it. */
+static void t_hurry(void)
+{
+    rig *r = rig_new(1);
+    core_id q[3] = { 1, 2, 3 };
+    uint64_t t;
+    int i;
+    for (i = 1; i < 4; i++) track(r, i, 44100, 2, 4410000, -1, 0, 1);
+    queue(r, 3, q, 0);
+    eng_set_modes(r->e, 0, ENG_REPEAT_OFF, 1, 3000);
+    for (i = 0; i < 3; i++) {
+        eng_play(r->e);
+        CHECK(wait_state(r, ENG_PLAYING, 3000));
+        usleep(100000);
+        eng_jump(r->e, i == 0 ? 1 : 2);
+        usleep(50000);
+        t = eng_now_us();
+        CHECK((i == 1 ? eng_stop(r->e) : i == 2 ? eng_release(r->e) : eng_pause(r->e)) == CORE_OK);
+        CHECK(eng_sync(r->e, 9000) == CORE_OK && st(r).state != ENG_PLAYING);
+        CHECK(eng_now_us() - t < 1000000);
+    }
+    rig_free(r);
+
+    /* the output dies while it fades */
+    r = rig_new(1);
+    for (i = 1; i < 4; i++) track(r, i, 44100, 2, 4410000, -1, 0, 1);
+    queue(r, 3, q, 0);
+    eng_set_modes(r->e, 0, ENG_REPEAT_OFF, 1, 3000);
+    eng_play(r->e);
+    CHECK(wait_state(r, ENG_PLAYING, 3000));
+    usleep(100000);
+    eng_next(r->e);
+    usleep(50000);
+    t = eng_now_us();
+    fake_fail_write(r->o, 0, CORE_ERR_IO);
+    CHECK(eng_sync(r->e, 9000) == CORE_OK);
+    CHECK(eng_now_us() - t < 1500000);
+    fake_fail_write(r->o, -1, 0);
+    rig_free(r);
+}
+
+/* Each press that is taken is kept, and pause, stop and a new port are always taken. */
+static void t_full(void)
+{
+    rig *r = rig_new(20);
+    core_id q[2] = { 1, 2 };
+    int i, k = 0;
+    track(r, 1, 44100, 2, 44100000, -1, 0, 0); track(r, 2, 44100, 2, 441000, -1, 400000, 0);
+    queue(r, 2, q, 0);
+    eng_play(r->e);
+    CHECK(wait_state(r, ENG_PLAYING, 3000));
+    eng_next(r->e);                       /* the second one takes long */
+    usleep(50000);
+    for (i = 0; i < 200; i++) k += (i & 1 ? eng_play(r->e) : eng_seek(r->e, i)) == CORE_ERR_BUSY;
+    CHECK(k > 0);
+    for (i = 0; i < 50; i++) {
+        CHECK(eng_reroute(r->e, i & 1 ? PORT_LINEOUT : PORT_BLUETOOTH, NULL, 0) == CORE_OK);
+        CHECK(eng_pause(r->e) == CORE_OK);
+    }
+    while (eng_sync(r->e, 9000) == CORE_ERR_BUSY) usleep(1000);
+    CHECK(out_get_port(r->o) == PORT_LINEOUT && st(r).state != ENG_PLAYING);
+    rig_free(r);
+}
+
+/* The track that plays is taken out of the queue, and a jump comes before the engine gets to it. */
+static void t_gone_and_jump(void)
+{
+    rig *r = rig_new(20);
+    core_id q[6] = { 1, 2, 3, 4, 5, 6 };
+    int i, bad = 0;
+    for (i = 1; i <= 6; i++) track(r, i, 44100, 2, 4410000, -1, 0, 0);
+    for (i = 0; i < 300; i++) {
+        queue(r, 6, q, 0);
+        eng_play(r->e);
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+        eng_jump(r->e, 3);                /* track 4, half a minute in */
+        eng_seek(r->e, 30000);
+        if (i & 1) usleep((unsigned)(i * 37 % 400));
+        eng_remove(r->e, 0);              /* track 1: gone whether it is still the current one or not */
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+        bad += st(r).id != 4 || st(r).position_ms < 30000;
+    }
+    if (bad) printf("  %d of 300 ended elsewhere\n", bad);
+    CHECK(bad == 0);
+    rig_free(r);
+}
+
+/* ---- a server that is slow in two ways ---- */
+static _Atomic int u_cancel, u_silent;
+static int64_t u_read(void *c, void *d, size_t n)
+{
+    int i;
+    (void)c;
+    if (!n) return 0;
+    for (i = 0; i < (u_silent ? 5000 : 50) && !atomic_load(&u_cancel); i++) usleep(1000);
+    if (atomic_load(&u_cancel)) return CORE_ERR_CANCEL;
+    if (u_silent) return CORE_ERR_TIMEOUT;
+    *(char *)d = 'x';
+    return 1;
+}
+static int u_open(const char *u, dec_io *io) { (void)u; memset(io, 0, sizeof *io); io->read = u_read; io->size = -1; io->ctx = io; atomic_store(&u_cancel, 0); return CORE_OK; }
+static void u_close(dec_io *io) { (void)io; }
+static void u_stop(dec_io *io) { (void)io; atomic_store(&u_cancel, 1); }
+
+static void t_url(void)
+{
+    rig *r = rig_new(20);
+    core_id q[2] = { 1, 2 };
+    uint64_t t;
+    int k;
+    eng_set_url_opener(r->e, u_open, u_close, u_stop);
+    track(r, 2, 44100, 2, 4410000, -1, 0, 0);
+    r->src[1] = r->src[2];
+    snprintf(r->src[1].path, sizeof r->src[1].path, "http://radio.invalid/x");
+    for (k = 0; k < 2; k++) {
+        atomic_store(&u_silent, k);
+        queue(r, 2, q, 0);
+        eng_play(r->e);
+        usleep(200000);
+        t = eng_now_us();
+        eng_jump(r->e, 1);
+        CHECK(wait_id(r, 2, 9000));
+        if (eng_now_us() - t > 1000000) printf("  %s server: the jump took %llu ms\n", k ? "silent" : "trickling", (unsigned long long)(eng_now_us() - t) / 1000);
+        CHECK(eng_now_us() - t < 1000000);
+        eng_stop(r->e);
+        CHECK(eng_sync(r->e, 3000) == CORE_OK);
+    }
+    /* left alone: it is given up after URL_OPEN_MS, here 1.5 s */
+    atomic_store(&u_silent, 0);
+    queue(r, 1, q, 0);
+    k = count(r, ENG_EV_ERROR);
+    eng_play(r->e);
+    CHECK(wait_ev(r, ENG_EV_ERROR, k + 1, 6000));
+    /* and the engine ends at once while it waits */
+    atomic_store(&u_silent, 1);
+    queue(r, 1, q, 0);
+    eng_play(r->e);
+    usleep(200000);
+    t = eng_now_us();
+    rig_free(r);
+    CHECK(eng_now_us() - t < 1000000);
 }
 
 static void t_underrun(void)
@@ -744,6 +896,49 @@ static void t_underrun(void)
     CHECK(wait_ev(r, ENG_EV_END, 1, 5000));
     CHECK(expect(r, 0, 1, 0, 441000) == heard(r));
     { unsigned u = st(r).underruns; if (u != 1) printf("  %u underruns: 1 was made on purpose, more come from a busy computer\n", u); CHECK(u >= 1); }
+    rig_free(r);
+}
+
+/* Watches for ms: the most frames decoded in one go (until nothing more came for 2 ms), and the least that lay ready. */
+static void watch(rig *r, int ms, int64_t from, int64_t *most, int64_t *least)
+{
+    uint64_t end = eng_now_us() + (uint64_t)ms * 1000u, quiet = eng_now_us();
+    int64_t last = atomic_load(&fake_read_frames), first = last;
+    *most = 0; *least = INT64_MAX;
+    while (eng_now_us() < end) {
+        int64_t n = atomic_load(&fake_read_frames), left = n - from - heard(r);
+        uint64_t now = eng_now_us();
+        if (n != last) { if (now - quiet > 2000) first = last; last = n; quiet = now; }
+        if (n - first > *most) *most = n - first;
+        if (left < *least) *least = left;
+        usleep(200);
+    }
+}
+
+/* While the screen is lit the decoder works in small pieces and keeps the ring full. In the dark it works in bursts. */
+static void t_screen(void)
+{
+    rig *r = rig_new(1);
+    core_id q[1] = { 1 };
+    int64_t from = atomic_load(&fake_read_frames), most, least;
+    track(r, 1, 96000, 2, 9600000, -1, 0, 0);
+    queue(r, 1, q, 0);
+    eng_play(r->e);
+    CHECK(wait_state(r, ENG_PLAYING, 3000));
+    usleep(900000);
+    watch(r, 2000, from, &most, &least);
+    printf("  lit:  %lld frames in one go, never less than %lld ready\n", (long long)most, (long long)least);
+    CHECK(most > 0 && most <= 3 * 4096 && least >= 210000);   /* the ring, without what is kept for going back */
+    eng_set_screen(r->e, 0);
+    watch(r, 3200, from, &most, &least);
+    printf("  dark: %lld frames in one go, never less than %lld ready\n", (long long)most, (long long)least);
+    CHECK(most >= 100000 && least >= 100000);
+    usleep(700000);                                          /* part of the way down */
+    eng_set_screen(r->e, 1);                                 /* the filling up must not hold the screen up either */
+    watch(r, 1500, from, &most, &least);
+    printf("  lit again: %lld frames in one go\n", (long long)most);
+    CHECK(most <= 3 * 4096);
+    CHECK(st(r).underruns == 0);
     rig_free(r);
 }
 
@@ -929,7 +1124,8 @@ int main(int argc, char **argv)
         { "skip", t_skip }, { "edit", t_edit_late }, { "repeat", t_repeat }, { "shuffle", t_shuffle }, { "bad", t_bad_files },
         { "card", t_card_gone }, { "output", t_output_fails }, { "slow", t_slow_decoder }, { "cue", t_cue }, { "resample", t_resampled },
         { "dsd", t_dsd }, { "live", t_live }, { "route", t_route }, { "sound", t_sound }, { "limit", t_dsp_limit },
-        { "underrun", t_underrun }, { "model", t_model }, { "args", t_args }
+        { "underrun", t_underrun }, { "screen", t_screen },
+        { "hurry", t_hurry }, { "full", t_full }, { "gonejump", t_gone_and_jump }, { "url", t_url }, { "model", t_model }, { "args", t_args }
     };
     const char *only = argc > 1 ? argv[1] : NULL, *tmp = getenv("TMPDIR");
     unsigned i;
