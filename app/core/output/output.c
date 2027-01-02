@@ -710,7 +710,7 @@ int out_set_volume(output *o, int percent, int high_gain, int balance)
 int out_set_filter(output *o, int choice)
 {
     int r = CORE_OK;
-    if (!o || choice < 0 || choice > 3) return CORE_ERR_ARG;
+    if (!o || choice < 0 || choice > 7) return CORE_ERR_ARG;
     pthread_mutex_lock(&o->mix);
     o->filter = choice;
     if (o->mx_ok) r = o->mx->set_filter(o->mx_st, choice);

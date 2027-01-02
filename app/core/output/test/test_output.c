@@ -869,9 +869,11 @@ static void test_refusals(void)
     EQ(out_route(o, PORT_BLUETOOTH, NULL), CORE_ERR_ARG);
     EQ(out_route(o, PORT_BLUETOOTH, "00:11:22:33:44:5G"), CORE_ERR_ARG);
     EQ(out_route(o, PORT_BLUETOOTH, "00:11:22:33:44:55\n}"), CORE_ERR_ARG);
-    EQ(out_set_filter(o, 4), CORE_ERR_ARG);
+    EQ(out_set_filter(o, 8), CORE_ERR_ARG);
     EQ(out_set_filter(o, -1), CORE_ERR_ARG);
+    for (i = 0; i < 8; i++) { EQ(out_set_filter(o, (int)i), 0); EQ(mock_filter(), (int)i); }   /* all eight reach the driver */
     EQ(out_route(o, PORT_HEADPHONE, NULL), 0);
+    EQ(mock_filter(), 7);                                                                     /* and last through a switch */
     p.bits = 32;
     EQ(out_start(o, &p), CORE_ERR_ARG);
     p = pcm(0, 16);

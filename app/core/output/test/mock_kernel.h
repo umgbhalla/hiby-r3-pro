@@ -51,6 +51,7 @@ int  mock_calls(void);                           /* kernel calls so far */
 int  mock_events(const mock_ev **e);
 int  mock_quiet(void);                           /* 1: no stream runs, and the DAC is muted, off or at 254 up */
 int  mock_running(void);
+int  mock_filter(void);                          /* what the driver holds as digital filter, 0..7 */
 int  mock_fds(void);                             /* open descriptors */
 void mock_sleep(int us);                         /* let time pass */
 void mock_fail_ctl(int after_us);                /* control writes fail from then on; below 0: no more */

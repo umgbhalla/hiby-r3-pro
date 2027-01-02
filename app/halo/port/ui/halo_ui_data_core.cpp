@@ -195,8 +195,9 @@ const char *const kEqPresetNames[10] = {"Custom", "Pop", "Blues", "Classic", "Ja
                                         "Rock",   "Dance", "Metal", "Voice", "Flat"};
 const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native"};
 const char *const kOptGain[2] = {"Low (-6 dB)", "High"};
-const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
-                                   "Slow, low latency", "Slow, phase corrected"};
+// By what the chip does (ES9218 register 7). The stock menu has other names on 0 to 3, and they are wrong for it.
+const char *const kOptFilter[8] = {"Linear, fast",    "Linear, slow",    "Minimum, fast", "Minimum, slow",
+                                   "Apodizing 1",     "Apodizing 2",     "Hybrid, fast",  "Brick wall"};
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};
@@ -225,7 +226,7 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_EQ_B9, "eq_16k", "16 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_DSD_MODE, "dsd_mode", "DSD mode", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptDsd, 0x6, nullptr, 0, "DoP and native DSD unavailable"),
     HUI_DEF_ROW(HUI_SET_GAIN, "gain", "Gain", HUI_SET_CHOICE, 0, 1, 1, 0, 2, kOptGain, 0, nullptr, 0, nullptr),
-    HUI_DEF_ROW(HUI_SET_DAC_FILTER, "dac_filter", "Digital filter", HUI_SET_CHOICE, 0, 3, 1, 2, 4, kOptFilter, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DAC_FILTER, "dac_filter", "Digital filter", HUI_SET_CHOICE, 0, 7, 1, 2, 8, kOptFilter, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_BALANCE, "balance", "Balance", HUI_SET_SLIDER, -10, 10, 1, 0, 0, nullptr, 0, "dB", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_VOLUME_MAX, "volume_max", "Max volume", HUI_SET_SLIDER, 0, 100, 1, 70, 0, nullptr, 0, "%", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_GAPLESS, "gapless", "Gapless", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
@@ -351,13 +352,15 @@ extern "C" void ui_pl_get_live_info(UiLiveInfoAbi *out)
 extern "C" void ui_pl_get_output(UiOutputStatusAbi *out)
     __asm__(UI_PL_GET_OUTPUT_ASM) __attribute__((weak));
 
-static int g_cap;   // volume limit in percent while sound is being tested, 0: none
+static int g_cap;   // the highest volume limit the owner allows, in percent, 0: none
 
-// The limit holds at low gain only: high gain is 6 dB louder. So with a limit, gain stays low.
 static int32_t set_setting(cfg_id id, int32_t v) {
   if (g_cap && id == CFG_VOLUME_MAX && v > g_cap) v = g_cap;
-  if (g_cap && (id == CFG_GAIN || id == CFG_LINEOUT)) v = 0;   // line out plays at a fixed, high level
   return pl_set_setting(id, v);
+}
+
+static void keep_cap(void) {
+  if (g_cap && pl_setting(CFG_VOLUME_MAX) > g_cap) pl_set_setting(CFG_VOLUME_MAX, g_cap);
 }
 
 // Switch off or restart. /tmp/poweroff tells app/test/ui_data_player.sh to start nothing more when this
@@ -412,7 +415,7 @@ void hui_init(void) {
     g_cap = cap > 0 && cap <= 100 ? cap : 49;
   }
   const int rc = pl_init(&c);
-  if (g_cap && rc >= 0) { set_setting(CFG_LINEOUT, 0); set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  if (rc >= 0) keep_cap();
   fprintf(stderr, "core: pl_init %d, %s, volume limit %d, music %s\n", rc, g_silent ? "SILENT" : "SOUND ON", g_cap, c.music_dir ? c.music_dir : "cards");
 }
 
@@ -823,7 +826,7 @@ int32_t hui_setting_set(uint8_t id, int32_t value) {
 
 int hui_settings_reset(void) {
   const int rc = pl_settings_reset();
-  if (g_cap) { set_setting(CFG_LINEOUT, 0); set_setting(CFG_GAIN, 0); set_setting(CFG_VOLUME_MAX, g_cap); }
+  keep_cap();
   return rc;
 }
 

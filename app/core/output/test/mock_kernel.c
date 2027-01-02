@@ -626,6 +626,8 @@ int  mock_running(void)
     LOCKED(for (i = 0; i < 5; i++) n += S[i].open && S[i].state == K_ST_RUNNING);
     return n;
 }
+int mock_filter(void) { return filter_v; }
+
 int mock_quiet(void)
 {
     int q;

@@ -116,8 +116,8 @@ static int es_set_port(void *st, core_port port)
 static int es_set_filter(void *st, int choice)
 {
     es_mixer *m = st;
-    if (choice < 0 || choice > 3) return CORE_ERR_ARG;
-    return put(m->fd, &m->filter, choice);  /* stock writes the menu index as it is (p36) */
+    if (choice < 0 || choice > 7) return CORE_ERR_ARG;
+    return put(m->fd, &m->filter, choice);  /* goes to register 7 bits 7:5 as it is (k07) */
 }
 
 static void es_close(void *st)
@@ -135,7 +135,7 @@ const out_mixer_ops out_mixer_es9218 = { es_open, es_set_att, es_set_port, es_se
 static int  nm_open(void **st) { *st = NULL; return CORE_OK; }
 static int  nm_att(void *st, int l, int r) { (void)st; (void)l; (void)r; return CORE_OK; }
 static int  nm_port(void *st, core_port p) { (void)st; (void)p; return CORE_OK; }
-static int  nm_filter(void *st, int c) { (void)st; return c < 0 || c > 3 ? CORE_ERR_ARG : CORE_OK; }
+static int  nm_filter(void *st, int c) { (void)st; return c < 0 || c > 7 ? CORE_ERR_ARG : CORE_OK; }
 static void nm_close(void *st) { (void)st; }
 
 const out_mixer_ops out_mixer_null = { nm_open, nm_att, nm_port, nm_filter, nm_close };

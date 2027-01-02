@@ -378,8 +378,9 @@ const int16_t kEqPresets[10][HUI_EQ_BANDS] = {
 };
 const char *const kOptDsd[3] = {"Convert to PCM", "DoP", "Native"};
 const char *const kOptGain[2] = {"Low (-6 dB)", "High"};
-const char *const kOptFilter[4] = {"Fast, low latency", "Fast, phase corrected",
-                                   "Slow, low latency", "Slow, phase corrected"};
+// By what the chip does (ES9218 register 7). The stock menu has other names on 0 to 3, and they are wrong for it.
+const char *const kOptFilter[8] = {"Linear, fast",    "Linear, slow",    "Minimum, fast", "Minimum, slow",
+                                   "Apodizing 1",     "Apodizing 2",     "Hybrid, fast",  "Brick wall"};
 const char *const kOptReplayGain[3] = {"Off", "Track", "Album"};
 const char *const kOptRepeat[3] = {"Off", "All", "One"};
 const char *const kOptUsbMode[3] = {"Storage", "USB DAC", "Charge only"};
@@ -408,7 +409,7 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_EQ_B9, "eq_16k", "16 kHz", HUI_SET_SLIDER, -120, 120, 1, 0, 0, nullptr, 0, "0.1 dB", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_DSD_MODE, "dsd_mode", "DSD mode", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptDsd, 0x6, nullptr, 0, "DoP and native DSD unavailable"),
     HUI_DEF_ROW(HUI_SET_GAIN, "gain", "Gain", HUI_SET_CHOICE, 0, 1, 1, 0, 2, kOptGain, 0, nullptr, 0, nullptr),
-    HUI_DEF_ROW(HUI_SET_DAC_FILTER, "dac_filter", "Digital filter", HUI_SET_CHOICE, 0, 3, 1, 2, 4, kOptFilter, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_DAC_FILTER, "dac_filter", "Digital filter", HUI_SET_CHOICE, 0, 7, 1, 2, 8, kOptFilter, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_BALANCE, "balance", "Balance", HUI_SET_SLIDER, -10, 10, 1, 0, 0, nullptr, 0, "dB", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_VOLUME_MAX, "volume_max", "Max volume", HUI_SET_SLIDER, 0, 100, 1, 70, 0, nullptr, 0, "%", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_GAPLESS, "gapless", "Gapless", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),

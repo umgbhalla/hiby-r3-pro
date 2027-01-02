@@ -19,7 +19,7 @@ extern "C" {
     X(CFG_GAIN,            "gain",               0,   0,   1) /* 0 low (6 dB quieter), 1 high */ \
     X(CFG_BALANCE,         "balance",            0, -10,  10) /* below 0 makes right quieter, 1 dB steps */ \
     X(CFG_LINEOUT,         "lineout",            0,   0,   1) /* 1: 3.5 mm is a fixed line out. Cleared at start and when a plug goes in or out */ \
-    X(CFG_FILTER,          "dac_filter",         2,   0,   3) /* index of the four stock UI choices */ \
+    X(CFG_FILTER,          "dac_filter",         2,   0,   7) /* the chip's own number, see ES9218 register 7. Stock offers 0 to 3 */ \
     /* playback */ \
     X(CFG_SHUFFLE,         "shuffle",            0,   0,   1) \
     X(CFG_REPEAT,          "repeat",             0,   0,   2) /* pl_repeat */ \
