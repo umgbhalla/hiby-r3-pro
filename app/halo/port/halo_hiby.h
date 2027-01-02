@@ -90,6 +90,15 @@ void halo_hiby_set_idle_ms(uint32_t ms);
 // Asked once per drawn frame: non-zero = the sketch paints every pixel, so bands are not cleared to black first.
 void halo_hiby_set_cover_check(int (*fn)(void));
 
+// Waking and going dark, for the lock page. Both are called from the frame loop, outside drawing.
+// Wake: once per wake, before the first frame is drawn and before the light goes on, whatever woke it;
+// halo_woke(), halo_system_dark_reason() and halo_system_dark_for_ms() answer inside. NULL = none.
+void halo_hiby_set_wake_hook(void (*fn)(void));
+// Dark: once when the screen goes dark; reason is HALO_DARK_POWER or HALO_DARK_IDLE.
+void halo_hiby_set_dark_hook(void (*fn)(int reason));
+// Power clicked with the screen lit: asked before it goes dark. True = the app did something else, it stays lit.
+void halo_hiby_set_power_hook(bool (*fn)(void));
+
 // Optional animation-clock deadline for the idle loop (absolute halo_us() domain).
 // 0 cancels. The loop wakes to update at/after this deadline even with no input/damage.
 void halo_hiby_wake_at_us(uint64_t anim_us);

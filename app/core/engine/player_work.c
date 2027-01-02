@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define G pl_G
 #define FOLDER_DEPTH 10
@@ -79,7 +80,7 @@ static int holds_songs(lib_kind k)
            k == LIB_FORMATS || k == LIB_PLAYLISTS;
 }
 
-static void start(const bag *b, int at, int shuffle, lib_kind set_kind, core_id set_id, const lib_query *ctx)
+static void start(const bag *b, int at, int shuffle, lib_kind set_kind, core_id set_id, const lib_query *ctx, uint32_t asked)
 {
     if (b->n <= 0) { pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_NOENT, "No songs here"); return; }
     if (shuffle) {
@@ -95,7 +96,7 @@ static void start(const bag *b, int at, int shuffle, lib_kind set_kind, core_id 
     if (ctx) G.set_ctx = *ctx;
     else memset(&G.set_ctx, 0, sizeof G.set_ctx);
     pthread_mutex_unlock(&G.lk);
-    if (eng_set_queue(G.eng, b->id, b->n, at) < 0 || pl_start(eng_play) < 0) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_BUSY, "Player is busy");
+    if (eng_set_queue(G.eng, b->id, b->n, at) < 0 || pl_start_asked(asked) < 0) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_BUSY, "Player is busy");
 }
 
 static void play_list(const pl_job *j)
@@ -111,18 +112,18 @@ static void play_list(const pl_job *j)
         if (lib_list_rows(G.lib, s->l, at < 0 ? 0 : at, 1, &row) != 1) { free(b.id); return; }
         if (row.kind != LIB_SONGS) {                     /* the songs inside that row */
             add_item(&b, row.kind, row.id);
-            start(&b, j->b ? -1 : 0, j->b, row.kind, row.id, &s->q);
+            start(&b, j->b ? -1 : 0, j->b, row.kind, row.id, &s->q, j->asked);
         } else {                                         /* a song among folders: the folder's songs */
             int i;
             add_songs(&b, LIB_FOLDERS, s->q.parent);
             for (i = 0; i < b.n && b.id[i] != row.id; i++) { }
             if (i == b.n) { b.n = 0; add_item(&b, LIB_SONGS, row.id); i = 0; }
-            start(&b, i, j->b, LIB_FOLDERS, s->q.parent, &none);
+            start(&b, i, j->b, LIB_FOLDERS, s->q.parent, &none, j->asked);
         }
     } else {
         int in_set = s->q.parent && !s->q.search[0] && (s->q.parent_kind == LIB_ALBUMS || s->q.parent_kind == LIB_FOLDERS);
         add_list(&b, s->l);
-        start(&b, at, j->b, in_set ? s->q.parent_kind : LIB_SONGS, in_set ? s->q.parent : 0, &none);
+        start(&b, at, j->b, in_set ? s->q.parent_kind : LIB_SONGS, in_set ? s->q.parent : 0, &none, j->asked);
     }
     free(b.id);
 }
@@ -156,7 +157,7 @@ static void next_folder(bag *b, core_id from, core_id id, int *state, core_id *f
     lib_list_free(l);
 }
 
-static void next_set(void)
+static void next_set(uint32_t asked)
 {
     lib_kind kind;
     core_id id, found = 0;
@@ -186,7 +187,7 @@ static void next_set(void)
         if (state != 2) b.n = 0;
     }
     eng_get_status(G.eng, &st);
-    if (b.n && found && st.state == ENG_STOPPED) start(&b, 0, 0, kind, found, &q);   /* not when the user was faster */
+    if (b.n && found && st.state == ENG_STOPPED) start(&b, 0, 0, kind, found, &q, asked);   /* not when the user was faster */
     free(b.id);
 }
 
@@ -242,6 +243,51 @@ static void export_list(core_id id)
     pl_event_out(PL_EV_NOTICE, id, r, r < 0 ? "Playlist was not exported" : "Playlist exported");
 }
 
+/* ---- forgetting ---- */
+
+/* Ends a scan, and keeps others away: they wait as scan_again. 0: it did not end, after 5 s.
+ * had: there was one. forced: it was reading every file again. */
+static int scan_stop(int *had, int *forced)
+{
+    int i;
+    *had = *forced = 0;
+    for (i = 0; i < 250 && !atomic_load(&G.quit); i++) {
+        int busy;
+        pthread_mutex_lock(&G.lk);
+        busy = G.scanning;
+        if (busy) { *had = 1; *forced |= G.scan_forced; G.scan_again = 0; lib_scan_cancel(G.lib); }
+        else G.scanning = 1;
+        pthread_mutex_unlock(&G.lk);
+        if (!busy) return 1;
+        usleep(20000);
+    }
+    return 0;
+}
+
+static void reset_library(int what)
+{
+    int r = CORE_ERR_BUSY, again, had, forced;
+    if (scan_stop(&had, &forced)) {
+        if (what & LIB_RESET_INDEX) {             /* its ids mean nothing any more */
+            pthread_mutex_lock(&G.lk);
+            G.set_id = 0;
+            pthread_mutex_unlock(&G.lk);
+            eng_set_queue(G.eng, NULL, 0, 0);
+        }
+        r = lib_reset(G.lib, what);
+        if (what & LIB_RESET_INDEX) { pl_art_forget(); pl_store_save(); }
+        pthread_mutex_lock(&G.lk);
+        again = G.scan_again;
+        G.scanning = G.scan_again = 0;
+        pthread_mutex_unlock(&G.lk);
+        pl_event_out(PL_EV_LIBRARY, 0, 0, NULL);
+    } else {
+        again = 0;
+    }
+    pl_event_out(PL_EV_NOTICE, 0, r, r < 0 ? "The library was not reset" : "Library reset");
+    if ((again || had || (what & LIB_RESET_INDEX)) && !atomic_load(&G.quit)) pl_scan_start(forced);
+}
+
 static void run_job(const pl_job *j)
 {
     int r = CORE_OK;
@@ -262,7 +308,7 @@ static void run_job(const pl_job *j)
     case JOB_PLAY_ITEM:
         if (bag_open(&b) < 0) break;
         add_item(&b, (lib_kind)j->a, j->id);
-        start(&b, j->b ? -1 : 0, j->b, (lib_kind)j->a, j->id, NULL);
+        start(&b, j->b ? -1 : 0, j->b, (lib_kind)j->a, j->id, NULL, j->asked);
         free(b.id);
         break;
     case JOB_ENQUEUE:
@@ -272,7 +318,7 @@ static void run_job(const pl_job *j)
         free(b.id);
         if (r < 0) pl_event_out(PL_EV_NOTICE, j->id, r, r == CORE_ERR_NOSPC ? "The queue is full" : "Nothing was added");
         break;
-    case JOB_NEXT_SET: next_set(); break;
+    case JOB_NEXT_SET: next_set(j->asked); break;
     case JOB_LYRICS: load_lyrics(j->id); break;
     case JOB_FAVORITE: r = lib_set_favorite(G.lib, j->id, j->a); goto changed;
     case JOB_PLAYED: lib_mark_played(G.lib, j->id); break;
@@ -294,6 +340,7 @@ static void run_job(const pl_job *j)
     case JOB_PL_MOVE: r = lib_playlist_move(G.lib, j->id, j->a, j->b); goto changed;
     case JOB_PL_EXPORT: export_list(j->id); break;
     case JOB_SAVE: pl_store_save(); break;
+    case JOB_RESET: reset_library(j->a); break;
     default: break;
     }
     return;
@@ -411,7 +458,7 @@ static void *scan_main(void *arg)
     else { roots[n++] = "/mnt/sd_0"; roots[n++] = "/mnt/sd_1"; roots[n++] = "/mnt/udisk_0"; }
     do {
         pthread_mutex_lock(&G.lk);
-        force = G.scan_force;
+        force = G.scan_forced = G.scan_force;
         G.scan_force = G.scan_again = 0;
         pthread_mutex_unlock(&G.lk);
         r = lib_scan(G.lib, roots, n, force);

@@ -143,6 +143,7 @@ static void run_cmd(svc_core *S, const svc_cmd *c)
         svc_bt_cmd(S, c);
         break;
     case CMD_WIFI_ENABLE: case CMD_WIFI_SCAN: case CMD_WIFI_CONNECT: case CMD_WIFI_FORGET:
+    case CMD_WIFI_FORGET_ALL:
     case CMD_AIRPLAY: case CMD_DLNA:
         svc_wifi_cmd(S, c);
         break;
@@ -421,6 +422,8 @@ int svc_wifi_forget(const char *ssid)
     memcpy(c.s1, ssid, strlen(ssid) + 1);
     return svc_post(&c);
 }
+
+int svc_wifi_forget_all(void) { return post(CMD_WIFI_FORGET_ALL, 0, 0, NULL); }
 
 int svc_airplay(int on) { return post(CMD_AIRPLAY, on != 0, 0, NULL); }
 int svc_dlna(int on)    { return post(CMD_DLNA, on != 0, 0, NULL); }

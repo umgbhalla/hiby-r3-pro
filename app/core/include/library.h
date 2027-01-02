@@ -52,6 +52,12 @@ int     lib_playlist_remove(library *l, core_id playlist, int index);
 int     lib_playlist_move(library *l, core_id playlist, int from, int to);
 int     lib_playlist_export(library *l, core_id playlist, const char *m3u_path);
 
+/* ---- forget ---- what the player itself wrote down about the music, in <dir>. Nothing on a card and no music file is
+ * touched, and radio.m3u8 stays too: the listener put it there. what: LIB_RESET_ flags.
+ * Without the index every list is empty until the next scan, and all ids are new then. CORE_ERR_BUSY: a scan runs.
+ * On an error the parts before it are done. Worker thread. */
+int     lib_reset(library *l, int what);
+
 /* ---- tags, art, lyrics ---- these read files: worker thread only ---- */
 int lib_read_tags(const char *path, core_tags *out);
 /* Decodes, crops to a square and scales cover art to px by px RGB565 (host byte order).

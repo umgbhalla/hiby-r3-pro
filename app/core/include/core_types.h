@@ -151,7 +151,21 @@ typedef enum lib_kind {
     LIB_KIND_COUNT
 } lib_kind;
 
-typedef enum lib_sort { LIB_BY_NAME = 0, LIB_BY_NAME_DOWN, LIB_BY_ADDED, LIB_BY_ADDED_DOWN } lib_sort;
+typedef enum lib_sort {
+    LIB_BY_NAME = 0, LIB_BY_NAME_DOWN, LIB_BY_ADDED, LIB_BY_ADDED_DOWN,
+    /* LIB_ALBUMS only, other lists take them as LIB_BY_NAME. By album artist, and the letters of the rows and
+     * of lib_list_letter are those of the artist. No artist: at the very end */
+    LIB_BY_ARTIST,          /* then album name */
+    LIB_BY_ARTIST_YEAR      /* then year, oldest first, unknown last; then name */
+} lib_sort;
+
+/* What a reset of the library forgets. Never a music file, and nothing on a card. */
+enum {
+    LIB_RESET_INDEX     = 1,  /* songs, albums and so on. A new scan finds them again */
+    LIB_RESET_PLAYS     = 2,  /* favourites, play counts, recently played */
+    LIB_RESET_PLAYLISTS = 4,  /* the playlists made on the player. Those on the card are files of the listener */
+    LIB_RESET_ALL       = 7
+};
 
 /* One question. Examples:
  *   every album                 { LIB_ALBUMS }

@@ -61,9 +61,9 @@ static void make(const char *root, int n)
     }
 }
 
-static void timed(library *l, const char *what, lib_kind k, const char *search)
+static void timed(library *l, const char *what, lib_kind k, lib_sort sort, const char *search)
 {
-    lib_query q = { .kind = k };
+    lib_query q = { .kind = k, .sort = sort };
     snprintf(q.search, sizeof q.search, "%s", search);
     double t = now();
     lib_list *s = lib_query_run(l, &q);
@@ -107,12 +107,13 @@ int main(int argc, char **argv)
     l = lib_open(db, NULL);
     printf("  open (load) %.0f ms\n", now() - t);
     if (!l) return 1;
-    timed(l, "songs", LIB_SONGS, "");
-    timed(l, "albums", LIB_ALBUMS, "");
-    timed(l, "artists", LIB_ARTISTS, "");
-    timed(l, "folders (top)", LIB_FOLDERS, "");
-    timed(l, "recently added", LIB_RECENT_ADDED, "");
-    timed(l, "search \"title 001\"", LIB_SONGS, "title 001");
+    timed(l, "songs", LIB_SONGS, LIB_BY_NAME, "");
+    timed(l, "albums", LIB_ALBUMS, LIB_BY_NAME, "");
+    timed(l, "albums by artist, year", LIB_ALBUMS, LIB_BY_ARTIST_YEAR, "");
+    timed(l, "artists", LIB_ARTISTS, LIB_BY_NAME, "");
+    timed(l, "folders (top)", LIB_FOLDERS, LIB_BY_NAME, "");
+    timed(l, "recently added", LIB_RECENT_ADDED, LIB_BY_NAME, "");
+    timed(l, "search \"title 001\"", LIB_SONGS, LIB_BY_NAME, "title 001");
     lib_close(l);
     return 0;
 }

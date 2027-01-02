@@ -56,7 +56,9 @@ typedef enum pl_event_type {
     PL_EV_LIVE,           /* value: svc_live that started playing, 0 when it ended */
     PL_EV_SLEEP_DUE,      /* the sleep timer ended; the player is fading out */
     PL_EV_POWER_OFF,      /* value: 1 low battery. About 5 s left */
-    PL_EV_NOTICE          /* text is a short message to show; value: CORE_ERR_* or 0 */
+    PL_EV_NOTICE,         /* text is a short message to show; value: CORE_ERR_* or 0 */
+    PL_EV_OUTPUT          /* an answer to pl_output. id: the port asked for; value: PL_OUT_WORKING or PL_OUT_DONE, or
+                           * CORE_ERR_*: it failed, text says why. PL_EV_PORT comes before a "done" that moved it */
 } pl_event_type;
 
 typedef struct pl_event {
@@ -135,6 +137,10 @@ int pl_lyrics_line(int i, int32_t *ms, char *text, size_t size);  /* of the last
 /* ---- library changes ---- */
 int pl_scan(int force);
 int pl_scan_cancel(void);
+/* Forgets what the player wrote down about the music, never the music. what: LIB_RESET_ flags (core_types.h). Settings,
+ * networks, radio.m3u8 and every file on a card stay. With LIB_RESET_INDEX the queue is emptied, the music stops and a
+ * new scan begins. Ends with PL_EV_LIBRARY and PL_EV_NOTICE (value CORE_OK or CORE_ERR_*). */
+int pl_reset_library(int what);
 void pl_scan_status(lib_scan_status *out);
 int pl_set_favorite(core_id track, int on);
 int pl_playlist_new(const char *name);                   /* PL_EV_LIBRARY follows, id: the new one */
@@ -159,7 +165,22 @@ void pl_get_services(svc_status *out);
 int pl_activity(void);                                   /* call on touch or key: restarts the idle timer */
 int pl_screen(int on);                                   /* call when the screen goes on or off. On after pl_init.
                                                           * Off lets music be decoded in long bursts: saves battery */
-int pl_output(core_port port);                           /* PORT_OFF: choose by what is plugged in */
+
+/* PORT_OFF: choose by what is plugged in. The order is always: stop, switch, set the volume, play. Music that
+ * played goes on by itself, except into the line out: that is full level, so somebody has to press play. That is also
+ * so for a song or a phone that was asked for before the line out and is ready only after it.
+ * It answers at once with PL_OUT_WORKING and later with done or failed (PL_EV_OUTPUT, pl_get_output). Asked again
+ * meanwhile, only the last one is answered. Not plugged in: fails and changes nothing. The device refuses: the
+ * output from before is set again, and the music stays paused. CORE_ERR_BUSY: USB or the card has the device now. */
+int pl_output(core_port port);
+typedef enum pl_output_state { PL_OUT_IDLE = 0, PL_OUT_WORKING, PL_OUT_DONE, PL_OUT_FAILED } pl_output_state;
+typedef struct pl_output_status {
+    pl_output_state state;                               /* of the last pl_output. IDLE: none yet */
+    core_port       wanted;                              /* what it asked for */
+    core_port       port;                                /* in use, as in pl_status: the old one while it works */
+    int32_t         error;                               /* FAILED: CORE_ERR_*, else 0 */
+} pl_output_status;
+void pl_get_output(pl_output_status *out);               /* cheap */
 
 int pl_bt_enable(int on);
 int pl_bt_scan(int on);
@@ -174,6 +195,8 @@ int pl_wifi_scan(void);
 int pl_wifi_networks(svc_wifi_net *out, int max);
 int pl_wifi_connect(const char *ssid, const char *password);
 int pl_wifi_forget(const char *ssid);
+/* All saved Wi-Fi networks and their passwords, nothing else. Ends with PL_EV_NOTICE, value CORE_OK or CORE_ERR_*. */
+int pl_reset_networks(void);
 
 int pl_usb_mode(svc_usb_mode mode);                      /* USB_DAC and USB_STORAGE stop playback */
 int pl_card_eject(int card);

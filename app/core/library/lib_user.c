@@ -3,6 +3,7 @@
 #include "lib_index.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -366,6 +367,65 @@ int lib_playlist_delete(library *l, core_id pl)
         }
     }
     pthread_mutex_unlock(&l->io);
+    return err;
+}
+
+/* ---- forgetting ---- each step first on flash, then in memory: a loss of power leaves every file whole */
+static int reset_index(library *l)
+{
+    lib_index *x = lib_ix_new(), *old = l->ix;      /* only the holder of "scanning" changes it */
+    if (!x) return CORE_ERR_NOMEM;
+    x->gen = old->gen;
+    x->salt = old->salt;
+    lib_load_radio(l, x);
+    int err = x->nomem ? CORE_ERR_NOMEM : lib_ix_finish(x, false);
+    /* saved with the next free id, so that an id from before, in a queue say, never means another song */
+    if (err == CORE_OK) err = lib_ix_save(x, l->next_id, l->dir);
+    if (err != CORE_OK) { lib_ix_free(x); return err; }
+    pthread_rwlock_wrlock(&l->lock);
+    l->ix = x;
+    pthread_rwlock_unlock(&l->lock);
+    lib_ix_free(old);
+    return CORE_OK;
+}
+
+static int reset_plays(library *l)
+{
+    char path[CORE_PATH];
+    if (!lib_join(path, sizeof path, l->dir, "userdata.bin")) return CORE_ERR_ARG;
+    if (unlink(path) != 0 && errno != ENOENT) return CORE_ERR_IO;
+    pthread_rwlock_wrlock(&l->lock);
+    l->nuser = l->seq = 0;
+    pthread_rwlock_unlock(&l->lock);
+    return CORE_OK;
+}
+
+static int reset_playlists(library *l)
+{
+    while (l->nown) {
+        char path[CORE_PATH];
+        if (!pl_path(l, l->own[l->nown - 1].id, path)) return CORE_ERR_ARG;
+        if (unlink(path) != 0 && errno != ENOENT) return CORE_ERR_IO;
+        pthread_rwlock_wrlock(&l->lock);
+        l->nown--;                          /* next_pl stays: the numbers are not given out again */
+        pthread_rwlock_unlock(&l->lock);
+    }
+    return CORE_OK;
+}
+
+int lib_reset(library *l, int what)
+{
+    if (!l || what <= 0 || what & ~LIB_RESET_ALL) return CORE_ERR_ARG;
+    if (atomic_exchange(&l->scanning, 1)) return CORE_ERR_BUSY;
+    int err = CORE_OK;
+    pthread_mutex_lock(&l->io);
+    pthread_rwlock_wrlock(&l->lock);        /* waits out a lib_add_file. Later ones see "scanning" */
+    pthread_rwlock_unlock(&l->lock);
+    if (what & LIB_RESET_PLAYS) err = reset_plays(l);
+    if (!err && (what & LIB_RESET_PLAYLISTS)) err = reset_playlists(l);
+    if (!err && (what & LIB_RESET_INDEX)) err = reset_index(l);
+    pthread_mutex_unlock(&l->io);
+    atomic_store(&l->scanning, 0);
     return err;
 }
 

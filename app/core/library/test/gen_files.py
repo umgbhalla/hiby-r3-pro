@@ -95,6 +95,20 @@ put("Tagged/v23.mp3", id3([
 put("Tagged/v24.mp3", id3([id3_frame(b"TIT2", b"\x03Twenty Four", 4), id3_frame(b"TPE1", b"\x03The Testers", 4),
                            id3_frame(b"TALB", b"\x03Art Album", 4), id3_frame(b"TRCK", b"\x034", 4),
                            id3_frame(b"TDRC", b"\x032004-05-06", 4), id3_frame(b"APIC", apic, 4)], ver=4) + AUDIO)
+# albums in the order of their artists: one folder for test_by_artist alone
+for i, (artist, album, year, who) in enumerate((
+        ("Beta Band", "Zoo", "1999", ""), ("Beta Band", "Alpha", "2005", ""), ("Beta Band", "Mid", "", ""),
+        ("amber", "One", "2010", ""), ("2 Tone", "Ska", "1980", ""), ("Кино", "Ночь", "1986", ""), ("", "Lost", "1970", ""),
+        ("Zora", "Mix", "2001", "Various"), ("Abel", "Mix", "1990", "Various"), ("Various", "New", "1995", ""))):
+    put("../sorted/%02d.mp3" % i, id3([id3_frame(k, b"\x03" + v.encode(), 4) for k, v in (
+        (b"TIT2", "S%d" % i), (b"TPE1", artist), (b"TALB", album), (b"TDRC", year), (b"TPE2", who)) if v], ver=4) + AUDIO)
+put("../sorted/card.m3u8", "00.mp3\n01.mp3\n".encode())
+# one artist, spelled in three ways, and two whose numbers only look alike
+for i, (artist, album, year) in enumerate((("Motorhead", "Zulu", "1970"), ("Motörhead", "Alpha", "1985"), ("MOTORHEAD", "Mike", "2000"),
+                                           ("Unit 7", "Late", "1999"), ("Unit 07", "Later", "2001"), ("UNIT 7", "Early", "1990"))):
+    put("../spelled/%02d.mp3" % i, id3([id3_frame(k, b"\x03" + v.encode(), 4) for k, v in (
+        (b"TIT2", "S%d" % i), (b"TPE1", artist), (b"TALB", album), (b"TDRC", year))], ver=4) + AUDIO)
+
 # whole-tag unsynchronisation (2.3): every ff 00.. pair gets a stuffed zero
 pic = png(32, 32)
 body = id3_frame(b"TIT2", b"\x00Unsynced") + id3_frame(b"APIC", b"\x00image/bmp\x00\x03\x00" + bmp(32, 24))

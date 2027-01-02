@@ -195,13 +195,16 @@ void halo_input_frame_tick(uint64_t now_us);
 
 /* Sleep/wake. The sleep owner calls halo_input_set_asleep(true) when pretend-sleep starts and
  * halo_input_set_asleep(false) when it wakes. While asleep, only NEW events latch a wake reason:
- *   new touch down   -> HALO_WAKE_TOUCH (core calls hu_swallow_touch())
+ *   new touch down   -> HALO_WAKE_TOUCH (ends a halo_sleep() only; it does not light a dark screen)
  *   Power down       -> HALO_WAKE_PWR, and that press is not reported as a click
  * Every other key, Previous included, is delivered as usual and does not wake.
  * halo_input_take_wake() returns the pending reason (0: none) and clears it. HALO_WAKE_* are
  * plain values (TOUCH 1, PWR 5), not bits: compare with ==. Power wins over touch. */
 void    halo_input_set_asleep(int asleep);
 uint8_t halo_input_take_wake(void);
+/* The owner's "Keys with Screen Off"; the app passes it on at the start and on every change. Default on.
+ * Off: a key pressed while asleep, volume too, does nothing until it is released. Power always works. */
+void    halo_input_set_keys_screen_off(int on);
 
 /* ---------------------------------------------------------------------------
  * Discovery info / diagnostics.
@@ -264,7 +267,7 @@ int halo_input_inject_touch_st(int down, int raw_x, int raw_y, uint64_t t_us);
 int halo_input_inject_key(uint16_t code, int value, uint64_t t_us);
 
 /* Command-style Halo button injection (`boot`, `boot long`, `pwr`, `pwr long` commands):
- * sets the same pending flags a physical press would. long_press 1 = long, 0 = click. */
+ * sets the same pending flags a physical press would; `pwr` while asleep wakes. long_press 1 = long, 0 = click. */
 void halo_input_inject_boot(int long_press);
 void halo_input_inject_pwr(int long_press);
 

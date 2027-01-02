@@ -307,22 +307,24 @@ size_t lib_fold_str(char *dst, size_t cap, const char *s)
 static uint32_t peek(const char *s) { return lib_fold(lib_utf8_next(&s)); }
 static bool is_digit(uint32_t c) { return c >= '0' && c <= '9'; }
 
-/* Skips leading zeros and counts the digits that follow. */
-static size_t digits(const char **s)
+/* Skips leading zeros, counted in *zeros, and counts the digits that follow. */
+static size_t digits(const char **s, int *zeros)
 {
-    while (peek(*s) == '0') (void)lib_utf8_next(s);
+    for (*zeros = 0; peek(*s) == '0'; ++*zeros) (void)lib_utf8_next(s);
     const char *p = *s;
     size_t n = 0;
     while (is_digit(peek(p))) { (void)lib_utf8_next(&p); n++; }
     return n;
 }
 
-int lib_natcmp(const char *a, const char *b)
+int lib_foldcmp(const char *a, const char *b)
 {
-    const char *a0 = a, *b0 = b;
+    int d = 0;      /* "7" and "07" are not the same name: decides when nothing else does */
     for (;;) {
         if (is_digit(peek(a)) && is_digit(peek(b))) {
-            size_t na = digits(&a), nb = digits(&b);
+            int za, zb;
+            size_t na = digits(&a, &za), nb = digits(&b, &zb);
+            if (!d) d = (za < zb) - (za > zb);
             if (na != nb) return na < nb ? -1 : 1;
             for (size_t i = 0; i < na; i++) {
                 uint32_t x = lib_fold(lib_utf8_next(&a)), y = lib_fold(lib_utf8_next(&b));
@@ -332,9 +334,14 @@ int lib_natcmp(const char *a, const char *b)
         }
         uint32_t ca = lib_fold(lib_utf8_next(&a)), cb = lib_fold(lib_utf8_next(&b));
         if (ca != cb) return ca < cb ? -1 : 1;
-        if (!ca) break;
+        if (!ca) return d;
     }
-    int d = strcmp(a0, b0);   /* a fixed order for names that fold alike */
+}
+
+int lib_natcmp(const char *a, const char *b)
+{
+    int d = lib_foldcmp(a, b);
+    if (!d) d = strcmp(a, b);   /* a fixed order for names that fold alike */
     return d < 0 ? -1 : d > 0;
 }
 

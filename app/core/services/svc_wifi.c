@@ -266,11 +266,40 @@ static void poll_done(svc_core *S, svc_job *j)
     poll_soon(S, S->st.wifi == LINK_CONNECTING ? 1000 : 30000);
 }
 
+/* ---- forget every network ---- */
+static void clear_work(svc_core *S, svc_job *j)
+{
+    j->rc = wpa_ok(S, "REMOVE_NETWORK all");
+    if (!j->rc) j->rc = wpa_ok(S, "SAVE_CONFIG");
+    else if (j->rc == CORE_ERR_NOENT) j->rc = S->os->remove(S->os->ctx, WPA_CONF);   /* it does not run, so the file is ours */
+}
+
+static void clear_done(svc_core *S, svc_job *j)
+{
+    svc_error(S, j->rc, j->rc ? "the networks were not removed" : "Wi-Fi networks removed");
+    if (S->st.wifi == LINK_OFF || S->st.wifi == LINK_FAILED) return;
+    poll_soon(S, 500);
+    list_read(S);
+}
+
+static void clear_all(svc_core *S)
+{
+    svc_job j = { .work = clear_work, .done = clear_done };
+    S->wifi_clear_want = 0;
+    if (S->wifi_join) {                            /* what is being joined goes too */
+        S->wifi_join = S->wifi_is_new = S->wifi_wrong = 0;
+        S->wifi_until = 0;
+        S->st.wifi = LINK_IDLE;
+    }
+    if (svc_job_add(S, &j)) svc_error(S, CORE_ERR_BUSY, "busy, try again");
+}
+
 static void wifi_up(svc_core *S)
 {
     S->st.wifi = LINK_IDLE;
     S->wifi_until = 0;
     S->wpa_events = 1;
+    if (S->wifi_clear_want) clear_all(S);
     poll_soon(S, 0);
     list_read(S);
     if (S->wifi_scan_want) {
@@ -286,6 +315,7 @@ static void failed(svc_core *S, int code, const char *text)
     S->wifi_until = 0;
     S->wifi_scan_want = 0;
     svc_error(S, code, text);
+    if (S->wifi_clear_want) clear_all(S);
 }
 
 static void on_work(svc_core *S, svc_job *j)
@@ -376,6 +406,7 @@ static void wifi_off(svc_core *S)
     pthread_mutex_unlock(&S->mu);
     svc_event_out(S, SVC_EV_WIFI_LIST, 0, NULL);
     svc_job_add(S, &j);
+    if (S->wifi_clear_want) clear_all(S);
 }
 
 /* s1: ssid, s2: password, a: has a password. Gives b: the id, l: 1 added */
@@ -483,6 +514,11 @@ void svc_wifi_cmd(svc_core *S, const svc_cmd *c)
         cfg_set(c->kind == CMD_AIRPLAY ? CFG_AIRPLAY_ON : CFG_DLNA_ON, c->a);
         if (S->st.wifi == LINK_CONNECTED) receivers(S);
         else if (c->a) svc_error(S, CORE_ERR_STATE, "starts when Wi-Fi is connected");
+        return;
+    }
+    if (c->kind == CMD_WIFI_FORGET_ALL) {          /* while it starts, the script may be reading the file */
+        if (S->st.wifi == LINK_STARTING) S->wifi_clear_want = 1;
+        else clear_all(S);
         return;
     }
     if (c->kind == CMD_WIFI_SCAN && S->st.wifi == LINK_STARTING) { S->wifi_scan_want = 1; return; }

@@ -43,6 +43,7 @@
 #define CARD_DIR      "/mnt/sd_0"
 #define BT_SCAN_FILE  "/data/bt_scan.txt"
 #define BT_LIST_FILE  "/data/bt_list.txt"
+#define WPA_CONF      "/data/wpa_supplicant.conf" /* wifi_on.sh makes an empty one when it is missing (k25-wifi.md 5.2) */
 
 /* A development build keeps adb in every USB mode. A release build sets SVC_RELEASE. */
 #ifdef SVC_RELEASE
@@ -63,7 +64,7 @@ struct svc_job {
 
 typedef enum svc_cmd_kind {
     CMD_NONE, CMD_BT_ENABLE, CMD_BT_SCAN, CMD_BT_PAIR, CMD_BT_CONNECT, CMD_BT_DISCONNECT, CMD_BT_FORGET,
-    CMD_BT_CODEC, CMD_WIFI_ENABLE, CMD_WIFI_SCAN, CMD_WIFI_CONNECT, CMD_WIFI_FORGET, CMD_AIRPLAY, CMD_DLNA,
+    CMD_BT_CODEC, CMD_WIFI_ENABLE, CMD_WIFI_SCAN, CMD_WIFI_CONNECT, CMD_WIFI_FORGET, CMD_WIFI_FORGET_ALL, CMD_AIRPLAY, CMD_DLNA,
     CMD_USB_MODE, CMD_RELEASED, CMD_EJECT, CMD_SLEEP, CMD_SUSPEND, CMD_OFF, CMD_CLOCK, CMD_LED
 } svc_cmd_kind;
 
@@ -116,6 +117,7 @@ struct svc_core {
     /* bluetooth */
     int      bt_op, bt_scanning, bt_tries;
     int      bt_scan_want, wifi_scan_want;         /* asked for while the radio still starts */
+    int      wifi_clear_want;                      /* the same for forgetting all networks */
     int64_t  bt_until, bt_retry, bt_scan_end, bt_scan_read;
     char     bt_target[18];
     svc_bt_device bt_dev[SVC_BT_MAX];

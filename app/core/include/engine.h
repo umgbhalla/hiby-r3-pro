@@ -29,8 +29,9 @@ typedef enum eng_event_type {
     ENG_EV_TRACK,      /* a new track is now heard (not merely decoding). id, value: queue index */
     ENG_EV_QUEUE,      /* the queue or its order changed */
     ENG_EV_END,        /* the last track finished */
-    ENG_EV_ERROR       /* id could not be played, value: CORE_ERR_*. The engine skips it;
+    ENG_EV_ERROR,      /* id could not be played, value: CORE_ERR_*. The engine skips it;
                           after 10 failures in a row it stops */
+    ENG_EV_ROUTED      /* a route with a number (eng_int.h) was carried out. id: the number, value: CORE_OK or CORE_ERR_* */
 } eng_event_type;
 
 typedef struct eng_event {

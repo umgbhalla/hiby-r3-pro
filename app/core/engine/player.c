@@ -7,7 +7,16 @@
  *   live helper     waits for the server of a DLNA track, and only lives as long as that
  * Engine and services report through hooks on their own threads. A hook only takes pl_G.lk, and
  * nobody holds pl_G.lk while calling into another part. The exceptions only post or set a
- * flag and never call back: engine transport (pl_start), lib_scan_cancel and lib_scan_arm. */
+ * flag and never call back: engine transport (pl_start), lib_scan_cancel and lib_scan_arm.
+ *
+ * Another output (pl_output), and who keeps the order. 0 is the loudest volume of the chip, so the two ports
+ * never meet with sound on:
+ *   control thread  choose the port, post the route
+ *   engine          park the audio thread; out_halt: volume 255, stream stopped
+ *   out_route       255, switch the port, 255, work out the volume for the new port
+ *   engine          ENG_EV_ROUTED, then the audio thread starts again
+ *   out_start       255, silence, wait, up to the volume in steps, fade the music in
+ *   control thread  the engine plays (or stayed paused): done. An error on the way: failed, old port again */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -28,6 +37,7 @@ pl_state pl_G;
 #define KEY_STEP     2        /* volume, for a key on a headset or a remote */
 #define FADE_STEPS   50       /* sleep timer: 10 s from the volume in use to silence */
 #define FADE_STEP_MS 200
+#define OUTPUT_MS    4500     /* a new output has this long to play. A failed start is tried again after 1 s */
 #define ALIVE_MS     30000    /* while playing, tell the services so: they switch off when idle */
 
 static void lock(void)   { pthread_mutex_lock(&G.lk); }
@@ -71,13 +81,12 @@ static void ev_room(pl_event_type t)
     ev_drop(0);
 }
 
-void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text)
+static void ev_put(pl_event_type t, uint32_t id, int32_t value, const char *text)    /* lk held */
 {
     pl_event *e;
     int i;
-    lock();
     if (is_hint(t))
-        for (i = 0; i < G.ev_n; i++) if (G.ev[i].type == t) { unlock(); return; }
+        for (i = 0; i < G.ev_n; i++) if (G.ev[i].type == t) return;
     ev_room(t);
     e = &G.ev[G.ev_n++];
     memset(e, 0, sizeof *e);
@@ -86,6 +95,12 @@ void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text)
     e->value = value;
     if (text) snprintf(e->text, sizeof e->text, "%s", text);
     if (!G.fd_full && G.fd[1] >= 0 && write(G.fd[1], "", 1) == 1) G.fd_full = 1;
+}
+
+void pl_event_out(pl_event_type t, uint32_t id, int32_t value, const char *text)
+{
+    lock();
+    ev_put(t, id, value, text);
     unlock();
 }
 
@@ -115,7 +130,11 @@ int pl_job_add(const pl_job *j)
         for (i = 0; i < G.job_n; i++)
             if (G.job[(G.job_at + i) % PL_JOBS].type == JOB_SAVE) { unlock(); return CORE_OK; }
     if (G.job_n == PL_JOBS) r = CORE_ERR_BUSY;
-    else G.job[(G.job_at + G.job_n++) % PL_JOBS] = *j;
+    else {
+        pl_job *n = &G.job[(G.job_at + G.job_n++) % PL_JOBS];
+        *n = *j;
+        n->asked = ++G.asked;
+    }
     unlock();
     if (r >= 0) eng_sig_post(&G.s_work);
     return r;
@@ -139,15 +158,25 @@ void pl_todo(uint32_t what)
     eng_sig_post(&G.s_ctl);
 }
 
+/* lk held. The next free message, empty, or NULL. */
+static pl_msg *msg_room(void)
+{
+    pl_msg *m;
+    if (G.msg_n == PL_MSGS) return NULL;
+    m = &G.msg[(G.msg_at + G.msg_n++) % PL_MSGS];
+    memset(m, 0, sizeof *m);
+    return m;
+}
+
 static int msg(pl_msg_type t, int a, const svc_event *ev)
 {
     pl_msg *m;
     lock();
-    if (G.msg_n == PL_MSGS) { unlock(); return CORE_ERR_BUSY; }
-    m = &G.msg[(G.msg_at + G.msg_n++) % PL_MSGS];
-    memset(m, 0, sizeof *m);
+    m = msg_room();
+    if (!m) { unlock(); return CORE_ERR_BUSY; }
     m->type = t;
     m->a = a;
+    m->no = ++G.asked;
     if (ev) m->ev = *ev;
     unlock();
     eng_sig_post(&G.s_ctl);
@@ -255,7 +284,14 @@ static void on_engine(void *ctx, const eng_event *e)
         pl_event_out(PL_EV_QUEUE_END, 0, 0, NULL);
         job(JOB_NEXT_SET, 0, 0, 0, 0, NULL);
         break;
+    case ENG_EV_ROUTED:
+        lock();
+        if (G.out_sent && G.out_sent == e->id) { G.out_back = 1; G.out_rc = e->value; }
+        unlock();
+        pl_todo(DO_OUTPUT);
+        break;
     case ENG_EV_ERROR:
+        if (!e->id) { lock(); if (G.out_back) G.out_err = e->value; unlock(); pl_todo(DO_OUTPUT); }
         if (e->id) pl_event_out(PL_EV_PLAY_ERROR, e->id, e->value, NULL);
         else pl_event_out(PL_EV_NOTICE, 0, e->value, e->value == CORE_ERR_UNSAFE ? "No sound: output refused for safety" : "No sound: the output failed");
         break;
@@ -318,10 +354,18 @@ typedef struct ctl {
     int      fade;        /* steps left of the sleep timer's fade, 0: none */
     int      live;        /* what the UI was told */
     svc_live want;        /* the last source that asked to be heard */
+    uint32_t want_asked;  /* when: pl_state.asked */
     int      again;       /* it did so once more while the helper was still busy */
     svc_live held;        /* a source that came while the audio device was not ours */
+    uint32_t held_asked;
     int      playing;
     uint64_t alive_at;
+    uint32_t out_no;      /* the pl_output that is being carried out, 0: none */
+    core_port out_to, out_back;   /* the port it chose; G.forced from before it */
+    int      out_auto;    /* PORT_OFF was asked for: any port will do */
+    int      out_again;   /* it had landed on another port and was sent once more */
+    int      out_wait;    /* moved, and the sound is about to come. At out_until it counts as done without */
+    uint64_t out_until;
 } ctl;
 
 static int is_playing(void)
@@ -337,7 +381,7 @@ static void ctl_volume(const ctl *c)
     if (c->fade) v = v * c->fade / FADE_STEPS;
     r = out_set_volume(G.out, v, cfg_get(CFG_GAIN), cfg_get(CFG_BALANCE));
     if (r == CORE_ERR_UNSAFE && is_playing())    /* DoP cannot be made quieter: let the engine choose PCM */
-        eng_reroute(G.eng, out_get_port(G.out), G.bt[0] ? G.bt : NULL, 1);
+        eng_reroute_no(G.eng, G.port, G.bt[0] ? G.bt : NULL, 1, c->out_no);    /* not out_get_port: a move may be on its way */
 }
 
 static core_port choose_port(uint8_t jacks, int bt, core_port forced)
@@ -366,13 +410,15 @@ static int lineout_ok(void)
 }
 
 /* Chooses the port and moves there. Sound goes on by itself only when a better port came, never
- * when the one in use was lost, and never into the fixed line level. */
-static void ctl_route(int again)
+ * when the one in use was lost, and never into the fixed line level.
+ * 1: on its way, 0: nothing to do, or CORE_ERR_*. */
+static int ctl_route(int again)
 {
+    uint32_t no;
     svc_status s;
     core_port old, want;
     uint8_t before;
-    int bt, lost, resume, same_bt;
+    int bt, lost, resume, same_bt, r;
     memset(&s, 0, sizeof s);
     if (!G.no_svc) svc_get_status(&s);
     bt = s.bt == LINK_CONNECTED && s.bt_addr[0];
@@ -387,15 +433,157 @@ static void ctl_route(int again)
     same_bt = want != PORT_BLUETOOTH || !strcmp(G.bt, s.bt_addr);
     G.jacks = s.jacks;
     G.port = want;
+    if (want == PORT_LINEOUT && old != PORT_LINEOUT) G.line_at = ++G.asked;    /* what was asked for until now stays silent there */
+    no = G.out_sent;
+    if (!no) G.port_told = want;
     if (want == PORT_BLUETOOTH) snprintf(G.bt, sizeof G.bt, "%s", s.bt_addr);
     else G.bt[0] = 0;
     unlock();
-    if (want == old && same_bt && !lost && !again) return;
+    if (want == old && same_bt && !lost && !again) return 0;
     /* only whether it may go on: the engine knows if it was playing, also when a play is still in its queue */
     resume = !(lost && cfg_get(CFG_UNPLUG_PAUSE)) && !(want == PORT_LINEOUT && old != PORT_LINEOUT);
-    eng_reroute(G.eng, want, G.bt[0] ? G.bt : NULL, resume);
-    if (want != old) pl_event_out(PL_EV_PORT, 0, (int32_t)want, NULL);
+    r = eng_reroute_no(G.eng, want, G.bt[0] ? G.bt : NULL, resume, no);
+    if (want != old && !no) pl_event_out(PL_EV_PORT, 0, (int32_t)want, NULL);
     if (old == PORT_LINEOUT && want != old && !cfg_get(CFG_LINEOUT)) pl_event_out(PL_EV_SETTING, 0, CFG_LINEOUT, NULL);
+    return r < 0 ? r : 1;
+}
+
+/* ---- the answer to pl_output ---- */
+
+static void out_answer(uint32_t no, int err, const char *text)
+{
+    core_port want = PORT_OFF;
+    int mine;
+    lock();
+    mine = no == G.out_no;      /* not when the user has chosen again since */
+    if (mine) {
+        want = G.out_st.wanted;
+        G.out_st.state = err < 0 ? PL_OUT_FAILED : PL_OUT_DONE;
+        G.out_st.error = err < 0 ? err : CORE_OK;
+    }
+    unlock();
+    if (mine) pl_event_out(PL_EV_OUTPUT, (uint32_t)want, err < 0 ? err : PL_OUT_DONE, text);
+}
+
+static void out_end(ctl *c, int err, const char *text)
+{
+    uint32_t no = c->out_no;
+    core_port port;
+    int moved;
+    c->out_no = 0;
+    lock();
+    G.out_sent = 0;
+    port = G.port;
+    moved = port != G.port_told;
+    G.port_told = port;
+    unlock();
+    if (moved) pl_event_out(PL_EV_PORT, 0, (int32_t)port, NULL);
+    out_answer(no, err, text);
+}
+
+/* The device would not. Back to the output from before. The engine has paused, and it stays so. The line out is
+ * not taken again: it is chosen by hand each time. */
+static void out_undo(ctl *c)
+{
+    svc_status s;
+    int lent;
+    memset(&s, 0, sizeof s);
+    if (!G.no_svc) svc_get_status(&s);
+    cfg_set(CFG_LINEOUT, 0);
+    lock();
+    G.forced = c->out_back;
+    G.out_sent = 0;
+    lent = G.lent;
+    unlock();
+    /* lent: SVC_EV_RESUMED does it. The same port again: there is nowhere to go back to */
+    if (!lent && choose_port(s.jacks, s.bt == LINK_CONNECTED && s.bt_addr[0], c->out_back) != c->out_to) ctl_route(1);
+}
+
+/* Sends the engine to the port of the pl_output under way. */
+static void ctl_output_go(ctl *c, int again)
+{
+    int r;
+    lock();
+    G.out_back = G.out_rc = G.out_err = 0;
+    unlock();
+    c->out_wait = 0;
+    c->out_until = eng_now_us() + OUTPUT_MS * 1000u;
+    r = ctl_route(again);
+    if (r > 0) return;
+    lock();
+    G.out_back = 1; G.out_rc = r;       /* it is there already, or the engine did not take it */
+    unlock();
+}
+
+/* Looks whether the pl_output under way has come to its end. */
+static void ctl_output_look(ctl *c)
+{
+    eng_status s;
+    int back, rc, err, other, fault, astray;
+    if (!c->out_no) return;
+    lock();
+    back = G.out_back; rc = G.out_rc; err = G.out_err;
+    other = !c->out_auto && G.port != c->out_to;
+    if (other && G.forced == c->out_to) G.forced = c->out_back;
+    unlock();
+    if (other) { out_end(c, CORE_ERR_NOENT, "It was unplugged"); return; }   /* ctl_route has gone on to the next best */
+    if (!back) return;
+    eng_get_status(G.eng, &s);
+    fault = out_get_state(G.out) == OUT_FAULT;       /* its error event is on the way, or a new try */
+    if (rc >= 0 && (s.state == ENG_LOADING || (fault && !err)) && eng_now_us() < c->out_until) { c->out_wait = 1; return; }
+    astray = rc >= 0 && !fault && out_get_port(G.out) != G.port;    /* "done" is only for where the sound really is */
+    if (astray && !c->out_again) {
+        c->out_again = 1;
+        ctl_output_go(c, 1);
+        return;
+    }
+    if (rc < 0 || fault || astray || (err < 0 && s.state != ENG_PLAYING)) {
+        out_undo(c);
+        out_end(c, rc < 0 ? rc : err < 0 ? err : CORE_ERR_IO, "This output did not work");
+        return;
+    }
+    out_end(c, CORE_OK, NULL);
+}
+
+/* What pl_output asked for. */
+static void ctl_output(ctl *c, const pl_msg *m)
+{
+    core_port want = (core_port)m->a;
+    svc_status s;
+    const char *why = NULL;
+    int lent, old, busy = c->out_no != 0;
+    lock(); old = m->no != G.out_no; lent = G.lent; unlock();
+    if (old) return;            /* chosen again since: only the last one counts */
+    if (lent) { out_answer(m->no, CORE_ERR_BUSY, "Not while the card or USB is busy"); return; }
+    memset(&s, 0, sizeof s);
+    if (!G.no_svc) svc_get_status(&s);
+    if (want == PORT_LINEOUT) {
+        if (!lineout_ok()) why = "Plug in the line cable first";
+    } else if (want == PORT_BLUETOOTH) {
+        if (s.bt != LINK_CONNECTED || !s.bt_addr[0]) why = "Nothing is connected over Bluetooth";
+    } else if (want != PORT_OFF && want != PORT_HEADPHONE && !(s.jacks & port_jacks(want))) {
+        why = "Nothing is plugged in there";
+    }
+    if (why) {
+        int r = want == PORT_LINEOUT ? CORE_ERR_STATE : CORE_ERR_NOENT;
+        pl_event_out(PL_EV_NOTICE, 0, r, why);
+        out_answer(m->no, r, why);
+        return;
+    }
+    lock();
+    if (!busy) c->out_back = G.forced;
+    G.forced = want;
+    G.out_sent = m->no;
+    unlock();
+    c->out_no = m->no;
+    c->out_again = 0;
+    if (want == PORT_LINEOUT || want == PORT_HEADPHONE) cfg_set(CFG_LINEOUT, want == PORT_LINEOUT);
+    /* once more to the same port when it has failed, or when the one before is still on its way */
+    ctl_output_go(c, busy || out_get_state(G.out) == OUT_FAULT);
+    lock();
+    c->out_auto = want == PORT_OFF;
+    c->out_to = c->out_auto ? G.port : want;
+    unlock();
 }
 
 static void ctl_now_playing(void)
@@ -476,9 +664,14 @@ static void ctl_key(svc_key k)
     }
 }
 
-static void live_play(svc_live kind, const decoder *d, int r)
+/* lk held. Was it asked for before the line out was chosen? That has full level, so it may not begin to play there. */
+static int too_late(uint32_t asked) { return G.port == PORT_LINEOUT && (int32_t)(asked - G.line_at) < 0; }
+
+static void live_play(svc_live kind, const decoder *d, int r, uint32_t asked)
 {
-    if (r >= 0) r = eng_play_live(G.eng, kind, d);
+    int late;
+    lock(); late = too_late(asked); unlock();      /* only this thread moves the port */
+    if (r >= 0) r = late ? eng_load_live(G.eng, kind, d) : eng_play_live(G.eng, kind, d);
     if (r < 0 && r != CORE_ERR_CANCEL) pl_event_out(PL_EV_NOTICE, 0, r, "Could not play the outside source");
 }
 
@@ -491,26 +684,28 @@ static void *live_main(void *arg)
     return NULL;
 }
 
-static void ctl_live(ctl *c, svc_live kind)
+static void ctl_live(ctl *c, svc_live kind, uint32_t asked)
 {
     int lent;
     lock(); lent = G.lent; unlock();
     c->held = lent ? kind : LIVE_NONE;
+    c->held_asked = asked;
     if (lent || kind == LIVE_NONE) return;    /* the engine sees the end of the stream itself */
     c->want = kind;
+    c->want_asked = asked;
     if (kind != LIVE_DLNA) {                  /* sound is there already: nothing to wait for */
         decoder d;
         int r;
         memset(&d, 0, sizeof d);
         r = svc_live_open(kind, &d);
-        live_play(kind, &d, r);
+        live_play(kind, &d, r, asked);
         return;
     }
     /* A server may take many seconds, and volume, keys and plugs must work meanwhile. */
     if (G.live_busy) { c->again = 1; return; }
     c->again = 0;
     G.live_busy = eng_thread(&G.t_live, 192 * 1024, live_main, NULL) >= 0;
-    if (!G.live_busy) live_play(kind, NULL, CORE_ERR_NOMEM);
+    if (!G.live_busy) live_play(kind, NULL, CORE_ERR_NOMEM, asked);
 }
 
 /* The helper is done. */
@@ -525,10 +720,10 @@ static void ctl_live_open(ctl *c)
     lock(); lent = G.lent; unlock();
     if (c->again || lent || c->want != LIVE_DLNA) {       /* a newer one came, or nothing may be open now */
         if (G.live_rc >= 0) dec_close(&d);
-        if (c->want == LIVE_DLNA) ctl_live(c, LIVE_DLNA);
+        if (c->want == LIVE_DLNA) ctl_live(c, LIVE_DLNA, c->want_asked);
         return;
     }
-    live_play(LIVE_DLNA, &d, G.live_rc);
+    live_play(LIVE_DLNA, &d, G.live_rc, c->want_asked);
 }
 
 static void ctl_cards(uint8_t now)
@@ -547,20 +742,20 @@ static void ctl_cards(uint8_t now)
     if (now != before && cfg_get(CFG_SCAN_AUTO)) pl_scan_start(0);   /* a removal too: it marks the songs as missing */
 }
 
-static void ctl_service(ctl *c, const svc_event *ev)
+static void ctl_service(ctl *c, const svc_event *ev, uint32_t asked)
 {
     switch (ev->type) {
     case SVC_EV_JACK: ctl_route(0); pl_event_out(PL_EV_SERVICES, 0, 0, NULL); break;
     case SVC_EV_CARD: ctl_cards((uint8_t)ev->value); pl_event_out(PL_EV_SERVICES, 0, 0, NULL); break;
     case SVC_EV_KEY: ctl_key((svc_key)ev->value); break;
-    case SVC_EV_LIVE: ctl_live(c, (svc_live)ev->value); break;
+    case SVC_EV_LIVE: ctl_live(c, (svc_live)ev->value, asked); break;
     case SVC_EV_RELEASE_AUDIO:
         if (ctl_let_go() >= 0) svc_audio_released(ev->value);   /* else no answer: the services call it off */
         break;
     case SVC_EV_RESUMED: {
         int scan;
         ctl_route(1);
-        if (c->held != LIVE_NONE) ctl_live(c, c->held);
+        if (c->held != LIVE_NONE) ctl_live(c, c->held, c->held_asked);
         lock(); scan = G.scan_held; G.scan_held = 0; unlock();
         if (scan) pl_scan_start(0);
         break;
@@ -577,13 +772,8 @@ static void ctl_service(ctl *c, const svc_event *ev)
 static void ctl_message(ctl *c, const pl_msg *m)
 {
     switch (m->type) {
-    case MSG_SVC: ctl_service(c, &m->ev); return;
-    case MSG_OUTPUT:
-        lock(); G.forced = (core_port)m->a; unlock();
-        if (m->a == PORT_LINEOUT || m->a == PORT_HEADPHONE) cfg_set(CFG_LINEOUT, m->a == PORT_LINEOUT && lineout_ok());
-        if (m->a == PORT_LINEOUT && !cfg_get(CFG_LINEOUT)) pl_event_out(PL_EV_NOTICE, 0, CORE_ERR_STATE, "Plug in the line cable first");
-        ctl_route(0);
-        return;
+    case MSG_SVC: ctl_service(c, &m->ev, m->no); return;
+    case MSG_OUTPUT: ctl_output(c, m); return;
     default: break;
     }
     ctl_let_go();
@@ -601,10 +791,12 @@ static void ctl_message(ctl *c, const pl_msg *m)
 static int ctl_wait_ms(const ctl *c)
 {
     uint64_t now;
+    uint64_t at = c->playing ? c->alive_at : UINT64_MAX;
     if (c->fade) return FADE_STEP_MS;
-    if (!c->playing) return -1;
+    if (c->out_no && c->out_wait && c->out_until < at) at = c->out_until;
+    if (at == UINT64_MAX) return -1;
     now = eng_now_us();
-    return now >= c->alive_at ? 0 : (int)((c->alive_at - now) / 1000u) + 1;
+    return now >= at ? 0 : (int)((at - now) / 1000u) + 1;
 }
 
 static void *control(void *arg)
@@ -631,7 +823,8 @@ static void *control(void *arg)
         if (todo & DO_STATE) ctl_state(&c);
         if (todo & DO_TRACK) ctl_now_playing();
         if (todo & DO_SAVE) job(JOB_SAVE, 0, 0, 0, 0, NULL);
-        if (have) { ctl_message(&c, &m); continue; }
+        if (have) { ctl_message(&c, &m); ctl_output_look(&c); continue; }
+        ctl_output_look(&c);
         if (c.playing && eng_now_us() >= c.alive_at) {
             if (!G.no_svc) svc_activity();
             c.alive_at = eng_now_us() + ALIVE_MS * 1000u;
@@ -783,7 +976,7 @@ void pl_get_status(pl_status *o)
     o->play.duration_ms = -1;
     if (!G.up) return;
     eng_get_status(G.eng, &o->play);
-    lock(); o->port = G.port; unlock();
+    lock(); o->port = G.port_told; unlock();
     o->volume = (uint8_t)allowed_volume();
     o->volume_fixed = o->port == PORT_LINEOUT;
     /* these three carry the volume in the samples */
@@ -822,6 +1015,16 @@ int pl_start(int (*fn)(engine *))
     int r;
     lock();
     r = G.lent ? CORE_ERR_BUSY : fn(G.eng);
+    unlock();
+    return r;
+}
+
+int pl_start_asked(uint32_t asked)
+{
+    int r;
+    lock();     /* ctl_route takes line_at under it and then pauses: a play that is posted here before that is paused too */
+    /* eng_stop: an outside source, if one is open, makes room for the song that eng_play then begins */
+    r = G.lent ? CORE_ERR_BUSY : too_late(asked) ? eng_stop(G.eng) : eng_play(G.eng);
     unlock();
     return r;
 }
@@ -1126,6 +1329,7 @@ int pl_playlist_add(core_id p, lib_kind kind, core_id id) { return kind_ok(kind)
 int pl_playlist_remove(core_id p, int index) { return job(JOB_PL_REMOVE, p, 0, index, 0, NULL); }
 int pl_playlist_move(core_id p, int from, int to) { return job(JOB_PL_MOVE, p, 0, from, to, NULL); }
 int pl_playlist_export(core_id p) { return job(JOB_PL_EXPORT, p, 0, 0, 0, NULL); }
+int pl_reset_library(int what) { return what > 0 && !(what & ~LIB_RESET_ALL) ? job(JOB_RESET, 0, 0, what, 0, NULL) : CORE_ERR_ARG; }
 
 /* ======== settings ======== */
 
@@ -1200,7 +1404,38 @@ int pl_screen(int on)
     return CORE_OK;
 }
 
-int pl_output(core_port port) { return (unsigned)port >= PORT_COUNT ? CORE_ERR_ARG : G.up ? msg(MSG_OUTPUT, (int)port, NULL) : CORE_ERR_STATE; }
+int pl_output(core_port port)
+{
+    pl_msg *m = NULL;
+    if ((unsigned)port >= PORT_COUNT) return CORE_ERR_ARG;
+    if (!G.up) return CORE_ERR_STATE;
+    lock();
+    if (!G.lent && (m = msg_room()) != NULL) {
+        if (!++G.out_no) G.out_no = 1;
+        m->type = MSG_OUTPUT;
+        m->a = (int)port;
+        m->no = G.out_no;
+        G.out_st.state = PL_OUT_WORKING;
+        G.out_st.wanted = port;
+        G.out_st.error = CORE_OK;
+        ev_put(PL_EV_OUTPUT, (uint32_t)port, PL_OUT_WORKING, NULL);
+    }
+    unlock();
+    if (!m) return CORE_ERR_BUSY;
+    eng_sig_post(&G.s_ctl);
+    return CORE_OK;
+}
+
+void pl_get_output(pl_output_status *o)
+{
+    if (!o) return;
+    memset(o, 0, sizeof *o);
+    if (!G.up) return;
+    lock();
+    *o = G.out_st;
+    o->port = G.port_told;
+    unlock();
+}
 
 /* These follow a setting, so that they are on again after the next start. The services write it. */
 int pl_bt_enable(int on) { return SVC(svc_bt_enable(on)); }
@@ -1215,6 +1450,7 @@ int pl_wifi_scan(void) { return SVC(svc_wifi_scan()); }
 int pl_wifi_networks(svc_wifi_net *out, int max) { return SVC(svc_wifi_networks(out, max)); }
 int pl_wifi_connect(const char *ssid, const char *password) { return SVC(svc_wifi_connect(ssid, password)); }
 int pl_wifi_forget(const char *ssid) { return SVC(svc_wifi_forget(ssid)); }
+int pl_reset_networks(void) { return SVC(svc_wifi_forget_all()); }
 
 int pl_usb_mode(svc_usb_mode mode) { return (unsigned)mode > USB_CHARGE ? CORE_ERR_ARG : SVC(msg(MSG_USB_MODE, (int)mode, NULL)); }
 int pl_card_eject(int card) { return SVC(msg(MSG_EJECT, card, NULL)); }

@@ -102,7 +102,7 @@ struct KeySlot {
   bool stable_down;  /* committed (debounced) state */
   uint64_t press_us; /* committed press time */
   bool long_sent;    /* HALO_PWR_LONG / halo_boot_long fired for this press */
-  bool suppress;     /* waking BOOT press: no click/long until release */
+  bool suppress;     /* no click/long until release: the waking Power press, or a key ignored in the dark */
 };
 
 struct State {
@@ -148,6 +148,7 @@ static bool g_boot_long_pending;
 static uint8_t g_pwr_pending;      /* HALO_PWR_CLICK | HALO_PWR_LONG */
 static uint8_t g_wake_pending;     /* HALO_WAKE_* latched while asleep */
 static bool g_asleep;
+static bool g_keys_screen_off = true; /* the owner's setting: outlives init and shutdown */
 
 static uint32_t g_gpio_debounce_us = kDefaultGpioDebounceUs;
 static uint32_t g_stale_timeout_us = HALO_INPUT_STALE_TIMEOUT_DEFAULT_US; /* OFF by default */
@@ -399,6 +400,12 @@ static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
   KeySlot &k = g_keys[idx];
   if (pressed == k.stable_down) return;
   k.stable_down = pressed;
+  const bool power = k.code == KEY_POWER;
+  /* Keys with Screen Off is off: this press does not exist, nor does its release. */
+  if (!power && (pressed ? g_asleep && !g_keys_screen_off : k.suppress)) {
+    k.suppress = pressed;
+    return;
+  }
   g_stats.key_edges++;
 
   if (pressed) {
@@ -406,7 +413,7 @@ static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
     k.long_sent = false;
     k.suppress = false; /* fresh press */
     g_key_held = (uint8_t)(g_key_held | k.bit);
-    if (k.code == KEY_POWER) {
+    if (power) {
       /* Power is the suspend wake source (k14: GPIO63/KEY_POWER wakeup=1). The press that
        * wakes is not a click: a click turns the screen off. */
       if (g_asleep) {
@@ -930,6 +937,12 @@ uint8_t halo_input_take_wake(void) {
   return r;
 }
 
+void halo_input_set_keys_screen_off(int on) {
+  pthread_mutex_lock(&g_mu);
+  g_keys_screen_off = on != 0;
+  pthread_mutex_unlock(&g_mu);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Info / config / stats                                                      */
 /* ------------------------------------------------------------------------- */
@@ -1070,7 +1083,8 @@ void halo_input_inject_boot(int long_press) {
 
 void halo_input_inject_pwr(int long_press) {
   pthread_mutex_lock(&g_mu);
-  g_pwr_pending |= long_press ? HALO_PWR_LONG : HALO_PWR_CLICK;
+  if (g_asleep && !long_press) g_wake_pending = HALO_WAKE_PWR;
+  else g_pwr_pending |= long_press ? HALO_PWR_LONG : HALO_PWR_CLICK;
   pthread_mutex_unlock(&g_mu);
 }
 

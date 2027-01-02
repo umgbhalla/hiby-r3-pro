@@ -10,7 +10,7 @@
 //  - Display sleep is hiby_display_sleep(int on) ONLY; never ioctl SET_SLEEP (0x80044620).
 //    Wake owes every pixel: hiby_display_invalidate(); backlight returns after the first
 //    present (hiby_display handles the light_due ordering).
-//  - Idle: dim 15 s, screen off 45 s (adjustable), then pretend standby 60 s on battery.
+//  - Idle: dim 15 s, screen off 30 s (adjustable), then pretend standby 60 s on battery.
 //    No echo mem / kernel suspend in v1, no CPU frequency control.
 //  - Prefs: /data/hibyui/halo.prefs, HPRF binary (same format as proposal shim
 //    Preferences.h), atomic temp + fsync + rename.
@@ -623,7 +623,7 @@ static bool g_inited = false;
 static uint8_t g_default_bright = 180;
 static int g_bright = 180;
 static uint32_t g_dim_ms = 15000;
-static uint32_t g_off_ms = 45000;
+static uint32_t g_off_ms = 30000;
 static uint32_t g_standby_ms = 60000;
 static uint8_t g_dim_bright = 40;
 static int g_state = HALO_SYSTEM_ACTIVE;
@@ -636,7 +636,16 @@ static uint8_t g_woke = 0;
 static bool g_sleep_on_usb = false;
 static int g_stay_awake = 0;
 static bool g_input_asleep = false;
-static bool g_key_off = false;  // turned off with the power key: only that key wakes it
+static bool g_override = false;  // halo_system_idle_override is on
+static uint32_t g_over_dim_ms = 0, g_over_off_ms = 0;
+static bool g_keys_keep_dim = false;
+static int g_dark_reason = HALO_DARK_NONE;
+static uint32_t g_dark_since_ms = 0;  // start of the present dark time
+static uint32_t g_dark_len_ms = 0;    // length of the last one, set on waking
+static uint32_t g_dark_count = 0;
+static bool g_cable_in = false;       // cable state while dark, for "plugged in now"
+static uint32_t g_cable_ms = 0;       // when it was last read
+static bool g_cable_wakes = true;     // halo_system_cable_wake
 
 static uint32_t anim_us_now(void) { return (uint32_t)halo_us(); }
 
@@ -652,6 +661,16 @@ static void hw_backlight_now(int level) {
   level = clamp_level(level);
   hiby_display_backlight(level);
   bl_fixture(level);
+}
+
+int halo_system_brightness_floor(int level) {
+  const int kLowest = 13;  // 5 %: dim, but still readable
+  level = clamp_level(level);
+  return level < kLowest ? kLowest : level;
+}
+
+static int dimmed_level(void) {
+  return min_int(g_bright, halo_system_brightness_floor((int)g_dim_bright));
 }
 
 // Turn the display off: hiby_display_sleep(1) writes 0 to sysfs and holds presents;
@@ -676,15 +695,40 @@ static void hw_display_on(void) {
 static void enter_dim(void) {
   if (g_state >= HALO_SYSTEM_OFF) return;
   g_state = HALO_SYSTEM_DIMMED;
-  if (g_disp_on) hw_backlight_now(min_int(g_bright, (int)g_dim_bright));
+  if (g_disp_on) hw_backlight_now(dimmed_level());
 }
 
+// usb/online alone: cheaper than the battery snapshot. An unreadable file changes nothing.
+static bool cable_read(bool before) {
+  char p[384];
+  long long v = 0;
+  snprintf(p, sizeof p, "%s/online", g_path_usb);
+  return read_int_file(p, &v) ? v == 1 : before;
+}
+
+// True once when a cable was plugged in while the screen is dark. Looks once a second.
+static bool cable_plugged(uint32_t now) {
+  if (g_state < HALO_SYSTEM_OFF || (uint32_t)(now - g_cable_ms) < 1000) return false;
+  g_cable_ms = now;
+  const bool was = g_cable_in;
+  g_cable_in = cable_read(was);
+  return g_cable_wakes && g_cable_in && !was;
+}
+
+void halo_system_cable_wake(bool on) { g_cable_wakes = on; }
+
 static void set_input_asleep(bool asleep);
-static void enter_off(uint32_t now) {
+static void enter_off(uint32_t now, int reason) {
   if (g_state >= HALO_SYSTEM_OFF) {
     g_off_since_ms = now;
+    if (reason == HALO_DARK_POWER) g_dark_reason = reason;
     return;
   }
+  g_dark_reason = reason;
+  g_dark_since_ms = now;
+  g_dark_count++;
+  g_cable_in = cable_read(true);  // unreadable: wait for a clear "not plugged in" first
+  g_cable_ms = now;
   set_input_asleep(true);  // before the light goes off: a press from here on counts as a wake and is not lost
   g_state = HALO_SYSTEM_OFF;
   g_off_since_ms = now;
@@ -696,7 +740,7 @@ static void wake_from_idle(uint32_t now) {
   int prev = g_state;
   g_last_activity_ms = now;
   g_off_since_ms = 0;
-  g_key_off = false;
+  if (prev >= HALO_SYSTEM_OFF) g_dark_len_ms = now - g_dark_since_ms;
   if (prev >= HALO_SYSTEM_OFF || !g_disp_on) {
     g_state = HALO_SYSTEM_ACTIVE;
     hw_display_on();
@@ -709,9 +753,9 @@ static void wake_from_idle(uint32_t now) {
 }
 
 void halo_brightness(uint8_t level) {
-  g_bright = clamp_level((int)level);
+  g_bright = halo_system_brightness_floor((int)level);
   if (!g_disp_on || g_state >= HALO_SYSTEM_OFF) return;  // applied on wake
-  if (g_state == HALO_SYSTEM_DIMMED) hw_backlight_now(min_int(g_bright, (int)g_dim_bright));
+  if (g_state == HALO_SYSTEM_DIMMED) hw_backlight_now(dimmed_level());
   else hw_backlight_now(g_bright);
 }
 
@@ -725,7 +769,7 @@ void halo_display_on(bool on) {
     else g_last_activity_ms = now;
     g_disp_on = true;
   } else {
-    enter_off(now);
+    enter_off(now, HALO_DARK_POWER);  // somebody asked for it, as with the power key
   }
 }
 
@@ -743,9 +787,20 @@ void halo_system_set_idle(uint32_t dim_ms, uint32_t off_ms, uint32_t standby_ms,
   halo_prefs_put_i32("display/off_ms", (int32_t)g_off_ms);
   halo_prefs_put_i32("display/standby_ms", (int32_t)g_standby_ms);
   halo_prefs_put_i32("display/dim_bright", (int32_t)g_dim_bright);
-  if (g_state == HALO_SYSTEM_DIMMED && g_disp_on) {
-    hw_backlight_now(min_int(g_bright, (int)g_dim_bright));
-  }
+  if (g_state == HALO_SYSTEM_DIMMED && g_disp_on) hw_backlight_now(dimmed_level());
+}
+
+void halo_system_idle_override(uint32_t dim_ms, uint32_t off_ms) {
+  g_override = dim_ms || off_ms;
+  g_over_dim_ms = dim_ms;
+  g_over_off_ms = off_ms;
+}
+
+int halo_system_dark_reason(void) { return g_dark_reason; }
+uint32_t halo_system_dark_count(void) { return g_dark_count; }
+uint32_t halo_system_dark_for_ms(void) {
+  if (g_state < HALO_SYSTEM_OFF) return g_dark_len_ms;
+  return (uint32_t)halo_system_monotonic_ms() - g_dark_since_ms;
 }
 
 void halo_system_get_idle(uint32_t *dim_ms, uint32_t *off_ms, uint32_t *standby_ms,
@@ -771,9 +826,16 @@ int halo_system_activity(void) {
   return prev;
 }
 
+void halo_system_keys_keep_dim(bool on) { g_keys_keep_dim = on; }
+
+int halo_system_key_activity(void) {
+  if (g_state != HALO_SYSTEM_DIMMED || !g_keys_keep_dim) return halo_system_activity();
+  g_last_activity_ms = (uint32_t)halo_system_monotonic_ms();
+  return g_state;
+}
+
 void halo_system_screen_off(void) {
-  enter_off((uint32_t)halo_system_monotonic_ms());
-  g_key_off = true;
+  enter_off((uint32_t)halo_system_monotonic_ms(), HALO_DARK_POWER);
 }
 
 uint8_t halo_system_tick(uint32_t now_ms) {
@@ -781,12 +843,14 @@ uint8_t halo_system_tick(uint32_t now_ms) {
   g_woke = 0;
 
   // Idle timers (wrap-safe uint32 differences).
-  uint32_t elapsed = now - g_last_activity_ms;
+  const uint32_t elapsed = now - g_last_activity_ms;
+  const uint32_t dim_ms = g_override ? g_over_dim_ms : g_dim_ms;
+  const uint32_t off_ms = g_override ? g_over_off_ms : g_off_ms;
   if (g_state == HALO_SYSTEM_ACTIVE) {
-    if (g_off_ms && elapsed >= g_off_ms) enter_off(now);
-    else if (g_dim_ms && elapsed >= g_dim_ms) enter_dim();
+    if (off_ms && elapsed >= off_ms) enter_off(now, HALO_DARK_IDLE);
+    else if (dim_ms && elapsed >= dim_ms) enter_dim();
   } else if (g_state == HALO_SYSTEM_DIMMED) {
-    if (g_off_ms && elapsed >= g_off_ms) enter_off(now);
+    if (off_ms && elapsed >= off_ms) enter_off(now, HALO_DARK_IDLE);
   } else if (g_state == HALO_SYSTEM_OFF) {
     if (g_standby_ms && (uint32_t)(now - g_off_since_ms) >= g_standby_ms) {
       // Standby is only on battery (USB/AC online cancels it), per p43-power.
@@ -796,9 +860,13 @@ uint8_t halo_system_tick(uint32_t now_ms) {
     if (halo_system_usb_online()) g_state = HALO_SYSTEM_OFF;
   }
 
-  // Input wakes (touch/boot/pwr) and Halo pretend-sleep timer.
+  // Input wakes and Halo pretend-sleep timer. Only Power or the cable lights a dark screen; a touch
+  // can still end a halo_sleep() with the light on.
   uint8_t inw = halo_input_take_wake();
-  if (g_key_off && inw != HALO_WAKE_PWR) inw = 0;  // HALO_WAKE_* are values, not bits
+  if (g_state >= HALO_SYSTEM_OFF && inw != HALO_WAKE_PWR) {  // HALO_WAKE_* are values, not bits
+    inw = cable_plugged(now) ? (uint8_t)HALO_HIBY_WAKE_CABLE : (uint8_t)0;
+    if (inw) halo_system_battery_invalidate();  // the bolt shows at once
+  }
   bool was_asleep = g_slept || g_state >= HALO_SYSTEM_OFF || !g_disp_on;
   if (was_asleep) {
     if (inw) {
@@ -868,7 +936,7 @@ int halo_system_init(void) {
 
   g_bright = g_default_bright;
   g_dim_ms = 15000;
-  g_off_ms = 45000;
+  g_off_ms = 30000;
   g_standby_ms = 60000;
   g_dim_bright = 40;
 
@@ -879,7 +947,15 @@ int halo_system_init(void) {
   if (halo_prefs_get_i32("display/standby_ms", &v) && v >= 0) g_standby_ms = (uint32_t)v;
   if (halo_prefs_get_i32("display/dim_bright", &v) && v >= 0 && v <= 255)
     g_dim_bright = (uint8_t)v;
+  g_bright = halo_system_brightness_floor(g_bright);
 
+  g_override = false;
+  g_keys_keep_dim = false;
+  g_cable_wakes = true;
+  g_dark_reason = HALO_DARK_NONE;
+  g_dark_since_ms = 0;
+  g_dark_len_ms = 0;
+  g_dark_count = 0;
   g_state = HALO_SYSTEM_ACTIVE;
   g_disp_on = true;
   g_off_since_ms = 0;

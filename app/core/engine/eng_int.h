@@ -176,6 +176,12 @@ int  eng_dec_open_head(decoder *d, const dec_io *io, const char *ext, const uint
 /* How to open http:// addresses. Without it they are CORE_ERR_UNSUPP. Set before playing.
  * cancel: from any thread, makes a read that waits give up. May be NULL. */
 void eng_set_url_opener(engine *e, int (*open)(const char *url, dec_io *io), void (*close)(dec_io *io), void (*cancel)(dec_io *io));
+/* eng_reroute with a number of the caller's. When the output has moved, or could not, ENG_EV_ROUTED brings it back.
+ * By then the state is ENG_LOADING when sound is to go on, and ENG_PLAYING follows once it does. 0: no event.
+ * A later route may push out one that still waits: give it the number too while you wait for the event. */
+int  eng_reroute_no(engine *e, core_port port, const char *target, int resume, uint32_t no);
+/* eng_play_live, but it stays paused until eng_play. */
+int  eng_load_live(engine *e, svc_live kind, const decoder *live);
 /* Waits until every command posted so far has been carried out. Not for the UI thread. */
 int  eng_sync(engine *e, int ms);
 /* The queue as it is without shuffle, and where the current track is in it (-1: none). */

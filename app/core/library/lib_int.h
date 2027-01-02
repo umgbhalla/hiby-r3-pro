@@ -50,6 +50,7 @@ uint32_t lib_utf8_next(const char **s);            /* 0 at the end */
 size_t   lib_utf8_put(char *d, uint32_t c);
 uint32_t lib_fold(uint32_t c);                     /* lower case, no accents */
 size_t   lib_fold_str(char *dst, size_t cap, const char *s);
+int      lib_foldcmp(const char *a, const char *b);      /* 0 for names that differ only in case, accents or width */
 int      lib_natcmp(const char *a, const char *b);
 uint8_t  lib_letter(const char *s);                /* 'A'..'Z' or '#' */
 void     lib_scopy(char *dst, size_t cap, const char *src);   /* UTF-8 safe */

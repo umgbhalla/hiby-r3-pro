@@ -89,7 +89,11 @@ static int64_t last_tick_us;        // wall timestamp of previous frame update
 static bool disp_on_seen = true;
 static bool need_present;           // force one present after wake/invalidate even with 0 spans
 static bool m_quit;
-static bool g_wake_frame; // keys that woke the screen only wake it (UI-DESIGN-PRINCIPLES 9)
+static uint32_t darks_seen;        // halo_system_dark_count() that the hooks know of
+static void (*g_wake_hook)(void);
+static void (*g_dark_hook)(int reason);
+static bool (*g_power_hook)(void);
+static bool g_wake_frame;          // a dark screen was lit in this frame
 static uint32_t g_idle_ms = 16;
 
 static struct HaloHibyStats g_stats;
@@ -320,20 +324,30 @@ static void port_register_commands(void) {
 // ===========================================================================
 // Display state transitions (all calls behind hiby_display.h)
 // ===========================================================================
+// Called before update, so that the hooks can choose the page of the first frame, and once more
+// after it for a page that switched the display itself.
 static void sync_display_state(void) {
   const bool on = halo_display_is_on();
-  if (on == disp_on_seen) return;
+  const uint32_t darks = halo_system_dark_count();
+  // Dark and lit again within one frame (Power at the very moment of the timeout) counts as both.
+  const bool blinked = on && disp_on_seen && darks != darks_seen;
+  darks_seen = darks;
+  if (on == disp_on_seen && !blinked) return;
+  disp_on_seen = on;
+  if (blinked && g_dark_hook) g_dark_hook(halo_system_dark_reason());
   hui_screen(on);
   if (on) {
     // Wake: light returns with the next present; owe both kernel buffers everything.
     hiby_display_sleep(0);
     hiby_display_invalidate();
+    halo_damage_all();  // nothing was drawn in the dark
     need_present = true;
+    if (g_wake_hook) g_wake_hook();
   } else {
     // Off: backlight 0, presents held back; the panel keeps its GRAM.
     hiby_display_sleep(1);
+    if (g_dark_hook) g_dark_hook(halo_system_dark_reason());
   }
-  disp_on_seen = on;
 }
 
 // ===========================================================================
@@ -418,41 +432,47 @@ int halo_hiby_frame_at(int64_t now_us) {
   // must not light a dark screen. Waking is halo_system_tick's job, from the input wake flags.
   const int prev_power = halo_system_power_state();
   const bool was_dark = prev_power >= HALO_SYSTEM_OFF;
-  bool activity = false;
+  bool touched = false, keyed = false;
   {
     static HaloInputStats last_is;
     static bool have_last_is;
     HaloInputStats is;
     halo_input_stats(&is);
     if (have_last_is) {
-      if (is.touch_samples != last_is.touch_samples || is.key_edges != last_is.key_edges ||
-          is.touch_repeats != last_is.touch_repeats)
-        activity = true;
+      touched = is.touch_samples != last_is.touch_samples || is.touch_repeats != last_is.touch_repeats;
+      keyed = is.key_edges != last_is.key_edges;
     } else {
       have_last_is = true;
     }
     last_is = is;
   }
-  if (activity && !was_dark) halo_system_activity();
+  if (was_dark) touched = false;  // a dark screen is a lock: a pocket is nobody using the player
+  if (touched) halo_system_activity();
+  else if (keyed && !was_dark) halo_system_key_activity();
   // Somebody uses the player: restarts the "switch off when idle" timer, also for volume keys in the dark.
   static int64_t told_us;
-  if (activity && now_us - told_us > 1000000) { told_us = now_us; hui_activity(); }
-  // The tick consumes input wake flags (touch/PWR), advances the dim/off/standby timers,
-  // restores the display on wake, and sets halo_woke().
+  if ((touched || keyed) && now_us - told_us > 1000000) { told_us = now_us; hui_activity(); }
+  // The tick consumes input wake flags (Power), looks for a cable plugged in while dark, advances the
+  // dim/off/standby timers, restores the display on wake, and sets halo_woke().
   const uint8_t woke_bits = halo_system_tick(0);
   if (woke_bits) {
     g_stats.wake_frames++;
     halo_system_activity();
   }
-  const bool woke_from_dim = activity && prev_power == HALO_SYSTEM_DIMMED;
-  g_wake_frame = woke_bits != 0 || woke_from_dim;
+  g_wake_frame = woke_bits != 0;
   // Power click: screen off. The press that woke the screen is never reported as a click.
   // Held: power off.
   const uint8_t pwr = halo_pwr_event();
   if (pwr & HALO_PWR_LONG) power_off_now();
-  else if (pwr & HALO_PWR_CLICK) halo_system_screen_off();
-  // The touch that woke the screen, and any touch while it is dark, is not a press.
-  if (g_wake_frame || halo_system_power_state() >= HALO_SYSTEM_OFF) hu_swallow_touch();
+  else if (pwr & HALO_PWR_CLICK) {
+    if (!(halo_display_is_on() && g_power_hook && g_power_hook())) halo_system_screen_off();
+  }
+  // A touch on a dimmed screen only lights it, one on a dark screen does nothing: not a press until
+  // the finger lifts. Keys act in both cases.
+  if (g_wake_frame || (touched && prev_power == HALO_SYSTEM_DIMMED) ||
+      halo_system_power_state() >= HALO_SYSTEM_DIMMED)
+    hu_swallow_touch();
+  sync_display_state();
 
   const int ticks = (int)tick_quantize(now_us);
   const float dt = ticks / 60.0f;
@@ -475,10 +495,14 @@ int halo_hiby_frame_at(int64_t now_us) {
   // A sketch may toggle display on/off or sleep during update; apply before presenting.
   sync_display_state();
 
-  // Render damaged bands into the scratch band and hand each span to the display shadow.
-  const int bands = render_bands();
-
+  // Render damaged bands into the scratch band and hand each span to the display shadow. In the dark nobody
+  // sees it: what was damaged is forgotten, and waking damages everything.
   const bool on = halo_display_is_on();
+  int bands = 0;
+  if (on) bands = render_bands();
+  else
+    for (HaloSpans &d : dmg) d.n = 0;
+
   bool presented = false;
   // The call itself is made every frame: it returns at once when nothing is owed, and it is what
   // retries a failed frame, puts the light back on after a wake and repairs the screen after SIGCONT.
@@ -525,6 +549,7 @@ static bool backend_init(const HaloConfig &cfg) {
     return false;
   }
   disp_on_seen = halo_display_is_on();
+  darks_seen = halo_system_dark_count();
   if (!disp_on_seen) hiby_display_sleep(1);
   need_present = true;
   g_hw_ready = true;
@@ -556,6 +581,7 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &cfg) {
 
   m_started = true;
   disp_on_seen = halo_display_is_on();
+  darks_seen = halo_system_dark_count();
   need_present = true;
   LOG("halo: started on hiby r3pro (%s)\n", cfg.name ? cfg.name : "?");
   return true;
@@ -565,7 +591,9 @@ bool halo_begin(HaloUpdate update, HaloDraw draw, const HaloConfig &cfg) {
 // halo_finger_update() itself (per halo_music_ui.h contract), so we do NOT call it here.
 static void app_update(float dt) {
   uint8_t keys = halo_hiby_key_take();
-  if (keys && !g_wake_frame) halo_music_ui_key(keys);
+  // The Power press that lights the screen is not a key for the page; the others always act.
+  if (g_wake_frame || !halo_display_is_on()) keys &= (uint8_t)~HALO_HIBY_KEY_POWER;
+  if (keys) halo_music_ui_key(keys);
   halo_music_ui_tick(dt);
 }
 static void app_draw(void) { halo_music_ui_draw(); }
@@ -693,6 +721,9 @@ void halo_hiby_get_stats(struct HaloHibyStats *out) {
 void halo_hiby_reset_stats(void) { memset(&g_stats, 0, sizeof g_stats); }
 
 void halo_hiby_set_idle_ms(uint32_t ms) { g_idle_ms = ms; }
+void halo_hiby_set_wake_hook(void (*fn)(void)) { g_wake_hook = fn; }
+void halo_hiby_set_dark_hook(void (*fn)(int reason)) { g_dark_hook = fn; }
+void halo_hiby_set_power_hook(bool (*fn)(void)) { g_power_hook = fn; }
 void halo_hiby_set_cover_check(int (*fn)(void)) { g_covers = fn; }
 
 void halo_hiby_wake_at_us(uint64_t anim_us) { wake_deadline_us = anim_us; }

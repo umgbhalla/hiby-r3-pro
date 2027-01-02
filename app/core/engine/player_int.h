@@ -27,7 +27,8 @@ typedef struct pl_list {
 /* ---- work for the worker thread ---- */
 typedef enum pl_job_type {
     JOB_QUERY = 1, JOB_PLAY_LIST, JOB_PLAY_ITEM, JOB_ENQUEUE, JOB_NEXT_SET, JOB_LYRICS, JOB_FAVORITE, JOB_PLAYED,
-    JOB_PL_NEW, JOB_PL_RENAME, JOB_PL_DELETE, JOB_PL_ADD, JOB_PL_REMOVE, JOB_PL_MOVE, JOB_PL_EXPORT, JOB_SAVE
+    JOB_PL_NEW, JOB_PL_RENAME, JOB_PL_DELETE, JOB_PL_ADD, JOB_PL_REMOVE, JOB_PL_MOVE, JOB_PL_EXPORT, JOB_SAVE,
+    JOB_RESET
 } pl_job_type;
 
 typedef struct pl_job {
@@ -36,17 +37,19 @@ typedef struct pl_job {
     core_id     id, id2;
     pl_list    *list;
     char        text[CORE_TEXT];
+    uint32_t    asked;       /* pl_state.asked when it was asked for. pl_job_add sets it */
 } pl_job;
 
 /* ---- messages for the player's control thread ---- */
 typedef enum pl_msg_type {
     MSG_SVC = 1, MSG_OUTPUT, MSG_EJECT, MSG_POWER_OFF, MSG_REBOOT, MSG_UPDATER, MSG_USB_MODE
 } pl_msg_type;
-typedef struct pl_msg { pl_msg_type type; int a; svc_event ev; } pl_msg;
+typedef struct pl_msg { pl_msg_type type; int a; uint32_t no; svc_event ev; } pl_msg;   /* no: MSG_OUTPUT, see out_no. Else: asked */
 
 enum {  /* pl_state.todo: things where only the last state counts */
     DO_VOLUME = 1, DO_FILTER = 2, DO_ROUTE = 4, DO_TRACK = 8, DO_STATE = 16, DO_SAVE = 32, DO_UNFADE = 64,
-    DO_LIVE = 128            /* the helper thread is done opening an outside source */
+    DO_LIVE = 128,           /* the helper thread is done opening an outside source */
+    DO_OUTPUT = 256          /* the engine has carried out a route that pl_output asked for, or failed after it */
 };
 
 enum { ART_FREE = 0, ART_WANTED, ART_LOADING, ART_READY, ART_BAD };
@@ -95,9 +98,17 @@ typedef struct pl_state {
     pl_lyrics *lyr;
     lib_scan_status scan;
     int        scanning, scan_joinable, scan_again, scan_force, scan_held;
+    int        scan_forced;  /* the scan that runs reads every file again */
     int        lent;         /* between SVC_EV_RELEASE_AUDIO and SVC_EV_RESUMED: open nothing */
 
-    core_port  port, forced;
+    core_port  port, forced; /* port: where the sound goes, or is on its way to */
+    core_port  port_told;    /* what the UI sees: the old one until a pl_output is done */
+    pl_output_status out_st; /* of the last pl_output. Its port is not used */
+    uint32_t   out_no;       /* number of the last pl_output */
+    uint32_t   out_sent;     /* number of the one the engine has, 0: none */
+    int        out_back, out_rc, out_err;   /* its answer came; the answer; an error of the output after it */
+    uint32_t   asked;        /* counts what may start music later: jobs, messages, and moves to the line out */
+    uint32_t   line_at;      /* its value at the last move to the line out. Older wishes do not play there */
     uint8_t    jacks, cards;
     char       bt[18];
     uint32_t   played;       /* something was heard since the queue was set */
@@ -114,6 +125,7 @@ int  pl_job_add(const pl_job *j);
 void pl_todo(uint32_t what);
 void pl_modes(void);
 int  pl_start(int (*fn)(engine *));   /* eng_play and the like; CORE_ERR_BUSY while lent */
+int  pl_start_asked(uint32_t asked);  /* eng_play for something asked for a while ago. Not into a line out chosen since: CORE_OK, silent */
 
 void *pl_worker(void *arg);      /* player_work.c */
 void  pl_scan_start(int force);

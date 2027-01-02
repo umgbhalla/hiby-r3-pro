@@ -739,6 +739,133 @@ static void test_trouble(void)
     CHECK(system(cmd) == 0);
 }
 
+/* Albums by their artist, and the letters that go with it. Then the resets, on the same small library. */
+static void check_albums(library *l, lib_sort sort, const char *const *want, int n)
+{
+    lib_list *s = query(l, LIB_ALBUMS, LIB_SONGS, 0, sort, "");
+    lib_row r;
+    CHECK(lib_list_count(s) == n);
+    for (int i = 0; i < n; i++) { CHECK(lib_list_rows(l, s, i, 1, &r) == 1); CHECK_STR(r.title, want[i]); }
+    lib_list_free(s);
+}
+
+static int there(const char *path) { return access(path, F_OK) == 0; }
+
+/* An artist whose name is written in several ways is one artist, as in the list of artists. */
+static void test_spelled(void)
+{
+    static const char *const by_name[] = {"Alpha", "Mike", "Zulu", "Later", "Early", "Late"};
+    static const char *const by_year[] = {"Zulu", "Alpha", "Mike", "Later", "Early", "Late"};
+    char dir[CORE_PATH], db2[CORE_PATH];
+    snprintf(dir, sizeof dir, "%s", at(data, "spelled"));
+    snprintf(db2, sizeof db2, "%s", at(data, "spelled_db"));
+    const char *roots[] = { dir };
+    library *l = lib_open(db2, NULL);
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+    CHECK(count(l, LIB_ARTISTS) == 3);
+    check_albums(l, LIB_BY_ARTIST, by_name, 6);
+    check_albums(l, LIB_BY_ARTIST_YEAR, by_year, 6);
+    lib_close(l);
+    CHECK(lib_foldcmp("Motörhead 7", "MOTORHEAD 7") == 0 && lib_natcmp("Motörhead 7", "MOTORHEAD 7") != 0);
+    CHECK(lib_foldcmp("Unit 07", "unit 7") < 0 && lib_foldcmp("unit 7", "Unit 07") > 0 && lib_foldcmp("Unit 07 b", "Unit 7 a") > 0);
+}
+
+static void test_by_artist(void)
+{
+    static const char *const by_name[] = {"One", "Alpha", "Mid", "Zoo", "Mix", "New", "Ska", "Ночь", "Lost"};
+    static const char *const by_year[] = {"One", "Zoo", "Alpha", "Mid", "Mix", "New", "Ska", "Ночь", "Lost"};
+    static const char *const plain[] = {"Alpha", "Lost", "Mid", "Mix", "New", "One", "Ska", "Zoo", "Ночь"};
+    static const char first[] = "ABBBVV###";
+    char dir[CORE_PATH], db2[CORE_PATH];
+    snprintf(dir, sizeof dir, "%s", at(data, "sorted"));
+    snprintf(db2, sizeof db2, "%s", at(data, "sorted_db"));
+    const char *roots[] = { dir };
+    library *l = lib_open(db2, NULL);
+    lib_row r;
+    CHECK(l && lib_scan(l, roots, 1, 0) == CORE_OK);
+    check_albums(l, LIB_BY_ARTIST, by_name, 9);
+    check_albums(l, LIB_BY_ARTIST_YEAR, by_year, 9);          /* Mix: 1990, the older of its two songs */
+    check_albums(l, LIB_BY_NAME, plain, 9);
+    check_albums(l, (lib_sort)99, plain, 9);
+    for (lib_sort o = LIB_BY_ARTIST; o <= LIB_BY_ARTIST_YEAR; o++) {
+        lib_list *s = query(l, LIB_ALBUMS, LIB_SONGS, 0, o, "");
+        for (int i = 0; i < 9; i++) CHECK(lib_list_rows(l, s, i, 1, &r) == 1 && r.letter == (uint8_t)first[i]);
+        CHECK(lib_list_letter(l, s, 'A') == 0 && lib_list_letter(l, s, 'B') == 1 && lib_list_letter(l, s, 'V') == 4);
+        CHECK(lib_list_letter(l, s, '#') == 6 && lib_list_letter(l, s, 'M') == -1 && lib_list_letter(l, s, 'Z') == -1);
+        CHECK(lib_list_letter(l, s, 0) == -1 && lib_list_letter(l, s, 'b') == -1);
+        lib_list_free(s);
+        s = query(l, LIB_ALBUMS, LIB_SONGS, 0, o, "mi");       /* Mid and Mix: the letters are those of the rows in the list */
+        CHECK(lib_list_count(s) == 2 && lib_list_letter(l, s, 'B') == 0 && lib_list_letter(l, s, 'V') == 1 && lib_list_letter(l, s, 'A') == -1);
+        lib_list_free(s);
+        s = query(l, LIB_SONGS, LIB_SONGS, 0, o, "");           /* not for songs: by name then */
+        CHECK(lib_list_count(s) == 10 && lib_list_rows(l, s, 0, 1, &r) == 1 && lib_list_letter(l, s, 'S') == 0);
+        CHECK_STR(r.title, "S0");
+        lib_list_free(s);
+        s = query(l, LIB_ALBUMS, LIB_SONGS, 0, o, "no such thing");
+        CHECK(lib_list_count(s) == 0 && lib_list_letter(l, s, 'A') == -1 && lib_list_letter(l, s, '#') == -1);
+        lib_list_free(s);
+    }
+
+    /* ---- resets ---- */
+    FILE *fp = fopen(at(db2, "radio.m3u8"), "w");
+    CHECK(fp && fputs("#EXTM3U\n#EXTINF:-1,A Station\nhttp://example.invalid/stream\n", fp) >= 0 && fclose(fp) == 0);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK);
+    core_id s1 = song(l, "S1"), high = 0, pl = lib_playlist_new(l, "Mine"), id;
+    char file[CORE_PATH];
+    for (int i = 0; i < 10; i++) { snprintf(file, sizeof file, "S%d", i); id = song(l, file); if (id > high) high = id; }
+    CHECK(pl && lib_playlist_add(l, pl, &s1, 1) == CORE_OK && lib_set_favorite(l, s1, 1) == CORE_OK && lib_mark_played(l, s1) == CORE_OK);
+    snprintf(file, sizeof file, "%s/playlists/pl%u.m3u8", db2, (unsigned)pl);
+    CHECK(there(file) && count(l, LIB_PLAYLISTS) == 2);
+    CHECK(lib_reset(l, 0) == CORE_ERR_ARG && lib_reset(l, 8) == CORE_ERR_ARG && lib_reset(NULL, 1) == CORE_ERR_ARG);
+
+    atomic_store(&l->scanning, 1);                            /* as during a scan */
+    CHECK(lib_reset(l, LIB_RESET_ALL) == CORE_ERR_BUSY && count(l, LIB_SONGS) == 10 && there(file));
+    atomic_store(&l->scanning, 0);
+
+    lib_list *old = query(l, LIB_ALBUMS, LIB_SONGS, 0, LIB_BY_ARTIST, "");
+    lib_list *was = query(l, LIB_FOLDERS, LIB_SONGS, 0, LIB_BY_NAME, "");
+    for (int i = 1; i < 8; i++) {                             /* out of memory: an error, and all is as before */
+        atomic_store(&fail_alloc_in, i);
+        int err = lib_reset(l, LIB_RESET_INDEX);
+        atomic_store(&fail_alloc_in, 0);
+        if (err == CORE_OK) break;
+        CHECK(err == CORE_ERR_NOMEM && count(l, LIB_SONGS) == 10);
+    }
+    CHECK(lib_reset(l, LIB_RESET_INDEX) == CORE_OK);
+    CHECK(count(l, LIB_SONGS) == 0 && count(l, LIB_ALBUMS) == 0 && count(l, LIB_RADIO) == 1);
+    for (int i = 0; i < 9; i++) CHECK(lib_list_rows(l, old, i, 1, &r) == 1);      /* a list on the screen: no crash */
+    CHECK(lib_list_rows(l, was, 0, 1, &r) == 1);
+    lib_list_free(old);
+    lib_list_free(was);
+    lib_close(l);
+    l = lib_open(db2, NULL);                                  /* also after a start */
+    CHECK(l && count(l, LIB_SONGS) == 0);
+    CHECK(lib_scan(l, roots, 1, 0) == CORE_OK && count(l, LIB_SONGS) == 10);
+    id = song(l, "S1");
+    CHECK(id > high);                                         /* an old id never means another song */
+    lib_list *s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "S1");
+    CHECK(lib_list_rows(l, s, 0, 1, &r) == 1 && r.favorite);   /* favourites and playlists stay */
+    lib_list_free(s);
+    s = query(l, LIB_SONGS, LIB_PLAYLISTS, pl, LIB_BY_NAME, "");
+    CHECK(lib_list_count(s) == 1 && lib_list_rows(l, s, 0, 1, &r) == 1 && r.id == id);
+    lib_list_free(s);
+
+    CHECK(lib_reset(l, LIB_RESET_PLAYS) == CORE_OK && there(file) && count(l, LIB_SONGS) == 10);
+    CHECK(lib_reset(l, LIB_RESET_PLAYS) == CORE_OK);          /* nothing there: fine too */
+    s = query(l, LIB_SONGS, LIB_SONGS, 0, LIB_BY_NAME, "S1");
+    CHECK(lib_list_rows(l, s, 0, 1, &r) == 1 && !r.favorite);
+    lib_list_free(s);
+    CHECK(lib_reset(l, LIB_RESET_PLAYLISTS) == CORE_OK && !there(file) && count(l, LIB_PLAYLISTS) == 1);   /* the card's stays */
+    CHECK(lib_playlist_new(l, "Next") > pl);
+    CHECK(lib_reset(l, LIB_RESET_ALL) == CORE_OK && count(l, LIB_SONGS) == 0);
+    lib_close(l);
+    l = lib_open(db2, NULL);
+    CHECK(l && count(l, LIB_PLAYLISTS) == 0 && count(l, LIB_RADIO) == 1);
+    for (int i = 0; i < 10; i++) { snprintf(file, sizeof file, "%s/%02d.mp3", dir, i); CHECK(there(file)); }
+    CHECK(there(at(dir, "card.m3u8")) && there(at(db2, "radio.m3u8")));
+    lib_close(l);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
@@ -751,6 +878,8 @@ int main(int argc, char **argv)
     test_western();
     test_lengths();
     test_ids();
+    test_by_artist();
+    test_spelled();
     test_trouble();
     test_tags();
     test_images();

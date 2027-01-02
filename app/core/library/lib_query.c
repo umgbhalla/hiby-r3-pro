@@ -163,14 +163,21 @@ static const char *base_name(const char *p)
 }
 
 /* ---- lists ---- */
-typedef struct lgrp { uint32_t key, rep, dur, count, added; } lgrp;   /* rep: track or folder index */
+typedef struct lgrp { uint32_t key, rep, dur, count, added, year; } lgrp;   /* rep: track or folder index. year: 0 unknown */
+
+#define LETTERS 27       /* A to Z, then '#' */
 
 struct lib_list {
     lib_kind kind;
     int      n, ng;      /* the first ng rows are groups, the rest songs */
     core_id *id;
     lgrp    *g;
+    bool     by_artist;
+    int      first[LETTERS];   /* by_artist: the first row of each letter, or -1 */
 };
+
+static bool by_artist(lib_sort s) { return s == LIB_BY_ARTIST || s == LIB_BY_ARTIST_YEAR; }
+static int letter_no(uint8_t c) { return c >= 'A' && c <= 'Z' ? c - 'A' : c == '#' ? LETTERS - 1 : -1; }
 
 static const char *group_title(const library *l, const lib_list *s, int i)
 {
@@ -212,12 +219,30 @@ static int cmp_names(const char *p, const char *q)
     return a != b ? a - b : lib_natcmp(p, q);
 }
 
+/* The album artist of a group of albums: what its row shows as the second line. */
+static const char *group_artist(const lib_index *x, const lgrp *g)
+{
+    const lib_trk *t = lib_ix_by_id(x, g->rep);
+    return t ? aartist_of(x, t) : "";
+}
+
 static int cmp_group(const void *a, const void *b)
 {
     int i = *(const int *)a, j = *(const int *)b;
     const lgrp *g = &sc.s->g[i], *h = &sc.s->g[j];
     int d = 0;
-    if (sc.q->sort >= LIB_BY_ADDED && g->added != h->added) d = g->added < h->added ? -1 : 1;
+    if (by_artist(sc.q->sort)) {
+        const char *p = group_artist(sc.l->ix, g), *q = group_artist(sc.l->ix, h);
+        d = !*p - !*q;
+        if (!d) d = (lib_letter(p) == '#') - (lib_letter(q) == '#');    /* as cmp_names */
+        if (!d) d = lib_foldcmp(p, q);      /* spelled in several ways it is still one artist, as in the list of artists */
+        if (!d && sc.q->sort == LIB_BY_ARTIST_YEAR) {
+            uint32_t old = g->year - 1u, than = h->year - 1u;     /* 0, unknown, becomes the highest */
+            d = (old > than) - (old < than);
+        }
+    } else if (sc.q->sort >= LIB_BY_ADDED && g->added != h->added) {
+        d = g->added < h->added ? -1 : 1;
+    }
     if (!d) d = cmp_names(group_title(sc.l, sc.s, i), group_title(sc.l, sc.s, j));
     if (!d) d = (g->key > h->key) - (g->key < h->key);
     return sc.q->sort == LIB_BY_NAME_DOWN || sc.q->sort == LIB_BY_ADDED_DOWN ? -d : d;
@@ -423,7 +448,7 @@ static bool build_groups(library *l, lib_list *s, const lib_query *q, const word
         uint32_t key = group_key(x, t, q->kind), h = (key * 2654435761u) & (cap - 1);
         while (slot[h] && g[slot[h] - 1].key != key) h = (h + 1) & (cap - 1);
         if (!slot[h]) {
-            g[n] = (lgrp){ key, t->id, 0, 0, 0 };
+            g[n] = (lgrp){ key, t->id, 0, 0, 0, 0 };
             slot[h] = (uint32_t)++n;
         }
         lgrp *e = &g[slot[h] - 1];
@@ -432,6 +457,7 @@ static bool build_groups(library *l, lib_list *s, const lib_query *q, const word
         e->count++;
         e->dur += t->dur_ms;
         if (t->gen > e->added) e->added = t->gen;
+        if (t->year && (!e->year || t->year < e->year)) e->year = t->year;      /* songs of one album may differ */
     }
     free(slot);
     s->g = g;
@@ -440,6 +466,8 @@ static bool build_groups(library *l, lib_list *s, const lib_query *q, const word
     if (!s->id || !order_groups(l, s, q, w)) return false;
     s->n = s->ng;
     for (int i = 0; i < s->n; i++) s->id[i] = s->g[i].key;
+    for (int i = 0; i < LETTERS; i++) s->first[i] = -1;
+    for (int i = s->n; s->by_artist && i-- > 0;) s->first[letter_no(lib_letter(group_artist(x, &s->g[i])))] = i;
     return true;
 }
 
@@ -500,6 +528,10 @@ lib_list *lib_query_run(library *l, const lib_query *q)
     lib_list *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->kind = q->kind;
+    lib_query plain = *q;
+    s->by_artist = by_artist(q->sort) && q->kind == LIB_ALBUMS;
+    if (!s->by_artist && (unsigned)q->sort > LIB_BY_ADDED_DOWN) plain.sort = LIB_BY_NAME;
+    q = &plain;
     words w;
     split_words(&w, q->search);
     pthread_rwlock_rdlock(&l->lock);
@@ -576,6 +608,7 @@ int lib_list_rows(library *l, const lib_list *s, int first, int n, lib_row *out)
             if (t) {
                 r->art = t->art_id;
                 if (s->kind == LIB_ALBUMS) lib_scopy(r->subtitle, sizeof r->subtitle, aartist_of(x, t));
+                if (s->by_artist) r->letter = lib_letter(r->subtitle);
             }
         }
     }
@@ -586,6 +619,7 @@ int lib_list_rows(library *l, const lib_list *s, int first, int n, lib_row *out)
 int lib_list_letter(library *l, const lib_list *s, uint8_t letter)
 {
     if (!l || !s) return -1;
+    if (s->by_artist) return letter_no(letter) < 0 ? -1 : s->first[letter_no(letter)];   /* as it was made, also after a new scan */
     int found = -1;
     pthread_rwlock_rdlock(&l->lock);
     for (int i = 0; i < s->n && found < 0; i++) {

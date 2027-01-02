@@ -27,7 +27,7 @@ typedef enum svc_event_type {
     SVC_EV_POWER_OFF,    /* value: 1 low battery. Save and go quiet; power goes in 5 s */
     SVC_EV_RESUMED,      /* follows every SVC_EV_RELEASE_AUDIO, also when the work failed: back from
                           * suspend, or the USB mode has changed. The output must be routed again */
-    SVC_EV_ERROR         /* value: CORE_ERR_*, text says what failed */
+    SVC_EV_ERROR         /* value: CORE_ERR_*, text says what failed. CORE_OK: text says what was done */
 } svc_event_type;
 
 typedef struct svc_event {
@@ -63,6 +63,9 @@ int svc_wifi_scan(void);
 int svc_wifi_networks(svc_wifi_net *out, int max);
 int svc_wifi_connect(const char *ssid, const char *password);  /* NULL: open, or use the saved one */
 int svc_wifi_forget(const char *ssid);
+/* Every saved network with its password, and nothing else: Bluetooth, the switches and all settings stay. Works with
+ * Wi-Fi off too. Ends with SVC_EV_ERROR, value CORE_OK when all are gone. */
+int svc_wifi_forget_all(void);
 /* Receivers, through the stock helpers. Each needs Wi-Fi and takes over playback when used. */
 int svc_airplay(int on);
 int svc_dlna(int on);

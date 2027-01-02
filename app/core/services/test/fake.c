@@ -157,6 +157,10 @@ static int f_wpa(void *c, const char *cmd, char *r, size_t cap)
         if (!strcmp(a, "psk")) snprintf(net_of(id)->psk, 65, "%s", b);
         if (!strcmp(a, "key_mgmt")) net_of(id)->open = 1;
         out = "OK\n";
+    } else if (!strcmp(cmd, "REMOVE_NETWORK all")) {
+        for (int i = 0; i < 8; i++) F.net[i].used = 0;
+        F.wpa_cur = -1;
+        out = "OK\n";
     } else if (sscanf(cmd, "SELECT_NETWORK %d", &id) == 1 && net_of(id)) { F.wpa_cur = id; out = "OK\n"; }
     else if (sscanf(cmd, "REMOVE_NETWORK %d", &id) == 1 && net_of(id)) { net_of(id)->used = 0; if (F.wpa_cur == id) F.wpa_cur = -1; out = "OK\n"; }
     snprintf(r, cap, "%s", out);

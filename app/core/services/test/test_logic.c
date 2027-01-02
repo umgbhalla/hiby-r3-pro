@@ -803,6 +803,68 @@ static void t_wifi(void)
     CHECK_INT(status().airplay, 0);
     CHECK_INT(svc_wifi_networks(v, 8), 0);
 
+    /* forget all networks. Off: the file goes, and nothing is started */
+    fake_put("/data/wpa_supplicant.conf", "network={ }");
+    log_clear();
+    ev_clear();
+    CHECK_INT(svc_wifi_forget_all(), CORE_OK);
+    F.wpa_up = 0;
+    run_for(0);
+    CHECK_INT(said("rm /data/wpa_supplicant.conf"), 1);
+    CHECK_INT(said("WIFI:ON"), 0);
+    CHECK_INT(ev_last(SVC_EV_ERROR)->value, CORE_OK);
+    CHECK_INT(status().wifi, LINK_OFF);
+    /* while it starts: not before the script is done with the file */
+    log_clear();
+    ev_clear();
+    svc_wifi_enable(1);
+    run_for(0);
+    svc_wifi_forget_all();
+    run_for(0);
+    CHECK_INT(status().wifi, LINK_STARTING);
+    CHECK_INT(said("rm "), 0);
+    CHECK_INT(said("REMOVE_NETWORK"), 0);
+    F.wpa_up = 1;
+    sys("WIFI:ON:OK");
+    run_for(0);
+    CHECK_INT(said("REMOVE_NETWORK all"), 1);
+    CHECK_INT(said("SAVE_CONFIG"), 1);
+    CHECK_INT(said("rm "), 0);
+    CHECK_INT(ev_last(SVC_EV_ERROR)->value, CORE_OK);
+    /* connected, with Bluetooth and settings beside it */
+    svc_wifi_connect("Home", "correct horse");
+    run_for(9000);
+    CHECK_INT(status().wifi, LINK_CONNECTED);
+    fake_put("/data/bt_list.txt", "x");
+    svc_wifi_forget_all();
+    run_for(5000);
+    CHECK(status().wifi != LINK_CONNECTED && status().wifi != LINK_OFF);
+    CHECK_INT(cfg_get(CFG_WIFI_ON), 1);
+    CHECK(fake_get("/data/bt_list.txt") != NULL);
+    for (int i = 0; i < 8; i++) CHECK_INT(F.net[i].used, 0);
+    /* in the middle of joining: that one is not kept either, and nothing is said about it */
+    svc_wifi_connect("Home", "correct horse");
+    run_for(0);
+    CHECK_INT(status().wifi, LINK_CONNECTING);
+    ev_clear();
+    svc_wifi_forget_all();
+    run_for(30000);
+    CHECK_INT(ev_last(SVC_EV_ERROR)->value, CORE_OK);
+    CHECK_INT(status().wifi, LINK_IDLE);
+    for (int i = 0; i < 8; i++) CHECK_INT(F.net[i].used, 0);
+    /* it starts, and is switched off again */
+    svc_wifi_enable(0);
+    run_for(0);
+    F.wpa_up = 0;
+    svc_wifi_enable(1);
+    run_for(0);
+    log_clear();
+    svc_wifi_forget_all();
+    svc_wifi_enable(0);
+    run_for(0);
+    CHECK_INT(said("rm /data/wpa_supplicant.conf"), 1);
+    CHECK_INT(said("REMOVE_NETWORK all"), 1);
+
     /* wpa_supplicant was up before us: taken over, not started twice */
     begin();
     cfg_set(CFG_WIFI_ON, 1);
@@ -893,6 +955,7 @@ static void t_storm(unsigned seed, int rounds)
         case 18: F.auto_release = rand() & 1; break;
         case 19: svc_on_dmr(&svc_G, rand() & 1 ? "set_uri:http://x/y" : "stop", r, sizeof r); break;
         case 20: svc_airplay(rand() & 1); break;
+        case 21: svc_wifi_forget_all(); break;
         default: break;
         }
         if (rand() & 1) svc_on_sys(&svc_G, words[(size_t)rand() % (sizeof words / sizeof *words)]);

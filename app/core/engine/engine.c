@@ -1508,7 +1508,8 @@ static void c_dsp(engine *e, cstate *c)
     }
 }
 
-static void c_route(engine *e, cstate *c, const cmd *m)
+/* Returns what the output said. */
+static int c_route(engine *e, cstate *c, const cmd *m)
 {
     eng_state s;
     eng_pipe_key k;
@@ -1526,7 +1527,7 @@ static void c_route(engine *e, cstate *c, const cmd *m)
     e->dop_no = 0;
     unlock(e);
     c->fails = 0;
-    if (s == ENG_STOPPED) { if (r < 0) c_event(e, ENG_EV_ERROR, 0, r); return; }
+    if (s == ENG_STOPPED) { if (r < 0) c_event(e, ENG_EV_ERROR, 0, r); return r; }
     lock(e);
     if (!e->live) e->hold_ms = ms;
     now = e->now;
@@ -1537,9 +1538,9 @@ static void c_route(engine *e, cstate *c, const cmd *m)
     if (r < 0) {
         c_state(e, ENG_PAUSED);
         c_event(e, ENG_EV_ERROR, 0, r);
-        return;
+        return r;
     }
-    if (!play) { c_state(e, ENG_PAUSED); return; }
+    if (!play) { c_state(e, ENG_PAUSED); return r; }
     if (e->live) {
         if (c->need_job) { c->need_job = 0; c_job(e, J_FLUSH, 0, NULL); }
         c_state(e, ENG_LOADING);
@@ -1550,6 +1551,7 @@ static void c_route(engine *e, cstate *c, const cmd *m)
         c_state(e, ENG_LOADING);
         c_run(e);
     }
+    return r;
 }
 
 static void c_do(engine *e, cstate *c, cmd *m)
@@ -1678,7 +1680,11 @@ static void c_do(engine *e, cstate *c, cmd *m)
         lock(e); ms = where(e, 0); unlock(e);
         c_start(e, c, ms, s != ENG_PAUSED, 0);
         break;
-    case C_ROUTE: c_route(e, c, m); break;
+    case C_ROUTE: {
+        int r = c_route(e, c, m);
+        if (m->v) c_event(e, ENG_EV_ROUTED, (core_id)m->v, r < 0 ? r : CORE_OK);
+        break;
+    }
     case C_RELEASE:
         c_stop_audio(e, c);
         lock(e); ms = where(e, 0); unlock(e);
@@ -1706,6 +1712,7 @@ static void c_do(engine *e, cstate *c, cmd *m)
         c->go = 0;
         c_job(e, J_LIVE, 0, &m->live);
         c->told_id = 0;
+        if (m->b) { c_state(e, ENG_PAUSED); break; }     /* C_PLAY goes on from here as after a pause */
         c_state(e, ENG_LOADING);
         c_run(e);
         break;
@@ -2066,7 +2073,7 @@ int eng_prev(engine *e)    { return e && in_live(e) ? CORE_ERR_STATE : simple(e,
 int eng_seek(engine *e, int64_t ms) { return e && in_live(e) ? CORE_ERR_STATE : simple(e, C_SEEK, 0, 0, ms); }
 int eng_release(engine *e) { return simple(e, C_RELEASE, 0, 0, 0); }
 
-int eng_play_live(engine *e, svc_live kind, const decoder *live)
+static int post_live(engine *e, svc_live kind, const decoder *live, int paused)
 {
     cmd m;
     int r;
@@ -2074,11 +2081,15 @@ int eng_play_live(engine *e, svc_live kind, const decoder *live)
     memset(&m, 0, sizeof m);
     m.type = C_LIVE;
     m.a = (int)kind;
+    m.b = paused;
     m.live = *live;
     r = post(e, &m);
     if (r < 0) dec_close(&m.live);  /* it is ours from the moment of the call */
     return r;
 }
+
+int eng_play_live(engine *e, svc_live kind, const decoder *live) { return post_live(e, kind, live, 0); }
+int eng_load_live(engine *e, svc_live kind, const decoder *live) { return post_live(e, kind, live, 1); }
 
 int eng_set_modes(engine *e, int shuffle, eng_repeat repeat, int gapless, int fade_ms)
 {
@@ -2127,7 +2138,9 @@ void eng_set_screen(engine *e, int lit)
     eng_sig_post(&e->sd);            /* it may sleep until the ring is half empty */
 }
 
-int eng_reroute(engine *e, core_port port, const char *target, int resume)
+int eng_reroute(engine *e, core_port port, const char *target, int resume) { return eng_reroute_no(e, port, target, resume, 0); }
+
+int eng_reroute_no(engine *e, core_port port, const char *target, int resume, uint32_t no)
 {
     cmd m;
     size_t n = target ? strlen(target) : 0;
@@ -2136,6 +2149,7 @@ int eng_reroute(engine *e, core_port port, const char *target, int resume)
     m.type = C_ROUTE;
     m.a = (int)port;
     m.b = !!resume;
+    m.v = no;
     if (n) memcpy(m.s, target, n);
     return post(e, &m);
 }

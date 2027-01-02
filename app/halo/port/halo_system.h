@@ -90,7 +90,10 @@ void halo_system_battery_invalidate(void);
 bool halo_system_usb_online(void);                /* cached usb/online flag */
 
 /* ---- brightness / display on-off ----------------------------------------- */
-void halo_system_brightness_set(int level); /* 0..255; does not touch prefs */
+/* The owner's levels never go below 13 of 255, so a lit screen is never black. Every level set here,
+ * by halo_brightness() or read from the prefs goes through this. 0 is written only to go dark. */
+int  halo_system_brightness_floor(int level);
+void halo_system_brightness_set(int level); /* 0..255, floor applied; does not touch prefs */
 int  halo_system_brightness_get(void);      /* requested level 0..255 */
 void halo_system_display_on(bool on);
 bool halo_system_display_is_on(void);
@@ -98,11 +101,30 @@ int  halo_system_power_state(void);         /* HALO_SYSTEM_* */
 /* True once when waking from off/standby? Use halo_system_tick()'s return + halo_woke(). */
 
 /* ---- idle / standby ------------------------------------------------------- */
-/* Defaults 15000 ms dim, 45000 ms off, 60000 ms standby, dim level 40. 0 disables. */
+/* Defaults 15000 ms dim, 30000 ms off, 60000 ms standby, dim level 40. 0 disables. Saves four prefs. */
 void halo_system_set_idle(uint32_t dim_ms, uint32_t off_ms, uint32_t standby_ms,
                           uint8_t dim_brightness);
 void halo_system_get_idle(uint32_t *dim_ms, uint32_t *off_ms, uint32_t *standby_ms,
                           uint8_t *dim_brightness);
+/* Other dim and off times for as long as a page such as the lock page shows. Saves nothing.
+ * (0, 0) = the owner's values again; off 0 with dim > 0 = never dark; dim 0 with off > 0 = no dimming.
+ * halo_system_get_idle() still answers the owner's values. The time since the last touch or key runs on. */
+void halo_system_idle_override(uint32_t dim_ms, uint32_t off_ms);
+
+/* ---- dark screen ----------------------------------------------------------
+ * A dark screen is a lock: only Power lights it, whatever made it dark. Touch never does. A cable plugged
+ * in lights it too, unless the app said no with cable_wake(false): a page that obeys touches must not come so. */
+enum { HALO_DARK_NONE = 0, HALO_DARK_POWER = 1, HALO_DARK_IDLE = 2 };
+/* Why the screen is dark now, or was dark before this wake. NONE: not dark since the start. */
+int      halo_system_dark_reason(void);
+/* How long it is dark, or was dark at the last wake. */
+uint32_t halo_system_dark_for_ms(void);
+/* May a cable plugged in light a dark screen? Default yes. One that came during a no does not count later. */
+void     halo_system_cable_wake(bool on);
+/* How many times it went dark since the start. */
+uint32_t halo_system_dark_count(void);
+/* One more halo_woke() value, next to HALO_WAKE_* in Halo.h (1..5): the cable was plugged in. */
+#define HALO_HIBY_WAKE_CABLE 6
 
 /* Call once per frame with millis() (wrap-safe) or 0 to use halo_system_monotonic_ms().
  * Runs idle dim/off/standby timers, consumes input wake flags (halo_input_take_wake when
@@ -112,7 +134,11 @@ uint8_t halo_system_tick(uint32_t now_ms);
 /* Touch/key/user activity: wakes dimmed/off/standby display and resets idle timers.
  * Returns the previous HALO_SYSTEM_* state. */
 int  halo_system_activity(void);
-/* Power key: screen off now. Until the power key is pressed again, touch does not wake it. */
+/* The same for a key. While keys_keep_dim is on (idle page), a dimmed screen stays dimmed and only
+ * the time until dark starts again. */
+int  halo_system_key_activity(void);
+void halo_system_keys_keep_dim(bool on);
+/* Power key: screen off now. */
 void halo_system_screen_off(void);
 
 /* ---- persistent prefs (HPRF binary, atomic temp+fsync+rename) ------------- */
