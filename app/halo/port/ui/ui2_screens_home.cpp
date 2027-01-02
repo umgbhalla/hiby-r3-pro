@@ -3,6 +3,7 @@
 // home_swipe_half / home_pressed + sections 3, 4, 8.
 #include "ui2_screens.h"
 #include "ui2_app.h"
+#include "ui2_art2.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
 
@@ -183,6 +184,8 @@ void draw_fallback_icon(int icon, int x, int y, bool pressed) {
   halo_circle(cx, cy - 26.0f, 22.0f, hi, 0.18f);
 }
 
+inline bool in_band(int y0, int y1) { return y1 >= hb.y && y0 < hb.y + hb.rows; }
+
 void draw_icon(int icon, int dx, bool pressed) {
   const HomeIconDef &d = kIcons[icon];
   int col = icon & 1;
@@ -190,12 +193,12 @@ void draw_icon(int icon, int dx, bool pressed) {
   int page = icon / kPerPage;
   const int x = kPicX[col] + page * HALO_W - dx;
   const int y = kPicY[row];
-  if (!ui2_icon_pressed(d.pic, x, y, pressed)) {
+  if (in_band(y, y + kPictureSize - 1) && !ui2_icon_pressed(d.pic, x, y, pressed)) {
     draw_fallback_icon(icon, x, y, pressed);
   }
   const int cx = kLabelX[col] + page * HALO_W - dx;
   const int base_y = kLabelBaseY[row];
-  if (cx > -160 && cx < HALO_W + 160) {
+  if (cx > -160 && cx < HALO_W + 160 && in_band(base_y - 20, base_y + 8)) {
     ui2_text_style(UI2_TS_LABEL, d.label, cx, base_y, 1, 156);
   }
 }
@@ -266,11 +269,27 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
 }
 
 void home_draw(Ui2App &app, Ui2Page &page) {
-  // Fixed wallpaper (never moves while pages slide).
-  if (!ui2_pic_draw_name("wall_graphite", 0, 0))
-    ui2_gradient_v(0, 0, HALO_W - 1, HALO_H - 1, 0x525252, 0x1E1E1E);
-
   const bool fly = app.home_flyin_active;
+  // Fixed wallpaper (never moves while pages slide), left out where a solid part of an icon will cover it.
+  static const Ui2Pic *wall, *pics[kIconN];
+  if (!wall) {
+    wall = ui2_pic("wall_graphite");
+    for (int i = 0; i < kIconN; i++) pics[i] = ui2_pic(kIcons[i].pic);
+  }
+  if (!wall) {
+    ui2_gradient_v(0, 0, HALO_W - 1, HALO_H - 1, 0x525252, 0x1E1E1E);
+  } else {
+    Ui2Cover cover;
+    ui2_cover_begin(cover);
+    const int shift = page_shift_px(page.pager.off.x);
+    for (int i = 0; i < kIconN && !fly; i++) {
+      const int x = kPicX[i & 1] + i / kPerPage * HALO_W - shift, y = kPicY[i / 2 % 3];
+      if (pics[i] && x < HALO_W && x + kPictureSize > 0 && in_band(y, y + kPictureSize - 1))
+        ui2_cover_add_pic(cover, *pics[i], x, y);
+    }
+    ui2_pic_draw_under(*wall, 0, 0, cover);
+  }
+
   float s = 1.0f;
   if (fly) {
     float u = app.home_flyin_dur > 0.0f ? clampf(app.home_flyin_t / app.home_flyin_dur, 0.0f, 1.0f) : 1.0f;

@@ -1369,3 +1369,234 @@ BUILD_CORE_RC=0
   shadow/fb path); demo damage/idle/motion uses the real Halo frame/damage/input stack.
 - No Apple captures or crops were opened or copied; saved demo PNGs are the hidden
   demo's original procedural renders. No GPL/LGPL code was used.
+
+---
+
+# Round 8 (claude #711): UI2 look host test update and full UI2 verification
+
+Owner: `ui2-hosttest`. Date: 2027-01-02. Base HEAD: `274a7fb` (step 1 `0207158` +
+library/nowplaying/settings/misc modules); working tree also carried uncommitted UI
+edits from other roles during this run (`ui/halo_music_ui.cpp/h` switch,
+`ui/ui2_draw.cpp/h` new 5-bit `mix5` picture blend, `ui/ui2_widgets.cpp` text-fade LUT,
+`ui/ui2_screens_home.cpp` band-clipped labels). Files written by this role only:
+`app/halo/port/hosttest/hosttest.cpp` and this report. Static host only: **no device,
+adb, emulator, flashing or audio**; no UI/app/asset/vendor/core/build.sh edits; no
+git commit/push. No Apple pictures/fonts/crops, no GPL/LGPL, no private/secrets dirs.
+
+## R8.1 What changed in the harness
+
+The old flat-UI sections (old header boxes/margins, old 3-page coloured Home, old
+transport/sheet/lyrics/search/queue geometry, round-5/6 old-layout checks) were
+replaced with UI2-SPEC v2 coverage. Generic infrastructure remains: PNG writer,
+deterministic clocks/fixtures, headless host paths, snapshots, check/log, damage==fresh
+full-redraw comparison, idle counters, touch/motion scripts, and the complete round-7
+`ui2_draw`/art/helper + hidden `ui2_demo` verification (hidden demo stays out of the
+38-screen catalogue, ignores keys, passes slide/drag/regrab metrics unchanged).
+
+New coverage added:
+
+- **All 38 catalogue screens + 145 named states** rendered and checked for expected
+  `screen_current`/`page_current`, non-blank/detail ink, shadow==rotated-fb, settled
+  damage parity, 60-frame idle clean (169 static states 0 dirty; 17 live states update
+  from documented clocks/scan/diagnostics), plus PNG output.
+- **UI2 bars**: light/dark fill, no-fill Home/charging, no-bar battery-empty/lock,
+  back/title/centred-clock/signs/battery pixels, bar touch rects (0..79 back,
+  80..279 title, 280..359 play, reach 44), signs order 304/286/268, battery buckets +
+  2 % hysteresis, bar shadow tile.
+- **Home**: 2 pages x 6 glass icon pictures over fixed `wall_graphite` (composited
+  against independent picture references), page dots (on/off positions, swipe-half
+  keeps page-1 dot), `home_swipe_half` shifted columns, `home_pressed` tint black 61
+  darker, wallpaper fixed at margin samples, labels ink, all 12 icon tap targets,
+  wallpaper-gap no-op.
+- **Screens/layout**: Music menu disabled Now Playing row + 6 live rows; Albums All
+  Songs + flush-left 64x64 covers + 64 px row rhythm/separator; Artists/Album Artists
+  covers, Genres text-only x16; Songs Shuffle first row; Album page 120 cover/shadow/
+  Play/Shuffle/row actions/hold menu; Search Results rows; Settings 6-card layout and
+  disabled BT/Wi-Fi; playlist toolbars; queue rows/covers/dark rows; Now Playing 312
+  cover, controls, lyrics, no-cover, in-page queue, output sheet; misc internal pages
+  (charging, battery empty, empty library/scanning/no-card, lock).
+- **Widget exact/slow-reference tests** (`check_ui2_widgets`): `ui2_fill_alpha`,
+  `ui2_pic_draw_name/_a`, `ui2_icon_pressed`, `ui2_tile_pic`, 9-slice `ui2_nine_a`
+  (cards/dialog/well/field/buttons/tools/keys/cover shadow), rows/cards/arrows/
+  separators/page backgrounds, buttons/tools/keys/switches, all three sliders
+  (geom/draw/clipping/no-jump drag), EQ geom/draw/grid, dialog (dim page + buttons +
+  touch/fade), toast (face/check/text/touch/alpha), volume panel levels/touch, index
+  strip/tile/touch mapping, scroll thumb, cover shadows, `ui2_dim_page_buf`, all 33
+  text style metadata + exact non-tabular styles, tabular digit widths, ellipsis,
+  fade, alpha and all-edge clipping. Round-7 helper references were updated to the
+  current `ui2_draw.h` contract: `A==255` replaces, else 5-bit `a=(A+4)>>3`,
+  `dst += ((src-dst)*a+16)>>5` per channel (equal to `mix5`).
+- **Interactions/actions (no dead active rows)**: Home icons both pages; bar back from
+  every non-home catalogue screen, title hold 0.5 s Home (short hold no-op), play
+  zone pushes NP, back boundary x=79 vs x=80; search keyboard type/erase/space/123/
+  shift/Done/Cancel + typed query pushed to Results; music menu rows; Album page
+  Play/Shuffle/row; queue row jump/hold menu/Clear/Edit/Delete; library row menu Add
+  to Queue/Cancel/playlist chooser; playlist edit minus+Delete, picker Add, toolbar
+  New/Edit; Now Playing play/pause/next/prev restart/hold next fast-forward; controls
+  repeat/shuffle/heart/lyrics/queue icons, cover open/hide; output sheet unavailable
+  row no-op, selected row close, Cancel; settings Sound all active rows + disabled
+  extras no-op, Filter choice, DSD disabled options no-op, Gain confirm Set, USB
+  disabled rows/Set + Cancel, BT/Wi-Fi disabled rows no-op + password keyboard Cancel,
+  Screen/Sleep brightness drag no-jump + Screen Off/Player Off/Sleep Timer, General
+  Language/disabled rows/About/Diagnostics/Reset/Restart confirm, EQ switch/band drag
+  +6.0 dB/double-tap reset/Presets/Flat, Max Volume >70 confirm Cancel keep/Set apply;
+  misc empty-library Scan Now -> scanning -> Cancel, empty_scanning meter 150 px fill,
+  charging tap return, battery-low OK, lock key/swipe wake, confirm Cancel/error OK,
+  toast auto-dismiss to Home, volume key change + panel stays, diagnostics missing vs
+  full fixture values/rendering + lower/LED/SD states + LED test restore, delayed
+  list loading -> filled equals immediate, delayed Now Playing art loading -> ready,
+  9 empty list states, scanning centered page, large 400 albums/5000 songs index strip
+  + scroll.
+- **Motion tests**: Home slow drag follow/partial snap/rubber/fling/re-grab (freeze +
+  follow, 0.00 px error); list drag follow/final scroll/fling hook/title tap reset;
+  controls and output-sheet open/close animation steps; scrub no-jump on touch,
+  smooth target, knob==target, release seek; NP volume no-jump/delta/knob/cap;
+  push/pop transition progression and kept-memory budget; back swipe drag follow,
+  >1/3 pop, partial return, row-menu block.
+- All 38 x 37 = 1406 `show()` switch pairs and forward/reverse switches: damage
+  parity 0 shadow/fb mismatches; all 37 catalogue back arrows -> Home damage/idle
+  clean.
+
+## R8.2 Exact commands and output (Hyperion via `third_party/remote/run`, nice -n 10)
+
+Scratch dir: `/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r8`
+(remote mirror `/Users/umang/hyp-build/scratch/hibybuild-hosttest-r8`).
+
+```text
+$ third_party/remote/run nice -n 10 env \
+    HIBY_HOSTTEST_WORK=.../hibybuild-hosttest-r8/work \
+    HIBY_BUILD_DIR=.../hibybuild-hosttest-r8/build \
+    ./app/halo/port/hosttest/build.sh
+  patch 0001..0005 applied; pre-existing vendor HALO_INLINE warning only
+  build.sh: compiled 29 sources for host
+  build.sh: compile-only: .../build/host/obj
+  build.sh: linked .../work/halo-hosttest
+build_rc=0
+
+$ third_party/remote/run nice -n 10 env \
+    HIBY_HOSTTEST_WORK=.../hibybuild-hosttest-r8/work \
+    HIBY_BUILD_DIR=.../hibybuild-hosttest-r8/build \
+    .../work/halo-hosttest .../out
+setup rc=0
+screen_count=38
+states=145
+// bar kinds seen: light=36 dark=3 nofill=2 none=2
+diag fixture: battery=87%/4.02 V, mem=27.6 / 55.9 MB cpu=28% fps=4.0 fps up=1h 02m clk=2027-01-01 05:30
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+states_rendered=183 pngs=198
+damage: checks=1926 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=11915 static_states=169 static_dirty=0 live_states=17 live_dirty=17 live_presents=683
+frames=43709 checks=5120 fails=0
+run_rc=0
+
+$ third_party/remote/run nice -n 10 ./app/halo/port/build.sh all
+  pre-existing vendor HALO_INLINE warning only
+build.sh: compiled 29 sources for host
+build.sh: linked .../app/halo/build/host/halo_host
+build.sh: compiled 29 sources for mips
+build.sh: linked .../app/halo/build/mips/hibyui
+default_rc=0
+
+$ third_party/remote/run nice -n 10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=.../hibybuild-hosttest-r8/core ./app/halo/port/build.sh all
+  == plain: 262 objects, 8 programs
+build.sh: compiled 28 sources for host
+build.sh: linked .../app/halo/build/host/halo_host
+  == mips: 262 objects, 8 programs
+build.sh: compiled 28 sources for mips
+build.sh: linked .../app/halo/build/mips/hibyui
+core_rc=0
+```
+
+PNG validation (stdlib Python reader over all 198 files in `.../out`):
+`png_validated=198 bad=0` - every file signature/CRC/IHDR 360x480 depth 8 colour 2,
+zlib inflate, raw length 480*(1+360*3), filter 0 each row; all 518,983 bytes.
+
+## R8.3 Check counts
+
+```text
+checks=5120 fails=0   (round 7 baseline: 2939 checks; switched-UI baseline: 2723/746 fails)
+damage checks=1926 total_shadow_mismatch=0 total_fb_mismatch=0
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=11915 static_states=169 static_dirty=0 live_states=17 live_dirty=17 live_presents=683
+states_rendered=183 (38 catalogue + 145 named states), pngs=198
+```
+
+Live states (17): Now Playing playing/controls/lyrics/lyrics-unavailable/lyrics-loading/
+in-page queues/output sheet/now-playing-volume (position clock), Diagnostics states and
+Rescan running (poll/scan progress). All 169 static states render 0 dirty bands and 0
+presents over 60 idle frames.
+
+## R8.4 Screenshots (temp scratch only, original UI2 renders)
+
+Directory: `/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r8/out/`
+Manifest: same dir `pngs.txt` (198 absolute paths; round 7 report PNGs are not
+duplicated under `reports/` because this role owns only `hosttest/` and this report).
+All 198 PNGs are valid 360x480 RGB8 (518,983 B each). Example sha256:
+`screen_00_Home.png 18daededf0081295...`, `state_home_pressed.png db0af797a503a99f...`.
+
+- 38 catalogue PNGs: `screen_00_Home.png` through `screen_37_Diagnostics.png` (same
+  names/order as the catalogue: Home, Music Menu, Artists, Albums, Album Artists,
+  Songs, Genres, Folders, Folder, Folder Songs, Playlists, Playlist Songs, Favourites,
+  Recently Played, Search, Search Results, Queue, Now Playing, Settings, Equalizer,
+  DSD Mode, Gain, Digital Filter, Balance, Max Volume, Gapless, Replay Gain, Shuffle,
+  Repeat, USB Mode, Bluetooth, Wi-Fi, Sleep Timer, Language, Storage, Library Rescan,
+  About, Diagnostics).
+- 145 named state PNGs (`state_<name>.png`): home/home_1/home_2/home_swipe_half/
+  home_pressed; music_menu(+playing), artists(+index), albums(+covers/index),
+  album_artists, songs(+index/index_drag), genres, folders/folder/folder_songs,
+  playlists(+toolbar/edit/menu/rename_menu/rename/export), playlist_songs(+edit/edit_delete/
+  toolbar/add), favourites, recent(+added), album_page(+scrolled), search/keyboard/
+  typed/results/no_results, queue(+empty/loading/edit/pull), now_playing(+playing/paused/
+  no_cover/controls/lyrics/lyrics_unavailable/lyrics_loading/no_track/queue/queue_toolbar/
+  output_sheet/volume), settings(+end/sound/screen/slider_page/library/info_page/general/
+  screen_off/player_off/confirm_off/confirm_restart/error_off), eq(+center/curve/off/on/
+  presets/drag), disabled_dsd/dsd_mode, gain(+high), filter/digital_filter/choice_page,
+  balance(+left), max_volume/volume_limit_confirm, gapless, replay_gain, shuffle,
+  repeat, usb_mode/disabled_usb, bluetooth/disabled_bt/bt_scanning/bt_codec,
+  wifi/disabled_wifi/wifi_scan/wifi_keyboard, sleep_timer, language, storage,
+  rescan_running/idle, about, diagnostics(+lower/buttons_led_sd/led_active),
+  charging, battery_empty, empty_library/scanning/no_card/lock, empty_artists/albums/
+  genres/folders/playlists/favourites/recent/search_results/library_songs,
+  large_library/large_albums, scanning, toast_notice/error/long, volume, battery_low,
+  row_menu(+add_to_playlist/album/artist/playlist/genre/folder).
+- Extra captures (15 beyond the 183 state renders): `state_ui2_demo_{off_000,off_250,
+  off_500,off_750,off_1000,pressed}.png`, `state_library_loading.png`,
+  `state_delay_np_loading.png`, `state_delay_np_ready.png`, `diag_unavailable.png`,
+  `diag_fixture.png`, `diag_lower.png`, `diag_led_active.png`,
+  `empty_scanning_meter.png`, `toast_notice.png`.
+
+## R8.5 UI findings / remaining gaps (no UI files edited)
+
+1. **`ui2_dim_page_buf` ignores nonzero `x0`/`y0`** (`app/halo/port/ui/ui2_widgets.cpp`
+   ~974): pointer advances by `j*stride + i`, not `(y0+j)*stride + x0+i`, so a sub-rect
+   call writes at 0,0. The app only calls it full-screen (0,0,360,480), where it is
+   exact (checked pixel-for-pixel); logged as `UI-FINDING`.
+2. **`test_state("now_playing_queue_toolbar")` renders identical to
+   `now_playing_queue`**: the mode-queue enter path ignores the `arg` bit that would
+   open the in-page toolbar; tested via pull-down/`queue_pull` instead. Test-hook gap
+   only; logged as `UI-FINDING`.
+3. **Working-tree UI changes arrived during verification**: `ui2_draw.cpp/h` switched
+   picture blend to the 5-bit `mix5` formula, `ui2_widgets.cpp` replaced the text-fade
+   float path with a 16-entry LUT, `ui2_screens_home.cpp` clips home labels to the
+   current band. Hosttest references were updated to the new blend contract and the
+   final run above is green on that tree; if those edits change further, re-run.
+4. **Inherited UI2 module limits still open** (from `ui2-switch.md`/module reports,
+   observed again here, not fixed): Search keyboard is modal (typing and Done ->
+   Search Results work; live per-keystroke results are hidden under the full-page
+   keyboard; drag-hide not exercised); row-menu behind dim is a static 5-bit fill with
+   bright bar (not kept-page dark copy); output port sheet is UI-only (no
+   `hui_set_port` stop/switch/set-volume/play hook); Queue Add to Playlist/Song Info
+   are placeholders; Now Playing long title scroll animation absent; Settings
+   Stereo Width/Listening Sliders/Speed/Fade on Skip and General key/time rows remain
+   disabled for missing setting IDs (BT/Wi-Fi/USB hardware-enabled branches not
+   exercised with fake caps=0); lock backdrop uses `wall_graphite` instead of blurred
+   `np_dark`; charging auto-open on plug and battery-empty power-off timing are
+   app/core event concerns; in-page queue has no separate slide animation.
+
+## R8.6 Limits / not run
+
+Host-only: no device, adb, emulator, audio, panel timing or physical touch; `HIBY_CORE=1`
+built and linked through a fresh scratch core (not committed) but not run on device.
+Direct MIPS timing/60 fps was not measured. All geometry/widget/motion claims are
+from the host framebuffer/shadow and hooks with the fake data provider.

@@ -97,11 +97,12 @@ static inline void ref_blend(int x, int y, uint16_t src, int A) {
     d = src;
     return;
   }
+  const int a = (A + 4) >> 3;
   int dr = d >> 11, dg = (d >> 5) & 63, db = d & 31;
   int sr = src >> 11, sg = (src >> 5) & 63, sb = src & 31;
-  int r = dr + (((sr - dr) * A + 128) >> 8);
-  int g = dg + (((sg - dg) * A + 128) >> 8);
-  int b = db + (((sb - db) * A + 128) >> 8);
+  int r = dr + (((sr - dr) * a + 16) >> 5);
+  int g = dg + (((sg - dg) * a + 16) >> 5);
+  int b = db + (((sb - db) * a + 16) >> 5);
   d = (uint16_t)((r << 11) | (g << 5) | b);
 }
 static inline int ref_eff(int pa, int ga) {

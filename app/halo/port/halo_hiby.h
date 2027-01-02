@@ -87,6 +87,9 @@ void halo_hiby_reset_stats(void);
 // when the display is off or the sketch is pretend-asleep, idle sleep uses max(idle_ms, 50).
 void halo_hiby_set_idle_ms(uint32_t ms);
 
+// Asked once per drawn frame: non-zero = the sketch paints every pixel, so bands are not cleared to black first.
+void halo_hiby_set_cover_check(int (*fn)(void));
+
 // Optional animation-clock deadline for the idle loop (absolute halo_us() domain).
 // 0 cancels. The loop wakes to update at/after this deadline even with no input/damage.
 void halo_hiby_wake_at_us(uint64_t anim_us);

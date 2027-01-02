@@ -4,6 +4,7 @@
 
 #include <Halo.h>
 #include "halo_diagnostics.h"
+#include "halo_hiby.h"
 #include "halo_input.h"
 #include "halo_system.h"
 #include "halo_ui_data.h"
@@ -1806,6 +1807,7 @@ static int battery_bucket_impl(int pct, int cur) {
 
 
 void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
+  if (hb.y >= UI2_BAR_H + 6) return;  // called for each of the 30 bands; the bar and its shadow end here
   uint32_t flags = bar_flags_impl(page.screen);
   if (flags & UI2_BARF_NONE) return;
   const bool dark = (flags & UI2_BARF_DARK) != 0;
@@ -2568,7 +2570,9 @@ static void setup_home_page(Ui2App &app) {
   if (ops && ops->enter) ops->enter(app, h);
 }
 
+extern "C" int ui2_app_covers(void);
 extern "C" void ui2_app_init(void) {
+  halo_hiby_set_cover_check(ui2_app_covers);
   Ui2App &app = g_app;
   app = Ui2App{};
   ui2_cover_cache_reset();
@@ -2966,6 +2970,12 @@ extern "C" void ui2_app_draw(void) {
   if (ui2_confirm_is_open(app)) draw_confirm_dialog(app);
   if (ui2_battery_low_is_open(app)) draw_battery_low(app);
   (void)draw_overlays;
+}
+
+// Home at rest or while swiped paints every pixel itself: the black clear before it would be wasted.
+extern "C" int ui2_app_covers(void) {
+  const Ui2Page *top = ui2_nav_top();
+  return g_app.inited && top && top->screen == UI2_SCR_HOME && g_app.trans_mode == UI2_TRANS_NONE;
 }
 
 extern "C" void ui2_app_loop(void) {}

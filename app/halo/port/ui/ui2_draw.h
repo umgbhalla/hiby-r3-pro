@@ -14,7 +14,7 @@
 // Colour: display-order RGB565 (HALO_PX(c) == c on this board). Alpha: 0..255.
 // Blend (same code-space blend as Halo's halo_blend; A = effective alpha 0..255):
 //   A == 255: dst = src
-//   else:     dst_ch += ((src_ch - dst_ch) * A + 128) >> 8   (per 5/6/5 channel)
+//   else:     a = (A + 4) >> 3, dst_ch += ((src_ch - dst_ch) * a + 16) >> 5   (per 5/6/5 channel, one multiply for all)
 // With global alpha ga (0..255) and picture alpha pa: A = (pa * ga + 127) / 255.
 //
 // Speed rules (item 2): fully clear runs are not stored and are skipped; opaque
@@ -188,6 +188,8 @@ void ui2_cover_begin(Ui2Cover &c);
 void ui2_cover_add_pic(Ui2Cover &c, const Ui2Pic &p, int x, int y);
 void ui2_cover_add_rect(Ui2Cover &c, int x0, int y0, int x1, int y1);
 void ui2_wall_draw(const Ui2Wall &w, const Ui2Cover &c);
+// A solid picture (one opaque run per row, as wide as the picture) drawn only where nothing in c will hide it.
+void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Cover &c);
 
 // ---------------------------------------------------------------------------
 // Pixel-touched counters (for the #663 item 2 report and host tests)

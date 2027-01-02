@@ -1,27 +1,25 @@
-// halo_music_ui.h — Halo music player UI (iPod nano 7 style) for HiBy R3 Pro, 360x480.
+// halo_music_ui.h — Halo music player UI entry points for HiBy R3 Pro, 360x480.
 //
-// Owned by halo-music-ui-3 (round 3: claude #508 UI items). Pure Halo core API drawing, no
-// fbdev, no evdev, no libc I/O beyond string formatting. All library/playback/settings/
-// services data and actions go through halo_ui_data.h (hui_*); live system diagnostics,
-// buttons, LED self-test and SD card go through halo_diagnostics.h (halo_diag_*).
-// Unavailable hardware features/values are shown disabled/unavailable, never invented.
+// Round 8 (claude #711): the active UI is the new UI2 look (ui/ui2_*.cpp: final
+// glass/Inter art, bars, cards, sliders, dialogs, overlays and screen modules). The
+// old flat nano-style UI has been deleted. halo_music_ui.cpp is now a thin adapter
+// that forwards this stable C API to ui2_app_setup/tick/draw/loop/key and the
+// ui2_app_* test hooks, so halo_hiby.cpp and the host harness keep their wiring.
+// All library/playback/settings/services data still goes through halo_ui_data.h
+// (hui_*); live diagnostics go through halo_diagnostics.h. Unavailable hardware
+// features/values are shown disabled/unavailable, never invented.
 //
-// Wiring (matches app/halo/port/halo_hiby.cpp):
+// Wiring (unchanged, matches app/halo/port/halo_hiby.cpp):
 //   setup():  halo_music_ui_setup(); then halo_begin(app_update, app_draw, cfg);
 //   update(): keymask = halo_hiby_key_take(); if (keymask) halo_music_ui_key(keymask);
 //             halo_music_ui_tick(dt);   // tick() calls halo_finger_update() first itself
 //   draw():   halo_music_ui_draw();
 //   loop():   halo_music_ui_loop();
 //
-// tick() calls halo_finger_update(), advances hui_tick(), drains hui events (including
-// HUI_EV_PLAY_ERROR/HUI_EV_NOTICE as a single 3 s bottom toast, HUI_EV_LIST for async
-// list answers, HUI_EV_LYRICS, HUI_EV_TRACK/STATE playback events, HUI_EV_LIBRARY and
-// HUI_EV_SCAN), polls halo_diagnostics, runs the UI state and then halo_nav_update(dt);
-// draw() calls halo_nav_draw(). All damage comes from HaloItem commit, so an idle
-// screen is clean. Lists show Loading... until HUI_EV_LIST arrives; an empty list with
-// a scan running shows Scanning... with progress; a finished empty library shows
-// Library is empty. Settings ends with Switch off / Restart rows (confirm sheet;
-// hui_power_off()/hui_reboot() are called only on Confirm, errors show Unavailable).
+// tick() forwards to ui2_app_tick(dt) (halo_finger_update first, hui_tick, event drain,
+// toast/volume/dialog timers, diagnostics/services polling, page updates, transitions
+// and damage). draw() forwards to ui2_app_draw() (page + system bar + overlays). All
+// damage is reported through Halo damage regions, so an idle screen stays clean.
 #pragma once
 
 #include <stdint.h>
@@ -39,12 +37,12 @@ extern "C" {
 #define HALO_MUSIC_KEY_VOLDOWN   (1u << 4)
 #define HALO_MUSIC_KEY_POWER     (1u << 5)
 
-// Normal UI entry points.
-void halo_music_ui_setup(void);              // hui_init(), slots, home pager, nav root
-void halo_music_ui_tick(float dt);           // halo_finger_update(), hui tick/events, state
-void halo_music_ui_draw(void);               // halo_nav_draw()
+// Normal UI entry points (thin forwarding to ui2_app_*).
+void halo_music_ui_setup(void);              // ui2_app_init + ui2_app_setup
+void halo_music_ui_tick(float dt);           // ui2_app_tick (finger update first)
+void halo_music_ui_draw(void);               // ui2_app_draw
 void halo_music_ui_loop(void);               // sketch loop hook (no per-loop work)
-void halo_music_ui_key(uint8_t mask);        // media keys (HALO_MUSIC_KEY_*)
+void halo_music_ui_key(uint8_t mask);        // media keys (HALO_MUSIC_KEY_*) -> ui2_app_key
 
 // ---- Host/debug test hooks (never drawn on screen, not touch controls) -------------
 //
@@ -83,20 +81,24 @@ int         halo_music_ui_screen_current(void);   // catalogue index of top scre
 //   "disabled_bt", "disabled_wifi", "disabled_usb", "disabled_dsd",
 //   "storage", "about", "bluetooth", "wifi", "usb_mode", "dsd_mode",
 //   "language", "sleep_timer", "folder", "folder_songs", "playlist_songs".
-// Returns 0 on success, negative for an unknown name.
-// Settings confirm sheet geometry: card x 24..336 y 136..336; Cancel x 40..172 and
-// Confirm x 188..320, y 252..308. Confirm sheet states do not
-// call hui_power_off()/hui_reboot(); a Confirm tap calls them and shows Unavailable on
-// a negative error. Toast panel: x 16..344, y 412..472, text 18 px wrapped to 2 lines.
-// Diagnostics states use the live halo_diag_* providers (no fake values): host tests set
-// HaloDiagPaths fixtures before calling them; "diagnostics_led_active" starts the LED test
-// which the UI restores when leaving the Diagnostics screen.
+// Returns 0 on success, negative for an unknown name. Forwards to the UI2 app named
+// states (ui2_app_test_state + screen-module test_state hooks); old flat-state aliases
+// listed above are kept where the UI2 app maps them.
+// UI2 confirm dialog geometry: dark dialog card x 22..338 y 141..341; Cancel touch
+// x 38..180 and Confirm x 180..322, y 263..323. Confirm states do not call
+// hui_power_off()/hui_reboot(); Confirm calls them and shows the error on failure.
+// UI2 toast: panel centered near the bottom (toast art/face x 72..288, y 404..452 for
+// the short face; long text wraps); 3 s each, FIFO. Diagnostics states use the live
+// halo_diag_* providers (no fake values): host tests set HaloDiagPaths fixtures before
+// calling them; "diagnostics_led_active" starts the LED test which the UI restores
+// when leaving the Diagnostics screen.
 int         halo_music_ui_test_state(const char *name);
 
 // Round 7 hidden depth demo (claude #663 item 5): test_state("ui2_demo") only. It is
 // not in the screen catalogue (screen_current returns -1 while active) and is not
 // reachable from Home, keys or touch. It draws 2 sliding pages of 6 generated glass
-// icons over a fixed dithered gradient wallpaper; no on-screen test controls.
+// icons over a fixed dithered gradient wallpaper; no on-screen test controls. The
+// wrapper routes tick/draw/keys to ui2_demo_* while active.
 int   halo_music_ui_test_ui2_demo_active(void);
 float halo_music_ui_test_ui2_demo_offset(void);
 void  halo_music_ui_test_ui2_demo_set_offset(float off);  // 0..1 pages, whole-px layout, damages
@@ -109,7 +111,8 @@ void  halo_music_ui_test_ui2_demo_stats(uint32_t *px_written, uint32_t *px_skipp
 
 // Live motion inspection hooks for per-frame host motion tests (not drawn; harmless in
 // production). Values are read from the current UI state between ticks/frames.
-//   pager_offset: home pager continuous offset in pages (0..HOME_PAGES-1, rubber beyond ends)
+//   pager_offset: home pager continuous offset in pages (UI2 Home has 2 pages: 0..1,
+//     rubber beyond ends)
 //   pager_page:   home pager integer target page
 //   pager_dragging: 1 while the finger owns the home pager gesture
 //   pager_x(page): x shift in px used by home layout for that page (whole-pixel draw value)

@@ -339,7 +339,9 @@ static void sync_display_state(void) {
 // ===========================================================================
 // Rendering: damage -> band -> draw -> band_out (hiby_display_band)
 // ===========================================================================
+static int (*g_covers)(void);
 static int render_bands(void) {
+  const bool clear = !g_covers || !g_covers();
   int bands = 0;
   int pixels = 0;
   for (int b = 0; b < HALO_BANDS; b++) {
@@ -356,7 +358,7 @@ static int render_bands(void) {
       int rows = HALO_ROWS;
       if (y + rows > HALO_H) rows = HALO_H - y;
       hb = {band_buf, y, rows, x0, x1, 0, HALO_W};
-      for (int r = 0; r < rows; r++)
+      for (int r = 0; clear && r < rows; r++)
         memset(band_buf + r * HALO_W + x0, 0, (size_t)(x1 - x0 + 1) * 2);
       if (m_draw) m_draw();
       // band_out: display keeps the persistent rotated XRGB8888 shadow and the per-buffer
@@ -688,6 +690,7 @@ void halo_hiby_get_stats(struct HaloHibyStats *out) {
 void halo_hiby_reset_stats(void) { memset(&g_stats, 0, sizeof g_stats); }
 
 void halo_hiby_set_idle_ms(uint32_t ms) { g_idle_ms = ms; }
+void halo_hiby_set_cover_check(int (*fn)(void)) { g_covers = fn; }
 
 void halo_hiby_wake_at_us(uint64_t anim_us) { wake_deadline_us = anim_us; }
 

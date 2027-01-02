@@ -39,21 +39,16 @@ static inline int eff_a(int pa, int ga) {
   return (pa * ga + 127) / 255;
 }
 
-// Blend one colour over a destination pixel with A = 0..254 (A>=255 replaces).
-static inline void blend_pixel(uint16_t *p, uint16_t src, int A) {
-  if (A >= 255) {
-    *p = src;
-    return;
-  }
-  if (A <= 0) return;
-  const uint16_t v = HALO_PX(*p);
-  const int dr = v >> 11, dg = (v >> 5) & 63, db = v & 31;
-  const int sr = src >> 11, sg = (src >> 5) & 63, sb = src & 31;
-  const int r = dr + (((sr - dr) * A + 128) >> 8);
-  const int g = dg + (((sg - dg) * A + 128) >> 8);
-  const int b = db + (((sb - db) * A + 128) >> 8);
-  *p = HALO_PX((uint16_t)((r << 11) | (g << 5) | b));
+// Blend one colour over a destination pixel, A = 0..255. One multiply for all three channels: green sits in the upper half,
+// red and blue in the lower one, with gaps wide enough for 32 steps of alpha (DRAW-BUDGET.md 6.1).
+#define MIX_M 0x07E0F81Fu
+static inline uint32_t spread(uint32_t c) { return (c | c << 16) & MIX_M; }
+static inline uint16_t mix5(uint32_t d, uint32_t s, uint32_t a) {  // a 0..32; 0 gives d, 32 gives s, exactly
+  d = spread(d);
+  const uint32_t t = (((d << 5) + (spread(s) - d) * a + 0x02008010u) >> 5) & MIX_M;
+  return (uint16_t)(t | t >> 16);
 }
+static inline void blend_pixel(uint16_t *p, uint16_t src, int A) { *p = mix5(*p, src, (uint32_t)(A + 4) >> 3); }
 
 // Tint per 5/6/5 channel: amount 0..256.
 static inline uint16_t tint565(uint16_t c, uint16_t tint, int amt) {
@@ -101,6 +96,16 @@ static void copy_words(uint16_t *d, const uint16_t *s, int n) {
   }
   uint32_t *w = (uint32_t *)d;
   int pairs = n >> 1;
+  if (!((uintptr_t)s & 2)) {  // both on word boundaries: the still wallpaper always, a moving icon every other step
+    const uint32_t *v = (const uint32_t *)s;
+    for (; pairs >= 8; pairs -= 8, w += 8, v += 8) {
+      const uint32_t a = v[0], b = v[1], c = v[2], e = v[3], f = v[4], g = v[5], h = v[6], i = v[7];
+      w[0] = a; w[1] = b; w[2] = c; w[3] = e; w[4] = f; w[5] = g; w[6] = h; w[7] = i;
+    }
+    for (; pairs > 0; pairs--) *w++ = *v++;
+    if (n & 1) *(uint16_t *)w = *(const uint16_t *)v;
+    return;
+  }
   while (pairs >= 8) {
     w[0] = (uint32_t)s[0] | ((uint32_t)s[1] << 16);
     w[1] = (uint32_t)s[2] | ((uint32_t)s[3] << 16);
@@ -194,6 +199,11 @@ static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int 
   }
   g_st.runs_alpha++;
   const uint8_t *ap = p.alpha + ru.a + run_off;
+  if (ga >= 255 && amt == 0) {
+    for (int i = 0; i < len; i++) dst[i] = mix5(dst[i], sp[i], (uint32_t)(ap[i] + 4) >> 3);
+    g_st.px_written += (uint32_t)len;
+    return;
+  }
   int written = 0;
   for (int i = 0; i < len; i++) {
     const int A = eff_a(ap[i], ga);
@@ -622,6 +632,32 @@ void ui2_cover_add_pic(Ui2Cover &c, const Ui2Pic &p, int x, int y) {
       if (b < hb.x0 || a > hb.x1) continue;
       cover_add_interval(c, dy - c.y0, a, b);
     }
+  }
+}
+
+void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Cover &c) {
+  const int ya = imax(y, band_y0()), yb = imin(y + p.h - 1, band_y1());
+  const int xa = imax(x, band_x0()), xb = imin(x + p.w - 1, band_x1());
+  if (ui2_pic_empty(p) || xa > xb || ya > yb) return;
+  if (c.y0 != hb.y || c.overflow || p.row_off[p.h] != (uint32_t)p.h) {  // not one run per row: the plain way
+    ui2_pic_draw(p, x, y);
+    return;
+  }
+  g_st.calls++;
+  for (int yy = ya; yy <= yb; yy++) {
+    const Ui2Run &ru = p.runs[yy - y];
+    const uint16_t *s = p.px + ru.px - x - ru.x;  // s[screen x]
+    uint16_t *row = halo_row(yy);
+    const int k = yy - c.y0;
+    int at = xa;
+    for (int i = 0; i < c.n[k] && at <= xb; i++) {
+      const int a = c.x0[k][i], b = c.x1[k][i];
+      if (b < at) continue;
+      const int e = imin(a - 1, xb);
+      if (e >= at) { copy_words(row + at, s + at, e - at + 1); g_st.px_written += (uint32_t)(e - at + 1); }
+      at = b + 1;
+    }
+    if (at <= xb) { copy_words(row + at, s + at, xb - at + 1); g_st.px_written += (uint32_t)(xb - at + 1); }
   }
 }
 

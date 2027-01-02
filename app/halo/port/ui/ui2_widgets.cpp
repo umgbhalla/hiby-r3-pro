@@ -519,6 +519,8 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
       if (a_pass <= 0) continue;
       const int dy = is_shadow ? sp.shadow_dy : 0;
       const uint16_t c565 = ui2_rgb565(col);
+      int lut[16];
+      for (int v = 0; v < 16; v++) lut[v] = (int)lroundf(v / 15.0f * a_pass * 255.0f);
       int pen = 0;
       for (int i = 0; i < n; i++) {
         const HaloMask &g = *slots[i].g;
@@ -538,12 +540,8 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
             const uint8_t byte = bits[bi >> 1];
             const int v = (bi & 1) ? (byte & 15) : (byte >> 4);
             if (!v) continue;
-            float factor = 1.0f;
-            if (cut) {
-              const float dist = (float)(fx1 - xx + 1);  // px from right edge
-              factor = fclamp(dist / 18.0f, 0.0f, 1.0f);
-            }
-            const int A = (int)lroundf((v / 15.0f) * a_pass * factor * 255.0f);
+            const int dist = fx1 - xx + 1;  // px from right edge
+            const int A = cut && dist < 18 ? lut[v] * dist / 18 : lut[v];
             if (A > 0) put_pixel(drow + xx, c565, A);
           }
         }
