@@ -397,6 +397,9 @@ typedef enum hui_setting_id {
   HUI_SET_TONE_7,           /* tone_sibilance_high */
   HUI_SET_TONE_8,           /* tone_impulse */
   HUI_SET_TONE_9,           /* tone_air */
+  HUI_SET_HEADPHONE_EQ,     /* headphone_eq: 0 off, else a file of the folder EQ. Options change with the card; -1: not there, or damaged */
+  HUI_SET_CROSSFEED,        /* crossfeed: 0 off, 1 low, 2 medium, 3 high */
+  HUI_SET_DSD_GAIN,         /* dsd_gain: 0..6 dB, for DSD that is played as PCM */
   HUI_SET_COUNT
 } hui_setting_id;
 

@@ -48,6 +48,18 @@ typedef struct eng_hooks {
     void (*event)(void *ctx, const eng_event *ev);
 } eng_hooks;
 
+/* A headphone EQ out of a text file (eng_peq.c). n 0 and pre_db 0: none. */
+#define ENG_PEQ_BANDS 10
+typedef struct eng_peq_band { uint8_t type; float f, db, q; } eng_peq_band;   /* type: 0 low shelf, 1 peak, 2 high shelf */
+typedef struct eng_peq {
+    int          n;
+    float        pre_db;        /* as in the file. The engine takes off more when the bands need it, and never adds */
+    eng_peq_band b[ENG_PEQ_BANDS];
+} eng_peq;
+/* Reads text in the form of AutoEq and Equalizer APO. Anything it does not know, or out of range:
+ * CORE_ERR_CORRUPT, and out is left alone. */
+int eng_peq_parse(const char *text, size_t n, eng_peq *out);
+
 /* Sound shaping. Filled from the settings by player.c. Gains in 0.1 dB. */
 typedef struct eng_dsp {
     uint8_t  eq_on, tone_on;
@@ -56,6 +68,9 @@ typedef struct eng_dsp {
     uint8_t  replaygain;            /* CFG_REPLAYGAIN */
     uint16_t speed;                 /* percent; only acts up to 48 kHz, as stock */
     uint16_t width;                 /* percent */
+    uint8_t  crossfeed;             /* CFG_CROSSFEED */
+    uint8_t  dsd_gain;              /* CFG_DSD_GAIN */
+    eng_peq  peq;
 } eng_dsp;
 
 typedef struct engine engine;

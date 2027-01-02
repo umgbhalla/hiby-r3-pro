@@ -39,6 +39,9 @@ const int kControlsFadeMs = 130;
 const int kControlsHoldMs = 5000;
 const int kOutputSlideMs = 270;
 const int kOutputTimeoutMs = 5000;
+// Line Out warning dialog over the output sheet (same geometry as app dialogs).
+const int kOutConfirmX = 22, kOutConfirmY = 141, kOutConfirmW = 316, kOutConfirmH = 200;
+const int kOutConfirmBtnY = 269, kOutConfirmBtnW = 130, kOutConfirmBtnH = 48;
 const int kLyricsTopBase = 135, kLyricsLinePitch = 42, kLyricsVisible = 6;
 const int kLyricsAnimFrames = 10;
 const float kLyricsAnimSec = (float)kLyricsAnimFrames / 60.0f;  // 166.7 ms, quad out
@@ -156,6 +159,8 @@ struct NowState {
   float out_spin_t = 0.0f;
   int out_spin_idx = 0;
   char out_msg[64] = {0};      // failure reason words shown in the sheet header
+  bool out_confirm_open = false;  // Line Out warning dialog over the sheet
+  int out_confirm_arm = 0;        // 0 none, 1 Cancel, 2 Use Line Out
 
   bool scrubbing = false;
   bool scrub_fine = false;
@@ -1174,7 +1179,10 @@ int out_build_options(const Ui2App &app, OutOption out[6]) {
       cur == HUI_PORT_HEADPHONE || cur == HUI_PORT_OFF);
   const uint8_t jacks = app.services.jacks;
   if (jacks & HUI_JACK_BALANCED) add("Balanced 2.5 mm", HUI_PORT_BALANCED, false, cur == HUI_PORT_BALANCED);
-  if (jacks & HUI_JACK_LINEOUT) add("Line Out", HUI_PORT_LINEOUT, false, cur == HUI_PORT_LINEOUT);
+  // The R3 Pro has only the 3.5 mm (headset) and balanced jacks; the 3.5 mm
+  // jack can be used as Line Out. Keep the old dedicated LINEOUT bit working.
+  if (jacks & (HUI_JACK_HEADSET | HUI_JACK_LINEOUT))
+    add("Line Out", HUI_PORT_LINEOUT, false, cur == HUI_PORT_LINEOUT);
   if (jacks & HUI_JACK_SPDIF) add("S/PDIF", HUI_PORT_SPDIF, false, cur == HUI_PORT_SPDIF);
   if (jacks & HUI_JACK_USB_DAC) add("USB DAC", HUI_PORT_USB_DAC, false, cur == HUI_PORT_USB_DAC);
   const bool bt_connected = app.services.bt == HUI_LINK_CONNECTED;
@@ -2059,6 +2067,50 @@ void draw_volume_row(Ui2App &app, NowState &st) {
   }
 }
 
+// Line Out warning dialog: same look as the app dialogs (dialog 9-slice at
+// 22,141,316,200; title baseline y+64, lines y+89/y+108, two buttons at y269
+// w130 h48). Draws a 60% black veil over the output sheet first. Buttons use
+// ui2_button_draw so the pressed picture obeys ui2_press_shown().
+Ui2DialogSpec out_confirm_spec() {
+  Ui2DialogSpec d;
+  d.x = kOutConfirmX;
+  d.y = kOutConfirmY;
+  d.w = kOutConfirmW;
+  d.h = kOutConfirmH;
+  d.title = "Line Out";
+  d.line1 = "Full volume, for amplifiers only.";
+  d.line2 = "Take earphones off first.";
+  d.nbuttons = 2;
+  d.buttons[0].label = "Cancel";
+  d.buttons[0].kind = UI2_DIALOG_BTN_NAVY;
+  d.buttons[1].label = "Use Line Out";
+  d.buttons[1].kind = UI2_DIALOG_BTN_RED;
+  return d;
+}
+
+void draw_output_confirm(const NowState &st) {
+  ui2_fill_alpha(0, 0, HALO_W - 1, HALO_H - 1, 0x000000, 153);
+  if (!band_hits(kOutConfirmY, kOutConfirmY + kOutConfirmH - 1)) return;
+  const Ui2DialogSpec d = out_confirm_spec();
+  ui2_nine("dialog", d.x, d.y, d.w, d.h);
+  const int cx = d.x + d.w / 2;
+  const int max_w = imax(0, d.w - 60);
+  ui2_text_style(UI2_TS_DIALOG, d.title, cx, d.y + 64, 1, max_w);
+  ui2_text_style(UI2_TS_DIALOG_S, d.line1, cx, d.y + 89, 1, max_w);
+  ui2_text_style(UI2_TS_DIALOG_S, d.line2, cx, d.y + 108, 1, max_w);
+  for (int i = 0; i < 2; i++) {
+    const int bx = kOutConfirmX + 24 + i * (kOutConfirmBtnW + 8);
+    const Ui2ButtonKind kind = i == 0 ? UI2_BTN_NAVY : UI2_BTN_RED;
+    // Sprite via ui2_button_draw (pressed picture gated by ui2_press_shown);
+    // label via UI2_TS_BUTTON with a slightly wider max than the widget's
+    // w-12 so "Use Line Out" (119 px) stays whole inside the 130 px button.
+    ui2_button_draw(kind, bx, kOutConfirmBtnY, kOutConfirmBtnW, nullptr,
+                    st.out_confirm_arm == i + 1, kOutConfirmBtnH, -1);
+    ui2_text_style(UI2_TS_BUTTON, d.buttons[i].label, bx + kOutConfirmBtnW / 2,
+                   kOutConfirmBtnY + (kOutConfirmBtnH - 2) / 2 + 6, 1, kOutConfirmBtnW - 8);
+  }
+}
+
 void draw_output_sheet(Ui2App &app, NowState &st) {
   const float a = fclampf(st.output_anim, 0.0f, 1.0f);
   if (a <= 0.0f) return;
@@ -2099,6 +2151,7 @@ void draw_output_sheet(Ui2App &app, NowState &st) {
   sheet.pressed_row = (st.out_arm >= 1 && st.out_arm <= n) ? st.out_arm - 1 : -1;
   sheet.cancel_pressed = st.out_arm == 20;
   ui2_inset_sheet_draw(sheet);
+  if (st.out_confirm_open) draw_output_confirm(st);
 }
 
 void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
@@ -2319,6 +2372,8 @@ void out_reset_transient(NowState &st) {
   st.out_spin_t = 0.0f;
   st.out_spin_idx = 0;
   st.out_msg[0] = 0;
+  st.out_confirm_open = false;
+  st.out_confirm_arm = 0;
 }
 
 void out_finish_done(Ui2App &app, NowState &st) {
@@ -2345,6 +2400,8 @@ void out_fail(Ui2App &app, NowState &st, const char *reason) {
 void out_sheet_open(Ui2App &app, NowState &st) {
   st.output_open = true;
   st.output_anim = 0.0f;
+  st.out_confirm_open = false;
+  st.out_confirm_arm = 0;
   out_reset_transient(st);
   OutOption opts[6];
   const int n = out_build_options(app, opts);
@@ -2361,8 +2418,64 @@ void out_sheet_open(Ui2App &app, NowState &st) {
   app.dirty = true;
 }
 
+// Start the existing real output switch flow (same path for a row tap and for
+// the dialog's Use Line Out button). Clears nothing else: out_reset_transient
+// handles transient state when the sheet closes.
+void out_start_switch(Ui2App &app, NowState &st, hui_port port, int row) {
+  const int rc = hui_output(port);
+  if (rc < 0) {
+    out_fail(app, st, ui2_err_label(rc));
+    return;
+  }
+  st.out_working = true;
+  st.out_port_pending = (int)port;
+  st.out_wait_until_ms = halo_ms() + (uint32_t)kOutputTimeoutMs;
+  st.out_spin_t = 0.0f;
+  st.out_spin_idx = 0;
+  st.out_msg[0] = 0;
+  if (row >= 0) st.out_selected = row;
+  app.dirty = true;
+}
+
 void np_output_touch(Ui2App &app, NowState &st, const HaloFinger &f) {
   HaloFinger &fm = halo_finger;
+  if (st.out_confirm_open) {
+    // Modal warning dialog: only Cancel / Use Line Out act. Every touch
+    // (including outside the dialog and the bar) is claimed by this page so
+    // nothing behind the dialog moves or closes.
+    if (fm.pressed && !fm.owner) {
+      if (halo_finger_claim(&st)) {
+        st.out_confirm_arm = 0;
+        const Ui2DialogSpec d = out_confirm_spec();
+        const int px = (int)lroundf(fm.x0);
+        const int py = (int)lroundf(fm.y0);
+        if (ui2_touch_hit(ui2_dialog_button_touch(d, 0), px, py))
+          st.out_confirm_arm = 1;
+        else if (ui2_touch_hit(ui2_dialog_button_touch(d, 1), px, py))
+          st.out_confirm_arm = 2;
+      }
+    }
+    if (fm.released && fm.owner == &st) {
+      const int arm = st.out_confirm_arm;
+      st.out_confirm_arm = 0;
+      if (!fm.tap && arm != 0) app.dirty = true;
+      if (fm.tap && arm != 0) {
+        st.out_confirm_open = false;
+        if (arm == 1) {
+          // Cancel: output stays exactly as it was, sheet remains open.
+          app.dirty = true;
+        } else if (arm == 2) {
+          OutOption opts[6];
+          const int n = out_build_options(app, opts);
+          int row = -1;
+          for (int i = 0; i < n; i++)
+            if (!opts[i].nav_bt && opts[i].port == HUI_PORT_LINEOUT) row = i;
+          out_start_switch(app, st, HUI_PORT_LINEOUT, row);
+        }
+      }
+    }
+    return;
+  }
   if (fm.pressed && !fm.owner) {
     if (halo_finger_claim(&st)) {
       st.out_arm = 0;
@@ -2407,20 +2520,13 @@ void np_output_touch(Ui2App &app, NowState &st, const HaloFinger &f) {
             out_reset_transient(st);
             st.output_open = false;
             app.dirty = true;
+          } else if (opts[row].port == HUI_PORT_LINEOUT) {
+            // Ask first: Line Out is full level, dangerous for earphones.
+            st.out_confirm_open = true;
+            st.out_confirm_arm = 0;
+            app.dirty = true;
           } else {
-            const int rc = hui_output(opts[row].port);
-            if (rc < 0) {
-              out_fail(app, st, ui2_err_label(rc));
-            } else {
-              st.out_working = true;
-              st.out_port_pending = (int)opts[row].port;
-              st.out_wait_until_ms = halo_ms() + (uint32_t)kOutputTimeoutMs;
-              st.out_spin_t = 0.0f;
-              st.out_spin_idx = 0;
-              st.out_msg[0] = 0;
-              st.out_selected = row;
-              app.dirty = true;
-            }
+            out_start_switch(app, st, opts[row].port, row);
           }
         }
       }
@@ -3724,6 +3830,16 @@ const Ui2ScreenOps kQueueOps = {now_enter, now_update_queue, now_draw_queue, now
                                 now_event, nullptr, now_back_blocked};
 
 }  // namespace
+
+// Read-only test hook: 1 while the Line Out warning dialog is open on the
+// Now Playing output sheet (hosttest/scratch verification only).
+extern "C" int ui2_now_output_confirm(void) {
+  Ui2Page *top = ui2_nav_top();
+  if (!top || top->screen != UI2_SCR_NOW_PLAYING || top->launch.mode == UI2_NP_MODE_QUEUE)
+    return 0;
+  const NowState &st = *reinterpret_cast<const NowState *>(top->priv);
+  return st.out_confirm_open ? 1 : 0;
+}
 
 // App bar dim: output sheet darkens the whole Now Playing page including the
 // bar; queue row menu darkens the whole queue page including the bar.

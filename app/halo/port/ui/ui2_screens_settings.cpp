@@ -53,7 +53,8 @@ enum {
   SM_TIMEZONE = 17,
   SM_SLIDER = 18,       // generic slider page over launch.arg hui_setting_id
   SM_TONE = 19,         // Listening Sliders (tone_on + 10 tone sliders)
-  SM_IDLE_SCREEN = 20
+  SM_IDLE_SCREEN = 20,
+  SM_CHOICE = 21        // generic choice page over launch.arg hui_setting_id
 };
 
 // Row end elements.
@@ -570,7 +571,8 @@ void draw_row_content(int yy, const RowSpec &r) {
   const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 39));
   const bool pressed = r.pressed && !r.disabled;
   const bool ret_fade = r.sel_fade >= 0.0f && !r.disabled;
-  if (ret_fade && band_touches(yy, UI2_ROW_H)) ui2_row_selected(yy, r.sel_fade, false);
+  // the same shape as the pressed row: it stays inside the card
+  if (ret_fade && band_touches(yy - 4, 72)) ui2_nine_a("card_selected", 4, yy - 4, 352, 72, (int)lroundf(r.sel_fade * 255.0f));
   if (r.title && r.title[0] && band_text(ty)) {
     Ui2TextStyle ts = UI2_TS_ROW;
     if (r.disabled) ts = UI2_TS_ROW_OFF;
@@ -780,6 +782,9 @@ const char *setting_key_name(uint8_t id) {
     case HUI_SET_WIDTH: return "width";
     case HUI_SET_SPEED: return "speed";
     case HUI_SET_FADE_MS: return "fade_ms";
+    case HUI_SET_HEADPHONE_EQ: return "headphone_eq";
+    case HUI_SET_CROSSFEED: return "crossfeed";
+    case HUI_SET_DSD_GAIN: return "dsd_gain";
     case HUI_SET_TONE_ON: return "tone_on";
     case HUI_SET_TONE_0: return "tone_temperature";
     case HUI_SET_TONE_1: return "tone_deep_bass";
@@ -1358,7 +1363,7 @@ enum {
   ACT_BT_SCAN, ACT_BT_CONNECT, ACT_BT_DETAIL, ACT_BT_FORGET, ACT_BT_CODEC,
   ACT_WIFI_TOGGLE, ACT_WIFI_SCAN, ACT_WIFI_NET, ACT_WIFI_FORGET,
   ACT_SCREENOFF_CHOICE, ACT_PLAYEROFF_CHOICE,
-  ACT_WIDTH, ACT_TONE, ACT_SPEED, ACT_FADE
+  ACT_WIDTH, ACT_TONE, ACT_SPEED, ACT_FADE, ACT_CHOICE
 };
 
 void fade_value_text(int v, char *out, size_t n) {
@@ -1368,9 +1373,12 @@ void fade_value_text(int v, char *out, size_t n) {
     snprintf(out, n, "%d ms", v);
 }
 
+// The last card of the Sound page: three choices.
+const uint8_t kSoundChoice[3] = {HUI_SET_HEADPHONE_EQ, HUI_SET_CROSSFEED, HUI_SET_DSD_GAIN};
+
 void refresh_sound(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
-  v.rows_n = 12;
+  v.rows_n = 15;
   char sub[96];
   // 0 Equalizer
   {
@@ -1550,6 +1558,19 @@ void refresh_sound(Ui2App &app) {
       row_sub(r, sub);
     }
   }
+  // 12 Headphone EQ, 13 Crossfeed, 14 DSD Gain
+  for (int i = 0; i < 3; i++) {
+    RowSnap &r = v.rows[12 + i];
+    row_init(r, hui_get_setting_def(kSoundChoice[i])->label);
+    r.end = END_ARROW;
+    if (ui2_setting_force_disabled(app, kSoundChoice[i])) {
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, kSoundChoice[i], "Unavailable"));
+    } else {
+      ui2_setting_value_text(app, kSoundChoice[i], sub, sizeof(sub));
+      row_sub(r, sub);
+    }
+  }
 }
 
 void draw_sound_page(Ui2App &app, Ui2Page &page) {
@@ -1609,6 +1630,7 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
         case 9: action = ACT_TONE; break;
         case 10: action = ACT_SPEED; break;
         case 11: action = ACT_FADE; break;
+        case 12: case 13: case 14: action = ACT_CHOICE; break;
         default: break;
       }
       if (!disabled) {
@@ -1654,6 +1676,12 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
           l.mode = SM_SLIDER;
           l.arg = HUI_SET_FADE_MS;
           copy_str(l.title, sizeof(l.title), "Fade on Skip");
+          nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
+        } else if (action == ACT_CHOICE) {
+          Ui2Launch l;
+          l.mode = SM_CHOICE;
+          l.arg = kSoundChoice[i - 12];
+          copy_str(l.title, sizeof(l.title), hui_get_setting_def(kSoundChoice[i - 12])->label);
           nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
         }
       }
@@ -5216,6 +5244,7 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
 int choice_setting_of_page(const Ui2Page &page) {
   if (page.screen == UI2_SCR_SETTINGS) {
     if (page.launch.mode == SM_RESUME) return HUI_SET_RESUME;
+    if (page.launch.mode == SM_CHOICE) return page.launch.arg;
     return -1;
   }
   switch (page.screen) {
@@ -5312,14 +5341,15 @@ void build_page_model(const Ui2Page &page, const ViewSnap &v, const SState &st, 
       return;
     }
     if (mode == SM_SOUND) {
-      static const char *const keys[12] = {
+      static const char *const keys[15] = {
           "sound/equalizer", "sound/digital_filter", "sound/gain", "sound/volume_limit",
           "sound/balance", "sound/gapless", "sound/replay_gain", "sound/dsd_mode",
-          "sound/stereo_width", "sound/listening_sliders", "sound/speed", "sound/fade_on_skip"};
-      static const int first[4] = {0, 3, 6, 7};
-      static const int count[4] = {3, 3, 1, 5};
+          "sound/stereo_width", "sound/listening_sliders", "sound/speed", "sound/fade_on_skip",
+          "sound/headphone_eq", "sound/crossfeed", "sound/dsd_gain"};
+      static const int first[5] = {0, 3, 6, 7, 12};
+      static const int count[5] = {3, 3, 1, 5, 3};
       int y = 40;
-      for (int g = 0; g < 4; g++) {
+      for (int g = 0; g < 5; g++) {
         int ci = model_card(m, y);
         for (int i = 0; i < count[g]; i++) {
           int ri = first[g] + i;
@@ -5412,8 +5442,8 @@ void build_page_model(const Ui2Page &page, const ViewSnap &v, const SState &st, 
       m.trailing_y = 40 + 11 * 64 + 4;
       return;
     }
-    if (mode == SM_RESUME) {
-      build_choice_model(m, v, HUI_SET_RESUME);
+    if (mode == SM_RESUME || mode == SM_CHOICE) {
+      build_choice_model(m, v, (uint8_t)choice_setting_of_page(page));
       return;
     }
     return;  // sliders are not card-group pages
@@ -5644,6 +5674,7 @@ void refresh_view(Ui2App &app, Ui2Page &page) {
     else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
       refresh_slider(app, page);
     else if (mode == SM_RESUME) refresh_choice(app, HUI_SET_RESUME);
+    else if (mode == SM_CHOICE) refresh_choice(app, (uint8_t)page.launch.arg);
     else if (mode == SM_TONE) refresh_tone(app);
   } else {
     switch (screen) {
@@ -5794,6 +5825,8 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
       update_slider_page(app, page, dt);
     else if (mode == SM_RESUME)
       update_choice_page(app, page, HUI_SET_RESUME, dt);
+    else if (mode == SM_CHOICE)
+      update_choice_page(app, page, (uint8_t)page.launch.arg, dt);
     else if (mode == SM_TONE)
       update_tone_page(app, page, dt);
     refresh_view(app, page);
@@ -5839,7 +5872,7 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
       else if (mode == SM_SCREEN_OFF || mode == SM_IDLE_SCREEN) draw_local_choice(app, page);
       else if (mode == SM_PLAYER_OFF || mode == SM_TIMEZONE || mode == SM_SLIDER)
         draw_slider_screen(app, page);
-      else if (mode == SM_RESUME) draw_choice_page(app, page);
+      else if (mode == SM_RESUME || mode == SM_CHOICE) draw_choice_page(app, page);
       else if (mode == SM_TONE) draw_tone_page(app, page);
       break;
     }
@@ -6115,7 +6148,9 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (strcmp(name, "settings_sound") == 0 || strcmp(name, "sound") == 0 ||
       strcmp(name, "sound_page") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_SOUND, "Sound");
-  if (strcmp(name, "sound_bottom") == 0 || strcmp(name, "sound_end") == 0 ||
+  // sound_middle: the last rows of the card with DSD Mode to Fade on Skip at the lower edge
+  const bool sound_mid = strcmp(name, "sound_middle") == 0;
+  if (sound_mid || strcmp(name, "sound_bottom") == 0 || strcmp(name, "sound_end") == 0 ||
       strcmp(name, "settings_sound_bottom") == 0) {
     int rc = open_state(UI2_SCR_SETTINGS, SM_SOUND, "Sound");
     if (rc == 0) {
@@ -6127,7 +6162,7 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
         float ms = (float)(sm.bottom - 480);
         if (ms < 0.0f) ms = 0.0f;
         st.max_scroll = ms;
-        st.scroll = ms;
+        st.scroll = sound_mid ? 377.0f : ms;
         ui2_app_dirty(app);
         halo_damage_all();
       }
@@ -6164,6 +6199,12 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (strcmp(name, "listening_sliders") == 0 || strcmp(name, "tone") == 0 ||
       strcmp(name, "tone_page") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_TONE, "Listening Sliders");
+  if (strcmp(name, "headphone_eq") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_CHOICE, "Headphone EQ", HUI_SET_HEADPHONE_EQ);
+  if (strcmp(name, "crossfeed") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_CHOICE, "Crossfeed", HUI_SET_CROSSFEED);
+  if (strcmp(name, "dsd_gain") == 0)
+    return open_state(UI2_SCR_SETTINGS, SM_CHOICE, "DSD Gain", HUI_SET_DSD_GAIN);
   if (strcmp(name, "tone_slider") == 0 || strcmp(name, "tone_temperature") == 0)
     return open_state(UI2_SCR_SETTINGS, SM_SLIDER, "Temperature", HUI_SET_TONE_0);
   if (strcmp(name, "time_zone") == 0 || strcmp(name, "timezone") == 0)

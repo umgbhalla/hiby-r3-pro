@@ -394,6 +394,9 @@ const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min",
 const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
                                      "Italiano", "Polski", "Русский"};
 const char *const kOptResume[3] = {"Off", "Track", "Track and position"};
+const char *const kOptCrossfeed[4] = {"Off", "Low", "Medium", "High"};
+const char *const kOptDsdGain[7] = {"Off", "1 dB", "2 dB", "3 dB", "4 dB", "5 dB", "6 dB"};
+const char *const kOptHeadphoneEq[4] = {"Off", "Big closed ones", "Damaged file", "Small in-ears"};
 
 #define HUI_DEF_ROW(ids, keys, labels, kinds, mn, mx, st, df, oc, opts, disopts, unit, dis, note) \
   { (uint8_t)(ids), (keys), (labels), (kinds), (mn), (mx), (st), (df), (uint8_t)(oc), (opts), \
@@ -457,6 +460,9 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_TONE_7, "tone_sibilance_high", "Sibilance High", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_TONE_8, "tone_impulse", "Impulse", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_TONE_9, "tone_air", "Air", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_HEADPHONE_EQ, "headphone_eq", "Headphone EQ", HUI_SET_CHOICE, 0, 3, 1, 0, 4, kOptHeadphoneEq, 0x4, nullptr, 0, "ParametricEQ.txt files go into the folder EQ on the card"),
+    HUI_DEF_ROW(HUI_SET_CROSSFEED, "crossfeed", "Crossfeed", HUI_SET_CHOICE, 0, 3, 1, 0, 4, kOptCrossfeed, 0, nullptr, 0, "For headphones"),
+    HUI_DEF_ROW(HUI_SET_DSD_GAIN, "dsd_gain", "DSD Gain", HUI_SET_CHOICE, 0, 6, 1, 0, 7, kOptDsdGain, 0, nullptr, 0, "Only when DSD is converted to PCM"),
 };
 #undef HUI_DEF_ROW
 
@@ -1274,7 +1280,9 @@ void complete_output_request(void) {
       case HUI_PORT_HEADPHONE:
         break;
       case HUI_PORT_LINEOUT:
-        if (!(g_out_jacks & HUI_JACK_LINEOUT)) {
+        // Same rule as core player.c port_jacks(PORT_LINEOUT): the 3.5 mm
+        // headset jack can be used as Line Out on this player (keep old bit).
+        if (!(g_out_jacks & (HUI_JACK_HEADSET | HUI_JACK_LINEOUT))) {
           rc = HUI_ERR_STATE;
           why = "Not connected";
         }

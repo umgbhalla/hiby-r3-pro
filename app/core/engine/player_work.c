@@ -341,6 +341,7 @@ static void run_job(const pl_job *j)
     case JOB_PL_EXPORT: export_list(j->id); break;
     case JOB_SAVE: pl_store_save(); break;
     case JOB_RESET: reset_library(j->a); break;
+    case JOB_EQ_READ: pl_eq_read(); break;
     default: break;
     }
     return;

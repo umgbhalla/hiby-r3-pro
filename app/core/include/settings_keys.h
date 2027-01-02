@@ -57,6 +57,9 @@ extern "C" {
     X(CFG_TONE_8,          "tone_impulse",       0, -200, 200) \
     X(CFG_TONE_9,          "tone_air",           0, -200, 200) \
     X(CFG_WIDTH,           "stereo_width",     100,   0, 200) /* percent, 100 is unchanged, 0 is mono */ \
+    X(CFG_CROSSFEED,       "crossfeed",          0,   0,   3) /* 0 off, 1 low, 2 middle, 3 high */ \
+    X(CFG_DSD_GAIN,        "dsd_gain",           0,   0,   6) /* dB, for DSD that goes out as PCM */ \
+    X(CFG_HEADPHONE_EQ,    "headphone_eq",       0,   0, 0x7fffffff) /* pl_eq_file.id, 0 is off */ \
     /* connections */ \
     X(CFG_USB_MODE,        "usb_mode",           0,   0,   2) /* svc_usb_mode offered when plugged in */ \
     X(CFG_BT_ON,           "bt_on",              0,   0,   1) \

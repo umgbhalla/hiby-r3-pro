@@ -1344,6 +1344,7 @@ void ui2_nav_pop(bool animate) {
     return;
   }
   if (app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
+  if (app.depth <= 0) return;  // the slide that just ended had closed the last page
   const bool parent_home = app.depth >= 1 && app.pages[app.depth - 1].screen == UI2_SCR_HOME;
   if (animate && app.transitions_enabled) {
     start_pop_transition(app, 0.0f, parent_home ? 0.20f : 0.30f, true, false);

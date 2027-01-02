@@ -716,6 +716,77 @@ static void t_sound(void)
     rig_free(r);
 }
 
+/* Crossfeed, headphone EQ and DSD gain: each alone ends "bit perfect", and when it is off again every bit is as in the file. */
+static void t_extras(void)
+{
+    static const char eq[] = "Preamp: 0 dB\nFilter 1: ON PK Fc 1000 Hz Gain -6 dB Q 1\n";
+    rig *r;
+    core_id q[1] = { 1 };
+    eng_dsp d, off;
+    const int32_t *f;
+    int32_t *plain;
+    int64_t n, i, bad = 0;
+    int k;
+    memset(&off, 0, sizeof off);
+    off.speed = off.width = 100;
+    for (k = 0; k < 2; k++) {
+        r = rig_new(5);
+        track(r, 1, k ? 192000 : 44100, 2, 9000000, -1, 0, 1);
+        queue(r, 1, q, 0);
+        eng_set_dsp(r->e, &off);
+        eng_play(r->e);
+        CHECK(wait_pos(r, 300, 3000) && st(r).bit_perfect == 1);
+        d = off; d.crossfeed = 1;
+        eng_set_dsp(r->e, &d); eng_sync(r->e, 1000);
+        CHECK(st(r).bit_perfect == 0 && st(r).dsp_bypassed == 0);       /* works at every rate */
+        eng_set_dsp(r->e, &off); eng_sync(r->e, 1000);
+        CHECK(st(r).bit_perfect == 1);
+        d = off;
+        CHECK(eng_peq_parse(eq, sizeof eq - 1, &d.peq) == CORE_OK);
+        eng_set_dsp(r->e, &d); eng_sync(r->e, 1000);
+        CHECK(st(r).bit_perfect == k && st(r).dsp_bypassed == k);       /* only cuts: above 96 kHz nothing is done at all */
+        d = off; d.peq.pre_db = -3;
+        eng_set_dsp(r->e, &d); eng_sync(r->e, 1000);
+        CHECK(st(r).bit_perfect == 0);
+        eng_set_dsp(r->e, &off); eng_sync(r->e, 1000);
+        CHECK(st(r).bit_perfect == 1);
+        rig_free(r);
+    }
+
+    r = rig_new(0);     /* DSD as PCM, plain and 6 dB louder */
+    track(r, 1, 2822400, 2, 352800, -1, 0, 4);
+    queue(r, 1, q, 0);
+    eng_play(r->e);
+    CHECK(wait_ev(r, ENG_EV_END, 1, 5000));
+    n = fake_heard(r->o, &f);
+    CHECK(n == 88200);
+    plain = calloc((size_t)n + 1, 8);
+    if (!plain) exit(2);
+    memcpy(plain, f, (size_t)n * 8);
+    rig_free(r);
+    r = rig_new(0);
+    track(r, 1, 2822400, 2, 352800, -1, 0, 4);
+    queue(r, 1, q, 0);
+    d = off; d.dsd_gain = 6;
+    eng_set_dsp(r->e, &d);
+    eng_play(r->e);
+    CHECK(wait_ev(r, ENG_EV_END, 1, 5000) && st(r).bit_perfect == 0);
+    CHECK(fake_heard(r->o, &f) == n);
+    for (i = 0; i < 2 * n; i++) bad += fabs(f[i] - pow(10, 0.3) * plain[i]) > 300;
+    CHECK(bad == 0);
+    rig_free(r);
+    free(plain);
+
+    r = rig_new(20);    /* changed while it plays: goes on at the same place */
+    track(r, 1, 2822400, 2, 352800 * 60, -1, 0, 4);
+    queue(r, 1, q, 0);
+    eng_play(r->e);
+    CHECK(wait_pos(r, 5000, 3000));
+    eng_set_dsp(r->e, &d); eng_sync(r->e, 3000);
+    CHECK(wait_state(r, ENG_PLAYING, 2000) && st(r).position_ms >= 5000 && st(r).position_ms < 30000 && st(r).bit_perfect == 0);
+    rig_free(r);
+}
+
 static void t_dsp_limit(void)
 {
     rig *r = rig_new(0);
@@ -978,7 +1049,7 @@ static void t_stress(int seconds)
         case 13: eng_move(r->e, (int)((x >> 9) % 12), (int)((x >> 13) % 12)); break;
         case 14: eng_set_modes(r->e, x >> 9 & 1, (eng_repeat)((x >> 10) % 3), (x >> 12 & 3) != 0, x >> 14 & 1 ? 100 : 0); break;
         case 15: d.eq_on = x >> 9 & 1; d.eq[(x >> 10) % 10] = (int16_t)((int)(x >> 14) % 120); d.replaygain = (x >> 9) % 3; eng_set_dsp(r->e, &d); break;
-        case 16: d.speed = x >> 9 & 1 ? 150 : 100; eng_set_dsp(r->e, &d); break;
+        case 16: d.speed = x >> 9 & 1 ? 150 : 100; d.dsd_gain = (x >> 10) % 7; d.crossfeed = x >> 14 & 3; d.peq.n = x >> 16 & 1; d.peq.b[0] = (eng_peq_band){ 1, 300, 6, 2 }; eng_set_dsp(r->e, &d); break;
         case 17: eng_reroute(r->e, x >> 9 & 1 ? PORT_HEADPHONE : PORT_BLUETOOTH, NULL, x >> 10 & 1); break;
         case 18: if (x >> 9 & 1) eng_release(r->e); else eng_stop(r->e); break;
         case 19: if (x >> 9 & 1) { eng_set_queue(r->e, q, 12, (int)((x >> 10) % 12)); eng_play(r->e); } break;
@@ -992,7 +1063,7 @@ static void t_stress(int seconds)
     fake_fail_write(r->o, -1, 0);
     while (eng_stop(r->e) < 0) usleep(1000);
     while (eng_reroute(r->e, PORT_HEADPHONE, NULL, 0) < 0) usleep(1000);
-    d.speed = 100; d.eq_on = 0; d.replaygain = 0;
+    d.speed = 100; d.eq_on = 0; d.replaygain = 0; d.crossfeed = 0; d.peq.n = 0;
     while (eng_set_dsp(r->e, &d) < 0) usleep(1000);
     eng_set_modes(r->e, 0, ENG_REPEAT_OFF, 1, 0);
     CHECK(eng_sync(r->e, 10000) == CORE_OK);   /* or an end from before counts as the new one */
@@ -1123,7 +1194,7 @@ int main(int argc, char **argv)
         { "gapless", t_gapless }, { "rates", t_rates }, { "pause", t_pause_exact }, { "position", t_position }, { "seek", t_seek },
         { "skip", t_skip }, { "edit", t_edit_late }, { "repeat", t_repeat }, { "shuffle", t_shuffle }, { "bad", t_bad_files },
         { "card", t_card_gone }, { "output", t_output_fails }, { "slow", t_slow_decoder }, { "cue", t_cue }, { "resample", t_resampled },
-        { "dsd", t_dsd }, { "live", t_live }, { "route", t_route }, { "sound", t_sound }, { "limit", t_dsp_limit },
+        { "dsd", t_dsd }, { "live", t_live }, { "route", t_route }, { "sound", t_sound }, { "extras", t_extras }, { "limit", t_dsp_limit },
         { "underrun", t_underrun }, { "screen", t_screen },
         { "hurry", t_hurry }, { "full", t_full }, { "gonejump", t_gone_and_jump }, { "url", t_url }, { "model", t_model }, { "args", t_args }
     };

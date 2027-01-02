@@ -64,30 +64,35 @@ int  eng_q_prev(const eng_queue *q, int i, eng_repeat rep);
 
 #define ENG_DSP_MAX_RATE 96000u
 #define ENG_DSP_BLOCK    2048          /* frames in one eng_dsp_run */
-#define ENG_SECTIONS     (CFG_EQ_BANDS + 13)
+#define ENG_DSP_FADE     1024          /* frames in which a changed plan takes over */
+#define ENG_SECTIONS     (CFG_EQ_BANDS + 13 + ENG_PEQ_BANDS)
 
-typedef struct eng_section { uint8_t type; float f, q, a; } eng_section;  /* a = 10^(dB/40) */
+typedef struct eng_section { uint8_t type, no; float f, q, a; } eng_section;  /* no: which slider, band or filter. a = 10^(dB/40) */
 
 /* Made by the control thread: everything that needs pow() and does not depend on the rate. */
 typedef struct eng_dsp_plan {
     int         n;
     float       pre;         /* linear, 1 or less */
+    float       pre_32k;     /* the same at 32 kHz: a band near the top is left out there, also one that cuts, so the rest may need more */
     float       width;       /* 1 is unchanged */
+    float       cross;       /* crossfeed, 0 is none */
     uint8_t     replaygain;
     eng_section s[ENG_SECTIONS];
 } eng_dsp_plan;
 
 typedef struct eng_bank {
     int     n;
-    float   pre, width;
-    uint8_t key[ENG_SECTIONS], svf[ENG_SECTIONS];
+    float   pre, width, cross;
+    float   lp, lp_z;                  /* crossfeed: its one low-pass */
+    uint32_t key[ENG_SECTIONS];
+    uint8_t svf[ENG_SECTIONS];
     float   c[ENG_SECTIONS][6];        /* biquad: b0 b1 b2 a1 a2. svf: a1 a2 a3 m0 m1 m2 */
     float   z[ENG_SECTIONS][4];        /* left, right: two each */
 } eng_bank;
 
 typedef struct eng_dsp_state {
     eng_bank bank[2];
-    int      cur, fade;                /* fade: bank[!cur] takes over during the next block */
+    int      cur, fade;                /* fade: frames until bank[!cur] has taken over */
     float    gain;                     /* gain at the end of the last block */
     uint32_t rate;
     float    a[ENG_DSP_BLOCK * 2], b[ENG_DSP_BLOCK * 2];
@@ -95,11 +100,10 @@ typedef struct eng_dsp_state {
 
 void  eng_dsp_make_plan(eng_dsp_plan *p, const eng_dsp *d);
 void  eng_dsp_reset(eng_dsp_state *s, const eng_dsp_plan *p, uint32_t rate, float gain);
-void  eng_dsp_change(eng_dsp_state *s, const eng_dsp_plan *p);   /* crossfades in one block */
+void  eng_dsp_change(eng_dsp_state *s, const eng_dsp_plan *p);   /* crossfades. Not while s->fade */
 int   eng_dsp_idle(const eng_dsp_state *s, float gain);          /* 1: samples would not change */
 void  eng_dsp_run(eng_dsp_state *s, const int32_t *in, int32_t *out, int n, float gain);
 float eng_rg_gain(const core_replaygain *rg, int mode);          /* linear */
-float eng_plan_peak_db(const eng_dsp_plan *p);                   /* highest boost of all sections together */
 /* fixed-point twin of one section, only to compare speed (test/bench_dsp.c) */
 void  eng_biquad_q28(int32_t *x, int n, const int32_t c[5], int32_t z[8]);
 void  eng_biquad_float(float *x, int n, const float c[5], float z[4]);
@@ -137,6 +141,7 @@ typedef struct eng_pipe_key {
     uint8_t     channels;
     uint8_t     mode;                /* out_mode */
     uint16_t    speed;
+    uint32_t    dsd_gain;            /* dB, only for DSD to PCM */
 } eng_pipe_key;
 
 typedef struct eng_pipe eng_pipe;

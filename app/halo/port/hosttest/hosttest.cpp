@@ -461,6 +461,8 @@ struct Snap {
 // Round 15 settings test hooks (ui2_screens_settings.cpp, C linkage).
 extern "C" int ui2_settings_test_row_rect(const char *key, int *x, int *y, int *w, int *h);
 extern "C" int ui2_group_settings_bar_dimmed(const Ui2App &app, const Ui2Page &page);
+// Line Out warning dialog hook (ui2_screens_now.cpp, C linkage).
+extern "C" int ui2_now_output_confirm(void);
 static void r15_check_inset_label(const char *what, const Snap &s, Ui2TextStyle st,
                                   const char *txt, int baseline, bool white = false);
 
@@ -7434,15 +7436,11 @@ static void check_round9_rows_and_lazy(void) {
     check(dark_count(s, 40, row_y + 46, 320, row_y + 61, 185) == 0,
           "Switch Off one-line row has a second text line");
   }
-  // Replay Gain in Sound: single line title centred too (after scrolling to the end).
-  state_ok("settings_sound");
+  // Replay Gain in Sound: single line title centred too.
+  state_ok("sound_middle");
   {
-    for (int i = 0; i < 3; i++) {
-      drag(180, 460, 180, 60, 12, true);
-      settle();
-    }
     Snap s = take_snap();
-    // Group 2 row 6 at 446 - max_scroll 377 = 69..132.
+    // Group 2 row 6 at 446 - scroll 377 = 69..132.
     const int row_y = 69;
     int ymin = 0, ymax = 0, ink = 0;
     ink_bbox_y(s, 20, row_y + 2, 300, row_y + 61, 185, &ymin, &ymax, &ink);
@@ -12147,7 +12145,7 @@ static void check_round12_sound(void) {
     drag(g.center_x, 105, target_x, 105, 10, true);
     settle();
   };
-  // First screen unchanged: rows 0..7 only; sound_bottom still 857.
+  // First screen unchanged: rows 0..7 only. sound_middle: the fourth card at the lower edge.
   state_ok("settings_sound");
   {
     Snap s0 = take_snap();
@@ -12157,7 +12155,7 @@ static void check_round12_sound(void) {
     check(r12_min_ink_luma(s0, 20, 446 + 27, 240, 446 + 50) < 80,
           "Sound first-screen Replay Gain not normal dark");
   }
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   {
     Snap s = take_snap();
     check(halo_music_ui_screen_current() == 18, "sound_bottom screen=%d",
@@ -12191,7 +12189,7 @@ static void check_round12_sound(void) {
   }
 
   // Row 8 -> Stereo Width slider 0..200 %, drag writes, back returns Sound.
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   tap(180, 240);
   settle();
   {
@@ -12227,7 +12225,7 @@ static void check_round12_sound(void) {
   }
 
   // Row 9 -> Listening Sliders page (mode 19): toggle + 10 tone slider rows.
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   tap(180, 300);
   settle();
   {
@@ -12309,7 +12307,7 @@ static void check_round12_sound(void) {
   }
 
   // Row 10 -> Speed slider 50..200 %.
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   tap(180, 368);
   settle();
   {
@@ -12341,7 +12339,7 @@ static void check_round12_sound(void) {
   }
 
   // Row 11 -> Fade on Skip slider 0..3000 step 100, Off at 0 else N ms.
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   tap(180, 430);
   settle();
   {
@@ -12389,7 +12387,7 @@ static void check_round12_sound(void) {
   hui_setting_set(HUI_SET_SPEED, 125);
   hui_setting_set(HUI_SET_FADE_MS, 500);
   settle();
-  state_ok("sound_bottom");
+  state_ok("sound_middle");
   {
     Snap s = take_snap();
     r12_check_text_ink("Sound sub Width 150%", s, UI2_TS_SUB_SETTINGS, "150%", 20, 258, 298);
@@ -12444,6 +12442,94 @@ static void check_round12_sound(void) {
       check(snap_diff(s, sb_ref) == 0, "sound alias %s pixels differ from sound_bottom (%llu)",
             nm, (unsigned long long)snap_diff(s, sb_ref));
     }
+  }
+
+  // Last card: Headphone EQ, Crossfeed, DSD Gain at y272/336/400. Each opens a list and writes its own setting only.
+  settings_reset_clean();
+  static const struct { const char *title; int y, arg, tap_y, value; const char *sub; } choice[3] = {
+      {"Headphone EQ", 272, HUI_SET_HEADPHONE_EQ, 136, 1, "Big closed ones"},
+      {"Crossfeed", 336, HUI_SET_CROSSFEED, 200, 2, "Medium"},
+      {"DSD Gain", 400, HUI_SET_DSD_GAIN, 456, 6, "6 dB"}};
+  for (const auto &c : choice) {
+    state_ok("sound_bottom");
+    Snap s = take_snap();
+    r12_check_text_ink("Sound last card title", s, UI2_TS_ROW, c.title, 20, c.y + 27, 298);
+    r12_check_text_ink("Sound last card Off", s, UI2_TS_SUB_SETTINGS, "Off", 20, c.y + 50, 298);
+    tap(180, c.y + 32);
+    settle();
+    Ui2Page *p = ui2_nav_top();
+    check(p && p->screen == 18 && p->launch.mode == 21 && p->launch.arg == c.arg && strcmp(p->title, c.title) == 0,
+          "%s row open wrong title='%s'", c.title, p ? p->title : "?");
+    check_damage_clean(c.title);
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    if (c.arg == HUI_SET_HEADPHONE_EQ) {   // a file that cannot be used is grey and does nothing
+      tap(180, 200);
+      settle();
+      settings_snapshot_all(after);
+      check(settings_only_changed(before, after) == -1, "a damaged EQ file was chosen");
+    }
+    tap(180, c.tap_y);
+    settle();
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == c.arg && hui_setting_get((uint8_t)c.arg) == c.value,
+          "%s choice wrong (changed=%d val=%d)", c.title, settings_only_changed(before, after),
+          (int)hui_setting_get((uint8_t)c.arg));
+    state_ok("sound_bottom");
+    r12_check_text_ink("Sound last card value", take_snap(), UI2_TS_SUB_SETTINGS, c.sub, 20, c.y + 50, 298);
+    hui_setting_set((uint8_t)c.arg, 0);
+  }
+  // Back from a list the row fades from blue. Nothing outside the card changes, in no frame.
+  for (const auto &c : choice) {
+    state_ok("sound_bottom");
+    const Snap rest = take_snap();
+    tap(180, c.y + 32);
+    settle();
+    ui2_nav_back(true);
+    for (int i = 0; i < 80 && ui2_app().trans_mode != UI2_TRANS_NONE; i++) frame_once();
+    int outside = 0, blue = 0;
+    for (int i = 0; i < 30; i++) {
+      const Snap now = take_snap();
+      for (int y = 44; y < 480; y++)
+        for (int x = 0; x < 360; x++) {
+          const bool diff = now.fb[y * 360 + x] != rest.fb[y * 360 + x];
+          if (diff && (x < 4 || x >= 356 || y < c.y - 4 || y >= c.y + 68)) outside++;
+          else if (diff) blue++;
+        }
+      check_damage_clean("row fade after back");
+      frame_once();
+    }
+    check(outside == 0 && blue > 0, "%s fade after back: %d px outside the row, %d inside", c.title, outside, blue);
+    check(snap_diff(take_snap(), rest) == 0, "%s fade after back does not end at rest", c.title);
+  }
+  // Back twice while the slide to Home still runs: Home stays.
+  {
+    state_ok("home");
+    ui2_nav_push(UI2_SCR_SETTINGS, nullptr, false);
+    settle();
+    ui2_nav_pop(true);
+    frame_once();
+    ui2_nav_pop(true);
+    settle();
+    check(ui2_nav_depth() == 0 && ui2_nav_top() && ui2_nav_top()->screen == UI2_SCR_HOME, "back twice left Home, depth=%d",
+          ui2_nav_depth());
+  }
+  // A swipe that starts on one of these rows scrolls. It opens nothing and chooses nothing.
+  {
+    int32_t before[HUI_SET_COUNT], after[HUI_SET_COUNT];
+    settings_snapshot_all(before);
+    state_ok("sound_bottom");
+    drag(180, 300, 180, 430, 10, true);
+    settle();
+    check(ui2_nav_top() && ui2_nav_top()->launch.mode == 10, "a swipe opened a row of the last Sound card");
+    check_damage_clean("Sound last card swipe");
+    state_ok("dsd_gain");
+    drag(180, 456, 180, 300, 10, true);
+    settle();
+    check(ui2_nav_top() && ui2_nav_top()->launch.mode == 21, "a swipe left the DSD Gain page");
+    check_damage_clean("DSD Gain swipe");
+    settings_snapshot_all(after);
+    check(settings_only_changed(before, after) == -1, "a swipe changed a sound setting");
   }
   settings_reset_clean();
 }
@@ -18179,7 +18265,14 @@ static void check_round14_output(void) {
     int y0, rows_y0, fy;
     geom(3, &y0, &rows_y0, &fy);
     r11_tap_frames(180, rows_y0 + 52 * 2 + 28);  // Line Out
+    check(ui2_now_output_confirm() == 1, "fail test Line Out row did not open dialog");
     hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_IDLE && st.port == HUI_PORT_HEADPHONE,
+          "fail test Line Out row called hui_output before Use (state=%d port=%d)",
+          (int)st.state, (int)st.port);
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "fail test Use Line Out did not close dialog");
     hui_get_output(&st);
     check(st.state == HUI_OUT_WORKING && st.wanted == HUI_PORT_LINEOUT,
           "fail test working status state=%d wanted=%d", (int)st.state, (int)st.wanted);
@@ -18259,7 +18352,14 @@ static void check_round14_output(void) {
     int y0, rows_y0, fy;
     geom(3, &y0, &rows_y0, &fy);
     r11_tap_frames(180, rows_y0 + 52 * 2 + 28);  // Line Out
+    check(ui2_now_output_confirm() == 1, "timeout test Line Out row did not open dialog");
     hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_IDLE && st.port == HUI_PORT_HEADPHONE,
+          "timeout test Line Out row called hui_output before Use (state=%d port=%d)",
+          (int)st.state, (int)st.port);
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "timeout test Use Line Out did not close dialog");
     hui_get_output(&st);
     check(st.state == HUI_OUT_WORKING, "timeout test not working (state=%d)", (int)st.state);
     int frames = 0;
@@ -18354,14 +18454,29 @@ static void check_round14_output(void) {
     hui_playback pb;
     hui_get_playback(&pb);
     check(pb.state == HUI_ENG_PLAYING, "lineout test not playing (%d)", (int)pb.state);
-    hui_fake_set_output_jacks(HUI_JACK_BALANCED | HUI_JACK_LINEOUT);
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
     ui2_refresh_services(app);
     hui_fake_set_output_delay_ms(100);
     open_sheet();
     int y0, rows_y0, fy;
-    geom(3, &y0, &rows_y0, &fy);
-    r11_tap_frames(180, rows_y0 + 52 * 2 + 28);  // Line Out
+    geom(2, &y0, &rows_y0, &fy);
+    check(y0 == 300, "lineout HEADSET inset top=%d expected 300", y0);
+    Snap ls = take_snap();
+    check_row_label(ls, 2, 0, "Headphones", true, "lineout HEADSET row0");
+    check_row_label(ls, 2, 1, "Line Out", false, "lineout HEADSET row1");
+    check_tick(ls, 2, 0, true, "lineout HEADSET row0");
+    check_tick(ls, 2, 1, false, "lineout HEADSET row1");
+    r11_tap_frames(180, rows_y0 + 52 * 1 + 28);  // Line Out
+    check(ui2_now_output_confirm() == 1, "lineout HEADSET row did not open dialog");
     hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_IDLE && st.port == HUI_PORT_HEADPHONE,
+          "lineout HEADSET row called hui_output before Use (state=%d port=%d)",
+          (int)st.state, (int)st.port);
+    hui_get_playback(&pb);
+    check(pb.state == HUI_ENG_PLAYING, "lineout dialog open paused playback (%d)", (int)pb.state);
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "lineout Use Line Out did not close dialog");
     hui_get_output(&st);
     check(st.state == HUI_OUT_WORKING && st.wanted == HUI_PORT_LINEOUT,
           "lineout working status wrong state=%d wanted=%d", (int)st.state, (int)st.wanted);
@@ -18397,6 +18512,756 @@ static void check_round14_output(void) {
   settings_reset_clean();
   fake_restore_defaults();
   state_ok("home");
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 16 Line Out on the 3.5 mm headset jack + warning dialog
+// ---------------------------------------------------------------------------
+static void check_round16_lineout(void) {
+  logf("\n// ROUND 16 Line Out row on HEADSET jack and warning dialog\n");
+  Ui2App &app = ui2_app();
+  auto geom = [](int n, int *y0, int *rows_y0, int *fy) {
+    *y0 = 404 - 52 * n;  // UI3 7.2 inset card top (no header)
+    *rows_y0 = *y0;
+    *fy = UI2_INSET_CANCEL_Y;  // Cancel card top 416
+  };
+  auto wait_open = [&]() {
+    for (int i = 0; i < 80; i++) {
+      frame_once();
+      if (ui2_app_test_sheet_amount() > 0.999f) break;
+    }
+    check(ui2_app_test_sheet_amount() > 0.999f, "lineout sheet did not open (%.2f)",
+          (double)ui2_app_test_sheet_amount());
+  };
+  auto wait_closed = [&](const char *what) {
+    for (int i = 0; i < 80; i++) {
+      frame_once();
+      if (ui2_app_test_sheet_amount() < 0.001f) break;
+    }
+    check(ui2_app_test_sheet_amount() < 0.001f, "%s: sheet did not close (%.2f)", what,
+          (double)ui2_app_test_sheet_amount());
+    frame_once();
+    frame_once();
+  };
+  auto open_sheet = [&]() {
+    ui2_now_output_sheet_open(app);
+    wait_open();
+  };
+  auto check_row_label = [&](const Snap &s, int n, int i, const char *label, bool current,
+                             const char *what) {
+    int y0, rows_y0, fy;
+    geom(n, &y0, &rows_y0, &fy);
+    const int y = rows_y0 + 52 * i;
+    r15_check_inset_label(what, s, UI2_TS_ROW, label, y + 33);
+    if (current) {
+      int blue = 0;
+      for (int yy = y + 10; yy < y + 43; yy++)
+        for (int x = 30; x < 298; x++) {
+          uint16_t c = s.fb[yy * W + x];
+          if (r8of(c) + 25 < b8of(c) && g8of(c) + 15 < b8of(c)) blue++;
+        }
+      check(blue == 0, "%s: chosen row still uses blue words (%d px)", what, blue);
+    }
+  };
+  auto check_tick = [&](const Snap &s, int n, int i, bool present, const char *what) {
+    int y0, rows_y0, fy;
+    geom(n, &y0, &rows_y0, &fy);
+    const int y = rows_y0 + 52 * i;
+    const int dk = dark_count(s, 300, y + 12, 324, y + 36, 110);
+    if (present) {
+      int op = 0, mat = 0;
+      sprite_solid_match(s, "check_black", 300, y + 12, &op, &mat);
+      check(dk > 10 && op > 5 && mat * 4 >= op * 3, "%s: tick missing row %d (dk=%d %d/%d)",
+            what, i, dk, mat, op);
+    } else {
+      check(dk < 5, "%s: unexpected tick/spinner ink row %d (dk=%d)", what, i, dk);
+    }
+  };
+  auto check_toast_reason = [&](const Snap &s, const char *txt, const char *what) {
+    check(app.toast_showing && strcmp(app.toast_active, txt) == 0,
+          "%s: reason toast missing ('%s' showing=%d)", what, app.toast_active,
+          (int)app.toast_showing);
+    int a = 0, b = 0, c = 0, d = 0, e = 0;
+    int n = r13_luma_bbox(s, 40, 388, 330, 476, 180, 255, &a, &b, &c, &d, &e);
+    check(n > 30, "%s: reason toast text ink missing for '%s' (%d)", what, txt, n);
+  };
+  auto idle_clean = [](const char *what) {
+    IdleRes idle = idle_frames(12);
+    g_idle_frames += 12;
+    g_idle_live_states++;
+    if (idle.dirty_frames) g_idle_live_dirty++;
+    check(idle.bands == 0 && idle.dirty_frames == 0 && idle.presents == 0,
+          "%s: idle 12f not clean bands=%u dirty=%u p=%u", what, idle.bands, idle.dirty_frames,
+          idle.presents);
+  };
+
+  // ---- 1. Row visibility: HEADSET (3.5 mm) alone shows Headphones + Line
+  // Out, not Balanced; HEADSET|BALANCED shows all three; old LINEOUT bit still
+  // works; BALANCED alone has no Line Out row.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    check(y0 == 300 && rows_y0 == 300 && fy == 416,
+          "HEADSET inset geometry top=%d rows=%d cancel=%d expected 300/300/416", y0, rows_y0, fy);
+    Snap s = take_snap();
+    save_png(g_out + "/r16_lineout_rows_headset.png", s.fb);
+    check_row_label(s, 2, 0, "Headphones", true, "HEADSET row0");
+    check_row_label(s, 2, 1, "Line Out", false, "HEADSET row1");
+    check_tick(s, 2, 0, true, "HEADSET row0");
+    check_tick(s, 2, 1, false, "HEADSET row1");
+    // Current Headphones row closes with no dialog and no hui_output.
+    r11_tap_frames(180, rows_y0 + 28);
+    wait_closed("HEADSET current row close");
+    check(ui2_now_output_confirm() == 0, "current Headphones row opened Line Out dialog");
+    hui_output_status os;
+    hui_get_output(&os);
+    check(os.state == HUI_OUT_IDLE && os.port == HUI_PORT_HEADPHONE &&
+              app.pb.port == HUI_PORT_HEADPHONE,
+          "current Headphones row called hui_output (state=%d port=%d pb=%d)", (int)os.state,
+          (int)os.port, (int)app.pb.port);
+    check(!app.toast_showing, "current Headphones row showed a toast");
+    check_damage_clean("HEADSET current row closed");
+    idle_clean("HEADSET current row closed");
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET | HUI_JACK_BALANCED);
+    ui2_refresh_services(app);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(3, &y0, &rows_y0, &fy);
+    check(y0 == 248, "HEADSET|BALANCED inset top=%d expected 248", y0);
+    Snap s = take_snap();
+    save_png(g_out + "/r16_lineout_rows_headset_balanced.png", s.fb);
+    check_row_label(s, 3, 0, "Headphones", true, "HEADSET|BALANCED row0");
+    check_row_label(s, 3, 1, "Balanced 2.5 mm", false, "HEADSET|BALANCED row1");
+    check_row_label(s, 3, 2, "Line Out", false, "HEADSET|BALANCED row2");
+    check_tick(s, 3, 0, true, "HEADSET|BALANCED row0");
+    check_tick(s, 3, 1, false, "HEADSET|BALANCED row1");
+    check_tick(s, 3, 2, false, "HEADSET|BALANCED row2");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("HEADSET|BALANCED cancel");
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_LINEOUT);
+    ui2_refresh_services(app);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    check(y0 == 300, "LINEOUT-only inset top=%d expected 300", y0);
+    Snap s = take_snap();
+    check_row_label(s, 2, 0, "Headphones", true, "LINEOUT-only row0");
+    check_row_label(s, 2, 1, "Line Out", false, "LINEOUT-only row1");
+    check_tick(s, 2, 0, true, "LINEOUT-only row0");
+    check_tick(s, 2, 1, false, "LINEOUT-only row1");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("LINEOUT-only cancel");
+    // Both bits set still produce a single Line Out row.
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("now_playing_paused");
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET | HUI_JACK_LINEOUT);
+    ui2_refresh_services(app);
+    open_sheet();
+    geom(2, &y0, &rows_y0, &fy);
+    check(y0 == 300, "HEADSET|LINEOUT inset top=%d expected 300 (no duplicate row)", y0);
+    Snap sb = take_snap();
+    check_row_label(sb, 2, 1, "Line Out", false, "HEADSET|LINEOUT row1");
+    check_tick(sb, 2, 1, false, "HEADSET|LINEOUT row1");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("HEADSET|LINEOUT cancel");
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_BALANCED);
+    ui2_refresh_services(app);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    check(y0 == 300, "BALANCED-only inset top=%d expected 300 (no Line Out row)", y0);
+    Snap s = take_snap();
+    check_row_label(s, 2, 0, "Headphones", true, "BALANCED-only row0");
+    check_row_label(s, 2, 1, "Balanced 2.5 mm", false, "BALANCED-only row1");
+    check_tick(s, 2, 1, false, "BALANCED-only row1");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("BALANCED-only cancel");
+  }
+
+  // ---- 2. Tap non-current Line Out row with HEADSET: dialog opens, no
+  // hui_output, hook=1; visual/veil/card/text/buttons; Cancel closes dialog
+  // only (pixel-identical sheet, old tick, old output status/port, no toast).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(900);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    Snap sheet_before = take_snap();
+    hui_output_status os0;
+    hui_get_output(&os0);
+    check(os0.state == HUI_OUT_IDLE && os0.port == HUI_PORT_HEADPHONE &&
+              os0.wanted == HUI_PORT_OFF,
+          "lineout pre-dialog status wrong state=%d port=%d wanted=%d", (int)os0.state,
+          (int)os0.port, (int)os0.wanted);
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // Line Out row1
+    check(ui2_now_output_confirm() == 1, "Line Out row tap did not open dialog");
+    hui_get_output(&os0);
+    check(os0.state == HUI_OUT_IDLE && os0.port == HUI_PORT_HEADPHONE &&
+              os0.wanted == HUI_PORT_OFF,
+          "Line Out row tap called hui_output (state=%d port=%d wanted=%d)", (int)os0.state,
+          (int)os0.port, (int)os0.wanted);
+    check(app.pb.port == HUI_PORT_HEADPHONE, "Line Out row tap changed playback port (%d)",
+          (int)app.pb.port);
+    check(!app.toast_showing, "Line Out row tap showed a toast");
+    check(ui2_app_test_sheet_amount() > 0.99f && halo_music_ui_screen_current() == 17,
+          "Line Out row tap closed sheet/left NP (amount=%.2f cur=%d)",
+          (double)ui2_app_test_sheet_amount(), halo_music_ui_screen_current());
+    Snap dlg = take_snap();
+    save_png(g_out + "/r16_lineout_dialog.png", dlg.fb);
+    // Backdrop veil over the sheet: everything outside the card gets darker.
+    uint64_t changed = snap_diff(sheet_before, dlg);
+    long l_before = 0, l_after = 0;
+    int l_n = 0;
+    for (int y = 32; y < 140; y++)
+      for (int x = 0; x < W; x++) {
+        l_before += luma(sheet_before.fb[y * W + x]);
+        l_after += luma(dlg.fb[y * W + x]);
+        l_n++;
+      }
+    check(changed > 50000, "Line Out dialog did not change the sheet (%llu px)",
+          (unsigned long long)changed);
+    check(l_n > 0 && l_after * 100 < l_before * 65,
+          "Line Out dialog veil not darkening backdrop (%ld -> %ld over %d px)", l_before,
+          l_after, l_n);
+    logf("// r16 lineout dialog veil: changed=%llu above_luma %ld -> %ld\n",
+         (unsigned long long)changed, l_n ? l_before / l_n : -1, l_n ? l_after / l_n : -1);
+    check(snap_diff_region(sheet_before, dlg, 0, 141, 21, 341) > 500,
+          "Line Out dialog left side backdrop not veiled");
+    check(snap_diff_region(sheet_before, dlg, 0, 342, W, 480) > 500,
+          "Line Out dialog below backdrop not veiled");
+    // Dialog card navy pixels inside 22,141 316x200 (and not outside).
+    int navy_in = 0, navy_out = 0;
+    for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++) {
+        uint16_t c = dlg.fb[y * W + x];
+        if (b8of(c) > r8of(c) + 20 && luma(c) < 160) {
+          if (x >= 22 && x <= 337 && y >= 141 && y <= 340 && luma(c) > 20) navy_in++;
+          else navy_out++;
+        }
+      }
+    check(navy_in > 20000, "Line Out dialog card pixels missing (%d)", navy_in);
+    check(navy_out < 500, "Line Out dialog card pixels outside card (%d)", navy_out);
+    // Card width at y=180 (inside the card above the title; the dialog 9-slice
+    // has 16 px transparent shadow padding, so the visible card is 40..319).
+    int rowmin = W, rowmax = -1, rown = 0;
+    for (int x = 0; x < W; x++) {
+      uint16_t c = dlg.fb[180 * W + x];
+      if (b8of(c) > r8of(c) + 20 && luma(c) < 160) {
+        rown++;
+        if (x < rowmin) rowmin = x;
+        if (x > rowmax) rowmax = x;
+      }
+    }
+    logf("// r16 lineout dialog card: navy_in=%d navy_out=%d row180 x=%d..%d n=%d\n", navy_in,
+         navy_out, rowmin, rowmax, rown);
+    check(rown > 250 && rowmin >= 38 && rowmin <= 46 && rowmax >= 313 && rowmax <= 323,
+          "Line Out dialog card row180 wrong x=%d..%d n=%d", rowmin, rowmax, rown);
+    // Text ink via r12 helper: title, both warning lines, both button labels.
+    r12_check_bright_text("lineout dialog title", dlg, UI2_TS_DIALOG, "Line Out", 52, 184, 308,
+                          212, 180, 12, 200);
+    r12_check_bright_text("lineout dialog line1", dlg, UI2_TS_DIALOG_S,
+                          "Full volume, for amplifiers only.", 52, 212, 308, 233, 180, 12, 200);
+    r12_check_bright_text("lineout dialog line2", dlg, UI2_TS_DIALOG_S,
+                          "Take earphones off first.", 52, 233, 308, 253, 180, 12, 200);
+    r12_check_bright_text("lineout Cancel label", dlg, UI2_TS_BUTTON, "Cancel", 46, 277, 176,
+                          304, 111, 10, 200);
+    r12_check_bright_text("lineout Use Line Out label", dlg, UI2_TS_BUTTON, "Use Line Out", 184,
+                          277, 314, 304, 249, 10, 200);
+    int navy_btn = 0, red_btn = 0;
+    for (int y = 269; y < 317; y++) {
+      for (int x = 46; x < 176; x++) {
+        uint16_t c = dlg.fb[y * W + x];
+        if (b8of(c) > r8of(c) + 20 && luma(c) < 180) navy_btn++;
+      }
+      for (int x = 184; x < 314; x++) {
+        uint16_t c = dlg.fb[y * W + x];
+        if (r8of(c) > b8of(c) + 40 && r8of(c) > g8of(c) + 20) red_btn++;
+      }
+    }
+    check(navy_btn > 1500, "Line Out Cancel navy button missing (%d px)", navy_btn);
+    check(red_btn > 1500, "Line Out red Use Line Out button missing (%d px)", red_btn);
+    // Cancel closes the dialog only: sheet still open, old tick, old output.
+    r11_tap_frames(111, 293);  // Cancel
+    settle();
+    check(ui2_now_output_confirm() == 0, "Line Out dialog Cancel did not close hook");
+    check(ui2_app_test_sheet_amount() > 0.99f && halo_music_ui_screen_current() == 17,
+          "Line Out dialog Cancel closed sheet/left NP (amount=%.2f cur=%d)",
+          (double)ui2_app_test_sheet_amount(), halo_music_ui_screen_current());
+    hui_get_output(&os0);
+    check(os0.state == HUI_OUT_IDLE && os0.port == HUI_PORT_HEADPHONE &&
+              os0.wanted == HUI_PORT_OFF,
+          "Line Out dialog Cancel changed output (state=%d port=%d wanted=%d)", (int)os0.state,
+          (int)os0.port, (int)os0.wanted);
+    check(app.pb.port == HUI_PORT_HEADPHONE && !app.toast_showing,
+          "Line Out dialog Cancel changed playback port/toast");
+    Snap after_cancel = take_snap();
+    check(snap_diff(sheet_before, after_cancel) == 0,
+          "Line Out dialog Cancel not pixel-identical to sheet before dialog (%llu)",
+          (unsigned long long)snap_diff(sheet_before, after_cancel));
+    check_tick(after_cancel, 2, 0, true, "cancel old tick row0");
+    check_tick(after_cancel, 2, 1, false, "cancel old tick row1");
+    check_damage_clean("lineout dialog cancel");
+    idle_clean("lineout dialog cancel");
+    // Sheet Cancel then closes normally.
+    r11_tap_frames(180, fy + 28);
+    wait_closed("lineout sheet cancel after dialog");
+    check(ui2_now_output_confirm() == 0, "sheet cancel after dialog left hook set");
+    check_damage_clean("lineout sheet closed after cancel");
+    idle_clean("lineout sheet closed after cancel");
+  }
+
+  // ---- 3. Modal dialog: outside/body/sheet/app bar taps are all no-ops and
+  // none closes the sheet, changes output or reopens the dialog.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(900);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    r11_tap_frames(180, rows_y0 + 52 + 28);
+    check(ui2_now_output_confirm() == 1, "modal setup did not open dialog");
+    Snap dlg_base = take_snap();
+    hui_output_status os_ref;
+    hui_get_output(&os_ref);
+    static const struct { const char *what; int x, y; } noops[] = {
+        {"outside above", 180, 100},      {"outside left", 10, 240},
+        {"outside right", 350, 240},      {"outside below", 180, 346},
+        {"dialog body top", 180, 160},    {"dialog body middle", 180, 240},
+        {"dialog body bottom", 180, 330}, {"sheet Line Out row", 180, rows_y0 + 52 + 28},
+        {"sheet Cancel card", 180, fy + 28}, {"app bar back", 30, 16},
+        {"app bar title", 180, 16},       {"app bar right", 330, 16}};
+    for (const auto &p : noops) {
+      r11_tap_frames(p.x, p.y);
+      settle();
+      check(ui2_now_output_confirm() == 1, "modal %s closed dialog", p.what);
+      hui_output_status os;
+      hui_get_output(&os);
+      check(os.state == HUI_OUT_IDLE && os.port == HUI_PORT_HEADPHONE &&
+                os.wanted == HUI_PORT_OFF,
+            "modal %s changed output (state=%d port=%d wanted=%d)", p.what, (int)os.state,
+            (int)os.port, (int)os.wanted);
+      check(app.pb.port == HUI_PORT_HEADPHONE && !app.toast_showing,
+            "modal %s changed playback/toast", p.what);
+      check(ui2_app_test_sheet_amount() > 0.99f && halo_music_ui_screen_current() == 17,
+            "modal %s closed sheet/left NP (amount=%.2f cur=%d)", p.what,
+            (double)ui2_app_test_sheet_amount(), halo_music_ui_screen_current());
+      check(snap_diff(dlg_base, take_snap()) == 0, "modal %s changed picture (%llu)", p.what,
+            (unsigned long long)snap_diff(dlg_base, take_snap()));
+    }
+    // Dialog Cancel still works after all no-ops, then sheet Cancel closes.
+    r11_tap_frames(111, 293);
+    settle();
+    check(ui2_now_output_confirm() == 0, "modal Cancel did not close dialog");
+    check(ui2_app_test_sheet_amount() > 0.99f, "modal Cancel closed sheet");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("modal sheet cancel");
+    check_damage_clean("lineout modal closed");
+    idle_clean("lineout modal closed");
+  }
+
+  // ---- 4. Drag release on both dialog buttons clears the arm, keeps the
+  // dialog open with no hui_output and restores baseline idle/damage clean.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(900);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    r11_tap_frames(180, rows_y0 + 52 + 28);
+    check(ui2_now_output_confirm() == 1, "drag setup did not open dialog");
+    settle();
+    Snap dlg_base = take_snap();
+    struct { const char *name; int x, y; } btns[] = {{"Cancel", 111, 293},
+                                                     {"Use Line Out", 249, 293}};
+    for (const auto &b : btns) {
+      touch_down_xy(b.x, b.y);
+      for (int i = 0; i < 10; i++) frame_once();
+      Snap pressed = take_snap();
+      check(ui2_press_shown(), "lineout %s drag test did not show pressed look", b.name);
+      for (int i = 1; i <= 8; i++) {
+        touch_move_xy(b.x + 8 * i, b.y + (b.x < 180 ? 0 : 4 * i));
+        frame_once();
+      }
+      touch_up_xy(b.x + 64, b.y + (b.x < 180 ? 0 : 32));
+      frame_once();
+      frame_once();
+      settle();
+      check(ui2_now_output_confirm() == 1, "lineout %s drag release closed dialog", b.name);
+      hui_output_status os;
+      hui_get_output(&os);
+      check(os.state == HUI_OUT_IDLE && os.port == HUI_PORT_HEADPHONE &&
+                app.pb.port == HUI_PORT_HEADPHONE,
+            "lineout %s drag release called hui_output (state=%d port=%d)", b.name,
+            (int)os.state, (int)os.port);
+      check(ui2_app_test_sheet_amount() > 0.99f && !app.toast_showing,
+            "lineout %s drag release closed sheet/toast", b.name);
+      check(snap_diff(dlg_base, take_snap()) == 0,
+            "lineout %s drag release not baseline (%llu)", b.name,
+            (unsigned long long)snap_diff(dlg_base, take_snap()));
+      check_damage_clean("lineout dialog drag release");
+      idle_clean("lineout dialog drag release");
+    }
+    r11_tap_frames(111, 293);
+    settle();
+    check(ui2_now_output_confirm() == 0, "drag test Cancel did not close dialog");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("drag sheet cancel");
+  }
+
+  // ---- 5. Use Line Out (HEADSET only): dialog closes, real switch flow
+  // WORKING spinner/done/PORT closes + tick moves to Line Out; no reopen;
+  // current Line Out row closes with no dialog/no hui_output.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(900);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    Snap sheet0 = take_snap();
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // Line Out row
+    check(ui2_now_output_confirm() == 1, "Use flow Line Out row did not open dialog");
+    hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_IDLE && st.port == HUI_PORT_HEADPHONE,
+          "Use flow row tap called hui_output early (state=%d port=%d)", (int)st.state,
+          (int)st.port);
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "Use Line Out did not close dialog");
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_WORKING && st.wanted == HUI_PORT_LINEOUT &&
+              st.port == HUI_PORT_HEADPHONE && st.error == 0,
+          "Use Line Out working status wrong state=%d wanted=%d port=%d err=%d", (int)st.state,
+          (int)st.wanted, (int)st.port, (int)st.error);
+    check(ui2_app_test_sheet_amount() > 0.99f && !app.toast_showing,
+          "Use Line Out closed sheet/showed toast early");
+    Snap w0 = take_snap();
+    save_png(g_out + "/r16_lineout_working.png", w0.fb);
+    const uint64_t wdiff = snap_diff(sheet0, w0);
+    logf("// r16 lineout working vs sheet before dialog: diff=%llu\n", (unsigned long long)wdiff);
+    check(wdiff > 20, "Use Line Out working screen did not change (%llu)",
+          (unsigned long long)wdiff);
+    check_tick(w0, 2, 0, true, "lineout working old tick");
+    const int pending_y = rows_y0 + 52;
+    const int dk = dark_count(w0, 300, pending_y + 12, 324, pending_y + 36, 150);
+    check(dk > 10, "lineout working spinner missing on pending row (dk=%d)", dk);
+    for (int i = 0; i < 12; i++) frame_once();
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_WORKING && st.port == HUI_PORT_HEADPHONE &&
+              ui2_app_test_sheet_amount() > 0.99f && !app.toast_showing &&
+              ui2_now_output_confirm() == 0,
+          "lineout working did not stay working/open (state=%d port=%d amount=%.2f hook=%d)",
+          (int)st.state, (int)st.port, (double)ui2_app_test_sheet_amount(),
+          ui2_now_output_confirm());
+    bool done = false;
+    for (int i = 0; i < 80; i++) {
+      frame_once();
+      hui_get_output(&st);
+      if (st.state == HUI_OUT_DONE) {
+        done = true;
+        break;
+      }
+    }
+    check(done && st.wanted == HUI_PORT_LINEOUT && st.port == HUI_PORT_LINEOUT &&
+              st.error == 0,
+          "lineout Use never completed (done=%d state=%d wanted=%d port=%d err=%d)", (int)done,
+          (int)st.state, (int)st.wanted, (int)st.port, (int)st.error);
+    wait_closed("lineout Use done close");
+    settle();
+    hui_playback pb;
+    hui_get_playback(&pb);
+    check(pb.port == HUI_PORT_LINEOUT && app.pb.port == HUI_PORT_LINEOUT,
+          "lineout Use done port not active (pb=%d app=%d)", (int)pb.port, (int)app.pb.port);
+    check(ui2_now_output_confirm() == 0, "lineout dialog reopened after success");
+    check_damage_clean("lineout Use done closed");
+    idle_clean("lineout Use done closed");
+    for (int i = 0; i < 20; i++) frame_once();
+    check(ui2_now_output_confirm() == 0 && ui2_app_test_sheet_amount() < 0.01f,
+          "lineout dialog/sheet reopened after success (hook=%d amount=%.2f)",
+          ui2_now_output_confirm(), (double)ui2_app_test_sheet_amount());
+    // Reopen: tick moved to Line Out row1; current Line Out row closes with no
+    // dialog and no hui_output.
+    open_sheet();
+    Snap sc = take_snap();
+    save_png(g_out + "/r16_lineout_current.png", sc.fb);
+    check_row_label(sc, 2, 0, "Headphones", false, "moved tick row0 label");
+    check_row_label(sc, 2, 1, "Line Out", true, "moved tick row1 label");
+    check_tick(sc, 2, 0, false, "moved tick row0");
+    check_tick(sc, 2, 1, true, "moved tick row1");
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_DONE && st.port == HUI_PORT_LINEOUT &&
+              st.wanted == HUI_PORT_LINEOUT,
+          "pre current-row status wrong state=%d port=%d wanted=%d", (int)st.state,
+          (int)st.port, (int)st.wanted);
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // current Line Out row
+    wait_closed("lineout current row close");
+    check(ui2_now_output_confirm() == 0, "current Line Out row opened dialog");
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_DONE && st.port == HUI_PORT_LINEOUT &&
+              st.wanted == HUI_PORT_LINEOUT,
+          "current Line Out row called hui_output/change (state=%d port=%d wanted=%d)",
+          (int)st.state, (int)st.port, (int)st.wanted);
+    check(app.pb.port == HUI_PORT_LINEOUT && !app.toast_showing,
+          "current Line Out row changed playback/toast");
+    check_damage_clean("lineout current row closed");
+    idle_clean("lineout current row closed");
+  }
+
+  // ---- 6. Row tap while output status is already DONE leaves IDLE/DONE
+  // status, port and tick unchanged on Cancel (no hui_output on row tap).
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(0);
+    int rc = hui_output(HUI_PORT_HEADPHONE);
+    check(rc == HUI_OK, "DONE setup hui_output rc=%d", rc);
+    for (int i = 0; i < 4; i++) frame_once();
+    hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_DONE && st.wanted == HUI_PORT_HEADPHONE &&
+              st.port == HUI_PORT_HEADPHONE,
+          "DONE setup status wrong state=%d wanted=%d port=%d", (int)st.state, (int)st.wanted,
+          (int)st.port);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    Snap before = take_snap();
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // Line Out row
+    check(ui2_now_output_confirm() == 1, "DONE row tap did not open dialog");
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_DONE && st.wanted == HUI_PORT_HEADPHONE &&
+              st.port == HUI_PORT_HEADPHONE,
+          "DONE row tap called hui_output (state=%d wanted=%d port=%d)", (int)st.state,
+          (int)st.wanted, (int)st.port);
+    check(app.pb.port == HUI_PORT_HEADPHONE && !app.toast_showing,
+          "DONE row tap changed playback/toast");
+    r11_tap_frames(111, 293);
+    settle();
+    check(ui2_now_output_confirm() == 0, "DONE dialog Cancel did not close dialog");
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_DONE && st.wanted == HUI_PORT_HEADPHONE &&
+              st.port == HUI_PORT_HEADPHONE,
+          "DONE dialog Cancel changed output (state=%d wanted=%d port=%d)", (int)st.state,
+          (int)st.wanted, (int)st.port);
+    check(ui2_app_test_sheet_amount() > 0.99f, "DONE dialog Cancel closed sheet");
+    check(snap_diff(before, take_snap()) == 0, "DONE Cancel not pixel-identical sheet (%llu)",
+          (unsigned long long)snap_diff(before, take_snap()));
+    check_tick(before, 2, 0, true, "DONE old tick row0");
+    check_tick(before, 2, 1, false, "DONE old tick row1");
+    r11_tap_frames(180, fy + 28);
+    wait_closed("DONE sheet cancel");
+    check_damage_clean("lineout DONE cancel");
+    idle_clean("lineout DONE cancel");
+  }
+
+  // ---- 7. Failure on Use Line Out: dialog closes on Use, then FAILED keeps
+  // sheet open, old tick, reason toast; no reopen; idle/damage clean.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(100);
+    hui_fake_set_output_result(HUI_ERR_NOENT);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // Line Out row
+    check(ui2_now_output_confirm() == 1, "fail Line Out row did not open dialog");
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "fail Use Line Out left dialog open");
+    hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_WORKING && st.wanted == HUI_PORT_LINEOUT,
+          "fail working status wrong state=%d wanted=%d", (int)st.state, (int)st.wanted);
+    for (int i = 0; i < 25; i++) {
+      frame_once();
+      hui_get_output(&st);
+      if (st.state == HUI_OUT_FAILED) break;
+    }
+    check(st.state == HUI_OUT_FAILED && st.error == HUI_ERR_NOENT &&
+              st.wanted == HUI_PORT_LINEOUT && st.port == HUI_PORT_HEADPHONE,
+          "fail status wrong state=%d err=%d wanted=%d port=%d", (int)st.state, (int)st.error,
+          (int)st.wanted, (int)st.port);
+    hui_playback pb;
+    hui_get_playback(&pb);
+    check(pb.port == HUI_PORT_HEADPHONE, "fail changed playback port");
+    frame_once();
+    check(ui2_app_test_sheet_amount() > 0.99f, "fail closed sheet");
+    check(ui2_now_output_confirm() == 0, "fail reopened dialog");
+    Snap sf = take_snap();
+    save_png(g_out + "/r16_lineout_failed.png", sf.fb);
+    check_toast_reason(sf, "Not connected", "lineout fail");
+    check_tick(sf, 2, 0, true, "lineout fail old tick");
+    check_tick(sf, 2, 1, false, "lineout fail pending row");
+    for (int i = 0; i < 20; i++) frame_once();
+    check(ui2_now_output_confirm() == 0 && ui2_app_test_sheet_amount() > 0.99f,
+          "lineout fail dialog/sheet changed later (hook=%d amount=%.2f)",
+          ui2_now_output_confirm(), (double)ui2_app_test_sheet_amount());
+    r11_tap_frames(180, fy + 28);
+    wait_closed("lineout fail cancel");
+    ui2_toast_reset(app);
+    app.dirty = true;
+    frame_once();
+    settle();
+    check_damage_clean("lineout fail closed");
+    idle_clean("lineout fail closed");
+  }
+
+  // ---- 8. 5 s timeout on Use Line Out (HEADSET): spinner stops, sheet stays
+  // open old tick, "Timed out" toast, dialog never reopens.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(600000);
+    open_sheet();
+    int y0, rows_y0, fy;
+    geom(2, &y0, &rows_y0, &fy);
+    r11_tap_frames(180, rows_y0 + 52 + 28);  // Line Out row
+    check(ui2_now_output_confirm() == 1, "timeout Line Out row did not open dialog");
+    r11_tap_frames(249, 293);  // Use Line Out
+    check(ui2_now_output_confirm() == 0, "timeout Use Line Out left dialog open");
+    hui_output_status st;
+    hui_get_output(&st);
+    check(st.state == HUI_OUT_WORKING, "lineout timeout test not working (state=%d)",
+          (int)st.state);
+    int frames = 0;
+    for (; frames < 340; frames++) {
+      frame_once();
+      if (app.toast_showing && strcmp(app.toast_active, "Timed out") == 0) break;
+    }
+    logf("// r16 lineout timeout fired after %d frames (expect ~300 for 5 s)\n", frames);
+    check(frames >= 290 && frames <= 320, "lineout timeout fired after %d frames expected ~300",
+          frames);
+    hui_get_output(&st);
+    check(st.port == HUI_PORT_HEADPHONE && st.wanted == HUI_PORT_LINEOUT,
+          "lineout timeout changed port/status (port=%d wanted=%d)", (int)st.port,
+          (int)st.wanted);
+    check(ui2_app_test_sheet_amount() > 0.99f, "lineout timeout closed sheet");
+    check(ui2_now_output_confirm() == 0, "lineout timeout reopened dialog");
+    Snap st_snap = take_snap();
+    save_png(g_out + "/r16_lineout_timeout.png", st_snap.fb);
+    check_toast_reason(st_snap, "Timed out", "lineout timeout");
+    check_tick(st_snap, 2, 0, true, "lineout timeout old tick");
+    check_tick(st_snap, 2, 1, false, "lineout timeout pending row");
+    int slot_diff = 0;
+    for (int i = 0; i < 12; i++) {
+      frame_once();
+      Snap n = take_snap();
+      slot_diff += (int)snap_diff_region(n, st_snap, 300, rows_y0 + 52 + 12, 324,
+                                         rows_y0 + 52 + 36);
+    }
+    check(slot_diff == 0, "lineout timeout spinner kept animating (%d px changed)", slot_diff);
+    r11_tap_frames(180, fy + 28);
+    wait_closed("lineout timeout cancel");
+    ui2_toast_reset(app);
+    app.dirty = true;
+    frame_once();
+    settle();
+    check_damage_clean("lineout timeout closed");
+    idle_clean("lineout timeout closed");
+  }
+
+  // ---- 9. Fake direct provider: HEADSET accepts LINEOUT; old LINEOUT bit
+  // still accepts; BALANCED alone fails HUI_ERR_STATE on HEADPHONE.
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("now_playing_paused");
+  {
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    hui_fake_set_output_delay_ms(0);
+    int rc = hui_output(HUI_PORT_LINEOUT);
+    check(rc == HUI_OK, "fake direct HEADSET hui_output rc=%d", rc);
+    hui_output_status st;
+    for (int i = 0; i < 6; i++) {
+      frame_once();
+      hui_get_output(&st);
+      if (st.state == HUI_OUT_DONE) break;
+    }
+    check(st.state == HUI_OUT_DONE && st.port == HUI_PORT_LINEOUT && st.error == 0,
+          "fake direct HEADSET LINEOUT failed (state=%d port=%d err=%d)", (int)st.state,
+          (int)st.port, (int)st.error);
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("now_playing_paused");
+    hui_fake_set_output_jacks(HUI_JACK_LINEOUT);
+    hui_fake_set_output_delay_ms(0);
+    rc = hui_output(HUI_PORT_LINEOUT);
+    check(rc == HUI_OK, "fake direct LINEOUT-bit hui_output rc=%d", rc);
+    for (int i = 0; i < 6; i++) {
+      frame_once();
+      hui_get_output(&st);
+      if (st.state == HUI_OUT_DONE) break;
+    }
+    check(st.state == HUI_OUT_DONE && st.port == HUI_PORT_LINEOUT && st.error == 0,
+          "fake direct old LINEOUT bit failed (state=%d port=%d err=%d)", (int)st.state,
+          (int)st.port, (int)st.error);
+    settings_reset_clean();
+    fake_restore_defaults();
+    state_ok("now_playing_paused");
+    hui_fake_set_output_jacks(HUI_JACK_BALANCED);
+    hui_fake_set_output_delay_ms(0);
+    rc = hui_output(HUI_PORT_LINEOUT);
+    check(rc == HUI_OK, "fake direct BALANCED hui_output rc=%d", rc);
+    for (int i = 0; i < 6; i++) {
+      frame_once();
+      hui_get_output(&st);
+      if (st.state == HUI_OUT_FAILED) break;
+    }
+    check(st.state == HUI_OUT_FAILED && st.error == HUI_ERR_STATE &&
+              st.port == HUI_PORT_HEADPHONE,
+          "fake direct BALANCED LINEOUT should fail HUI_ERR_STATE (state=%d err=%d port=%d)",
+          (int)st.state, (int)st.error, (int)st.port);
+  }
+  settings_reset_clean();
+  fake_restore_defaults();
+  state_ok("home");
+  check_damage_clean("lineout final home");
 }
 
 // Read-only module hooks (declared only in their .cpp, no header edits).
@@ -20121,6 +20986,150 @@ static void check_press_look(void) {
           (unsigned long long)snap_diff(take_snap(), base));
     check_damage_clean("toolbar button drag release");
     clean_idle("toolbar button drag release");
+
+    // (d) Line Out warning dialog over the HEADSET output sheet: both dialog
+    // buttons follow the same press rule (no light before 100 ms, rest shows
+    // pressed, move clears, swipe/scroll never lights) and a non-tap drag
+    // release clears the arm and stays idle/damage clean.
+    settings_reset_clean();
+    fake_restore_defaults();
+    prep("now_playing_paused");
+    hui_fake_set_output_jacks(HUI_JACK_HEADSET);
+    ui2_refresh_services(app);
+    hui_fake_set_output_delay_ms(900);
+    ui2_now_output_sheet_open(app);
+    for (int i = 0; i < 80 && ui2_app_test_sheet_amount() < 0.999f; i++) frame_once();
+    check(ui2_app_test_sheet_amount() > 0.999f,
+          "lineout press look sheet did not open (%.2f)",
+          (double)ui2_app_test_sheet_amount());
+    r11_tap_frames(180, 380);  // HEADSET rows top 300; Line Out row1 center 380
+    check(ui2_now_output_confirm() == 1, "lineout press look dialog did not open");
+    settle();
+    const Snap dbase = take_snap();
+    check(ui2_now_output_confirm() == 1, "lineout press look dialog closed early");
+    struct { const char *name; int x, y, x0, y0, x1, y1; } dialog_btns[] = {
+        {"Cancel", 111, 293, 46, 269, 176, 317},
+        {"Use Line Out", 249, 293, 184, 269, 314, 317}};
+    for (const auto &b : dialog_btns) {
+      // First touch before 100 ms: no change, no press look, no blue.
+      touch_down_xy(b.x, b.y);
+      int early = 0, early_shown = 0, early_btn = 0;
+      for (int i = 0; i < 4; i++) {
+        frame_once();
+        Snap s = take_snap();
+        early += s.fb != dbase.fb;
+        early_shown += ui2_press_shown() ? 1 : 0;
+        early_btn += (int)snap_diff_region(dbase, s, b.x0, b.y0, b.x1, b.y1);
+      }
+      check(early == 0 && early_shown == 0 && early_btn == 0,
+            "lineout %s lit/changed before 100ms (frames=%d shown=%d btn=%d)", b.name, early,
+            early_shown, early_btn);
+      for (int i = 0; i < 6; i++) frame_once();
+      Snap rest = take_snap();
+      const int rest_btn = (int)snap_diff_region(dbase, rest, b.x0, b.y0, b.x1, b.y1);
+      const uint64_t rest_all = snap_diff(dbase, rest);
+      const int rest_out = (int)(rest_all - (uint64_t)rest_btn);
+      logf("// lineout %s rest: btn_diff=%d out_diff=%d shown=%d\n", b.name, rest_btn, rest_out,
+           (int)ui2_press_shown());
+      check(ui2_press_shown() && rest_btn > 500 && rest_out == 0,
+            "lineout %s resting press wrong (shown=%d btn=%d out=%d)", b.name,
+            (int)ui2_press_shown(), rest_btn, rest_out);
+      // Move >4 px clears the press; moving/dragging never relights.
+      const float rest_x = halo_finger.x, rest_y = halo_finger.y;
+      int clear_step = -1;
+      Snap moved = dbase;
+      for (int i = 1; i <= 5; i++) {
+        touch_move_xy(b.x + 10 * i, b.y);
+        frame_once();
+        moved = take_snap();
+        if (fabsf(halo_finger.x - rest_x) > 4.0f || fabsf(halo_finger.y - rest_y) > 4.0f) {
+          clear_step = i;
+          check(!ui2_press_shown() && snap_diff(dbase, moved) == 0,
+                "lineout %s did not clear on move (shown=%d diff=%llu x=%.2f)", b.name,
+                (int)ui2_press_shown(), (unsigned long long)snap_diff(dbase, moved),
+                (double)halo_finger.x);
+          logf("// lineout %s cleared on move: step=%d x=%.2f\n", b.name, i,
+               (double)halo_finger.x);
+          break;
+        }
+      }
+      check(clear_step > 0, "lineout %s move did not exceed 4 px in 5 frames", b.name);
+      int relit = 0;
+      for (int i = clear_step + 1; i <= 8; i++) {
+        touch_move_xy(b.x + 10 * i, b.y);
+        frame_once();
+        relit += ui2_press_shown() ? 1 : 0;
+      }
+      check(halo_finger.dragging, "lineout %s drag did not enter dragging state", b.name);
+      check(relit == 0, "lineout %s relit while moving (%d)", b.name, relit);
+      for (int i = 0; i < 10; i++) frame_once();
+      check(!ui2_press_shown(), "lineout %s relit while dragging after 100ms", b.name);
+      // Non-tap release: arm cleared, dialog stays open, baseline restored.
+      touch_move_xy(b.x + 104, b.y);
+      frame_once();
+      touch_up_xy(b.x + 104, b.y);
+      frame_once();
+      frame_once();
+      settle();
+      check(ui2_now_output_confirm() == 1 && halo_music_ui_screen_current() == 17,
+            "lineout %s drag release closed dialog (hook=%d cur=%d)", b.name,
+            ui2_now_output_confirm(), halo_music_ui_screen_current());
+      hui_output_status ost;
+      hui_get_output(&ost);
+      check(ost.state == HUI_OUT_IDLE && ost.port == HUI_PORT_HEADPHONE &&
+                app.pb.port == HUI_PORT_HEADPHONE,
+            "lineout %s drag release called hui_output (state=%d port=%d)", b.name,
+            (int)ost.state, (int)ost.port);
+      check(snap_diff(dbase, take_snap()) == 0,
+            "lineout %s drag release baseline changed (%llu)", b.name,
+            (unsigned long long)snap_diff(dbase, take_snap()));
+      check_damage_clean("lineout dialog drag release");
+      clean_idle("lineout dialog drag release");
+      // Swipe (horizontal) and scroll (vertical) never light up.
+      for (const int way : {0, 1}) {
+        const Snap swbase = take_snap();
+        touch_down_xy(b.x, b.y);
+        int early_sw = 0, lit_sw = 0, changed_sw = 0;
+        for (int i = 0; i < 4; i++) {
+          frame_once();
+          Snap s = take_snap();
+          early_sw += s.fb != swbase.fb;
+          lit_sw += ui2_press_shown() ? 1 : 0;
+        }
+        for (int i = 1; i <= 25; i++) {
+          touch_move_xy(b.x + (way == 1 ? 6 * i : 0), b.y - (way == 0 ? 3 * i : 0));
+          frame_once();
+          lit_sw += ui2_press_shown() ? 1 : 0;
+          if (take_snap().fb != swbase.fb) changed_sw++;
+        }
+        check(early_sw == 0 && lit_sw == 0 && changed_sw == 0,
+              "lineout %s %s lit/changed (early=%d lit=%d changed=%d)", b.name,
+              way == 0 ? "scroll" : "swipe", early_sw, lit_sw, changed_sw);
+        touch_up_xy(b.x + (way == 1 ? 150 : 0), b.y - (way == 0 ? 75 : 0));
+        frame_once();
+        frame_once();
+        settle();
+        check(ui2_now_output_confirm() == 1, "lineout %s %s release closed dialog", b.name,
+              way == 0 ? "scroll" : "swipe");
+        check(snap_diff(swbase, take_snap()) == 0,
+              "lineout %s %s release baseline changed", b.name, way == 0 ? "scroll" : "swipe");
+        check_damage_clean("lineout dialog swipe release");
+        clean_idle("lineout dialog swipe release");
+      }
+    }
+    // Cancel dialog button closes the dialog only; sheet Cancel then closes
+    // the sheet; idle/damage clean afterwards.
+    r11_tap_frames(111, 293);
+    settle();
+    check(ui2_now_output_confirm() == 0, "lineout press look Cancel did not close dialog");
+    check(ui2_app_test_sheet_amount() > 0.99f, "lineout press look Cancel closed sheet too");
+    r11_tap_frames(180, 444);
+    settle();
+    check(ui2_app_test_sheet_amount() < 0.01f, "lineout press look sheet Cancel did not close");
+    check_damage_clean("lineout press look closed");
+    clean_idle("lineout press look closed");
+    settings_reset_clean();
+    fake_restore_defaults();
   }
   state_ok("home");
 }
@@ -20388,6 +21397,10 @@ static const StateDef kStates[] = {
     {"queue_menu_playlist", 16, 16, false, 0},
     {"queue_song_info", 16, 16, false, 0},
     {"sound_bottom", 18, 18, false, 0},
+    {"sound_middle", 18, 18, false, 0},
+    {"headphone_eq", 18, 18, false, 0},
+    {"crossfeed", 18, 18, false, 0},
+    {"dsd_gain", 18, 18, false, 0},
     {"stereo_width", 18, 18, false, 0},
     {"speed", 18, 18, false, 0},
     {"fade_on_skip", 18, 18, false, 0},
@@ -21247,6 +22260,7 @@ int main(int argc, char **argv) {
   check_round14_soft();
   check_round14_np();
   check_round14_output();
+  check_round16_lineout();
   check_round14_fades();
   check_ui2_widgets();
   check_ui2_round7();

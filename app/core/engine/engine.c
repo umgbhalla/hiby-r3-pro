@@ -15,6 +15,7 @@
 #endif
 #include "eng_int.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ typedef struct seg {
     uint8_t     fresh;       /* the output must be restarted here */
     uint8_t     straight;    /* samples went into the ring unchanged */
     uint16_t    speed;
+    uint8_t     dsd_gain;    /* dB that DSD was asked to get on its way to PCM */
     core_id     id;
     core_codec  codec;
     core_format file;
@@ -520,7 +522,7 @@ static void a_step(engine *e, astate *a)
         a_start(e, a);
         return;
     }
-    a_plan(e, a);
+    if (!e->fx.fade || a->mode != OUT_PCM) a_plan(e, a);   /* one change at a time */
     max = RING_FRAMES - (tail & RING_MASK);
     if (n > max) n = max;
     src = e->ring + (size_t)(tail & RING_MASK) * 8;
@@ -647,6 +649,12 @@ static out_mode dsd_out(const engine *e, uint32_t rate, const core_replaygain *r
     return e->dsd_mode != OUT_PCM && out_dsd_ok(e->port, e->dsd_mode, rate) == 1 ? e->dsd_mode : OUT_PCM;
 }
 
+/* lk held. */
+static int old_dsd_gain(const engine *e, const seg *s)
+{
+    return s->file.sample == SAMPLE_DSD8 && s->mode == OUT_PCM && s->dsd_gain != e->dsp.dsd_gain;
+}
+
 /* The queue or a mode changed: is what comes next in the ring still right? 1: no, and it was
  * taken out; the phase is then P_NEXT. */
 static int d_check(engine *e, dstate *D)
@@ -664,6 +672,7 @@ again:
         if (e->segq[(k - 1) % SEGS] < 0) { unlock(e); return 0; }  /* the control thread jumps away */
         if (eng_q_next(&e->q, e->segq[(k - 1) % SEGS], e->rep, 0) != e->segx[k % SEGS]) break;
         if (SEG(e, k)->mode != OUT_PCM && dsd_out(e, SEG(e, k)->file.rate, &SEG(e, k)->rg) != SEG(e, k)->mode) break;
+        if (old_dsd_gain(e, SEG(e, k))) break;
     }
     if (k == n && (D->phase != P_END || e->segq[(n - 1) % SEGS] < 0 ||
                    eng_q_next(&e->q, e->segq[(n - 1) % SEGS], e->rep, 0) == e->end_x)) { unlock(e); return 0; }
@@ -755,11 +764,12 @@ static int d_drain_pipe(engine *e, dstate *D)
 
 static int d_choose(engine *e, const core_format *f, const core_replaygain *rg, int live, eng_pipe_key *k)
 {
-    core_port port; out_mode want; int speed;
+    core_port port; out_mode want; int speed, gain;
     lock(e);
     port = e->port;
     want = f->sample == SAMPLE_DSD8 ? dsd_out(e, f->rate, rg) : OUT_PCM;
     speed = live ? 100 : e->dsp.speed;
+    gain = e->dsp.dsd_gain;
     unlock(e);
     memset(k, 0, sizeof *k);
     k->in_rate = f->rate;
@@ -773,6 +783,7 @@ static int d_choose(engine *e, const core_format *f, const core_replaygain *rg, 
             k->out_rate = f->rate / (want == OUT_DOP ? 16 : 32);
         } else {
             k->out_rate = out_pick_rate(port, 88200);
+            k->dsd_gain = (uint32_t)gain;
         }
     } else {
         k->out_rate = out_pick_rate(port, f->rate);
@@ -894,6 +905,7 @@ static int d_attach(engine *e, dstate *D, int first)
     s->mode = k.mode;
     s->fresh = (uint8_t)fresh;
     s->speed = k.speed;
+    s->dsd_gain = (uint8_t)k.dsd_gain;
     s->straight = k.mode == OUT_PCM && k.sample == SAMPLE_S32 && k.speed == 100 && k.in_rate == k.out_rate && k.channels <= 2;
     if (k.mode != OUT_PCM) s->straight = 1;
     s->id = D->id;
@@ -904,6 +916,11 @@ static int d_attach(engine *e, dstate *D, int first)
     if (!D->live) {
         uint32_t fps = core_frames_per_sec(f);
         s->rg = D->src.rg;
+        if (k.dsd_gain) {   /* its peaks are higher now: ReplayGain has less room to make it louder */
+            double up = pow(10.0, k.dsd_gain / 20.0);
+            s->rg.track_peak = (uint16_t)fmin(s->rg.track_peak * up + 0.5, 65535.0);
+            s->rg.album_peak = (uint16_t)fmin(s->rg.album_peak * up + 0.5, 65535.0);
+        }
         if (D->end >= 0) s->dur_ms = (D->end - (int64_t)D->src.start75 * fps / 75) * 1000 / fps;
         s->base_ms = D->began;
     }
@@ -1494,7 +1511,7 @@ static void c_dsp(engine *e, cstate *c)
     e->pre = u.p.pre;
     e->plan_dirty = 1;          /* a DSD track that is ready may have to go out in another way now */
     if (!e->live && s != ENG_STOPPED && e->now.rate && e->now.file.sample == SAMPLE_DSD8 && !c->need_job &&
-        dsd_out(e, e->now.file.rate, &e->now.rg) != e->now.mode) restart = 1;
+        (dsd_out(e, e->now.file.rate, &e->now.rg) != e->now.mode || old_dsd_gain(e, &e->now))) restart = 1;
     if (!e->live && s != ENG_STOPPED && e->now.rate && e->now.file.sample == SAMPLE_S32 && e->now.file.rate <= 48000 &&
         e->now.speed != d.speed && !c->need_job) restart = 1;
     unlock(e);
@@ -1502,7 +1519,7 @@ static void c_dsp(engine *e, cstate *c)
     /* Quieter first when the stream stops anyway, or the last piece of it would get the new plan late. */
     if (restart) c_stop_audio(e, c);
     words_put(&e->plan_seq, e->plan_w, u.w, PLAN_WORDS);
-    if (restart) {  /* the speed, or PCM instead of DSD, is worked into the ring */
+    if (restart) {  /* the speed, the DSD gain, or PCM instead of DSD, is worked into the ring */
         lock(e); ms = where(e, 0); unlock(e);
         c_start(e, c, ms, s != ENG_PAUSED, 0);
     }
@@ -2120,6 +2137,8 @@ int eng_set_dsp(engine *e, const eng_dsp *dsp)
     lock(e);
     e->dsp = *dsp;
     if (e->dsp.speed < 50 || e->dsp.speed > 200) e->dsp.speed = 100;
+    if (e->dsp.dsd_gain > 6) e->dsp.dsd_gain = 6;
+    if (e->dsp.peq.n < 0 || e->dsp.peq.n > ENG_PEQ_BANDS) e->dsp.peq.n = 0;
     unlock(e);
     return simple(e, C_DSP, 0, 0, 0);
 }
@@ -2157,7 +2176,7 @@ int eng_reroute_no(engine *e, core_port port, const char *target, int resume, ui
 void eng_get_status(engine *e, eng_status *o)
 {
     const seg *s;
-    int shaped;
+    int shaped, i;
     memset(o, 0, sizeof *o);
     lock(e);
     s = &e->now;
@@ -2179,14 +2198,14 @@ void eng_get_status(engine *e, eng_status *o)
     o->out = (out_mode)s->mode;
     shaped = e->dsp.eq_on || e->dsp.tone_on;
     if (shaped) {
-        int i;
         for (i = 0, shaped = 0; i < CFG_EQ_BANDS; i++) shaped |= e->dsp.eq_on && e->dsp.eq[i];
         for (i = 0; i < CFG_TONE_BANDS; i++) shaped |= e->dsp.tone_on && e->dsp.tone[i];
     }
     shaped |= e->dsp.width != 100;
+    for (i = 0; i < e->dsp.peq.n; i++) shaped |= e->dsp.peq.b[i].db != 0.0f;
     o->dsp_bypassed = s->rate && shaped && (s->rate > ENG_DSP_MAX_RATE || s->mode != OUT_PCM);
-    /* Above the limit of the EQ its filters are out, but what it takes off for its boosts is not. */
-    o->bit_perfect = s->rate && s->straight && (!shaped || o->dsp_bypassed) &&
+    /* Above the limit of the EQ its filters are out, but what it takes off for its boosts is not. Crossfeed has no limit. */
+    o->bit_perfect = s->rate && s->straight && (!shaped || o->dsp_bypassed) && (s->mode != OUT_PCM || !e->dsp.crossfeed) &&
                      (s->mode != OUT_PCM || (eng_rg_gain(&s->rg, e->dsp.replaygain) == 1.0f && e->pre == 1.0f));
     o->shuffle = (uint8_t)e->shuffle_on;
     o->repeat = e->rep;

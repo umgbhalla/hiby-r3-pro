@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -116,6 +117,99 @@ static void t_settings(void)
     CHECK(pl_settings_reset() == CORE_OK && pl_setting(CFG_VOLUME) == 15 && pl_setting(CFG_EQ_B4) == 0);
 }
 
+static void eq_file(const char *music, const char *name, const char *text)
+{
+    char p[700];
+    FILE *f;
+    snprintf(p, sizeof p, "%s/EQ/%s", music, name);
+    if (!text) { unlink(p); return; }
+    f = fopen(p, "wb");
+    CHECK(f != NULL);
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static int eq_look(pl_eq_file f[PL_EQ_FILES])      /* a rescan looks at the folder again */
+{
+    int k = seen[PL_EV_SETTING], l = seen[PL_EV_LIBRARY];
+    CHECK(pl_scan(0) == CORE_OK && wait_ev(PL_EV_SETTING, k, 10) && last[PL_EV_SETTING].value == CFG_HEADPHONE_EQ);
+    CHECK(wait_ev(PL_EV_LIBRARY, l, 60));
+    return pl_eq_files(f, PL_EQ_FILES);
+}
+
+static void t_eq_files(const char *music)
+{
+    static const char good[] = "Preamp: -6.0 dB\r\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.00\r\n";
+    pl_eq_file f[PL_EQ_FILES];
+    char p[700], name[40];
+    int i, k;
+    int32_t id;
+    snprintf(p, sizeof p, "%s/EQ", music);
+    CHECK(eq_look(f) == 0);                         /* no folder */
+    mkdir(p, 0755);
+    eq_file(music, "Some Phones ParametricEQ.txt", good);
+    eq_file(music, "broken.TXT", "Filter 1: ON PK Fc 1000 Hz Gain 60 dB Q 1\n");
+    eq_file(music, "._Some Phones ParametricEQ.txt", "x");
+    eq_file(music, "readme.md", "x");
+    CHECK(eq_look(f) == 2 && !strcmp(f[0].name, "broken") && !f[0].ok && !strcmp(f[1].name, "Some Phones") && f[1].ok);
+    id = f[1].id;
+    k = seen[PL_EV_SETTING];
+    CHECK(pl_set_setting(CFG_HEADPHONE_EQ, id) == id && wait_ev(PL_EV_SETTING, k, 5));
+    CHECK(seen[PL_EV_NOTICE] == 0 || last[PL_EV_NOTICE].value != CORE_ERR_CORRUPT);
+    k = seen[PL_EV_NOTICE];                         /* the same name, damaged now: off, and it says so */
+    eq_file(music, "Some Phones ParametricEQ.txt", "Preamp: -6");
+    CHECK(eq_look(f) == 2 && !f[1].ok && wait_ev(PL_EV_NOTICE, k, 5));
+    k = seen[PL_EV_NOTICE];                         /* but only once */
+    CHECK(eq_look(f) == 2 && !f[1].ok && (seen[PL_EV_NOTICE] == k || last[PL_EV_NOTICE].value != CORE_ERR_CORRUPT));
+    eq_file(music, "Some Phones ParametricEQ.txt", NULL);
+    CHECK(eq_look(f) == 1 && pl_setting(CFG_HEADPHONE_EQ) == id);   /* gone: the choice is kept for when it is back */
+    for (i = 0; i < 20; i++) { snprintf(name, sizeof name, "%02d.txt", 19 - i); eq_file(music, name, good); }
+    CHECK(eq_look(f) == PL_EQ_FILES && !strcmp(f[0].name, "00") && !strcmp(f[13].name, "13"));
+    id = f[13].id;                                  /* the chosen one stays in the list when others push it out */
+    k = seen[PL_EV_SETTING];
+    CHECK(pl_set_setting(CFG_HEADPHONE_EQ, id) == id && wait_ev(PL_EV_SETTING, k, 5));
+    eq_file(music, "000.txt", good);
+    CHECK(eq_look(f) == PL_EQ_FILES && !strcmp(f[1].name, "000") && !strcmp(f[12].name, "11") && f[13].id == id && f[13].ok);
+    eq_file(music, "000.txt", NULL);
+    for (i = 0; i < 20; i++) { snprintf(name, sizeof name, "%02d.txt", i); eq_file(music, name, NULL); }
+    eq_file(music, "broken.TXT", NULL); eq_file(music, "readme.md", NULL); eq_file(music, "._Some Phones ParametricEQ.txt", NULL);
+    CHECK(rmdir(p) == 0);
+    CHECK(pl_set_setting(CFG_HEADPHONE_EQ, 0) == 0 && eq_look(f) == 0);
+}
+
+static int wait_perfect(int want)
+{
+    pl_status st;
+    int i;
+    for (i = 0; i < 1000; i++) { pump(); pl_get_status(&st); if (st.play.bit_perfect == want) return 1; usleep(2000); }
+    return 0;
+}
+
+/* With a song in the engine: each of the three reaches it. */
+static void t_eq_heard(const char *music, int songs)
+{
+    pl_eq_file f[PL_EQ_FILES];
+    char p[700];
+    pl_status st;
+    int i;
+    for (i = 0; i < songs; i++) {                    /* one that needs no conversion */
+        int k = seen[PL_EV_TRACK];
+        if (pl_queue_jump(i) < 0 || !wait_ev(PL_EV_TRACK, k, 5)) continue;
+        pl_pause();
+        wait_state(ENG_PAUSED, 5);
+        pl_get_status(&st);
+        if (st.play.bit_perfect) break;
+    }
+    CHECK(i < songs);
+    CHECK(pl_set_setting(CFG_CROSSFEED, 2) == 2 && wait_perfect(0) && pl_set_setting(CFG_CROSSFEED, 0) == 0 && wait_perfect(1));
+    snprintf(p, sizeof p, "%s/EQ", music);
+    mkdir(p, 0755);
+    eq_file(music, "a.txt", "Filter 1: ON PK Fc 1000 Hz Gain -6.0 dB Q 1.00\n");
+    CHECK(eq_look(f) == 1 && pl_set_setting(CFG_HEADPHONE_EQ, f[0].id) == f[0].id && wait_perfect(0));
+    eq_file(music, "a.txt", NULL);
+    CHECK(rmdir(p) == 0 && eq_look(f) == 1 && f[0].ok && !strcmp(f[0].name, "a") && wait_perfect(0));   /* the card is out: the curve stays, and its name */
+    CHECK(pl_set_setting(CFG_HEADPHONE_EQ, 0) == 0 && wait_perfect(1) && eq_look(f) == 0);
+}
+
 static long file_size(const char *work, const char *name)
 {
     char p[512];
@@ -158,6 +252,7 @@ int main(int argc, char **argv)
     start(argv[1], argv[2], "a.wav");
     t_bad_calls();
     t_settings();
+    t_eq_files(argv[1]);
 
     h = open_list(LIB_SONGS, LIB_SONGS, 0, "", &n);
     printf("  %d songs\n", n);
@@ -187,6 +282,7 @@ int main(int argc, char **argv)
 
     /* queue edits */
     CHECK(pl_pause() == CORE_OK && wait_state(ENG_PAUSED, 5));
+    t_eq_heard(argv[1], n);
     k = seen[PL_EV_QUEUE];
     CHECK(pl_enqueue(LIB_SONGS, rows[0].id, PL_NEXT) == CORE_OK && wait_ev(PL_EV_QUEUE, k, 5));
     pl_get_status(&st);

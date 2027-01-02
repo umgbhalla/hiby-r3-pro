@@ -28,7 +28,7 @@ typedef struct pl_list {
 typedef enum pl_job_type {
     JOB_QUERY = 1, JOB_PLAY_LIST, JOB_PLAY_ITEM, JOB_ENQUEUE, JOB_NEXT_SET, JOB_LYRICS, JOB_FAVORITE, JOB_PLAYED,
     JOB_PL_NEW, JOB_PL_RENAME, JOB_PL_DELETE, JOB_PL_ADD, JOB_PL_REMOVE, JOB_PL_MOVE, JOB_PL_EXPORT, JOB_SAVE,
-    JOB_RESET
+    JOB_RESET, JOB_EQ_READ
 } pl_job_type;
 
 typedef struct pl_job {
@@ -121,6 +121,11 @@ typedef struct pl_state {
     lib_kind   set_kind;     /* the album or folder that plays, for carrying on into the next one */
     core_id    set_id;
     lib_query  set_ctx;
+    pl_eq_file eq_file[PL_EQ_FILES];   /* what was in the folder EQ at the last look */
+    int        eq_files;
+    eng_peq    peq;          /* the headphone EQ that is loaded, and which one it is */
+    int32_t    peq_id;
+    int32_t    eq_told;      /* the damaged one the user was told about. Worker thread */
     uint32_t   saved_queue;  /* checksum of what queue.txt holds. Worker thread */
 } pl_state;
 
@@ -139,6 +144,9 @@ void  pl_scan_end(void);
 void  pl_list_unref(pl_list *s);
 void  pl_art_trim(size_t need);  /* lk held */
 void  pl_art_forget(void);
+
+void  pl_apply_dsp(void);        /* player.c: the sound settings to the engine. Any thread */
+void  pl_eq_read(void);          /* player_eq.c. Worker thread */
 
 int   pl_store_save(void);       /* player_store.c. Worker thread, or any when the others are gone */
 void  pl_store_load(void);

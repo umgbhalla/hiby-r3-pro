@@ -126,9 +126,9 @@ int pl_job_add(const pl_job *j)
 {
     int i, r = CORE_OK;
     lock();
-    if (j->type == JOB_SAVE)
+    if (j->type == JOB_SAVE || j->type == JOB_EQ_READ)    /* they look up the newest state when they run: one is enough */
         for (i = 0; i < G.job_n; i++)
-            if (G.job[(G.job_at + i) % PL_JOBS].type == JOB_SAVE) { unlock(); return CORE_OK; }
+            if (G.job[(G.job_at + i) % PL_JOBS].type == j->type) { unlock(); return CORE_OK; }
     if (G.job_n == PL_JOBS) r = CORE_ERR_BUSY;
     else {
         pl_job *n = &G.job[(G.job_at + G.job_n++) % PL_JOBS];
@@ -149,6 +149,8 @@ static int job(pl_job_type t, core_id id, core_id id2, int a, int b, const char 
     if (text) snprintf(j.text, sizeof j.text, "%s", text);
     return pl_job_add(&j);
 }
+
+static void eq_files_read(void) { job(JOB_EQ_READ, 0, 0, 0, 0, NULL); }
 
 void pl_todo(uint32_t what)
 {
@@ -190,10 +192,14 @@ void pl_modes(void)
     eng_set_modes(G.eng, cfg_get(CFG_SHUFFLE), (eng_repeat)cfg_get(CFG_REPEAT), cfg_get(CFG_GAPLESS), cfg_get(CFG_FADE_MS));
 }
 
-static void apply_dsp(void)
+void pl_apply_dsp(void)
 {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;   /* or an older picture of the settings could arrive last */
     eng_dsp d;
-    int i, p = cfg_get(CFG_EQ_PRESET), range = cfg_get(CFG_TONE_RANGE);
+    int i, p, range;
+    pthread_mutex_lock(&one);
+    p = cfg_get(CFG_EQ_PRESET);
+    range = cfg_get(CFG_TONE_RANGE);
     memset(&d, 0, sizeof d);
     d.eq_on = cfg_get(CFG_EQ_ON) != 0;
     d.tone_on = cfg_get(CFG_TONE_ON) != 0;
@@ -205,7 +211,11 @@ static void apply_dsp(void)
     d.replaygain = (uint8_t)cfg_get(CFG_REPLAYGAIN);
     d.speed = (uint16_t)cfg_get(CFG_SPEED);
     d.width = (uint16_t)cfg_get(CFG_WIDTH);
+    d.crossfeed = (uint8_t)cfg_get(CFG_CROSSFEED);
+    d.dsd_gain = (uint8_t)cfg_get(CFG_DSD_GAIN);
+    lock(); if (cfg_get(CFG_HEADPHONE_EQ)) d.peq = G.peq; unlock();   /* the old one until the new one is loaded */
     eng_set_dsp(G.eng, &d);
+    pthread_mutex_unlock(&one);
 }
 
 /* The one place that decides how loud it may be. */
@@ -227,7 +237,8 @@ static void leave_preset(void)
 
 static void apply_setting(cfg_id id, int32_t v)
 {
-    if ((id >= CFG_EQ_ON && id <= CFG_WIDTH) || id == CFG_REPLAYGAIN || id == CFG_SPEED) { apply_dsp(); return; }
+    if (id == CFG_HEADPHONE_EQ && v) { eq_files_read(); return; }
+    if ((id >= CFG_EQ_ON && id <= CFG_HEADPHONE_EQ) || id == CFG_REPLAYGAIN || id == CFG_SPEED) { pl_apply_dsp(); return; }
     switch (id) {
     case CFG_VOLUME: case CFG_GAIN: case CFG_BALANCE: pl_todo(DO_VOLUME); break;
     case CFG_VOLUME_MAX:
@@ -758,6 +769,7 @@ static void ctl_cards(uint8_t now)
             eng_release(G.eng);
         pl_event_out(PL_EV_NOTICE, 0, 0, "Card removed");
     }
+    if (now != before) eq_files_read();
     if (now != before && cfg_get(CFG_SCAN_AUTO)) pl_scan_start(0);   /* a removal too: it marks the songs as missing */
 }
 
@@ -778,6 +790,7 @@ static void ctl_service(ctl *c, const svc_event *ev, uint32_t asked)
         if (c->held != LIVE_NONE) ctl_live(c, c->held, c->held_asked);
         lock(); scan = G.scan_held; G.scan_held = 0; unlock();
         if (scan) pl_scan_start(0);
+        eq_files_read();
         break;
     }
     case SVC_EV_SLEEP_DUE: pl_event_out(PL_EV_SLEEP_DUE, 0, 0, NULL); c->fade = FADE_STEPS; break;
@@ -941,7 +954,7 @@ int pl_init(const pl_config *c)
     atomic_store(&G.thumbs_due, 1);
     eng_set_url_opener(G.eng, svc_http_open, svc_http_close, svc_http_cancel);
     pl_modes();
-    apply_dsp();
+    pl_apply_dsp();
     eng_set_dsd_mode(G.eng, (out_mode)cfg_get(CFG_DSD_MODE));
     if (eng_thread(&G.t_work, 256 * 1024, pl_worker, NULL) < 0) { free_all(); cfg_close(); return CORE_ERR_NOMEM; }
     if (eng_thread(&G.t_ctl, 128 * 1024, control, NULL) < 0) {
@@ -962,6 +975,7 @@ int pl_init(const pl_config *c)
     }
     lock(); G.cards |= s.cards; unlock();
     pl_todo(DO_ROUTE);
+    eq_files_read();
     if (cfg_get(CFG_SCAN_AUTO)) pl_scan_start(0);
     return CORE_OK;
 }
@@ -1346,6 +1360,7 @@ int pl_lyrics_line(int i, int32_t *ms, char *text, size_t size)
 int pl_scan(int force)
 {
     if (!G.up) return CORE_ERR_STATE;
+    eq_files_read();
     pl_scan_start(force != 0);
     return CORE_OK;
 }

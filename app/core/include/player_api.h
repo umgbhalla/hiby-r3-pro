@@ -160,6 +160,14 @@ int     pl_settings_reset(void);
 const char *pl_eq_preset_name(int preset);               /* NULL past the last */
 int     pl_eq_preset_bands(int preset, int16_t out[CFG_EQ_BANDS]);
 
+/* ---- headphone EQ ---- text files of AutoEq or Equalizer APO in the folder EQ of the card.
+ * CFG_HEADPHONE_EQ holds the id of the one that is used. A file that is missing or damaged is off. */
+#define PL_EQ_FILES 14                                   /* the first ones by name, and the chosen one */
+typedef struct pl_eq_file { int32_t id; uint8_t ok; char name[CORE_TEXT]; } pl_eq_file;   /* ok 0: cannot be used */
+/* As they were at the last look: at the start, when a card comes, and at pl_scan. PL_EV_SETTING with CFG_HEADPHONE_EQ
+ * follows each look. */
+int     pl_eq_files(pl_eq_file *out, int max);
+
 /* ---- system ---- */
 void pl_get_services(svc_status *out);
 int pl_activity(void);                                   /* call on touch or key: restarts the idle timer */

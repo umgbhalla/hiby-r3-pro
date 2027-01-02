@@ -46,15 +46,33 @@ int main(int argc, char **argv)
         say("one low EQ band, float svf", eng_now_us() - t, 4.0 * rounds * N);
     }
     for (i = 0; i < 2 * N; i++) in[i] = (int32_t)(5e8 * sin(i * 0.05));
-    for (k = 0; k < 3; k++) {
+    for (k = 0; k < 6; k++) {
+        static const char *const name[6] = { "ReplayGain only", "ReplayGain + EQ 10 bands", "ReplayGain + EQ + 13 tone bands",
+            "ReplayGain + crossfeed", "ReplayGain + headphone EQ 10 filters", "everything: 33 sections, width, cross" };
         memset(&d, 0, sizeof d);
-        d.width = 100; d.eq_on = k > 0; d.tone_on = k > 1;
+        d.width = k == 5 ? 120 : 100; d.eq_on = k == 1 || k == 2 || k == 5; d.tone_on = k == 2 || k == 5;
+        d.crossfeed = k == 3 || k == 5 ? 2 : 0;
+        d.peq.n = k > 3 ? 10 : 0;
+        for (i = 0; i < 10; i++) { eng_peq_band b = { 1, 40.0f * (float)(1 << i) * 0.9f, 3, 1.4f }; d.peq.b[i] = b; }
         for (i = 0; i < 10; i++) { d.eq[i] = 30; d.tone[i] = 50; }
         eng_dsp_make_plan(&p, &d);
         eng_dsp_reset(&st, &p, 44100, 0.5f);
         t = eng_now_us();
         for (i = 0; i < rounds; i++) eng_dsp_run(&st, in, out, N, 0.5f);
-        say(k == 0 ? "ReplayGain only" : k == 1 ? "ReplayGain + EQ 10 bands" : "ReplayGain + EQ + 13 tone bands", eng_now_us() - t, (double)rounds * N);
+        say(name[k], eng_now_us() - t, (double)rounds * N);
+    }
+    for (k = 0; k < 2; k++) {   /* fake_dsd.c converts for next to nothing, so the difference is the gain */
+        static uint8_t dsd[2 * ENG_PIPE_IN];
+        eng_pipe_key key;
+        eng_pipe *pipe;
+        memset(&key, 0, sizeof key);
+        key.in_rate = 2822400; key.out_rate = 88200; key.sample = SAMPLE_DSD8; key.channels = 2; key.mode = OUT_PCM; key.speed = 100; key.dsd_gain = k ? 6 : 0;
+        for (i = 0; i < 2 * ENG_PIPE_IN; i++) dsd[i] = (uint8_t)(i * 7);
+        if (!(pipe = eng_pipe_new(&key))) return 1;
+        t = eng_now_us();
+        for (i = 0; i < rounds * 4; i++) eng_pipe_feed(pipe, dsd, ENG_PIPE_IN, out, 8 * N);
+        say(k ? "DSD stand-in with 6 dB gain" : "DSD stand-in", eng_now_us() - t, (double)rounds * ENG_PIPE_IN);
+        eng_pipe_free(pipe);
     }
     for (k = 0; k < 3; k++) {
         char name[40];

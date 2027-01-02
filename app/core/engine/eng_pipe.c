@@ -6,8 +6,12 @@
 #include "eng_int.h"
 #include "dsd.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define BOOST_BLOCK 256          /* 2.9 ms at 88.2 kHz */
+#define BOOST_TOP   2027355000.0f  /* -0.5 dBFS */
 
 struct eng_pipe {
     eng_pipe_key k;
@@ -20,6 +24,10 @@ struct eng_pipe {
     int      carry;             /* DSD bytes per channel kept for the next call */
     unsigned phase;
     int      in_max;
+    float    boost;             /* DSD gain as it is now. Only ever goes down, see louder() */
+    int32_t  hold[2 * BOOST_BLOCK];   /* the last block, until the one after it is known */
+    int32_t  next[2 * BOOST_BLOCK];
+    int      hold_n, next_n;
     int64_t  in_total, out_total;
     uint8_t  dbuf[2 * (ENG_PIPE_IN + 64)];
     int32_t  a[2 * ENG_PIPE_IN];
@@ -29,6 +37,8 @@ struct eng_pipe {
 /* Until device check D1: four bytes of one channel, oldest first. out_dsd_ok() refuses native
  * mode until then, so this is never heard with a wrong guess. */
 static const dsd_native_layout native_layout = { 4, 0, 0 };
+
+static float boost_start(const eng_pipe_key *k) { return powf(10.0f, (float)k->dsd_gain / 20.0f); }
 
 eng_pipe *eng_pipe_new(const eng_pipe_key *k)
 {
@@ -50,6 +60,7 @@ eng_pipe *eng_pipe_new(const eng_pipe_key *k)
         p->d2p = dsd2pcm_new(k->in_rate, p->d2p_rate);
         if (!p->d2p) goto fail;
         p->drop = dsd2pcm_delay(p->d2p);
+        p->boost = boost_start(k);
         mid = p->d2p_rate;
     } else if (k->speed != 100) {
         p->st = eng_st_new(k->in_rate, k->speed);
@@ -90,6 +101,8 @@ void eng_pipe_reset(eng_pipe *p)
     if (p->rs) eng_rs_reset(p->rs);
     if (p->st) eng_st_reset(p->st);
     if (p->d2p) { dsd2pcm_reset(p->d2p); p->drop = dsd2pcm_delay(p->d2p); }
+    p->boost = boost_start(&p->k);
+    p->hold_n = p->next_n = 0;
     p->carry = 0;
     p->in_total = p->out_total = 0;
 }
@@ -138,6 +151,43 @@ int eng_to_stereo(const int32_t *in, int ch, int n, int32_t *out)
     return n;
 }
 
+static int32_t sat(float v) { return v >= 2147483520.0f ? INT32_MAX : v <= -2147483648.0f ? INT32_MIN : (int32_t)v; }
+
+/* DSD gain. A DSD disc may come within 3 dB of full scale, so the gain asked for may not fit. Where it does not, it comes
+ * down just before the peak and stays there: one small step, no pumping. Without any room it is 1. Everything comes out
+ * one block late. Returns the frames that are ready, at most n + BOOST_BLOCK. */
+static int louder(eng_pipe *p, const int32_t *in, int n, int32_t *out)
+{
+    int at = 0, made = 0, i;
+    while (at < n) {
+        float top = 1.0f, g, step;
+        int c = BOOST_BLOCK - p->next_n;
+        if (c > n - at) c = n - at;
+        memcpy(p->next + 2 * p->next_n, in + 2 * at, (size_t)c * 8);
+        p->next_n += c;
+        at += c;
+        if (p->next_n < BOOST_BLOCK) break;
+        for (i = 0; i < 2 * BOOST_BLOCK; i++) {
+            float v = fabsf((float)p->next[i]);
+            if (v > top) top = v;
+        }
+        g = BOOST_TOP / top;
+        g = g > p->boost ? p->boost : g < 1.0f ? 1.0f : g;
+        step = (g - p->boost) / (float)BOOST_BLOCK;
+        for (i = 0; i < p->hold_n; i++) {
+            float now = p->boost + step * (float)(i + 1);
+            out[2 * (made + i)] = sat((float)p->hold[2 * i] * now);
+            out[2 * (made + i) + 1] = sat((float)p->hold[2 * i + 1] * now);
+        }
+        made += p->hold_n;
+        p->boost = g;
+        memcpy(p->hold, p->next, sizeof p->hold);
+        p->hold_n = BOOST_BLOCK;
+        p->next_n = 0;
+    }
+    return made;
+}
+
 static int resample(eng_pipe *p, const int32_t *in, int n, int32_t *out, int max)
 {
     int at = 0, made = 0;
@@ -179,7 +229,9 @@ static int run(eng_pipe *p, const void *in, int n, void *out, int max)
             if (m > 0) {
                 int cut = m < p->drop ? m : p->drop;
                 p->drop -= cut;
-                m = resample(p, p->a + 2 * cut, m - cut, out, max);
+                m -= cut;
+                if (p->k.dsd_gain) m = resample(p, p->b, louder(p, p->a + 2 * cut, m, p->b), out, max);
+                else m = resample(p, p->a + 2 * cut, m, out, max);
             }
         }
         p->carry = total - use;

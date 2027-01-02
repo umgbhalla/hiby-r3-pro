@@ -1,4 +1,4 @@
-/* eng_dsp.c - ReplayGain, listening sliders, ten-band EQ and stereo width.
+/* eng_dsp.c - ReplayGain, listening sliders, ten-band EQ, headphone EQ, stereo width and crossfeed.
  *
  * Runs on the audio thread, after the ring, so a slider is heard after the kernel buffer
  * (about 0.35 s) and not after the whole ring (about 6 s). Everything works on float:
@@ -49,6 +49,13 @@ static const struct { uint8_t slider, type; float f, q, scale; } tone_band[13] =
     { 9, SEC_HIGH, 10000, 0.7289f,  0.25f },
 };
 
+/* Crossfeed: what differs between left and right gets this much of its low notes taken off, which is the
+ * same as giving each ear some of the other side. The notes in the middle stay as they are.
+ * part: the sound of the far ear is 9.5, 6 and 4.5 dB below the near one in the bass.
+ * pre: a tone that sits between the sides may come out louder than it went in, by 0.58, 0.79 and 0.90 dB. */
+#define CROSS_HZ 700.0
+static const struct { float part, pre; } cross_level[4] = { { 0, 1 }, { 0.2509f, 0.9351f }, { 0.3339f, 0.9127f }, { 0.3733f, 0.9018f } };
+
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* One section for one rate. Returns 0 when the band does not exist at this rate. */
@@ -91,39 +98,62 @@ static void design_svf(const eng_section *s, double rate, double c[6])
     c[2] = g * c[1];
 }
 
-float eng_plan_peak_db(const eng_dsp_plan *p)
+/* |H|^2 of n biquads at f */
+static double power_at(double c[][5], int n, double f, double rate)
 {
-    const int points = 96;
-    double c[ENG_SECTIONS][5], best = 1.0;
-    int i, j, n = 0;
-    for (i = 0; i < p->n; i++) n += design(&p->s[i], 48000.0, c[n]);
-    for (j = 0; j < points; j++) {
-        double w = 2 * PI * 20.0 * pow(1000.0, j / (points - 1.0)) / 48000.0, h = 1.0;
-        double c1 = cos(w), c2 = cos(2 * w);
-        for (i = 0; i < n; i++) {
-            const double *k = c[i];
-            double nu = k[0]*k[0] + k[1]*k[1] + k[2]*k[2] + 2*(k[0]*k[1] + k[1]*k[2])*c1 + 2*k[0]*k[2]*c2;
-            double de = 1 + k[3]*k[3] + k[4]*k[4] + 2*(k[3] + k[3]*k[4])*c1 + 2*k[4]*c2;
-            if (de > 1e-18) h *= nu / de;
-        }
-        if (h > best) best = h;
+    double w = 2 * PI * f / rate, c1 = cos(w), c2 = cos(2 * w), h = 1.0;
+    int i;
+    for (i = 0; i < n; i++) {
+        const double *k = c[i];
+        double nu = k[0]*k[0] + k[1]*k[1] + k[2]*k[2] + 2*(k[0]*k[1] + k[1]*k[2])*c1 + 2*k[0]*k[2]*c2;
+        double de = 1 + k[3]*k[3] + k[4]*k[4] + 2*(k[3] + k[3]*k[4])*c1 + 2*k[4]*c2;
+        if (de > 1e-18) h *= nu / de;
     }
-    return (float)(10.0 * log10(best));
+    return h;
+}
+
+/* The highest boost of n sections together in dB, 0 or more. */
+static float peak_db(const eng_section *s, int n, double rate)
+{
+    const int points = 160;
+    double c[ENG_SECTIONS][5], best = 1.0, at = 0, step, f, h;
+    int i, j, m = 0;
+    for (i = 0; i < n; i++) m += design(&s[i], rate, c[m]);
+    for (j = -1; j <= points; j++) { /* the whole scale with both ends, closer near the upper one: bands that overlap may have their top anywhere */
+        f = j < 0 ? 0.0 : j == points ? rate / 2 : rate / PI * atan(1e-4 * pow(1e6, j / (points - 1.0)));
+        if ((h = power_at(c, m, f, rate)) > best) { best = h; at = f; }
+    }
+    for (i = 0; i < n; i++)          /* a narrow band fits between two of those points. A narrow shelf rings beside its own place */
+        for (j = -8; j <= 8; j++) {
+            f = s[i].type == SEC_PEAK ? 1.0 : s[i].type == SEC_LOW ? 1 / sqrt((double)s[i].a) : sqrt((double)s[i].a);
+            f = rate / PI * atan(tan(PI * fmin((double)s[i].f / rate, 0.46)) * f);
+            f *= exp2(j / (8.0 * (double)s[i].q));
+            if (f < rate / 2 && (h = power_at(c, m, f, rate)) > best) { best = h; at = f; }
+        }
+    for (step = at * 0.04; step > at * 0.0005; step /= 2) {
+        if ((h = power_at(c, m, at + step, rate)) > best) { best = h; at += step; }
+        if ((h = power_at(c, m, at - step, rate)) > best) { best = h; at -= step; }
+    }
+    return best < 1.001 ? 0.0f : (float)(10.0 * log10(best));    /* rounding is no boost */
 }
 
 void eng_dsp_make_plan(eng_dsp_plan *p, const eng_dsp *d)
 {
+    const int cross = clampi(d->crossfeed, 0, 3);
+    float low = 0;
     int i;
     memset(p, 0, sizeof *p);
     p->pre = 1.0f;
     p->width = (float)clampi(d->width, 0, 200) / 100.0f;
     p->replaygain = d->replaygain;
+    p->cross = cross_level[cross].part;
     if (d->tone_on)
         for (i = 0; i < 13; i++) {
             int v = clampi(d->tone[tone_band[i].slider], -200, 200);
             eng_section *s = &p->s[p->n];
             if (!v) continue;
             s->type = tone_band[i].type;
+            s->no = (uint8_t)i;
             s->f = tone_band[i].f;
             s->q = tone_band[i].q;
             s->a = (float)pow(10.0, (double)v * 0.5 * (double)tone_band[i].scale / 40.0);
@@ -135,6 +165,7 @@ void eng_dsp_make_plan(eng_dsp_plan *p, const eng_dsp *d)
             eng_section *s = &p->s[p->n];
             if (!v) continue;
             s->type = SEC_PEAK;
+            s->no = (uint8_t)(13 + i);
             s->f = eq_freq[i];
             s->q = EQ_Q;
             s->a = (float)pow(10.0, (double)v / 400.0);
@@ -143,19 +174,50 @@ void eng_dsp_make_plan(eng_dsp_plan *p, const eng_dsp *d)
     if (p->n) {
         /* Stock: minus the highest boost, minus 3 dB. Here the 3 dB come in gradually, so
          * touching a slider makes no jump, and cuts alone cost nothing. */
-        float top = eng_plan_peak_db(p);
+        float top = peak_db(p->s, p->n, 48000.0);
         p->pre = powf(10.0f, -(top + (top < 3.0f ? top : 3.0f)) / 20.0f);
     }
+    {   /* The headphone EQ takes off what its file says, or its own highest boost when that is more. */
+        const eng_section *first = &p->s[p->n];
+        float off = -d->peq.pre_db, top;
+        int n = 0;
+        for (i = 0; i < d->peq.n && i < ENG_PEQ_BANDS; i++) {
+            const eng_peq_band *b = &d->peq.b[i];
+            eng_section *s = &p->s[p->n];
+            if (b->db == 0.0f) continue;
+            s->type = b->type;
+            s->no = (uint8_t)(13 + CFG_EQ_BANDS + i);
+            s->f = b->f;
+            s->q = b->q;
+            s->a = (float)pow(10.0, (double)b->db / 40.0);
+            p->n++; n++;
+        }
+        if (n) {
+            /* the top of the scale bends the curve differently at each rate: the highest of them, and a hair more */
+            static const double rates[4] = { 44100, 48000, 88200, 96000 };
+            for (top = 0, i = 0; i < 4; i++) top = fmaxf(top, peak_db(first, n, rates[i]));
+            if (top > 0.0f && top + 0.03f > off) off = top + 0.03f;
+            low = peak_db(first, n, 32000.0) + 0.03f - fmaxf(off, 0.0f);
+        }
+        if (off > 0.0f) p->pre *= powf(10.0f, -off / 20.0f);
+    }
+    p->pre *= cross_level[cross].pre;
+    p->pre_32k = low > 0.03f ? p->pre * powf(10.0f, -low / 20.0f) : p->pre;
 }
 
 static void bank_make(eng_bank *b, const eng_dsp_plan *p, uint32_t rate, const eng_bank *old)
 {
     int i, j, n = 0;
-    b->pre = p->pre;
+    double c0;
+    b->pre = rate < 44100 ? p->pre_32k : p->pre;
     b->width = p->width;
+    b->cross = p->cross;
+    c0 = tan(PI * CROSS_HZ / (double)rate);
+    b->lp = (float)(c0 / (1 + c0));
+    b->lp_z = old && old->cross != 0.0f ? old->lp_z : 0.0f;
     for (i = 0; i < p->n && i < ENG_SECTIONS; i++) {
         double c[6] = { 0 };
-        uint8_t key = (uint8_t)((int)p->s[i].type * 64 + (int)(4.0f * log2f(p->s[i].f)));
+        uint32_t key = (uint32_t)p->s[i].no << 24 | (uint32_t)p->s[i].type << 16 | (uint32_t)p->s[i].f;
         if (!design(&p->s[i], (double)rate, c)) continue;
         b->svf[n] = (double)p->s[i].f < (double)rate * SVF_BELOW;
         if (b->svf[n]) design_svf(&p->s[i], (double)rate, c);
@@ -183,10 +245,10 @@ void eng_dsp_reset(eng_dsp_state *s, const eng_dsp_plan *p, uint32_t rate, float
 void eng_dsp_change(eng_dsp_state *s, const eng_dsp_plan *p)
 {
     bank_make(&s->bank[!s->cur], p, s->rate, &s->bank[s->cur]);
-    s->fade = 1;
+    s->fade = ENG_DSP_FADE;
 }
 
-static int bank_idle(const eng_bank *b) { return b->n == 0 && b->pre == 1.0f && b->width == 1.0f; }
+static int bank_idle(const eng_bank *b) { return b->n == 0 && b->pre == 1.0f && b->width == 1.0f && b->cross == 0.0f; }
 
 int eng_dsp_idle(const eng_dsp_state *s, float gain)
 {
@@ -260,6 +322,18 @@ static void bank_run(eng_bank *b, float *x, int n)
             x[2 * i + 1] = m + d;
         }
     }
+    if (b->cross != 0.0f) {
+        const float g = b->lp, c = b->cross;
+        float z = b->lp_z;
+        for (i = 0; i < n; i++) {
+            float l = x[2 * i], r = x[2 * i + 1], v = (r - l - z) * g, y = v + z;
+            z = y + v;
+            y *= c;
+            x[2 * i] = l + y;
+            x[2 * i + 1] = r - y;
+        }
+        b->lp_z = z;
+    }
 }
 
 static int32_t to_s32(float v)
@@ -289,17 +363,20 @@ void eng_dsp_run(eng_dsp_state *s, const int32_t *in, int32_t *out, int n, float
     }
     for (i = 2 * ramp; i < 2 * n; i++) x[i] = (float)in[i] * gain;
     if (s->fade) {
-        float *y = s->b, t = 0, step = 1.0f / (float)n;
+        const float step = 1.0f / (float)ENG_DSP_FADE;
+        float *y = s->b, t = 1.0f - (float)s->fade * step;
+        int m = n < s->fade ? n : s->fade;
         memcpy(y, x, (size_t)n * 2 * sizeof *y);
         bank_run(&s->bank[s->cur], x, n);
         bank_run(&s->bank[!s->cur], y, n);
-        for (i = 0; i < n; i++) {
+        for (i = 0; i < m; i++) {
             t += step;
             x[2 * i] += (y[2 * i] - x[2 * i]) * t;
             x[2 * i + 1] += (y[2 * i + 1] - x[2 * i + 1]) * t;
         }
-        s->cur = !s->cur;
-        s->fade = 0;
+        memcpy(x + 2 * m, y + 2 * m, (size_t)(n - m) * 2 * sizeof *x);
+        s->fade -= m;
+        if (!s->fade) s->cur = !s->cur;
     } else {
         bank_run(&s->bank[s->cur], x, n);
     }

@@ -14,7 +14,7 @@ HEAR="$CORE/output/*.c $OT/mock_kernel.c $HERE/fake_decoder.c $HERE/fake_dsd.c $
 SAN="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all"
 MIPS="-target mipsel-linux-musleabihf -mcpu=mips32r2+nomadd4 -O2 -fno-sanitize=undefined -ffunction-sections -fdata-sections"
 PARTS=$(ls "$ENG"/*.c | grep -v '/player')
-DSP="$ENG/eng_dsp.c $ENG/eng_resample.c $ENG/eng_stretch.c $ENG/eng_pipe.c $ENG/eng_os.c $HERE/fake_dsd.c"
+DSP="$ENG/eng_dsp.c $ENG/eng_peq.c $ENG/eng_resample.c $ENG/eng_stretch.c $ENG/eng_pipe.c $ENG/eng_os.c $HERE/fake_dsd.c"
 FAKES="$HERE/fake_output.c $HERE/fake_decoder.c $HERE/fake_dsd.c"
 mkdir -p "$OUT"
 case ${1:-all} in

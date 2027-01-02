@@ -206,6 +206,9 @@ const char *const kOptSleep[6] = {"Off", "15 min", "30 min", "45 min", "60 min",
 const char *const kOptLanguage[7] = {"English", "Deutsch", "Español", "Français",
                                      "Italiano", "Polski", "Русский"};
 const char *const kOptResume[3] = {"Off", "Track", "Track and position"};
+const char *const kOptCrossfeed[4] = {"Off", "Low", "Medium", "High"};
+const char *const kOptDsdGain[7] = {"Off", "1 dB", "2 dB", "3 dB", "4 dB", "5 dB", "6 dB"};
+const char *const kOptHeadphoneEq[1] = {"Off"};
 
 #define HUI_DEF_ROW(ids, keys, labels, kinds, mn, mx, st, df, oc, opts, disopts, unit, dis, note) \
   { (uint8_t)(ids), (keys), (labels), (kinds), (mn), (mx), (st), (df), (uint8_t)(oc), (opts), \
@@ -269,8 +272,30 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_TONE_7, "tone_sibilance_high", "Sibilance High", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_TONE_8, "tone_impulse", "Impulse", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
     HUI_DEF_ROW(HUI_SET_TONE_9, "tone_air", "Air", HUI_SET_SLIDER, -200, 200, 1, 0, 0, nullptr, 0, "", 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_HEADPHONE_EQ, "headphone_eq", "Headphone EQ", HUI_SET_CHOICE, 0, 0, 1, 0, 1, kOptHeadphoneEq, 0, nullptr, 0, "ParametricEQ.txt files go into the folder EQ on the card"),
+    HUI_DEF_ROW(HUI_SET_CROSSFEED, "crossfeed", "Crossfeed", HUI_SET_CHOICE, 0, 3, 1, 0, 4, kOptCrossfeed, 0, nullptr, 0, "For headphones"),
+    HUI_DEF_ROW(HUI_SET_DSD_GAIN, "dsd_gain", "DSD Gain", HUI_SET_CHOICE, 0, 6, 1, 0, 7, kOptDsdGain, 0, nullptr, 0, "Only when DSD is converted to PCM"),
 };
 #undef HUI_DEF_ROW
+
+// Headphone EQ: the options are Off and the files in the folder EQ.
+pl_eq_file g_eq_file[PL_EQ_FILES];
+
+const hui_setting_def *headphone_eq_def() {
+  static hui_setting_def d;
+  static const char *opt[PL_EQ_FILES + 1];
+  const int n = pl_eq_files(g_eq_file, PL_EQ_FILES);
+  d = kDefs[HUI_SET_HEADPHONE_EQ];
+  opt[0] = kOptHeadphoneEq[0];
+  for (int i = 0; i < n; i++) {
+    opt[i + 1] = g_eq_file[i].name;
+    if (!g_eq_file[i].ok) d.disabled_options |= 2u << i;
+  }
+  d.options = opt;
+  d.option_count = (uint8_t)(n + 1);
+  d.max = n;
+  return &d;
+}
 
 int cfg_for_setting(uint8_t id) {
   switch (id) {
@@ -325,6 +350,8 @@ int cfg_for_setting(uint8_t id) {
     case HUI_SET_TONE_7:      return CFG_TONE_7;
     case HUI_SET_TONE_8:      return CFG_TONE_8;
     case HUI_SET_TONE_9:      return CFG_TONE_9;
+    case HUI_SET_CROSSFEED:   return CFG_CROSSFEED;
+    case HUI_SET_DSD_GAIN:    return CFG_DSD_GAIN;
     default:                  return -1;
   }
 }
@@ -761,6 +788,7 @@ int hui_playlist_export(uint32_t playlist) { return pl_playlist_export(playlist)
 
 const hui_setting_def *hui_get_setting_def(uint8_t id) {
   if (id >= HUI_SET_COUNT) return nullptr;
+  if (id == HUI_SET_HEADPHONE_EQ) return headphone_eq_def();
   return &kDefs[id];
 }
 
@@ -776,6 +804,14 @@ int32_t hui_setting_get(uint8_t id) {
     return st.running ? 1 : 0;
   }
   if (id == HUI_SET_LANGUAGE) return g_language;
+  if (id == HUI_SET_HEADPHONE_EQ) {
+    const int32_t chosen = pl_setting(CFG_HEADPHONE_EQ);
+    const int n = headphone_eq_def()->max;
+    if (!chosen) return 0;
+    for (int i = 0; i < n; i++)
+      if (g_eq_file[i].id == chosen) return g_eq_file[i].ok ? i + 1 : -1;   // damaged: it is off
+    return -1;
+  }
   if (id == HUI_SET_SLEEP_TIMER) {
     svc_status svc;
     memset(&svc, 0, sizeof(svc));
@@ -791,7 +827,7 @@ int32_t hui_setting_get(uint8_t id) {
 
 int32_t hui_setting_set(uint8_t id, int32_t value) {
   if (id >= HUI_SET_COUNT) return HUI_VALUE_INVALID;
-  const hui_setting_def *d = &kDefs[id];
+  const hui_setting_def *d = hui_get_setting_def(id);
   if (d->disabled) return HUI_VALUE_INVALID;
   if (id == HUI_SET_STORAGE || id == HUI_SET_ABOUT || id == HUI_SET_DIAGNOSTICS) return 0;
   if (id == HUI_SET_RESCAN) {
@@ -818,6 +854,10 @@ int32_t hui_setting_set(uint8_t id, int32_t value) {
     if (value > d->max) value = d->max;
     if (d->kind == HUI_SET_CHOICE && (d->disabled_options & (1u << (unsigned)value)))
       return HUI_VALUE_INVALID;
+  }
+  if (id == HUI_SET_HEADPHONE_EQ) {
+    set_setting(CFG_HEADPHONE_EQ, value ? g_eq_file[value - 1].id : 0);
+    return value;
   }
   int cfg = cfg_for_setting(id);
   if (cfg < 0) return HUI_VALUE_INVALID;
