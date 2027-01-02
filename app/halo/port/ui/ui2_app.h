@@ -55,6 +55,7 @@ struct Ui2App {
   uint32_t track_id = 0;
   hui_caps caps{};
   hui_services services{};
+  bool bt_setting_on = false;     // snapshot of HUI_SET_BT_ON, read in tick (not draw)
   HaloDiagnostics diag{};
   bool diag_primed = false;
   uint32_t diag_last_ms = 0;

@@ -52,6 +52,8 @@ enum {
 // Row end elements.
 enum { END_NONE = 0, END_ARROW, END_SWITCH, END_CHECK, END_GO, END_NET };
 
+static const char *const kBarNames[3] = {"sign_wifi_1", "sign_wifi_2", "sign_wifi_3"};
+
 struct RowSpec {
   const char *title = nullptr;
   const char *sub = nullptr;
@@ -72,6 +74,66 @@ struct RowSpec {
     copy_str(sub_buf, sizeof(sub_buf), v);
     sub = sub_buf;
   }
+};
+
+// Cached row snapshot. Built in update()/enter() from hui_*/app snapshots;
+// draw() only copies these fields and draws the rows that touch the band.
+enum { RF_ON = 1u << 0, RF_DIS = 1u << 1, RF_SEL = 1u << 2, RF_BLUE = 1u << 3,
+       RF_LOCK = 1u << 4 };
+
+struct RowSnap {
+  char title[128];
+  char sub[192];
+  int16_t title_x;
+  int16_t max_w;
+  int16_t title_dy;
+  int8_t align;
+  uint8_t end;
+  uint8_t flags;
+  uint8_t bars;          // 0 none, 1..3 Wi-Fi signal bars
+};
+
+// Per-page view snapshot (single UI thread; one entry per stack slot).
+struct ViewSnap {
+  RowSnap rows[15];
+  uint8_t rows_n;
+  int list_n;              // device / network count for Bluetooth / Wi-Fi
+  int meter_fillw;         // Library / Storage meter width
+  uint32_t flags;
+  int8_t foot_lines;
+  int8_t eq_drag_band;
+  int32_t sl_min, sl_max, sl_step, sl_val;
+  uint16_t avail_mask;
+  int16_t eq_vals[10];
+  char l1[160];
+  char l2[96];
+  char head[64];
+  char valtxt[24];
+  char pre[32];
+  char busy[16];
+};
+
+enum {
+  VF_UNAVAIL = 1u << 0,
+  VF_DIS = 1u << 1,
+  VF_STORAGE_ONLY = 1u << 2,
+  VF_SYNTHETIC = 1u << 3,
+  VF_EJECT_OK = 1u << 4,
+  VF_SCAN_RUNNING = 1u << 5,
+  VF_EQ_DIS = 1u << 6,
+  VF_EQ_ON = 1u << 7,
+  VF_EQ_DRAG = 1u << 8,
+  VF_EQ_SHOW_PRE = 1u << 9,
+  VF_SL_OK = 1u << 10,
+  VF_SL_DIS = 1u << 11,
+  VF_CF_USB = 1u << 12,
+  VF_CF_WHOLE_DIS = 1u << 13,
+  VF_BT_DETAIL = 1u << 14,
+  VF_BT_AVAIL = 1u << 15,
+  VF_ABOUT_AVAIL = 1u << 16,
+  VF_ABOUT_SYN = 1u << 17,
+  VF_WIFI_AVAIL = 1u << 18,
+  VF_DIAG_AVAIL = 1u << 19
 };
 
 // Per-page private state (fits UI2Page::priv = 1024 bytes).
@@ -122,12 +184,52 @@ struct SState {
 };
 
 SState g_states[UI2_MAX_DEPTH + 2];
+ViewSnap g_snaps[UI2_MAX_DEPTH + 2];
+ViewSnap g_snap_tmp;
 
-SState &state_of(Ui2Page &p) {
+int page_slot(Ui2Page &p) {
   Ui2App &a = ui2_app();
   int idx = (int)(&p - &a.pages[0]);
   if (idx < 0 || idx > UI2_MAX_DEPTH) idx = 0;
-  return g_states[idx];
+  return idx;
+}
+
+SState &state_of(Ui2Page &p) { return g_states[page_slot(p)]; }
+ViewSnap &snap_of(Ui2Page &p) { return g_snaps[page_slot(p)]; }
+
+void row_init(RowSnap &r, const char *title) {
+  r.title[0] = 0;
+  if (title) copy_str(r.title, sizeof(r.title), title);
+  r.sub[0] = 0;
+  r.title_x = 20;
+  r.max_w = 0;
+  r.title_dy = 0;
+  r.align = 0;
+  r.end = END_NONE;
+  r.flags = 0;
+  r.bars = 0;
+}
+void row_sub(RowSnap &r, const char *sub) { copy_str(r.sub, sizeof(r.sub), sub ? sub : ""); }
+void row_flag(RowSnap &r, uint8_t f, bool on) {
+  if (on) r.flags |= f;
+  else r.flags &= (uint8_t)~f;
+}
+
+void row_to_spec(const RowSnap &c, RowSpec &r, bool pressed) {
+  r.title = c.title[0] ? c.title : nullptr;
+  r.sub = c.sub[0] ? c.sub : nullptr;
+  r.end = c.end;
+  r.on = (c.flags & RF_ON) != 0;
+  r.disabled = (c.flags & RF_DIS) != 0;
+  r.selected = (c.flags & RF_SEL) != 0;
+  r.pressed = pressed;
+  r.blue = (c.flags & RF_BLUE) != 0;
+  r.title_x = c.title_x;
+  r.align = c.align;
+  r.max_w = c.max_w;
+  r.title_dy = c.title_dy;
+  r.lock = (c.flags & RF_LOCK) ? "sign_lock" : nullptr;
+  r.wifi = c.bars ? kBarNames[c.bars - 1] : nullptr;
 }
 
 // Bluetooth / Wi-Fi list caches (single UI thread; one page uses them at a time).
@@ -205,19 +307,36 @@ int group_hit(int x, int y, int first_row_y, int nrows, int scroll) {
   return (y - top) / 64;
 }
 
+inline int band_y0() { return hb.y < 0 ? 0 : hb.y; }
+inline int band_y1() {
+  const int b = hb.y + hb.rows - 1;
+  return b > HALO_H - 1 ? HALO_H - 1 : b;
+}
+bool band_touches(int y, int h) {
+  if (h <= 0) return false;
+  const int y0 = band_y0();
+  const int y1 = band_y1();
+  return !(y + h - 1 < y0 || y > y1);
+}
+// Conservative vertical box for a text baseline (rows are clipped by Halo anyway).
+bool band_text(int baseline, int up = 28, int down = 10) {
+  return band_touches(baseline - up, up + down);
+}
+void page_stripes_bg() {
+  if (band_touches(UI2_BAR_H, HALO_H - UI2_BAR_H)) ui2_page_stripes();
+}
+void page_cloth_bg() {
+  if (band_touches(UI2_BAR_H, HALO_H - UI2_BAR_H)) ui2_page_cloth();
+}
+
 void draw_switch_at(int x, int y, bool on, bool disabled) {
+  if (!band_touches(y, UI2_SWITCH_H)) return;
   if (disabled) {
     ui2_pic_draw_name_a("switch_off", x, y, 128);
     ui2_text_style_a(UI2_TS_SWITCH_OFF, "OFF", x + 41, y + 22, 1, 40, 0.5f);
   } else {
     ui2_switch_draw(x, y, on, true);
   }
-}
-
-bool band_touches(int y, int h) {
-  const int y0 = hb.y;
-  const int y1 = hb.y + hb.rows - 1;
-  return !(y + h < y0 || y > y1);
 }
 
 int end_max_w(int end, int override_w) {
@@ -237,14 +356,14 @@ void draw_row_content(int yy, const RowSpec &r) {
   const int max_w = end_max_w(r.end, r.max_w);
   const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 39));
   const bool pressed = r.pressed && !r.disabled;
-  if (r.title && r.title[0]) {
+  if (r.title && r.title[0] && band_text(ty)) {
     Ui2TextStyle ts = UI2_TS_ROW;
     if (r.disabled) ts = UI2_TS_ROW_OFF;
     else if (pressed) ts = UI2_TS_ROW_SEL;
     else if (r.blue || r.selected) ts = UI2_TS_ROW_BLUE;
     ui2_text_style(ts, r.title, r.title_x, ty, r.align, max_w);
   }
-  if (has_sub) {
+  if (has_sub && band_text(yy + 50)) {
     const int sx = r.align == 1 ? 180 : 20;
     const int sa = r.align;
     if (r.disabled)
@@ -256,20 +375,21 @@ void draw_row_content(int yy, const RowSpec &r) {
   }
   switch (r.end) {
     case END_ARROW:
-      if (!r.disabled) ui2_row_arrow(328, yy + 22, pressed);
+      if (!r.disabled && band_touches(yy + 22, 20)) ui2_row_arrow(328, yy + 22, pressed);
       break;
     case END_SWITCH:
       draw_switch_at(280, yy + 14, r.on, r.disabled);
       break;
     case END_CHECK:
-      if (r.selected && !r.disabled) ui2_pic_draw_name("check_blue", 318, yy + 20);
+      if (r.selected && !r.disabled && band_touches(yy + 20, 24))
+        ui2_pic_draw_name("check_blue", 318, yy + 20);
       break;
     case END_GO:
-      if (!r.disabled) ui2_pic_draw_name("go_blue", 308, yy + 14);
+      if (!r.disabled && band_touches(yy + 14, 32)) ui2_pic_draw_name("go_blue", 308, yy + 14);
       break;
     case END_NET:
-      if (r.lock && r.lock[0]) ui2_pic_draw_name(r.lock, 282, yy + 20);
-      if (r.wifi && r.wifi[0]) ui2_pic_draw_name(r.wifi, 314, yy + 20);
+      if (r.lock && r.lock[0] && band_touches(yy + 20, 32)) ui2_pic_draw_name(r.lock, 282, yy + 20);
+      if (r.wifi && r.wifi[0] && band_touches(yy + 20, 32)) ui2_pic_draw_name(r.wifi, 314, yy + 20);
       break;
     default:
       break;
@@ -282,6 +402,7 @@ void card_group(int y, int n, F fill) {
   const int top = y - 4;
   const int bottom = top + n * 64 + 8;
   if (bottom <= 0 || top >= HALO_H) return;
+  if (!band_touches(top, bottom - top)) return;
   ui2_card_draw(y, n);
   for (int i = 0; i < n - 1; i++) {
     const int ly = y + i * 64;
@@ -298,12 +419,14 @@ void card_group(int y, int n, F fill) {
 }
 
 void draw_disabled_btn(Ui2ButtonKind kind, int x, int y, int w, int h, const char *label) {
+  if (!band_touches(y, h)) return;
   ui2_nine_a(ui2_button_sprite(kind, false), x, y, w, h, 120);
   ui2_text_style_a(UI2_TS_BUTTON, label, x + w / 2, y + (h - 2) / 2 + 6, 1, w - 12, 0.55f);
 }
 
 void draw_btn(Ui2ButtonKind kind, int x, int y, int w, int h, const char *label, bool pressed,
               bool enabled) {
+  if (!band_touches(y, h)) return;
   if (enabled)
     ui2_button_draw(kind, x, y, w, label, pressed, h, -1);
   else
@@ -312,6 +435,7 @@ void draw_btn(Ui2ButtonKind kind, int x, int y, int w, int h, const char *label,
 
 void draw_tool(Ui2ToolKind kind, int x, int y, int w, int h, const char *label, bool pressed,
                bool enabled) {
+  if (!band_touches(y, h)) return;
   if (enabled) {
     ui2_tool_button_draw(kind, x, y, w, label, pressed, h, -1);
   } else {
@@ -321,8 +445,8 @@ void draw_tool(Ui2ToolKind kind, int x, int y, int w, int h, const char *label, 
 }
 
 void draw_foot(const char *l1, const char *l2, int base) {
-  if (l1 && l1[0]) ui2_text_style(UI2_TS_NOTE, l1, 180, base, 1, 336);
-  if (l2 && l2[0]) ui2_text_style(UI2_TS_NOTE, l2, 180, base + 19, 1, 336);
+  if (l1 && l1[0] && band_text(base)) ui2_text_style(UI2_TS_NOTE, l1, 180, base, 1, 336);
+  if (l2 && l2[0] && band_text(base + 19)) ui2_text_style(UI2_TS_NOTE, l2, 180, base + 19, 1, 336);
 }
 
 int wrap_note(const char *txt, char *l1, size_t n1, char *l2, size_t n2) {
@@ -502,60 +626,53 @@ int settings_top_bottom() {
   return 526;
 }
 
-void draw_settings_top(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
-  const int s = sscroll(st);
-
+void refresh_settings_top(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 7;
   // Card 1: Bluetooth, Wi-Fi.
-  card_group(40 - s, 2, [&](int i, RowSpec &r) {
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Bluetooth");
     r.end = END_ARROW;
-    r.pressed = st.pressed_row == i;
-    if (i == 0) {
-      r.title = "Bluetooth";
-      bool dis = ui2_setting_force_disabled(app, HUI_SET_BT_ON) || !app.caps.bt;
-      char sub[96];
-      if (dis) {
-        copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_BT_ON, "Bluetooth unavailable"));
-        r.disabled = true;
-      } else {
-        int32_t on = hui_setting_get(HUI_SET_BT_ON);
-        if (app.services.bt == HUI_LINK_CONNECTED && app.services.bt_name[0])
-          copy_str(sub, sizeof(sub), app.services.bt_name);
-        else if (app.services.bt == HUI_LINK_CONNECTED || app.services.bt == HUI_LINK_CONNECTING ||
-                 on > 0)
-          copy_str(sub, sizeof(sub), link_text(app.services.bt));
-        else
-          copy_str(sub, sizeof(sub), "Off");
-      }
-      r.set_sub(sub);
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_BT_ON) || !app.caps.bt;
+    if (dis) {
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_BT_ON, "Bluetooth unavailable"));
+      r.flags |= RF_DIS;
     } else {
-      r.title = "Wi-Fi";
-      bool dis = ui2_setting_force_disabled(app, HUI_SET_WIFI_ON) || !app.caps.wifi;
-      char sub[96];
-      if (dis) {
-        copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_WIFI_ON, "Wi-Fi unavailable"));
-        r.disabled = true;
-      } else {
-        int32_t on = hui_setting_get(HUI_SET_WIFI_ON);
-        if (app.services.wifi == HUI_LINK_CONNECTED && app.services.wifi_ssid[0])
-          copy_str(sub, sizeof(sub), app.services.wifi_ssid);
-        else if (on > 0 || app.services.wifi != HUI_LINK_OFF)
-          copy_str(sub, sizeof(sub), link_text(app.services.wifi));
-        else
-          copy_str(sub, sizeof(sub), "Off");
-      }
-      r.set_sub(sub);
+      int32_t on = hui_setting_get(HUI_SET_BT_ON);
+      if (app.services.bt == HUI_LINK_CONNECTED && app.services.bt_name[0])
+        row_sub(r, app.services.bt_name);
+      else if (app.services.bt == HUI_LINK_CONNECTED || app.services.bt == HUI_LINK_CONNECTING ||
+               on > 0)
+        row_sub(r, link_text(app.services.bt));
+      else
+        row_sub(r, "Off");
     }
-  });
-
-  // Card 2: Sound, Screen and Sleep, Library, General.
-  card_group(179 - s, 4, [&](int i, RowSpec &r) {
+  }
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Wi-Fi");
     r.end = END_ARROW;
-    r.pressed = st.pressed_row == 2 + i;
-    static const char *const titles[4] = {"Sound", "Screen and Sleep", "Library", "General"};
-    r.title = titles[i];
-    char sub[96];
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_WIFI_ON) || !app.caps.wifi;
+    if (dis) {
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_WIFI_ON, "Wi-Fi unavailable"));
+      r.flags |= RF_DIS;
+    } else {
+      int32_t on = hui_setting_get(HUI_SET_WIFI_ON);
+      if (app.services.wifi == HUI_LINK_CONNECTED && app.services.wifi_ssid[0])
+        row_sub(r, app.services.wifi_ssid);
+      else if (on > 0 || app.services.wifi != HUI_LINK_OFF)
+        row_sub(r, link_text(app.services.wifi));
+      else
+        row_sub(r, "Off");
+    }
+  }
+  // Card 2: Sound, Screen and Sleep, Library, General.
+  static const char *const titles[4] = {"Sound", "Screen and Sleep", "Library", "General"};
+  for (int i = 0; i < 4; i++) {
+    RowSnap &r = v.rows[2 + i];
+    row_init(r, titles[i]);
+    r.end = END_ARROW;
     if (i == 2) {
       hui_scan_status sc = app.scan;
       hui_storage_info si;
@@ -566,22 +683,43 @@ void draw_settings_top(Ui2App &app, Ui2Page &page) {
         ui2_fmt_bytes(freebuf, sizeof(freebuf), si.sd_free);
       else
         copy_str(freebuf, sizeof(freebuf), "0 B");
+      char sub[96];
       snprintf(sub, sizeof(sub), "%u songs, %s free", (unsigned)sc.tracks, freebuf);
-      r.set_sub(sub);
+      row_sub(r, sub);
     }
-  });
-
-  // Card 3: Switch Off (single row; baseline +27 as in v2 settings table).
-  card_group(446 - s, 1, [&](int, RowSpec &r) {
-    r.title = "Switch Off";
+  }
+  // Card 3: Switch Off (single row; one-line baseline +39, two lines +27/+50).
+  {
+    RowSnap &r = v.rows[6];
+    row_init(r, "Switch Off");
     r.title_x = 180;
     r.align = 1;
-    r.title_dy = 27;
     r.max_w = 348;
-    r.pressed = st.pressed_row == 6;
+  }
+}
+
+void draw_settings_top(Ui2App &app, Ui2Page &page) {
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+
+  // Card 1: Bluetooth, Wi-Fi.
+  card_group(40 - s, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
+  });
+
+  // Card 2: Sound, Screen and Sleep, Library, General.
+  card_group(179 - s, 4, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i);
+  });
+
+  // Card 3: Switch Off (single row; no second line centres at +39).
+  card_group(446 - s, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[6], r, st.pressed_row == 6);
     if (app.power_err_rc != 0) {
       r.disabled = true;
-      r.set_sub("Unavailable");
+      r.sub = "Unavailable";
     }
   });
 }
@@ -678,152 +816,157 @@ int sound_bottom() {
   return 857;
 }
 
-void sound_row_at(const Ui2App &app, int i, RowSpec &r, int &action) {
+void refresh_sound(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 12;
   char sub[96];
-  action = ACT_NONE;
-  if (i == 0) {
-    r.title = "Equalizer";
+  // 0 Equalizer
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Equalizer");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_EQ_ON);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_EQ_ON, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_EQ_ON, "Unavailable"));
     } else {
       int32_t on = hui_setting_get(HUI_SET_EQ_ON);
-      if (on == 0)
-        copy_str(sub, sizeof(sub), "Off");
-      else
+      if (on == 0) row_sub(r, "Off");
+      else {
         eq_subtitle_text(sub, sizeof(sub));
-      action = ACT_EQ;
+        row_sub(r, sub);
+      }
     }
-    r.set_sub(sub);
-  } else if (i == 1) {
-    r.title = "Digital Filter";
+  }
+  // 1 Digital Filter
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Digital Filter");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_DAC_FILTER);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_DAC_FILTER, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_DAC_FILTER, "Unavailable"));
     } else {
       ui2_setting_value_text(app, HUI_SET_DAC_FILTER, sub, sizeof(sub));
-      action = ACT_FILTER;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 2) {
-    r.title = "Gain";
+  }
+  // 2 Gain
+  {
+    RowSnap &r = v.rows[2];
+    row_init(r, "Gain");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_GAIN);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_GAIN, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_GAIN, "Unavailable"));
     } else {
-      int32_t v = hui_setting_get(HUI_SET_GAIN);
+      int32_t gv = hui_setting_get(HUI_SET_GAIN);
       const hui_setting_def *d = hui_get_setting_def(HUI_SET_GAIN);
-      if (d && d->options && v >= 0 && v < d->option_count) {
-        const char *o = d->options[v];
+      if (d && d->options && gv >= 0 && gv < d->option_count) {
+        const char *o = d->options[gv];
         copy_str(sub, sizeof(sub), strncmp(o, "Low", 3) == 0 ? "Low" : o);
       } else {
         copy_str(sub, sizeof(sub), "Low");
       }
-      action = ACT_GAIN;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 3) {
-    r.title = "Volume Limit";
+  }
+  // 3 Volume Limit
+  {
+    RowSnap &r = v.rows[3];
+    row_init(r, "Volume Limit");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_VOLUME_MAX);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_VOLUME_MAX, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_VOLUME_MAX, "Unavailable"));
     } else {
       ui2_setting_value_text(app, HUI_SET_VOLUME_MAX, sub, sizeof(sub));
-      action = ACT_VOLMAX;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 4) {
-    r.title = "Balance";
+  }
+  // 4 Balance
+  {
+    RowSnap &r = v.rows[4];
+    row_init(r, "Balance");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_BALANCE);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_BALANCE, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_BALANCE, "Unavailable"));
     } else {
-      int32_t v = hui_setting_get(HUI_SET_BALANCE);
-      if (v == HUI_VALUE_INVALID) v = 0;
-      if (v == 0)
+      int32_t bv = hui_setting_get(HUI_SET_BALANCE);
+      if (bv == HUI_VALUE_INVALID) bv = 0;
+      if (bv == 0)
         copy_str(sub, sizeof(sub), "Middle");
       else
-        snprintf(sub, sizeof(sub), "%s %d dB", v < 0 ? "Left" : "Right", (int)(v < 0 ? -v : v));
-      action = ACT_BALANCE;
+        snprintf(sub, sizeof(sub), "%s %d dB", bv < 0 ? "Left" : "Right", (int)(bv < 0 ? -bv : bv));
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 5) {
-    r.title = "Gapless";
+  }
+  // 5 Gapless
+  {
+    RowSnap &r = v.rows[5];
+    row_init(r, "Gapless");
     r.end = END_SWITCH;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_GAPLESS);
-    r.disabled = dis;
-    r.on = !dis && hui_setting_get(HUI_SET_GAPLESS) > 0;
-    if (!dis) action = ACT_GAPLESS;
-  } else if (i == 6) {
-    r.title = "Replay Gain";
+    row_flag(r, RF_DIS, dis);
+    row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_GAPLESS) > 0);
+  }
+  // 6 Replay Gain: one line with no second line (+39), two lines when unavailable (+27/+50).
+  {
+    RowSnap &r = v.rows[6];
+    row_init(r, "Replay Gain");
     r.end = END_ARROW;
-    r.title_dy = 27;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_REPLAYGAIN);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_REPLAYGAIN, "Unavailable"));
-      r.set_sub(sub);
-    } else {
-      action = ACT_REPLAYGAIN;
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_REPLAYGAIN, "Unavailable"));
     }
-  } else if (i == 7) {
-    r.title = "DSD Mode";
+  }
+  // 7 DSD Mode
+  {
+    RowSnap &r = v.rows[7];
+    row_init(r, "DSD Mode");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_DSD_MODE);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_DSD_MODE, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_DSD_MODE, "Unavailable"));
     } else {
       ui2_setting_value_text(app, HUI_SET_DSD_MODE, sub, sizeof(sub));
-      action = ACT_DSD;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 8) {
-    r.title = "Stereo Width";
-    r.disabled = true;
-    r.set_sub("Unavailable");
-    r.end = END_NONE;
-  } else if (i == 9) {
-    r.title = "Listening Sliders";
-    r.disabled = true;
-    r.set_sub("Unavailable");
-    r.end = END_NONE;
-  } else if (i == 10) {
-    r.title = "Speed";
-    r.disabled = true;
-    r.set_sub("Unavailable");
-    r.end = END_NONE;
-  } else if (i == 11) {
-    r.title = "Fade on Skip";
-    r.disabled = true;
-    r.set_sub("Unavailable");
+  }
+  // 8..11 unavailable rows.
+  static const char *const extra[4] = {"Stereo Width", "Listening Sliders", "Speed", "Fade on Skip"};
+  for (int i = 0; i < 4; i++) {
+    RowSnap &r = v.rows[8 + i];
+    row_init(r, extra[i]);
+    r.flags |= RF_DIS;
+    row_sub(r, "Unavailable");
     r.end = END_NONE;
   }
 }
 
 void draw_sound_page(Ui2App &app, Ui2Page &page) {
+  (void)app;
   SState &st = state_of(page);
-  ui2_page_stripes();
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
   const int s = sscroll(st);
   static const int gy[4] = {40, 243, 446, 521};
   static const int gn[4] = {3, 3, 1, 5};
   static const int gbase[4] = {0, 3, 6, 7};
   for (int g = 0; g < 4; g++) {
-    card_group(gy[g] - s, gn[g], [&](int j, RowSpec &r) {
+    const int y = gy[g] - s;
+    // The group guard avoids touching rows outside the current band entirely.
+    if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
+    card_group(y, gn[g], [&](int j, RowSpec &r) {
       int i = gbase[g] + j;
-      int action = ACT_NONE;
-      sound_row_at(app, i, r, action);
-      r.pressed = st.pressed_row == i;
+      row_to_spec(v.rows[i], r, st.pressed_row == i);
     });
   }
 }
@@ -862,10 +1005,21 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
     if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
       int i = st.pressed_row;
       st.pressed_row = -1;
-      RowSpec r;
+      const ViewSnap &v = snap_of(page);
+      bool disabled = i < 0 || i >= v.rows_n || (v.rows[i].flags & RF_DIS) != 0;
       int action = ACT_NONE;
-      if (i >= 0) sound_row_at(app, i, r, action);
-      if (i >= 0 && !r.disabled) {
+      switch (i) {
+        case 0: action = ACT_EQ; break;
+        case 1: action = ACT_FILTER; break;
+        case 2: action = ACT_GAIN; break;
+        case 3: action = ACT_VOLMAX; break;
+        case 4: action = ACT_BALANCE; break;
+        case 5: action = ACT_GAPLESS; break;
+        case 6: action = ACT_REPLAYGAIN; break;
+        case 7: action = ACT_DSD; break;
+        default: break;
+      }
+      if (!disabled) {
         if (action == ACT_EQ) {
           ui2_nav_push(UI2_SCR_EQ, nullptr, true);
         } else if (action == ACT_FILTER) {
@@ -895,12 +1049,17 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
 // Screen and Sleep subpage
 // ---------------------------------------------------------------------------
 void draw_brightness_card(const Ui2App &app) {
+  if (!band_touches(69, 72)) return;
   ui2_nine("card_white", 4, 69, 352, 72);
-  ui2_pic_draw_name("sign_sun_small", 16, 89);
-  ui2_pic_draw_name("sign_sun_big", 312, 89);
-  Ui2Slider sl = ui2_slider_page();
-  float v = (float)iclamp(app.brightness, 0, 100) / 100.0f;
-  ui2_slider_draw(sl, v);
+  if (band_touches(89, 32)) {
+    ui2_pic_draw_name("sign_sun_small", 16, 89);
+    ui2_pic_draw_name("sign_sun_big", 312, 89);
+  }
+  if (band_touches(87, 38)) {
+    Ui2Slider sl = ui2_slider_page();
+    float v = (float)iclamp(app.brightness, 0, 100) / 100.0f;
+    ui2_slider_draw(sl, v);
+  }
 }
 
 int screen_sleep_bottom() {
@@ -908,39 +1067,54 @@ int screen_sleep_bottom() {
   return 396;
 }
 
-void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
-  ui2_text_style(UI2_TS_HEAD, "Brightness", 16, 62, 0, 300);
-  draw_brightness_card(app);
-  ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166, 0, 300);
-  const int s = sscroll(st);
-  card_group(177 - s, 2, [&](int i, RowSpec &r) {
+void refresh_sleep(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 3;
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Screen Off");
     r.end = END_ARROW;
-    r.pressed = st.pressed_row == i;
-    if (i == 0) {
-      r.title = "Screen Off";
-      r.set_sub(kScreenOffOpts[iclamp(g_screen_off_choice, 0, 4)]);
-    } else {
-      r.title = "Player Off";
-      r.set_sub(kPlayerOffOpts[iclamp(g_player_off_choice, 0, 4)]);
-    }
-  });
-  card_group(316 - s, 1, [&](int, RowSpec &r) {
+    row_sub(r, kScreenOffOpts[iclamp(g_screen_off_choice, 0, 4)]);
+  }
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Player Off");
     r.end = END_ARROW;
-    r.title = "Sleep Timer";
-    r.pressed = st.pressed_row == 2;
-    char sub[96];
+    row_sub(r, kPlayerOffOpts[iclamp(g_player_off_choice, 0, 4)]);
+  }
+  {
+    RowSnap &r = v.rows[2];
+    row_init(r, "Sleep Timer");
+    r.end = END_ARROW;
     if (app.services.sleep_left_s > 0) {
       int left = app.services.sleep_left_s;
+      char sub[96];
       snprintf(sub, sizeof(sub), "%d:%02d left", left / 60, left % 60);
+      row_sub(r, sub);
     } else if (ui2_setting_force_disabled(app, HUI_SET_SLEEP_TIMER)) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_SLEEP_TIMER, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_SLEEP_TIMER, "Unavailable"));
     } else {
+      char sub[96];
       ui2_setting_value_text(app, HUI_SET_SLEEP_TIMER, sub, sizeof(sub));
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
+  }
+}
+
+void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  if (band_text(62)) ui2_text_style(UI2_TS_HEAD, "Brightness", 16, 62, 0, 300);
+  draw_brightness_card(app);
+  if (band_text(166)) ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166, 0, 300);
+  const int s = sscroll(st);
+  card_group(177 - s, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
+  });
+  card_group(316 - s, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[2], r, st.pressed_row == 2);
   });
 }
 
@@ -1057,17 +1231,28 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
 }
 
 // Local Screen Off / Player Off choice pages (SM_SCREEN_OFF / SM_PLAYER_OFF).
-void draw_local_choice(Ui2Page &page, const char *const *opts, int n, int cur) {
+void refresh_local_choice(const char *const *opts, int n, int cur) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = (uint8_t)iclamp(n, 0, 15);
+  for (int i = 0; i < v.rows_n; i++) {
+    RowSnap &r = v.rows[i];
+    row_init(r, opts[i]);
+    r.end = END_CHECK;
+    if (i == cur) {
+      r.flags |= RF_SEL | RF_BLUE;
+    }
+  }
+}
+
+void draw_local_choice(Ui2App &app, Ui2Page &page) {
+  (void)app;
   SState &st = state_of(page);
-  ui2_page_stripes();
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
   const int s = sscroll(st);
   const int row_y = 40 - s;
-  card_group(row_y, n, [&](int i, RowSpec &r) {
-    r.title = opts[i];
-    r.end = END_CHECK;
-    r.selected = i == cur;
-    r.blue = i == cur;
-    r.pressed = st.pressed_row == i;
+  card_group(row_y, v.rows_n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
   });
 }
 
@@ -1119,16 +1304,16 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
 // ---------------------------------------------------------------------------
 int library_info_bottom() { return 448; }
 
-void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
-  const int s = sscroll(st);
+void refresh_library(Ui2App &app, bool storage_only) {
+  ViewSnap &v = g_snap_tmp;
+  if (storage_only) v.flags |= VF_STORAGE_ONLY;
   if (storage_only && !app.caps.storage_info) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      r.title = "Storage";
-      r.set_sub("Unavailable on this hardware");
-      r.disabled = true;
-    });
+    v.flags |= VF_UNAVAIL;
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "Storage");
+    row_sub(r, "Unavailable on this hardware");
+    r.flags |= RF_DIS;
     return;
   }
   hui_storage_info si;
@@ -1137,27 +1322,17 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
   const bool have_info = app.caps.storage_info != 0;
   const bool sd_ok = have_info && app.caps.card_sd && si.sd_present && si.sd_size > 0;
 
-  // Memory card section.
-  ui2_text_style(UI2_TS_HEAD, "Memory card", 16, 62 - s, 0, 300);
-  const int cy = 73 - s;
-  if (band_touches(cy - 4, 200)) {
-    ui2_card_draw(cy, 3);
-    ui2_card_line(cy);
-    ui2_card_line(cy + 64);
-  }
-  const int meter_y = cy + 24;
-  if (band_touches(meter_y, 16)) {
-    ui2_nine("meter", 20, meter_y, 320, 16);
+  // Meter width.
+  if (sd_ok && si.sd_size > 0) {
     uint64_t used = (si.sd_size > si.sd_free) ? si.sd_size - si.sd_free : 0;
-    int fillw = 0;
-    if (sd_ok && si.sd_size > 0)
-      fillw = (int)lroundf(320.0f * (float)((double)used / (double)si.sd_size));
-    fillw = iclamp(fillw, 0, 320);
-    if (fillw > 0) ui2_nine("meter_fill", 20, meter_y, fillw, 16);
+    int fillw = (int)lroundf(320.0f * (float)((double)used / (double)si.sd_size));
+    v.meter_fillw = iclamp(fillw, 0, 320);
   }
+
+  // rows[0] Free
   {
-    RowSpec r1;
-    r1.title = "Free";
+    RowSnap &r = v.rows[0];
+    row_init(r, "Free");
     char cap[64];
     if (!have_info)
       copy_str(cap, sizeof(cap), "Unavailable");
@@ -1173,104 +1348,172 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
       ui2_fmt_bytes(fb, sizeof(fb), si.sd_size);
       snprintf(cap, sizeof(cap), "%s of %s", fa, fb);
     }
-    r1.set_sub(cap);
-    r1.disabled = !sd_ok;
-    if (band_touches(cy + 64, 64)) draw_row_content(cy + 64, r1);
-
-    RowSpec r2;
-    r2.title = "Music";
+    row_sub(r, cap);
+    row_flag(r, RF_DIS, !sd_ok);
+  }
+  // rows[1] Music
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Music");
     char mus[64];
     snprintf(mus, sizeof(mus), "%u songs", (unsigned)app.scan.tracks);
-    r2.set_sub(mus);
-    r2.disabled = !sd_ok;
-    if (band_touches(cy + 128, 64)) draw_row_content(cy + 128, r2);
+    row_sub(r, mus);
+    row_flag(r, RF_DIS, !sd_ok);
+  }
+  // rows[2] Automatic Scan
+  {
+    RowSnap &r = v.rows[2];
+    row_init(r, "Automatic Scan");
+    r.end = END_SWITCH;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_SCAN_AUTO);
+    row_flag(r, RF_DIS, dis);
+    row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_SCAN_AUTO) > 0);
+  }
+  if (!storage_only) {
+    const bool eject_ok = have_info && app.caps.card_sd && si.sd_present;
+    if (eject_ok) v.flags |= VF_EJECT_OK;
+    char foot[160];
+    if (app.scan.running) {
+      v.flags |= VF_SCAN_RUNNING;
+      snprintf(foot, sizeof(foot), "Scanning: %u files, %u songs", (unsigned)app.scan.files,
+               (unsigned)app.scan.tracks);
+    } else {
+      snprintf(foot, sizeof(foot), "Last scan: %u files, %u songs", (unsigned)app.scan.files,
+               (unsigned)app.scan.tracks);
+    }
+    copy_str(v.l1, sizeof(v.l1), foot);
+    return;
+  }
+  // rows[3] USB disk
+  {
+    RowSnap &r = v.rows[3];
+    row_init(r, "USB disk");
+    char cap[64];
+    bool ok = have_info && app.caps.card_udisk && si.udisk_present && si.udisk_size > 0;
+    if (!have_info)
+      copy_str(cap, sizeof(cap), "Unavailable");
+    else if (!app.caps.card_udisk)
+      copy_str(cap, sizeof(cap), "Unsupported");
+    else if (!si.udisk_present)
+      copy_str(cap, sizeof(cap), "Not inserted");
+    else if (si.udisk_size == 0)
+      copy_str(cap, sizeof(cap), "Unavailable");
+    else {
+      char a[32], b[32];
+      ui2_fmt_bytes(a, sizeof(a), si.udisk_free);
+      ui2_fmt_bytes(b, sizeof(b), si.udisk_size);
+      snprintf(cap, sizeof(cap), "%s of %s", a, b);
+    }
+    row_sub(r, cap);
+    row_flag(r, RF_DIS, !ok);
+  }
+  // rows[4] Internal storage
+  {
+    RowSnap &r = v.rows[4];
+    row_init(r, "Internal storage");
+    char cap[64];
+    bool ok = have_info && si.internal_ok && si.internal_size > 0;
+    if (!have_info)
+      copy_str(cap, sizeof(cap), "Unavailable");
+    else if (!si.internal_ok)
+      copy_str(cap, sizeof(cap), "Unavailable");
+    else if (si.internal_size == 0)
+      copy_str(cap, sizeof(cap), "Unavailable");
+    else {
+      char a[32], b[32];
+      ui2_fmt_bytes(a, sizeof(a), si.internal_free);
+      ui2_fmt_bytes(b, sizeof(b), si.internal_size);
+      snprintf(cap, sizeof(cap), "%s of %s", a, b);
+    }
+    row_sub(r, cap);
+    row_flag(r, RF_DIS, !ok);
+  }
+  if (si.synthetic || !have_info) {
+    if (si.synthetic) v.flags |= VF_SYNTHETIC;
+    copy_str(v.l2, sizeof(v.l2), !have_info ? "Storage info unavailable" : "Preview data (fake provider)");
+  }
+}
+
+void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
+  (void)app;
+  (void)storage_only;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+  const bool storage_page = (v.flags & VF_STORAGE_ONLY) != 0;
+  if (storage_page && (v.flags & VF_UNAVAIL)) {
+    card_group(40 - s, 1, [&](int, RowSpec &r) {
+      row_to_spec(v.rows[0], r, st.pressed_row == 0);
+    });
+    return;
+  }
+
+  // Memory card section.
+  if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Memory card", 16, 62 - s, 0, 300);
+  const int cy = 73 - s;
+  if (band_touches(cy - 4, 200)) {
+    ui2_card_draw(cy, 3);
+    if (band_touches(cy + 63, 1)) ui2_card_line(cy);
+    if (band_touches(cy + 127, 1)) ui2_card_line(cy + 64);
+  }
+  const int meter_y = cy + 24;
+  if (band_touches(meter_y, 16)) {
+    ui2_nine("meter", 20, meter_y, 320, 16);
+    if (v.meter_fillw > 0) ui2_nine("meter_fill", 20, meter_y, v.meter_fillw, 16);
+  }
+  if (band_touches(cy + 64, 64)) {
+    RowSpec r1;
+    row_to_spec(v.rows[0], r1, false);
+    draw_row_content(cy + 64, r1);
+  }
+  if (band_touches(cy + 128, 64)) {
+    RowSpec r2;
+    row_to_spec(v.rows[1], r2, false);
+    draw_row_content(cy + 128, r2);
   }
   const int after_card = 73 + 3 * 64 + 4;
 
-  if (!storage_only) {
+  if (!storage_page) {
     // Automatic Scan switch row.
     const int ay = 276 - s;
     card_group(ay, 1, [&](int, RowSpec &r) {
-      r.title = "Automatic Scan";
-      r.end = END_SWITCH;
-      bool dis = ui2_setting_force_disabled(app, HUI_SET_SCAN_AUTO);
-      r.disabled = dis;
-      r.on = !dis && hui_setting_get(HUI_SET_SCAN_AUTO) > 0;
-      r.pressed = st.pressed_row == 0;
+      row_to_spec(v.rows[2], r, st.pressed_row == 0);
     });
     // Buttons Scan Now / Eject Card.
-    const bool scan_pressed = st.pressed_item == 0;
-    const bool eject_pressed = st.pressed_item == 1;
-    const bool eject_ok = have_info && app.caps.card_sd && si.sd_present;
-    ui2_button_draw(UI2_BTN_SLATE, 8, 352 - s, 168, "Scan Now", scan_pressed, 48, -1);
-    if (eject_ok)
-      ui2_button_draw(UI2_BTN_SLATE, 184, 352 - s, 168, "Eject Card", eject_pressed, 48, -1);
-    else
-      draw_disabled_btn(UI2_BTN_SLATE, 184, 352 - s, 168, 48, "Eject Card");
-    char foot[96];
-    if (app.scan.running)
-      snprintf(foot, sizeof(foot), "Scanning: %u files, %u songs", (unsigned)app.scan.files,
-               (unsigned)app.scan.tracks);
-    else
-      snprintf(foot, sizeof(foot), "Last scan: %u files, %u songs", (unsigned)app.scan.files,
-               (unsigned)app.scan.tracks);
-    ui2_text_style(UI2_TS_NOTE, foot, 180, 426 - s, 1, 336);
+    const int by = 352 - s;
+    if (band_touches(by, 48)) {
+      const bool scan_pressed = st.pressed_item == 0;
+      const bool eject_pressed = st.pressed_item == 1;
+      const bool eject_ok = (v.flags & VF_EJECT_OK) != 0;
+      ui2_button_draw(UI2_BTN_SLATE, 8, by, 168, "Scan Now", scan_pressed, 48, -1);
+      if (eject_ok)
+        ui2_button_draw(UI2_BTN_SLATE, 184, by, 168, "Eject Card", eject_pressed, 48, -1);
+      else
+        draw_disabled_btn(UI2_BTN_SLATE, 184, by, 168, 48, "Eject Card");
+    }
+    if (v.l1[0] && band_text(426 - s))
+      ui2_text_style(UI2_TS_NOTE, v.l1, 180, 426 - s, 1, 336);
   } else {
     // Storage catalogue screen: below the memory card show USB disk / internal.
     int cursor = after_card;
     // USB disk section.
-    ui2_text_style(UI2_TS_HEAD, "USB disk", 16, cursor + 28 - s, 0, 300);
+    if (band_text(cursor + 28 - s)) ui2_text_style(UI2_TS_HEAD, "USB disk", 16, cursor + 28 - s, 0, 300);
     const int uy = cursor + 38 - s;
     card_group(uy, 1, [&](int, RowSpec &r) {
-      r.title = "USB disk";
-      char cap[64];
-      bool ok = have_info && app.caps.card_udisk && si.udisk_present && si.udisk_size > 0;
-      if (!have_info)
-        copy_str(cap, sizeof(cap), "Unavailable");
-      else if (!app.caps.card_udisk)
-        copy_str(cap, sizeof(cap), "Unsupported");
-      else if (!si.udisk_present)
-        copy_str(cap, sizeof(cap), "Not inserted");
-      else if (si.udisk_size == 0)
-        copy_str(cap, sizeof(cap), "Unavailable");
-      else {
-        char a[32], b[32];
-        ui2_fmt_bytes(a, sizeof(a), si.udisk_free);
-        ui2_fmt_bytes(b, sizeof(b), si.udisk_size);
-        snprintf(cap, sizeof(cap), "%s of %s", a, b);
-      }
-      r.set_sub(cap);
-      r.disabled = !ok;
+      row_to_spec(v.rows[3], r, false);
     });
     cursor = cursor + 38 + 64 + 4;
     // Internal storage section.
-    ui2_text_style(UI2_TS_HEAD, "Internal storage", 16, cursor + 28 - s, 0, 300);
+    if (band_text(cursor + 28 - s))
+      ui2_text_style(UI2_TS_HEAD, "Internal storage", 16, cursor + 28 - s, 0, 300);
     const int iy = cursor + 38 - s;
     card_group(iy, 1, [&](int, RowSpec &r) {
-      r.title = "Internal storage";
-      char cap[64];
-      bool ok = have_info && si.internal_ok && si.internal_size > 0;
-      if (!have_info)
-        copy_str(cap, sizeof(cap), "Unavailable");
-      else if (!si.internal_ok)
-        copy_str(cap, sizeof(cap), "Unavailable");
-      else if (si.internal_size == 0)
-        copy_str(cap, sizeof(cap), "Unavailable");
-      else {
-        char a[32], b[32];
-        ui2_fmt_bytes(a, sizeof(a), si.internal_free);
-        ui2_fmt_bytes(b, sizeof(b), si.internal_size);
-        snprintf(cap, sizeof(cap), "%s of %s", a, b);
-      }
-      r.set_sub(cap);
-      r.disabled = !ok;
+      row_to_spec(v.rows[4], r, false);
     });
     cursor = cursor + 38 + 64 + 4;
-    if (si.synthetic || !have_info) {
-      ui2_text_style(UI2_TS_NOTE,
-                     !have_info ? "Storage info unavailable" : "Preview data (fake provider)", 180,
-                     cursor + 24 - s, 1, 336);
-    }
+    if (v.l2[0] && band_text(cursor + 24 - s))
+      ui2_text_style(UI2_TS_NOTE, v.l2, 180, cursor + 24 - s, 1, 336);
   }
 }
 
@@ -1344,90 +1587,102 @@ int general_bottom() {
   return 835;
 }
 
-void general_row_at(Ui2App &app, int i, RowSpec &r, int &action) {
+void refresh_general(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 12;
   char sub[96];
-  action = ACT_NONE;
-  if (i == 0) {
-    r.title = "USB Mode";
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "USB Mode");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_USB_MODE) ||
                !(app.caps.usb_storage || app.caps.usb_dac || app.caps.usb_charge);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_USB_MODE, "USB modes unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_USB_MODE, "USB modes unavailable"));
     } else {
       ui2_setting_value_text(app, HUI_SET_USB_MODE, sub, sizeof(sub));
-      action = ACT_USB;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i == 1) {
-    r.title = "Language";
+  }
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, "Language");
     r.end = END_ARROW;
     bool dis = ui2_setting_force_disabled(app, HUI_SET_LANGUAGE);
     if (dis) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), ui2_setting_disabled_note(app, HUI_SET_LANGUAGE, "Unavailable"));
+      r.flags |= RF_DIS;
+      row_sub(r, ui2_setting_disabled_note(app, HUI_SET_LANGUAGE, "Unavailable"));
     } else {
       ui2_setting_value_text(app, HUI_SET_LANGUAGE, sub, sizeof(sub));
-      action = ACT_LANGUAGE;
+      row_sub(r, sub);
     }
-    r.set_sub(sub);
-  } else if (i >= 2 && i <= 7) {
-    static const char *const titles[6] = {"Keys with Screen Off", "Headset Keys", "Pause on Unplug",
-                                          "Next Folder", "Resume", "Time"};
-    r.title = titles[i - 2];
-    r.disabled = true;
-    copy_str(sub, sizeof(sub), "Unavailable");
-    r.set_sub(sub);
-  } else if (i == 8) {
-    r.title = "About";
+  }
+  static const char *const titles[6] = {"Keys with Screen Off", "Headset Keys", "Pause on Unplug",
+                                        "Next Folder", "Resume", "Time"};
+  for (int i = 0; i < 6; i++) {
+    RowSnap &r = v.rows[2 + i];
+    row_init(r, titles[i]);
+    r.flags |= RF_DIS;
+    row_sub(r, "Unavailable");
+  }
+  {
+    RowSnap &r = v.rows[8];
+    row_init(r, "About");
     r.end = END_ARROW;
     if (!app.caps.about) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), "Unavailable on this hardware");
-    } else {
-      action = ACT_ABOUT;
+      r.flags |= RF_DIS;
+      row_sub(r, "Unavailable on this hardware");
     }
-    r.set_sub(sub);
-  } else if (i == 9) {
-    r.title = "Diagnostics";
+  }
+  {
+    RowSnap &r = v.rows[9];
+    row_init(r, "Diagnostics");
     r.end = END_ARROW;
     if (!app.caps.diagnostics) {
-      r.disabled = true;
-      copy_str(sub, sizeof(sub), "Unavailable on this hardware");
-    } else {
-      action = ACT_DIAG;
+      r.flags |= RF_DIS;
+      row_sub(r, "Unavailable on this hardware");
     }
-    r.set_sub(sub);
-  } else if (i == 10) {
-    r.title = "Reset Settings";
+  }
+  {
+    RowSnap &r = v.rows[10];
+    row_init(r, "Reset Settings");
     r.end = END_NONE;
-    action = ACT_RESET;
-  } else if (i == 11) {
-    r.title = "Restart";
+  }
+  {
+    RowSnap &r = v.rows[11];
+    row_init(r, "Restart");
     r.end = END_NONE;
     if (app.reboot_err_rc != 0) {
-      r.disabled = true;
-      r.set_sub("Unavailable");
-    } else {
-      action = ACT_RESTART;
+      r.flags |= RF_DIS;
+      row_sub(r, "Unavailable");
     }
   }
 }
 
 void draw_general_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
-  ui2_page_stripes();
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
   const int s = sscroll(st);
   static const int gy[2] = {40, 691};
   static const int gn[2] = {10, 2};
   static const int gb[2] = {0, 10};
   for (int g = 0; g < 2; g++) {
-    card_group(gy[g] - s, gn[g], [&](int j, RowSpec &r) {
+    const int y = gy[g] - s;
+    if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
+    card_group(y, gn[g], [&](int j, RowSpec &r) {
       int i = gb[g] + j;
-      int action = ACT_NONE;
-      general_row_at(app, i, r, action);
-      r.pressed = st.pressed_row == i;
+      row_to_spec(v.rows[i], r, st.pressed_row == i);
+      if (i == 11) {
+        if (app.reboot_err_rc != 0) {
+          r.disabled = true;
+          r.sub = "Unavailable";
+        } else {
+          r.disabled = false;
+          r.sub = nullptr;
+        }
+      }
     });
   }
 }
@@ -1465,10 +1720,19 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
     if (f.tap && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
       int i = st.pressed_row;
       st.pressed_row = -1;
-      RowSpec r;
+      const ViewSnap &v = snap_of(page);
+      bool disabled = i < 0 || i >= v.rows_n || (v.rows[i].flags & RF_DIS) != 0;
       int action = ACT_NONE;
-      if (i >= 0) general_row_at(app, i, r, action);
-      if (i >= 0 && !r.disabled) {
+      switch (i) {
+        case 0: action = ACT_USB; break;
+        case 1: action = ACT_LANGUAGE; break;
+        case 8: action = ACT_ABOUT; break;
+        case 9: action = ACT_DIAG; break;
+        case 10: action = ACT_RESET; break;
+        case 11: action = ACT_RESTART; break;
+        default: break;
+      }
+      if (!disabled) {
         if (action == ACT_USB) ui2_nav_push(UI2_SCR_USB, nullptr, true);
         else if (action == ACT_LANGUAGE) ui2_nav_push(UI2_SCR_LANGUAGE, nullptr, true);
         else if (action == ACT_ABOUT) ui2_nav_push(UI2_SCR_ABOUT, nullptr, true);
@@ -1517,60 +1781,85 @@ int choice_bottom(const Ui2App &app, uint8_t setting) {
   return bottom + 12;
 }
 
-uint8_t choice_setting_of(const Ui2Page &page) {
-  if (page.screen == UI2_SCR_EQ) return HUI_SET_EQ_PRESET;
-  if (page.screen == UI2_SCR_BT) return HUI_SET_BT_CODEC;
-  return (uint8_t)page.launch.arg;
-}
-
-void draw_choice_page(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  const uint8_t setting = choice_setting_of(page);
-  ui2_page_stripes();
+void refresh_choice(Ui2App &app, uint8_t setting) {
+  ViewSnap &v = g_snap_tmp;
   ChoiceInfo ci;
   if (!choice_info(app, setting, ci)) {
-    card_group(40 - sscroll(st), 1, [&](int, RowSpec &r) {
-      r.title = "Unavailable";
-      r.disabled = true;
-    });
+    v.flags |= VF_UNAVAIL;
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "Unavailable");
+    r.flags |= RF_DIS;
     return;
   }
-  const int s = sscroll(st);
+  char l1[96], l2[96];
+  l1[0] = l2[0] = 0;
+  const int nl = choice_foot_lines(setting, app, l1, sizeof(l1), l2, sizeof(l2));
+  v.foot_lines = (int8_t)nl;
+  copy_str(v.l1, sizeof(v.l1), l1);
+  copy_str(v.l2, sizeof(v.l2), l2);
   if (ci.disabled) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      r.title = ci.def->label ? ci.def->label : "Unavailable";
-      r.set_sub(ui2_setting_disabled_note(app, setting, "Unavailable"));
-      r.disabled = true;
-    });
-    char l1[96], l2[96];
-    int nl = choice_foot_lines(setting, app, l1, sizeof(l1), l2, sizeof(l2));
-    if (nl > 0) draw_foot(l1, l2, (40 + 64 + 4) + 24 - s);
+    v.flags |= VF_DIS;
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, ci.def->label ? ci.def->label : "Unavailable");
+    row_sub(r, ui2_setting_disabled_note(app, setting, "Unavailable"));
+    r.flags |= RF_DIS;
     return;
   }
   const int rows = ci.n > 0 ? ci.n : 1;
+  v.rows_n = (uint8_t)iclamp(rows, 1, 15);
   int32_t cur = hui_setting_get(setting);
   if (cur == HUI_VALUE_INVALID) cur = -1;
-  card_group(40 - s, rows, [&](int i, RowSpec &r) {
-    if (i >= ci.n) return;
+  for (int i = 0; i < v.rows_n; i++) {
+    RowSnap &r = v.rows[i];
+    if (i >= ci.n) {
+      row_init(r, "");
+      continue;
+    }
     const bool opt_dis = (ci.def->disabled_options & (1u << (unsigned)i)) != 0;
-    r.title = (ci.def->options && ci.def->options[i]) ? ci.def->options[i] : "";
+    row_init(r, (ci.def->options && ci.def->options[i]) ? ci.def->options[i] : "");
     r.end = END_CHECK;
-    r.disabled = opt_dis;
-    r.selected = !opt_dis && cur == i;
-    r.blue = r.selected;
-    r.pressed = st.pressed_row == i;
-    if (setting == HUI_SET_SLEEP_TIMER && r.selected && app.services.sleep_left_s > 0) {
+    row_flag(r, RF_DIS, opt_dis);
+    const bool sel = !opt_dis && cur == i;
+    row_flag(r, RF_SEL, sel);
+    row_flag(r, RF_BLUE, sel);
+    if (setting == HUI_SET_SLEEP_TIMER && sel && app.services.sleep_left_s > 0) {
       int left = app.services.sleep_left_s;
       char lb[32];
       snprintf(lb, sizeof(lb), "%d:%02d left", left / 60, left % 60);
-      r.set_sub(lb);
+      row_sub(r, lb);
     }
+  }
+}
+
+void draw_choice_page(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+  if (v.flags & VF_UNAVAIL) {
+    card_group(40 - s, 1, [&](int, RowSpec &r) {
+      row_to_spec(v.rows[0], r, false);
+    });
+    return;
+  }
+  if (v.flags & VF_DIS) {
+    card_group(40 - s, 1, [&](int, RowSpec &r) {
+      row_to_spec(v.rows[0], r, false);
+    });
+    if (v.foot_lines > 0) draw_foot(v.l1, v.l2, (40 + 64 + 4) + 24 - s);
+    return;
+  }
+  const int rows = v.rows_n > 0 ? v.rows_n : 1;
+  card_group(40 - s, rows, [&](int i, RowSpec &r) {
+    if (i >= rows) return;
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
   });
-  char l1[96], l2[96];
-  int nl = choice_foot_lines(setting, app, l1, sizeof(l1), l2, sizeof(l2));
-  if (nl > 0) {
+  if (v.foot_lines > 0) {
     const int foot_base = (40 + rows * 64 + 4) + 24 - s;
-    draw_foot(l1, l2, foot_base);
+    draw_foot(v.l1, v.l2, foot_base);
   }
 }
 
@@ -1621,24 +1910,36 @@ void update_choice_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
   }
 }
 
-void draw_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting) {
-  SState &st = state_of(page);
+void refresh_toggle(Ui2App &app, uint8_t setting) {
+  ViewSnap &v = g_snap_tmp;
+  v.rows_n = 1;
   const hui_setting_def *d = hui_get_setting_def(setting);
-  ui2_page_stripes();
-  card_group(40, 1, [&](int, RowSpec &r) {
-    r.title = d && d->label ? d->label : "Unavailable";
-    r.end = END_SWITCH;
-    bool dis = ui2_setting_force_disabled(app, setting);
-    r.disabled = dis;
-    r.on = !dis && hui_setting_get(setting) > 0;
-    r.pressed = st.pressed_row == 0;
-  });
+  RowSnap &r = v.rows[0];
+  row_init(r, d && d->label ? d->label : "Unavailable");
+  r.end = END_SWITCH;
+  bool dis = ui2_setting_force_disabled(app, setting);
+  row_flag(r, RF_DIS, dis);
+  row_flag(r, RF_ON, !dis && hui_setting_get(setting) > 0);
   if (d && d->note && d->note[0]) {
     char l1[96], l2[96];
     l1[0] = l2[0] = 0;
-    wrap_note(d->note, l1, sizeof(l1), l2, sizeof(l2));
-    draw_foot(l1, l2, 40 + 64 + 4 + 24);
+    int nl = wrap_note(d->note, l1, sizeof(l1), l2, sizeof(l2));
+    copy_str(v.l1, sizeof(v.l1), l1);
+    copy_str(v.l2, sizeof(v.l2), l2);
+    v.foot_lines = (int8_t)nl;
   }
+}
+
+void draw_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting) {
+  (void)app;
+  (void)setting;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  card_group(40, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+  });
+  if (v.foot_lines > 0) draw_foot(v.l1, v.l2, 40 + 64 + 4 + 24);
 }
 
 void update_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
@@ -1694,15 +1995,24 @@ bool slider_page_info(const Ui2App &app, uint8_t setting, SliderPageInfo &si) {
 }
 
 void draw_slider_center_mark(int x, int y0, int y1) {
+  if (!band_touches(y0, y1 - y0 + 1)) return;
   ui2_fill_alpha(x, y0, x, y1, 0x62666C, 150);
 }
 
-void draw_slider_page(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
+void refresh_slider(Ui2App &app, Ui2Page &page) {
+  ViewSnap &v = g_snap_tmp;
+  const SState &st = state_of(page);
   const uint8_t setting = (uint8_t)page.launch.arg;
   SliderPageInfo si;
-  ui2_page_stripes();
   const bool ok = slider_page_info(app, setting, si);
+  if (ok) {
+    v.flags |= VF_SL_OK;
+    if (si.disabled) v.flags |= VF_SL_DIS;
+  }
+  v.sl_min = ok ? si.min : 0;
+  v.sl_max = ok ? si.max : 0;
+  v.sl_step = ok ? si.step : 1;
+  v.sl_val = ok ? si.val : 0;
   const char *head = "Unavailable";
   if (ok) {
     if (setting == HUI_SET_VOLUME_MAX)
@@ -1710,17 +2020,12 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
     else if (si.def->label)
       head = si.def->label;
   }
-  ui2_text_style(ok && !si.disabled ? UI2_TS_HEAD : UI2_TS_ROW_OFF, head, 16, 62, 0, 260);
+  copy_str(v.head, sizeof(v.head), head);
 
-  int cur_val = ok ? si.val : 0;
-  float frac = 0.0f;
-  if (ok && si.max > si.min) frac = (float)(cur_val - si.min) / (float)(si.max - si.min);
-  if (st.preview >= 0.0f) frac = st.preview;
-  frac = fclampf(frac, 0.0f, 1.0f);
-
-  char valtxt[32] = {0};
   if (ok) {
+    const int cur_val = si.val;
     const int show_val = (st.preview >= 0.0f && setting == HUI_SET_VOLUME_MAX) ? st.preview_val : cur_val;
+    char valtxt[24] = {0};
     if (setting == HUI_SET_BALANCE) {
       if (show_val > 0)
         snprintf(valtxt, sizeof(valtxt), "+%d dB", show_val);
@@ -1729,24 +2034,7 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
     } else if (setting == HUI_SET_VOLUME_MAX) {
       snprintf(valtxt, sizeof(valtxt), "%d%%", show_val);
     }
-    if (valtxt[0]) ui2_text_style(UI2_TS_HEAD, valtxt, 344, 62, 2, 80);
-  }
-
-  ui2_nine("card_white", 4, 69, 352, 72);
-  if (setting == HUI_SET_BALANCE) {
-    ui2_text_style(UI2_TS_ROW, "L", 16, 116, 0, 30);
-    ui2_text_style(UI2_TS_ROW, "R", 344, 116, 2, 30);
-    draw_slider_center_mark(180, 92, 118);
-  } else if (setting == HUI_SET_VOLUME_MAX) {
-    ui2_text_style(UI2_TS_SUB, "0", 16, 112, 0, 30);
-    ui2_text_style(UI2_TS_SUB, "100", 344, 112, 2, 36);
-  }
-  Ui2Slider sl = ui2_slider_page();
-  if (ok && !si.disabled)
-    ui2_slider_draw(sl, frac);
-  else {
-    ui2_nine("track_light", sl.x, sl.y, sl.w, sl.h);
-    ui2_pic_draw_name_a("knob", ui2_slider_geom(sl, frac).knob_x, ui2_slider_geom(sl, frac).knob_y, 128);
+    copy_str(v.valtxt, sizeof(v.valtxt), valtxt);
   }
 
   char note1[96], note2[96];
@@ -1764,7 +2052,55 @@ void draw_slider_page(Ui2App &app, Ui2Page &page) {
     copy_str(note1, sizeof(note1), "Tap twice to reset to 0.");
     nl = 1;
   }
-  if (nl > 0) draw_foot(note1, nl > 1 ? note2 : nullptr, 69 + 72 + 24);
+  copy_str(v.l1, sizeof(v.l1), note1);
+  copy_str(v.l2, sizeof(v.l2), nl > 1 ? note2 : "");
+  v.foot_lines = (int8_t)nl;
+}
+
+void draw_slider_page(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  const uint8_t setting = (uint8_t)page.launch.arg;
+  page_stripes_bg();
+  const bool ok = (v.flags & VF_SL_OK) != 0;
+  const bool disabled = !ok || (v.flags & VF_SL_DIS) != 0;
+  if (band_text(62)) {
+    ui2_text_style(disabled ? UI2_TS_ROW_OFF : UI2_TS_HEAD, v.head, 16, 62, 0, 260);
+    if (v.valtxt[0]) ui2_text_style(UI2_TS_HEAD, v.valtxt, 344, 62, 2, 80);
+  }
+
+  if (band_touches(69, 72)) {
+    ui2_nine("card_white", 4, 69, 352, 72);
+    if (setting == HUI_SET_BALANCE) {
+      if (band_text(116)) {
+        ui2_text_style(UI2_TS_ROW, "L", 16, 116, 0, 30);
+        ui2_text_style(UI2_TS_ROW, "R", 344, 116, 2, 30);
+      }
+      draw_slider_center_mark(180, 92, 118);
+    } else if (setting == HUI_SET_VOLUME_MAX) {
+      if (band_text(112)) {
+        ui2_text_style(UI2_TS_SUB, "0", 16, 112, 0, 30);
+        ui2_text_style(UI2_TS_SUB, "100", 344, 112, 2, 36);
+      }
+    }
+  }
+  if (band_touches(87, 38)) {
+    int cur_val = ok ? (int)v.sl_val : 0;
+    float frac = 0.0f;
+    if (ok && v.sl_max > v.sl_min)
+      frac = (float)(cur_val - (int)v.sl_min) / (float)(v.sl_max - v.sl_min);
+    if (st.preview >= 0.0f) frac = st.preview;
+    frac = fclampf(frac, 0.0f, 1.0f);
+    Ui2Slider sl = ui2_slider_page();
+    if (!disabled)
+      ui2_slider_draw(sl, frac);
+    else {
+      ui2_nine("track_light", sl.x, sl.y, sl.w, sl.h);
+      ui2_pic_draw_name_a("knob", ui2_slider_geom(sl, frac).knob_x, ui2_slider_geom(sl, frac).knob_y, 128);
+    }
+  }
+  if (v.foot_lines > 0) draw_foot(v.l1, v.l2[0] ? v.l2 : nullptr, 69 + 72 + 24);
 }
 
 void apply_slider_setting(Ui2App &app, Ui2Page &page, SState &st, uint8_t setting, int val,
@@ -1867,13 +2203,18 @@ void draw_volume_limit_dialog(Ui2App &app, Ui2Page &page, SState &st) {
   (void)app;
   (void)page;
   const int arm = st.modal_arm;
-  ui2_fill_alpha(0, 32, 359, 479, 0x000000, 153);
-  ui2_nine("dialog", 22, 141, 316, 200);
-  ui2_text_style(UI2_TS_DIALOG, "Raise volume limit?", 180, 205, 1, 256);
-  ui2_text_style(UI2_TS_DIALOG_S, "A limit above 70% can damage", 180, 230, 1, 256);
-  ui2_text_style(UI2_TS_DIALOG_S, "your hearing.", 180, 249, 1, 256);
-  ui2_button_draw(UI2_BTN_NAVY, 46, 269, 130, "Cancel", arm == 0, 48, -1);
-  ui2_button_draw(UI2_BTN_RED, 184, 269, 130, "Set", arm == 1, 48, -1);
+  if (band_touches(32, HALO_H - 32)) ui2_fill_alpha(0, 32, 359, 479, 0x000000, 153);
+  if (band_touches(141, 200)) {
+    ui2_nine("dialog", 22, 141, 316, 200);
+    if (band_text(205)) ui2_text_style(UI2_TS_DIALOG, "Raise volume limit?", 180, 205, 1, 256);
+    if (band_text(230))
+      ui2_text_style(UI2_TS_DIALOG_S, "A limit above 70% can damage", 180, 230, 1, 256);
+    if (band_text(249)) ui2_text_style(UI2_TS_DIALOG_S, "your hearing.", 180, 249, 1, 256);
+  }
+  if (band_touches(269, 48)) {
+    ui2_button_draw(UI2_BTN_NAVY, 46, 269, 130, "Cancel", arm == 0, 48, -1);
+    ui2_button_draw(UI2_BTN_RED, 184, 269, 130, "Set", arm == 1, 48, -1);
+  }
 }
 
 void update_volume_limit_dialog(Ui2App &app, Ui2Page &page, SState &st) {
@@ -1933,50 +2274,96 @@ void draw_slider_screen(Ui2App &app, Ui2Page &page) {
 // ---------------------------------------------------------------------------
 // Equalizer
 // ---------------------------------------------------------------------------
-void draw_eq_normal(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_cloth();
-  ui2_nine("card_dark", 0, 34, 360, 80);
-  ui2_text_style(UI2_TS_ROW_DARK, "Equalizer", 22, 69, 0, 240);
+void refresh_eq(Ui2App &app, Ui2Page &page) {
+  ViewSnap &v = g_snap_tmp;
+  const SState &st = state_of(page);
   const bool eq_dis = ui2_setting_force_disabled(app, HUI_SET_EQ_ON);
   int32_t onv = hui_setting_get(HUI_SET_EQ_ON);
-  bool on = !eq_dis && onv > 0;
-
+  const bool on = !eq_dis && onv > 0;
+  if (eq_dis) v.flags |= VF_EQ_DIS;
+  if (on) v.flags |= VF_EQ_ON;
+  for (int i = 0; i < HUI_EQ_BANDS; i++) {
+    int32_t bv = hui_setting_get((uint8_t)(HUI_SET_EQ_B0 + i));
+    if (bv == HUI_VALUE_INVALID) bv = 0;
+    if (bv < -32768) bv = -32768;
+    if (bv > 32767) bv = 32767;
+    v.eq_vals[i] = (int16_t)bv;
+  }
+  v.eq_drag_band = -1;
   if (st.eq_band >= 0 && st.eq_band < HUI_EQ_BANDS) {
+    v.flags |= VF_EQ_DRAG;
+    v.eq_drag_band = (int8_t)st.eq_band;
     int32_t rv = hui_setting_get((uint8_t)(HUI_SET_EQ_B0 + st.eq_band));
     if (rv == HUI_VALUE_INVALID) rv = 0;
     char lbl[64];
     eq_drag_label(st.eq_band, rv, lbl, sizeof(lbl));
-    ui2_text_style(UI2_TS_ROW_DARK, lbl, 22, 93, 0, 240);
+    copy_str(v.l1, sizeof(v.l1), lbl);
   } else if (eq_dis) {
-    char l1[64];
-    copy_str(l1, sizeof(l1), ui2_setting_disabled_note(app, HUI_SET_EQ_ON, "Unavailable"));
-    ui2_text_style(UI2_TS_SUB_DARK, l1, 22, 92, 0, 240);
+    copy_str(v.l1, sizeof(v.l1), ui2_setting_disabled_note(app, HUI_SET_EQ_ON, "Unavailable"));
   } else if (!on) {
-    ui2_text_style(UI2_TS_SUB_DARK, "Off", 22, 92, 0, 240);
+    copy_str(v.l1, sizeof(v.l1), "Off");
   } else {
     char sub[64];
     eq_subtitle_text(sub, sizeof(sub));
-    ui2_text_style(UI2_TS_SUB_DARK, sub, 22, 92, 0, 110);
+    copy_str(v.l1, sizeof(v.l1), sub);
     char pre[32];
     eq_auto_preamp_text(app, pre, sizeof(pre));
-    // Fit "Pre -12.0 dB" (the old 90 px limit clipped at -10 dB and below).
-    ui2_text_style(UI2_TS_SUB_DARK, pre, 264, 92, 2, 140);
+    copy_str(v.pre, sizeof(v.pre), pre);
+    v.flags |= VF_EQ_SHOW_PRE;
   }
-  draw_switch_at(278, 56, on, eq_dis);
+}
 
-  ui2_eq_grid_draw();
+void draw_eq_normal(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_cloth_bg();
+  if (band_touches(34, 80)) {
+    ui2_nine("card_dark", 0, 34, 360, 80);
+    if (band_text(69)) ui2_text_style(UI2_TS_ROW_DARK, "Equalizer", 22, 69, 0, 240);
+    if (v.flags & VF_EQ_DRAG) {
+      if (band_text(93)) ui2_text_style(UI2_TS_ROW_DARK, v.l1, 22, 93, 0, 240);
+    } else if (band_text(92)) {
+      const bool show_pre = (v.flags & VF_EQ_SHOW_PRE) != 0;
+      ui2_text_style(UI2_TS_SUB_DARK, v.l1, 22, 92, 0, show_pre ? 110 : 240);
+      // Fit "Pre -12.0 dB" (the old 90 px limit clipped at -10 dB and below).
+      if (show_pre) ui2_text_style(UI2_TS_SUB_DARK, v.pre, 264, 92, 2, 140);
+    }
+    draw_switch_at(278, 56, (v.flags & VF_EQ_ON) != 0, (v.flags & VF_EQ_DIS) != 0);
+  }
+
+  // Grid (same calls/order as ui2_eq_grid_draw(), band-guarded).
+  if (band_touches(116, 292)) {
+    ui2_nine("well", 6, 116, 348, 292);
+    static const int dbs[5] = {12, 6, 0, -6, -12};
+    for (int i = 0; i < 5; i++) {
+      const int y = ui2_eq_db_to_y((float)dbs[i]);
+      if (band_touches(y, 1)) ui2_fill_alpha(42, y, 347, y, 0xFFFFFFu, dbs[i] == 0 ? 56 : 23);
+      if (band_text(y + 5)) {
+        if (dbs[i] == 12) ui2_text_style(UI2_TS_SCALE, "+12", 38, y + 5, 2, 30);
+        else if (dbs[i] == 0) ui2_text_style(UI2_TS_SCALE, "0", 38, y + 5, 2, 30);
+        else if (dbs[i] == -12) ui2_text_style(UI2_TS_SCALE, "-12", 38, y + 5, 2, 30);
+      }
+    }
+  }
   static const char *const kBandLabels[HUI_EQ_BANDS] = {"31", "62", "125", "250", "500",
                                                         "1k", "2k", "4k",  "8k",  "16k"};
-  for (int i = 0; i < HUI_EQ_BANDS; i++) {
-    int32_t v = hui_setting_get((uint8_t)(HUI_SET_EQ_B0 + i));
-    if (v == HUI_VALUE_INVALID) v = 0;
-    float db = (float)v / 10.0f;
-    ui2_eq_band_draw(i, db);
-    ui2_text_style(UI2_TS_SCALE, kBandLabels[i], 56 + 31 * i, 398, 1, 32);
+  if (band_touches(134, 274)) {
+    for (int i = 0; i < HUI_EQ_BANDS; i++) {
+      float db = (float)v.eq_vals[i] / 10.0f;
+      Ui2EqBandGeom g = ui2_eq_band_geom(i, db);
+      if (band_touches(g.track_y, g.track_h))
+        ui2_nine("vtrack_dark", g.track_x, g.track_y, g.track_w, g.track_h);
+      if (g.has_fill && band_touches(g.fill_y, g.fill_h))
+        ui2_nine("vtrack_fill", g.fill_x, g.fill_y, g.fill_w, g.fill_h);
+      if (band_touches(g.knob_y, g.knob_h)) ui2_pic_draw_name("knob_small", g.knob_x, g.knob_y);
+      if (band_text(398)) ui2_text_style(UI2_TS_SCALE, kBandLabels[i], 56 + 31 * i, 398, 1, 32);
+    }
   }
-  ui2_button_draw(UI2_BTN_BLACK, 8, 420, 168, "Presets", st.pressed_item == 0, 48, -1);
-  ui2_button_draw(UI2_BTN_BLACK, 184, 420, 168, "Flat", st.pressed_item == 1, 48, -1);
+  if (band_touches(420, 48)) {
+    ui2_button_draw(UI2_BTN_BLACK, 8, 420, 168, "Presets", st.pressed_item == 0, 48, -1);
+    ui2_button_draw(UI2_BTN_BLACK, 184, 420, 168, "Flat", st.pressed_item == 1, 48, -1);
+  }
 }
 
 int eq_band_at(float x) {
@@ -2125,77 +2512,88 @@ bool confirm_choice_available(const Ui2App &app, uint8_t setting, int opt) {
   return true;
 }
 
-void draw_confirm_choice(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
+void refresh_confirm(Ui2App &app, Ui2Page &page) {
+  ViewSnap &v = g_snap_tmp;
   const uint8_t setting = (uint8_t)page.launch.arg;
-  const hui_setting_def *d = hui_get_setting_def(setting);
   const bool is_usb = page.screen == UI2_SCR_USB;
-  ui2_page_stripes(84, 396);
-  ui2_tile_pic("strip_tool", 0, 32, 360, 52);
-  draw_tool(UI2_TOOL_SLATE, 8, 39, 100, 40, "Cancel", st.pressed_btn == 0, true);
-  const bool can_set = d && !ui2_setting_force_disabled(app, setting) &&
-                       confirm_choice_available(app, setting, st.sel);
-  draw_tool(UI2_TOOL_BLUE, 252, 39, 100, 40, "Set", st.pressed_btn == 1, can_set);
-  ui2_text_style(UI2_TS_HEAD,
-                 is_usb ? "When plugged into a computer"
-                        : (d && d->label ? "Gain" : "Gain"),
-                 16, 110, 0, 300);
-
-  const int row_y = 121;
+  if (is_usb) v.flags |= VF_CF_USB;
+  const hui_setting_def *d = hui_get_setting_def(setting);
+  const bool whole_dis = !d || ui2_setting_force_disabled(app, setting);
+  if (whole_dis) v.flags |= VF_CF_WHOLE_DIS;
   const int n = d && d->option_count > 0 ? (int)d->option_count : 3;
-  if (d && !ui2_setting_force_disabled(app, setting)) {
-    card_group(row_y, n, [&](int i, RowSpec &r) {
-      if (!d || i >= d->option_count) return;
-      r.title = d->options && d->options[i] ? d->options[i] : "";
-      bool avail = confirm_choice_available(app, setting, i);
-      r.disabled = !avail;
-      r.selected = st.sel == i && avail;
-      r.blue = r.selected;
-      r.end = END_CHECK;
-      r.pressed = false;
-      if (is_usb) {
-        static const char *const usbsub[3] = {"Copy songs to the card",
-                                              "Play the computer's sound",
-                                              "Music keeps playing"};
-        if (i >= 0 && i < 3) r.set_sub(usbsub[i]);
-      } else {
-        if (i == 0) r.set_sub("6 dB quieter");
-        else if (i == 1) r.set_sub("Louder");
-      }
-    });
-  } else {
-    card_group(row_y, n, [&](int i, RowSpec &r) {
-      if (!d || i >= d->option_count) return;
-      r.title = d->options && d->options[i] ? d->options[i] : "";
-      r.disabled = true;
+  v.rows_n = (uint8_t)iclamp(n, 0, 15);
+  static const char *const usbsub[3] = {"Copy songs to the card",
+                                        "Play the computer's sound",
+                                        "Music keeps playing"};
+  for (int i = 0; i < v.rows_n; i++) {
+    RowSnap &r = v.rows[i];
+    row_init(r, "");
+    if (!d || i >= (int)d->option_count) continue;
+    row_init(r, d->options && d->options[i] ? d->options[i] : "");
+    if (whole_dis) {
+      r.flags |= RF_DIS;
       r.end = END_NONE;
-      if (is_usb) {
-        static const char *const usbsub[3] = {"Copy songs to the card",
-                                              "Play the computer's sound",
-                                              "Music keeps playing"};
-        if (i >= 0 && i < 3) r.set_sub(usbsub[i]);
-      }
-    });
-  }
-  if (!d || ui2_setting_force_disabled(app, setting)) {
-    char l1[96], l2[96];
-    l1[0] = l2[0] = 0;
-    const char *note = ui2_setting_disabled_note(app, setting, "Unavailable on this hardware");
-    wrap_note(note, l1, sizeof(l1), l2, sizeof(l2));
-    draw_foot(l1, l2, 340);
-  } else if (is_usb) {
-    draw_foot("Storage and USB DAC stop the music.", "Eject on the computer before you unplug.", 340);
-  } else {
-    const hui_setting_def *gd = d;
-    if (gd && gd->note && gd->note[0]) {
-      char l1[96], l2[96];
-      l1[0] = l2[0] = 0;
-      wrap_note(gd->note, l1, sizeof(l1), l2, sizeof(l2));
-      draw_foot(l1, l2, 340);
+      if (is_usb && i >= 0 && i < 3) row_sub(r, usbsub[i]);
     } else {
-      draw_foot("High is louder and can damage your hearing.", nullptr, 340);
+      bool avail = confirm_choice_available(app, setting, i);
+      row_flag(r, RF_DIS, !avail);
+      if (avail && i < 16) v.avail_mask |= (uint16_t)(1u << (unsigned)i);
+      r.end = END_CHECK;
+      if (is_usb) {
+        if (i >= 0 && i < 3) row_sub(r, usbsub[i]);
+      } else {
+        if (i == 0) row_sub(r, "6 dB quieter");
+        else if (i == 1) row_sub(r, "Louder");
+      }
     }
   }
+  char l1[96], l2[96];
+  l1[0] = l2[0] = 0;
+  int nl = 0;
+  if (whole_dis) {
+    const char *note = ui2_setting_disabled_note(app, setting, "Unavailable on this hardware");
+    nl = wrap_note(note, l1, sizeof(l1), l2, sizeof(l2));
+  } else if (is_usb) {
+    copy_str(l1, sizeof(l1), "Storage and USB DAC stop the music.");
+    copy_str(l2, sizeof(l2), "Eject on the computer before you unplug.");
+    nl = 2;
+  } else {
+    if (d && d->note && d->note[0]) {
+      nl = wrap_note(d->note, l1, sizeof(l1), l2, sizeof(l2));
+    } else {
+      copy_str(l1, sizeof(l1), "High is louder and can damage your hearing.");
+      nl = 1;
+    }
+  }
+  copy_str(v.l1, sizeof(v.l1), l1);
+  copy_str(v.l2, sizeof(v.l2), l2);
+  v.foot_lines = (int8_t)nl;
+}
+
+void draw_confirm_choice(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  const bool is_usb = (v.flags & VF_CF_USB) != 0;
+  if (band_touches(84, 396)) ui2_page_stripes(84, 396);
+  if (band_touches(32, 52)) ui2_tile_pic("strip_tool", 0, 32, 360, 52);
+  draw_tool(UI2_TOOL_SLATE, 8, 39, 100, 40, "Cancel", st.pressed_btn == 0, true);
+  const bool can_set = st.sel >= 0 && st.sel < 16 &&
+                       (v.avail_mask & (uint16_t)(1u << (unsigned)st.sel)) != 0;
+  draw_tool(UI2_TOOL_BLUE, 252, 39, 100, 40, "Set", st.pressed_btn == 1, can_set);
+  if (band_text(110))
+    ui2_text_style(UI2_TS_HEAD, is_usb ? "When plugged into a computer" : "Gain", 16, 110, 0, 300);
+
+  const int row_y = 121;
+  const int n = v.rows_n;
+  card_group(row_y, n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, false);
+    if (!(v.flags & VF_CF_WHOLE_DIS)) {
+      r.selected = st.sel == i && !r.disabled;
+      r.blue = r.selected;
+    }
+  });
+  if (v.foot_lines > 0) draw_foot(v.l1, v.l2, 340);
 }
 
 void update_confirm_choice(Ui2App &app, Ui2Page &page, float dt) {
@@ -2273,86 +2671,85 @@ int bt_list_bottom(int dev_n, int sq_y) {
 
 void bt_refresh_services(Ui2App &app) { ui2_refresh_services(app); }
 
-void draw_bt_screen(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
+void refresh_bt(Ui2App &app, Ui2Page &page) {
+  ViewSnap &v = g_snap_tmp;
+  const SState &st = state_of(page);
   const int mode = page.launch.mode;
   if (mode == 2) {
-    draw_choice_page(app, page);
+    refresh_choice(app, HUI_SET_BT_CODEC);
     return;
   }
-  ui2_page_stripes();
   const bool is_detail = mode == 1;
+  if (is_detail) v.flags |= VF_BT_DETAIL;
   const bool bt_avail = app.caps.bt && !ui2_setting_force_disabled(app, HUI_SET_BT_ON);
+  if (bt_avail) v.flags |= VF_BT_AVAIL;
   if (!is_detail && !bt_avail) {
-    card_group(40, 1, [&](int, RowSpec &r) {
-      r.title = "Bluetooth";
-      r.set_sub(app.caps.bt ? ui2_setting_disabled_note(app, HUI_SET_BT_ON, "Unavailable on this hardware")
-                            : "Unavailable on this hardware");
-      r.disabled = true;
-    });
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "Bluetooth");
+    row_sub(r, app.caps.bt ? ui2_setting_disabled_note(app, HUI_SET_BT_ON, "Unavailable on this hardware")
+                           : "Unavailable on this hardware");
+    r.flags |= RF_DIS;
     return;
   }
   if (is_detail) {
-    const bool connected = app.services.bt == HUI_LINK_CONNECTED;
     if (!g_bt_detail_addr[0]) {
-      card_group(40, 1, [&](int, RowSpec &r) {
-        r.title = "Device unavailable";
-        r.disabled = true;
-      });
+      v.rows_n = 1;
+      RowSnap &r = v.rows[0];
+      row_init(r, "Device unavailable");
+      r.flags |= RF_DIS;
       return;
     }
-    card_group(40, 3, [&](int i, RowSpec &r) {
+    const bool connected = app.services.bt == HUI_LINK_CONNECTED;
+    v.rows_n = 3;
+    {
+      RowSnap &r = v.rows[0];
+      row_init(r, connected ? "Disconnect" : "Connect");
       r.end = END_ARROW;
-      r.pressed = st.pressed_row == i;
-      if (i == 0) {
-        r.title = connected ? "Disconnect" : "Connect";
-        r.set_sub(g_bt_detail_name[0] ? g_bt_detail_name : g_bt_detail_addr);
-      } else if (i == 1) {
-        r.title = "Forget Device";
-        r.set_sub(g_bt_detail_addr);
-      } else {
-        r.title = "Sound Quality";
-        char q[48];
-        r.set_sub(bt_codec_quality(app, q, sizeof(q)));
-        if (ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
-          r.disabled = true;
-          r.end = END_NONE;
-        }
+      row_sub(r, g_bt_detail_name[0] ? g_bt_detail_name : g_bt_detail_addr);
+    }
+    {
+      RowSnap &r = v.rows[1];
+      row_init(r, "Forget Device");
+      r.end = END_ARROW;
+      row_sub(r, g_bt_detail_addr);
+    }
+    {
+      RowSnap &r = v.rows[2];
+      row_init(r, "Sound Quality");
+      char q[48];
+      row_sub(r, bt_codec_quality(app, q, sizeof(q)));
+      r.end = END_ARROW;
+      if (ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
+        r.flags |= RF_DIS;
+        r.end = END_NONE;
       }
-    });
+    }
     return;
   }
 
-  const int s = sscroll(st);
   int32_t onv = hui_setting_get(HUI_SET_BT_ON);
-  bool on = onv > 0 || app.services.bt == HUI_LINK_CONNECTED || app.services.bt == HUI_LINK_CONNECTING ||
-            app.services.bt == HUI_LINK_IDLE;
-  card_group(40 - s, 1, [&](int, RowSpec &r) {
-    r.title = "Bluetooth";
-    r.end = END_SWITCH;
-    r.on = on;
-    r.pressed = st.pressed_row == 0;
-  });
-  ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132 - s, 0, 200);
-  // Waiting / busy sign (12 frames, one each 83 ms while scanning).
-  {
-    int frame = 0;
-    if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
-    char name[16];
-    snprintf(name, sizeof(name), "busy_%d", frame);
-    ui2_pic_draw_name(name, 84, 115 - s);
-  }
+  bool on = onv > 0 || app.services.bt == HUI_LINK_CONNECTED ||
+            app.services.bt == HUI_LINK_CONNECTING || app.services.bt == HUI_LINK_IDLE;
   const int dev_n = g_bt_n > 0 ? g_bt_n : 1;
-  const int dy = 143 - s;
-  card_group(dy, dev_n, [&](int i, RowSpec &r) {
+  v.list_n = dev_n;
+  v.rows_n = (uint8_t)(1 + dev_n + 1);
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Bluetooth");
+    r.end = END_SWITCH;
+    row_flag(r, RF_ON, on);
+  }
+  for (int i = 0; i < dev_n; i++) {
+    RowSnap &r = v.rows[1 + i];
     if (g_bt_n <= 0) {
-      r.title = "No devices";
-      r.set_sub("Tap Devices to scan");
-      r.disabled = true;
-      return;
+      row_init(r, "No devices");
+      row_sub(r, "Tap Devices to scan");
+      r.flags |= RF_DIS;
+      continue;
     }
     const hui_bt_device &dv = g_bt[i];
-    r.title = dv.name[0] ? dv.name : dv.addr;
+    row_init(r, dv.name[0] ? dv.name : dv.addr);
     char sub[96];
     if (dv.connected) {
       const char *codec = app.services.bt_codec[0] ? app.services.bt_codec : "";
@@ -2364,28 +2761,73 @@ void draw_bt_screen(Ui2App &app, Ui2Page &page) {
         snprintf(sub, sizeof(sub), "Connected, %s", codec);
       else
         copy_str(sub, sizeof(sub), "Connected");
-      r.blue = true;
+      r.flags |= RF_BLUE;
     } else if (dv.paired) {
       copy_str(sub, sizeof(sub), "Paired");
     } else {
       copy_str(sub, sizeof(sub), "Not connected");
     }
-    r.set_sub(sub);
+    row_sub(r, sub);
     r.end = END_GO;
-    r.pressed = false;
+  }
+  {
+    RowSnap &r = v.rows[1 + dev_n];
+    row_init(r, "Sound Quality");
+    char q[48];
+    row_sub(r, bt_codec_quality(app, q, sizeof(q)));
+    r.end = END_ARROW;
+    if (ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
+      r.flags |= RF_DIS;
+      r.end = END_NONE;
+    }
+  }
+  int frame = 0;
+  if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
+  char busy[16];
+  snprintf(busy, sizeof(busy), "busy_%d", frame);
+  copy_str(v.busy, sizeof(v.busy), busy);
+}
+
+void draw_bt_screen(Ui2App &app, Ui2Page &page) {
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  const int mode = page.launch.mode;
+  if (mode == 2) {
+    draw_choice_page(app, page);
+    return;
+  }
+  page_stripes_bg();
+  const bool is_detail = (v.flags & VF_BT_DETAIL) != 0;
+  if (!is_detail && !(v.flags & VF_BT_AVAIL)) {
+    card_group(40, 1, [&](int, RowSpec &r) {
+      row_to_spec(v.rows[0], r, false);
+    });
+    return;
+  }
+  if (is_detail) {
+    card_group(40, 3, [&](int i, RowSpec &r) {
+      row_to_spec(v.rows[i], r, st.pressed_row == i);
+    });
+    return;
+  }
+
+  const int s = sscroll(st);
+  card_group(40 - s, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+  });
+  if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132 - s, 0, 200);
+  if (band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 84, 115 - s);
+  const int dev_n = v.list_n > 0 ? v.list_n : 1;
+  const int dy = 143 - s;
+  card_group(dy, dev_n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[1 + i], r, false);
   });
   const int sq_y = 143 - s + dev_n * 64 + 11;
   card_group(sq_y, 1, [&](int, RowSpec &r) {
-    r.title = "Sound Quality";
-    char q[48];
-    r.set_sub(bt_codec_quality(app, q, sizeof(q)));
-    r.end = END_ARROW;
-    if (ui2_setting_force_disabled(app, HUI_SET_BT_CODEC)) {
-      r.disabled = true;
-      r.end = END_NONE;
-    }
+    row_to_spec(v.rows[1 + dev_n], r, false);
   });
-  ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, sq_y + 64 + 4 + 20, 1, 336);
+  if (band_text(sq_y + 64 + 4 + 20))
+    ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, sq_y + 64 + 4 + 20, 1, 336);
   (void)bt_list_bottom;
 }
 
@@ -2545,48 +2987,42 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
 }
 
 // --- Wi-Fi -----------------------------------------------------------------
-void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
+void refresh_wifi(Ui2App &app, Ui2Page &page) {
+  ViewSnap &v = g_snap_tmp;
+  const SState &st = state_of(page);
   const bool wifi_avail = app.caps.wifi && !ui2_setting_force_disabled(app, HUI_SET_WIFI_ON);
   if (!wifi_avail) {
-    card_group(40, 1, [&](int, RowSpec &r) {
-      r.title = "Wi-Fi";
-      r.set_sub(app.caps.wifi ? ui2_setting_disabled_note(app, HUI_SET_WIFI_ON, "Unavailable on this hardware")
-                              : "Unavailable on this hardware");
-      r.disabled = true;
-    });
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "Wi-Fi");
+    row_sub(r, app.caps.wifi ? ui2_setting_disabled_note(app, HUI_SET_WIFI_ON, "Unavailable on this hardware")
+                             : "Unavailable on this hardware");
+    r.flags |= RF_DIS;
     return;
   }
-  const int s = sscroll(st);
+  v.flags |= VF_WIFI_AVAIL;
   int32_t onv = hui_setting_get(HUI_SET_WIFI_ON);
   bool on = onv > 0 || app.services.wifi == HUI_LINK_CONNECTED ||
             app.services.wifi == HUI_LINK_CONNECTING || app.services.wifi == HUI_LINK_IDLE;
-  card_group(40 - s, 1, [&](int, RowSpec &r) {
-    r.title = "Wi-Fi";
-    r.end = END_SWITCH;
-    r.on = on;
-    r.pressed = st.pressed_row == 0;
-  });
-  ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132 - s, 0, 220);
-  {
-    int frame = 0;
-    if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
-    char name[16];
-    snprintf(name, sizeof(name), "busy_%d", frame);
-    ui2_pic_draw_name(name, 92, 115 - s);
-  }
   const int net_n = g_wifi_n > 0 ? g_wifi_n : 1;
-  const int ny = 143 - s;
-  card_group(ny, net_n, [&](int i, RowSpec &r) {
+  v.list_n = net_n;
+  v.rows_n = (uint8_t)(1 + net_n + 2);
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Wi-Fi");
+    r.end = END_SWITCH;
+    row_flag(r, RF_ON, on);
+  }
+  for (int i = 0; i < net_n; i++) {
+    RowSnap &r = v.rows[1 + i];
     if (g_wifi_n <= 0) {
-      r.title = "No networks";
-      r.set_sub("Tap Networks to scan");
-      r.disabled = true;
-      return;
+      row_init(r, "No networks");
+      row_sub(r, "Tap Networks to scan");
+      r.flags |= RF_DIS;
+      continue;
     }
     const hui_wifi_net &wn = g_wifi[i];
-    r.title = wn.ssid;
+    row_init(r, wn.ssid);
     char sub[64];
     if (wn.connected) copy_str(sub, sizeof(sub), "Connected");
     else if (app.services.wifi == HUI_LINK_CONNECTING && app.services.wifi_ssid[0] &&
@@ -2596,27 +3032,57 @@ void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
       copy_str(sub, sizeof(sub), "Saved");
     else
       sub[0] = 0;
-    r.set_sub(sub);
-    r.blue = wn.connected;
+    row_sub(r, sub);
+    row_flag(r, RF_BLUE, wn.connected);
     r.end = END_NET;
-    r.lock = wn.secured ? "sign_lock" : nullptr;
+    row_flag(r, RF_LOCK, wn.secured);
     int bars = 3;
     if (wn.rssi < -80) bars = 1;
     else if (wn.rssi < -65) bars = 2;
     if (wn.rssi == 0) bars = 3;
-    static const char *const bars_names[3] = {"sign_wifi_1", "sign_wifi_2", "sign_wifi_3"};
-    r.wifi = bars_names[bars - 1];
-    r.pressed = false;
+    r.bars = (uint8_t)bars;
+  }
+  for (int i = 0; i < 2; i++) {
+    RowSnap &r = v.rows[1 + net_n + i];
+    row_init(r, i == 0 ? "AirPlay" : "DLNA");
+    r.end = END_SWITCH;
+    bool cap = i == 0 ? app.caps.airplay != 0 : app.caps.dlna != 0;
+    row_flag(r, RF_ON, cap && (i == 0 ? app.services.airplay != 0 : app.services.dlna != 0));
+    row_flag(r, RF_DIS, !cap);
+    if (!cap) row_sub(r, "Unavailable");
+  }
+  int frame = 0;
+  if (st.scanning) frame = (int)((halo_ms() - st.scan_start_ms) / 83u) % 12;
+  char busy[16];
+  snprintf(busy, sizeof(busy), "busy_%d", frame);
+  copy_str(v.busy, sizeof(v.busy), busy);
+}
+
+void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  if (!(v.flags & VF_WIFI_AVAIL)) {
+    card_group(40, 1, [&](int, RowSpec &r) {
+      row_to_spec(v.rows[0], r, false);
+    });
+    return;
+  }
+  const int s = sscroll(st);
+  card_group(40 - s, 1, [&](int, RowSpec &r) {
+    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+  });
+  if (band_text(132 - s)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132 - s, 0, 220);
+  if (band_touches(115 - s, 24)) ui2_pic_draw_name(v.busy, 92, 115 - s);
+  const int net_n = v.list_n > 0 ? v.list_n : 1;
+  const int ny = 143 - s;
+  card_group(ny, net_n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[1 + i], r, false);
   });
   const int sw_y = 143 - s + net_n * 64 + 11;
   card_group(sw_y, 2, [&](int i, RowSpec &r) {
-    r.end = END_SWITCH;
-    r.title = i == 0 ? "AirPlay" : "DLNA";
-    bool cap = i == 0 ? app.caps.airplay != 0 : app.caps.dlna != 0;
-    r.on = cap && (i == 0 ? app.services.airplay != 0 : app.services.dlna != 0);
-    r.disabled = !cap;
-    r.pressed = false;
-    if (!cap) r.set_sub("Unavailable");
+    row_to_spec(v.rows[1 + net_n + i], r, false);
   });
 }
 
@@ -2740,56 +3206,72 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
 // ---------------------------------------------------------------------------
 // Rescan screen
 // ---------------------------------------------------------------------------
-void draw_rescan(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
-  const int s = sscroll(st);
+void refresh_rescan(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
   const hui_scan_status &sc = app.scan;
-  ui2_text_style(UI2_TS_HEAD, "Library", 16, 62 - s, 0, 300);
-  const int g1y = 73 - s;
-  card_group(g1y, 2, [&](int i, RowSpec &r) {
-    r.pressed = st.pressed_row == i;
-    if (i == 0) {
-      r.title = "Automatic Scan";
-      r.end = END_SWITCH;
-      bool dis = ui2_setting_force_disabled(app, HUI_SET_SCAN_AUTO);
-      r.disabled = dis;
-      r.on = !dis && hui_setting_get(HUI_SET_SCAN_AUTO) > 0;
-    } else {
-      r.title = sc.running ? "Cancel Scan" : "Start Scan";
-      r.set_sub(sc.running ? "Scan in progress" : "Scan card for music");
-      r.end = END_ARROW;
-    }
-  });
-  const int g2y = g1y + 2 * 64 + 11;
-  card_group(g2y, 2, [&](int i, RowSpec &r) {
-    if (i == 0) {
-      r.title = "Progress";
-      char sub[96];
-      snprintf(sub, sizeof(sub), "%u files, %u tracks, %u failed", (unsigned)sc.files,
-               (unsigned)sc.tracks, (unsigned)sc.failed);
-      static char buf[96];
-      copy_str(buf, sizeof(buf), sub);
-      r.set_sub(buf);
-    } else {
-      r.title = "Folder";
-      static char folder[160];
-      copy_str(folder, sizeof(folder), sc.folder[0] ? sc.folder : "No scan started");
-      r.set_sub(folder);
-    }
-  });
-  const int by = g2y + 2 * 64 + 8;
-  const bool eject_ok = app.caps.storage_info && app.caps.card_sd;
-  draw_btn(UI2_BTN_SLATE, 8, by, 168, 48, sc.running ? "Cancel Scan" : "Scan Now",
-           st.pressed_item == 0, true);
-  draw_btn(UI2_BTN_SLATE, 184, by, 168, 48, "Eject Card", st.pressed_item == 1, eject_ok);
+  v.rows_n = 4;
+  if (sc.running) v.flags |= VF_SCAN_RUNNING;
+  if (app.caps.storage_info && app.caps.card_sd) v.flags |= VF_EJECT_OK;
+  {
+    RowSnap &r = v.rows[0];
+    row_init(r, "Automatic Scan");
+    r.end = END_SWITCH;
+    bool dis = ui2_setting_force_disabled(app, HUI_SET_SCAN_AUTO);
+    row_flag(r, RF_DIS, dis);
+    row_flag(r, RF_ON, !dis && hui_setting_get(HUI_SET_SCAN_AUTO) > 0);
+  }
+  {
+    RowSnap &r = v.rows[1];
+    row_init(r, sc.running ? "Cancel Scan" : "Start Scan");
+    row_sub(r, sc.running ? "Scan in progress" : "Scan card for music");
+    r.end = END_ARROW;
+  }
+  {
+    RowSnap &r = v.rows[2];
+    row_init(r, "Progress");
+    char sub[96];
+    snprintf(sub, sizeof(sub), "%u files, %u tracks, %u failed", (unsigned)sc.files,
+             (unsigned)sc.tracks, (unsigned)sc.failed);
+    row_sub(r, sub);
+  }
+  {
+    RowSnap &r = v.rows[3];
+    row_init(r, "Folder");
+    row_sub(r, sc.folder[0] ? sc.folder : "No scan started");
+  }
   char foot[128];
   if (sc.running)
     snprintf(foot, sizeof(foot), "Scanning %s", sc.folder[0] ? sc.folder : "card");
   else
     snprintf(foot, sizeof(foot), "Last scan: %u files, %u tracks, %u failed", (unsigned)sc.files,
              (unsigned)sc.tracks, (unsigned)sc.failed);
-  ui2_text_style(UI2_TS_NOTE, foot, 180, by + 48 + 26, 1, 336);
+  copy_str(v.l1, sizeof(v.l1), foot);
+  v.foot_lines = 1;
+}
+
+void draw_rescan(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+  if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Library", 16, 62 - s, 0, 300);
+  const int g1y = 73 - s;
+  card_group(g1y, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, st.pressed_row == i);
+  });
+  const int g2y = g1y + 2 * 64 + 11;
+  card_group(g2y, 2, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[2 + i], r, false);
+  });
+  const int by = g2y + 2 * 64 + 8;
+  const bool eject_ok = (v.flags & VF_EJECT_OK) != 0;
+  const bool running = (v.flags & VF_SCAN_RUNNING) != 0;
+  draw_btn(UI2_BTN_SLATE, 8, by, 168, 48, running ? "Cancel Scan" : "Scan Now",
+           st.pressed_item == 0, true);
+  draw_btn(UI2_BTN_SLATE, 184, by, 168, 48, "Eject Card", st.pressed_item == 1, eject_ok);
+  if (v.l1[0] && band_text(by + 48 + 26))
+    ui2_text_style(UI2_TS_NOTE, v.l1, 180, by + 48 + 26, 1, 336);
 }
 
 void update_rescan(Ui2App &app, Ui2Page &page, float dt) {
@@ -2895,30 +3377,47 @@ int about_bottom(const AboutData &ad) {
   return bottom;
 }
 
-void draw_about(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
+void refresh_about(Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
   AboutData ad;
   build_about(app, ad);
-  ui2_page_stripes();
-  const int s = sscroll(st);
+  if (ad.avail) v.flags |= VF_ABOUT_AVAIL;
+  if (ad.synthetic) v.flags |= VF_ABOUT_SYN;
   if (!ad.avail) {
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "About");
+    row_sub(r, "Unavailable on this hardware");
+    r.flags |= RF_DIS;
+    return;
+  }
+  v.rows_n = (uint8_t)iclamp(ad.n, 0, 8);
+  for (int i = 0; i < v.rows_n; i++) {
+    RowSnap &r = v.rows[i];
+    row_init(r, ad.labels[i] ? ad.labels[i] : "");
+    row_sub(r, ad.vals[i]);
+  }
+}
+
+void draw_about(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  const int s = sscroll(st);
+  if (!(v.flags & VF_ABOUT_AVAIL)) {
     card_group(40 - s, 1, [&](int, RowSpec &r) {
-      r.title = "About";
-      r.set_sub("Unavailable on this hardware");
-      r.disabled = true;
+      row_to_spec(v.rows[0], r, false);
     });
     return;
   }
-  card_group(40 - s, ad.n, [&](int i, RowSpec &r) {
-    if (i >= ad.n) return;
-    r.title = ad.labels[i];
-    r.set_sub(ad.vals[i]);
-    r.pressed = false;
+  const int n = v.rows_n;
+  card_group(40 - s, n, [&](int i, RowSpec &r) {
+    row_to_spec(v.rows[i], r, false);
   });
-  if (ad.synthetic) {
+  if ((v.flags & VF_ABOUT_SYN) && band_text(40 + n * 64 + 4 + 28 - s))
     ui2_text_style(UI2_TS_NOTE, "Preview data (fake provider)", 180,
-                   40 + ad.n * 64 + 4 + 28 - s, 1, 336);
-  }
+                   40 + n * 64 + 4 + 28 - s, 1, 336);
 }
 
 void update_about(Ui2App &app, Ui2Page &page, float dt) {
@@ -2962,134 +3461,126 @@ DiagLayout diag_layout() {
   return dl;
 }
 
-void diag_row_at(const Ui2App &app, int i, RowSpec &r, int &action) {
-  (void)action;
+void diag_row_fill(const Ui2App &app, int i, RowSnap &r) {
   const HaloDiagnostics &dg = app.diag;
-  r.end = END_NONE;
-  r.disabled = false;
+  row_init(r, "");
   char tmp[160], tmp2[96];
+  char sub[192];
   switch (i) {
-    case 0: {
-      r.title = "Battery";
+    case 0:
+      row_init(r, "Battery");
       halo_diag_format_percent(tmp, sizeof(tmp), dg.battery_percent_ok, dg.battery_percent);
       halo_diag_format_status(tmp2, sizeof(tmp2), &dg);
-      static char sub[160];
       if (dg.battery_status_ok)
         snprintf(sub, sizeof(sub), "%s · %s", tmp, tmp2);
       else
         copy_str(sub, sizeof(sub), tmp);
-      r.set_sub(sub);
-      r.disabled = !dg.battery_percent_ok && !dg.battery_status_ok;
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.battery_percent_ok && !dg.battery_status_ok);
       break;
-    }
-    case 1: {
-      r.title = "Voltage";
+    case 1:
+      row_init(r, "Voltage");
       halo_diag_format_voltage(tmp, sizeof(tmp), dg.battery_mv_ok, dg.battery_mv);
-      char vb[32];
-      halo_diag_format_voltage(vb, sizeof(vb), dg.vbus_ok, dg.vbus_mv);
-      static char sub[160];
-      if (dg.usb_online_ok)
-        snprintf(sub, sizeof(sub), "%s · USB %s, VBUS %s", tmp,
-                 dg.usb_online ? "online" : "off", vb);
-      else
-        snprintf(sub, sizeof(sub), "%s · USB unavailable", tmp);
-      r.set_sub(sub);
-      r.disabled = !dg.battery_mv_ok;
+      {
+        char vb[32];
+        halo_diag_format_voltage(vb, sizeof(vb), dg.vbus_ok, dg.vbus_mv);
+        if (dg.usb_online_ok)
+          snprintf(sub, sizeof(sub), "%s · USB %s, VBUS %s", tmp,
+                   dg.usb_online ? "online" : "off", vb);
+        else
+          snprintf(sub, sizeof(sub), "%s · USB unavailable", tmp);
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.battery_mv_ok);
       break;
-    }
-    case 2: {
-      r.title = "Memory";
-      char mem[64];
-      halo_diag_format_mem(mem, sizeof(mem), &dg);
-      static char sub[160];
-      if (dg.mem_ok)
-        snprintf(sub, sizeof(sub), "%u%% used · %s", (unsigned)dg.mem_used_pct, mem);
-      else
-        copy_str(sub, sizeof(sub), "unavailable");
-      r.set_sub(sub);
-      r.disabled = !dg.mem_ok;
+    case 2:
+      row_init(r, "Memory");
+      {
+        char mem[64];
+        halo_diag_format_mem(mem, sizeof(mem), &dg);
+        if (dg.mem_ok)
+          snprintf(sub, sizeof(sub), "%u%% used · %s", (unsigned)dg.mem_used_pct, mem);
+        else
+          copy_str(sub, sizeof(sub), "unavailable");
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.mem_ok);
       break;
-    }
-    case 3: {
-      r.title = "CPU";
+    case 3:
+      row_init(r, "CPU");
       halo_diag_format_cpu(tmp, sizeof(tmp), &dg);
-      char load[64];
-      halo_diag_format_load(load, sizeof(load), &dg);
-      static char sub[160];
-      snprintf(sub, sizeof(sub), "%s · load %s", tmp, load);
-      r.set_sub(sub);
-      r.disabled = !dg.cpu_ok;
+      {
+        char load[64];
+        halo_diag_format_load(load, sizeof(load), &dg);
+        snprintf(sub, sizeof(sub), "%s · load %s", tmp, load);
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.cpu_ok);
       break;
-    }
-    case 4: {
-      r.title = "FPS";
+    case 4:
+      row_init(r, "FPS");
       halo_diag_format_fps(tmp, sizeof(tmp), &dg);
-      char loop[24], dirty[24];
-      if (dg.loop_fps_ok)
-        snprintf(loop, sizeof(loop), "%.1f/s", (double)dg.loop_fps);
-      else
-        copy_str(loop, sizeof(loop), "unavailable");
-      if (dg.dirty_fps_ok)
-        snprintf(dirty, sizeof(dirty), "%.1f/s", (double)dg.dirty_fps);
-      else
-        copy_str(dirty, sizeof(dirty), "unavailable");
-      static char sub[160];
-      snprintf(sub, sizeof(sub), "%s · loop %s, dirty %s", tmp, loop, dirty);
-      r.set_sub(sub);
-      r.disabled = !dg.fps_ok;
+      {
+        char loop[24], dirty[24];
+        if (dg.loop_fps_ok)
+          snprintf(loop, sizeof(loop), "%.1f/s", (double)dg.loop_fps);
+        else
+          copy_str(loop, sizeof(loop), "unavailable");
+        if (dg.dirty_fps_ok)
+          snprintf(dirty, sizeof(dirty), "%.1f/s", (double)dg.dirty_fps);
+        else
+          copy_str(dirty, sizeof(dirty), "unavailable");
+        snprintf(sub, sizeof(sub), "%s · loop %s, dirty %s", tmp, loop, dirty);
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.fps_ok);
       break;
-    }
-    case 5: {
-      r.title = "Frames";
-      static char sub[160];
+    case 5:
+      row_init(r, "Frames");
       if (dg.stats_ok)
         snprintf(sub, sizeof(sub), "%u frames · %u drawn, %u clean", (unsigned)dg.frames,
                  (unsigned)dg.dirty_frames, (unsigned)dg.clean_frames);
       else
         copy_str(sub, sizeof(sub), "unavailable");
-      r.set_sub(sub);
-      r.disabled = !dg.stats_ok;
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.stats_ok);
       break;
-    }
-    case 6: {
-      r.title = "Present";
-      static char sub[160];
+    case 6:
+      row_init(r, "Present");
       if (dg.display_stats_ok)
         snprintf(sub, sizeof(sub), "copy %.2f ms, wait %.2f ms, eof %u", (double)dg.copy_ms,
                  (double)dg.wait_ms, (unsigned)dg.eof_timeouts);
       else
         copy_str(sub, sizeof(sub), "unavailable");
-      r.set_sub(sub);
-      r.disabled = !dg.display_stats_ok;
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.display_stats_ok);
       break;
-    }
-    case 7: {
-      r.title = "Uptime";
+    case 7:
+      row_init(r, "Uptime");
       halo_diag_format_uptime(tmp, sizeof(tmp), &dg);
-      char clk[48];
-      halo_diag_format_clock(clk, sizeof(clk), &dg);
-      static char sub[160];
-      snprintf(sub, sizeof(sub), "%s · %s", tmp, clk);
-      r.set_sub(sub);
-      r.disabled = !dg.uptime_ok && !dg.clock_ok;
+      {
+        char clk[48];
+        halo_diag_format_clock(clk, sizeof(clk), &dg);
+        snprintf(sub, sizeof(sub), "%s · %s", tmp, clk);
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.uptime_ok && !dg.clock_ok);
       break;
-    }
-    case 8: {
-      r.title = "Time";
-      char clk[48];
-      halo_diag_format_clock(clk, sizeof(clk), &dg);
-      static char sub[96];
-      copy_str(sub, sizeof(sub), clk);
-      r.sub = sub;
-      r.disabled = !dg.clock_ok;
+    case 8:
+      row_init(r, "Time");
+      {
+        char clk[48];
+        halo_diag_format_clock(clk, sizeof(clk), &dg);
+        copy_str(sub, sizeof(sub), clk);
+      }
+      row_sub(r, sub);
+      row_flag(r, RF_DIS, !dg.clock_ok);
       break;
-    }
-    case 9: {
-      r.title = "Buttons";
-      static char sub[192];
+    case 9:
+      row_init(r, "Buttons");
       if (!app.keys.available) {
         copy_str(sub, sizeof(sub), "No input device");
-        r.disabled = true;
+        r.flags |= RF_DIS;
       } else {
         char val[64];
         halo_diag_format_keys(val, sizeof(val), &app.keys);
@@ -3100,12 +3591,10 @@ void diag_row_at(const Ui2App &app, int i, RowSpec &r, int &action) {
         else
           snprintf(sub, sizeof(sub), "%s · No key pressed yet", val);
       }
-      r.set_sub(sub);
+      row_sub(r, sub);
       break;
-    }
-    case 10: {
-      r.title = "LED Test";
-      static char sub[160];
+    case 10:
+      row_init(r, "LED Test");
       if (app.led.active) {
         char lb[32];
         halo_diag_format_led(lb, sizeof(lb), &app.led);
@@ -3114,42 +3603,39 @@ void diag_row_at(const Ui2App &app, int i, RowSpec &r, int &action) {
         r.end = END_ARROW;
       } else if (app.led.last_result < 0) {
         copy_str(sub, sizeof(sub), "LED control unavailable");
-        r.disabled = true;
+        r.flags |= RF_DIS;
       } else {
         copy_str(sub, sizeof(sub), "idle · Tap to start test");
         r.end = END_ARROW;
       }
-      r.set_sub(sub);
+      row_sub(r, sub);
       break;
-    }
-    case 11: {
-      r.title = "SD Card";
+    case 11:
+      row_init(r, "SD Card");
       halo_diag_format_sd(tmp, sizeof(tmp), &dg);
-      static char sub[160];
       switch (dg.sd_error) {
         case HALO_DIAG_SD_ERR_NONE:
           snprintf(sub, sizeof(sub), "%s · Mounted, free / total", tmp);
           break;
         case HALO_DIAG_SD_ERR_ABSENT:
           snprintf(sub, sizeof(sub), "%s · No card inserted", tmp);
-          r.disabled = true;
+          r.flags |= RF_DIS;
           break;
         case HALO_DIAG_SD_ERR_UNMOUNTED:
           snprintf(sub, sizeof(sub), "%s · Card present, not mounted", tmp);
-          r.disabled = true;
+          r.flags |= RF_DIS;
           break;
         case HALO_DIAG_SD_ERR_STATVFS:
           snprintf(sub, sizeof(sub), "%s · Mounted, space unavailable", tmp);
-          r.disabled = true;
+          r.flags |= RF_DIS;
           break;
         default:
           snprintf(sub, sizeof(sub), "%s · SD status unavailable", tmp);
-          r.disabled = true;
+          r.flags |= RF_DIS;
           break;
       }
-      r.set_sub(sub);
+      row_sub(r, sub);
       break;
-    }
     default:
       break;
   }
@@ -3195,14 +3681,29 @@ uint32_t diag_led_sig(const HaloDiagLedStatus &s) {
   return h;
 }
 
-void draw_diagnostics(Ui2App &app, Ui2Page &page) {
-  SState &st = state_of(page);
-  ui2_page_stripes();
+void refresh_diag(const Ui2App &app) {
+  ViewSnap &v = g_snap_tmp;
   if (!app.caps.diagnostics) {
+    v.rows_n = 1;
+    RowSnap &r = v.rows[0];
+    row_init(r, "Diagnostics");
+    row_sub(r, "Unavailable on this hardware");
+    r.flags |= RF_DIS;
+    return;
+  }
+  v.flags |= VF_DIAG_AVAIL;
+  v.rows_n = 12;
+  for (int i = 0; i < 12; i++) diag_row_fill(app, i, v.rows[i]);
+}
+
+void draw_diagnostics(Ui2App &app, Ui2Page &page) {
+  (void)app;
+  SState &st = state_of(page);
+  const ViewSnap &v = snap_of(page);
+  page_stripes_bg();
+  if (!(v.flags & VF_DIAG_AVAIL)) {
     card_group(40, 1, [&](int, RowSpec &r) {
-      r.title = "Diagnostics";
-      r.set_sub("Unavailable on this hardware");
-      r.disabled = true;
+      row_to_spec(v.rows[0], r, false);
     });
     return;
   }
@@ -3210,13 +3711,13 @@ void draw_diagnostics(Ui2App &app, Ui2Page &page) {
   static const char *const heads[3] = {"Power", "System", "Screen"};
   DiagLayout dl = diag_layout();
   for (int sec = 0; sec < 3; sec++) {
-    ui2_text_style(UI2_TS_HEAD, heads[sec], 16, dl.head_y[sec] - s, 0, 300);
+    if (band_text(dl.head_y[sec] - s))
+      ui2_text_style(UI2_TS_HEAD, heads[sec], 16, dl.head_y[sec] - s, 0, 300);
     const int cy = dl.card_y[sec] - s;
     card_group(cy, dl.rows[sec], [&](int j, RowSpec &r) {
       int gi = dl.first[sec] + j;
-      int action = 0;
-      diag_row_at(app, gi, r, action);
-      r.pressed = st.pressed_row == gi && !r.disabled;
+      row_to_spec(v.rows[gi], r, st.pressed_row == gi);
+      r.pressed = r.pressed && !r.disabled;
       if (r.disabled) r.end = END_NONE;
     });
   }
@@ -3289,9 +3790,56 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
 // ---------------------------------------------------------------------------
 // Screen ops dispatch
 // ---------------------------------------------------------------------------
+void refresh_view(Ui2App &app, Ui2Page &page) {
+  memset(&g_snap_tmp, 0, sizeof(g_snap_tmp));
+  const int screen = page.screen;
+  if (screen == UI2_SCR_SETTINGS) {
+    const int mode = page.launch.mode;
+    if (mode == SM_TOP) refresh_settings_top(app);
+    else if (mode == SM_SOUND) refresh_sound(app);
+    else if (mode == SM_SCREEN_SLEEP) refresh_sleep(app);
+    else if (mode == SM_LIBRARY) refresh_library(app, false);
+    else if (mode == SM_GENERAL) refresh_general(app);
+    else if (mode == SM_SCREEN_OFF) refresh_local_choice(kScreenOffOpts, 5, g_screen_off_choice);
+    else if (mode == SM_PLAYER_OFF) refresh_local_choice(kPlayerOffOpts, 5, g_player_off_choice);
+  } else {
+    switch (screen) {
+      case UI2_SCR_EQ:
+        if (page.launch.mode == 1) refresh_choice(app, HUI_SET_EQ_PRESET);
+        else refresh_eq(app, page);
+        break;
+      case UI2_SCR_DSD: refresh_choice(app, HUI_SET_DSD_MODE); break;
+      case UI2_SCR_GAIN: refresh_confirm(app, page); break;
+      case UI2_SCR_FILTER: refresh_choice(app, HUI_SET_DAC_FILTER); break;
+      case UI2_SCR_BALANCE:
+      case UI2_SCR_VOLUME_MAX: refresh_slider(app, page); break;
+      case UI2_SCR_GAPLESS: refresh_toggle(app, HUI_SET_GAPLESS); break;
+      case UI2_SCR_REPLAYGAIN: refresh_choice(app, HUI_SET_REPLAYGAIN); break;
+      case UI2_SCR_SHUFFLE: refresh_toggle(app, HUI_SET_SHUFFLE); break;
+      case UI2_SCR_REPEAT: refresh_choice(app, HUI_SET_REPEAT); break;
+      case UI2_SCR_USB: refresh_confirm(app, page); break;
+      case UI2_SCR_BT: refresh_bt(app, page); break;
+      case UI2_SCR_WIFI: refresh_wifi(app, page); break;
+      case UI2_SCR_SLEEP: refresh_choice(app, HUI_SET_SLEEP_TIMER); break;
+      case UI2_SCR_LANGUAGE: refresh_choice(app, HUI_SET_LANGUAGE); break;
+      case UI2_SCR_STORAGE: refresh_library(app, true); break;
+      case UI2_SCR_RESCAN: refresh_rescan(app); break;
+      case UI2_SCR_ABOUT: refresh_about(app); break;
+      case UI2_SCR_DIAG: refresh_diag(app); break;
+      default: break;
+    }
+  }
+  ViewSnap &dst = snap_of(page);
+  if (memcmp(&dst, &g_snap_tmp, sizeof(ViewSnap)) != 0) {
+    memcpy(&dst, &g_snap_tmp, sizeof(ViewSnap));
+    ui2_app_dirty(app);
+  }
+}
+
 void state_enter(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   st = SState{};
+  memset(&snap_of(page), 0, sizeof(ViewSnap));
   load_local_prefs();
   const int screen = page.screen;
   if (screen == UI2_SCR_SETTINGS) {
@@ -3348,6 +3896,7 @@ void state_enter(Ui2App &app, Ui2Page &page) {
              screen == UI2_SCR_SLEEP || screen == UI2_SCR_LANGUAGE) {
     st.scroll = 0.0f;
   }
+  refresh_view(app, page);
 }
 
 void ops_update(Ui2App &app, Ui2Page &page, float dt) {
@@ -3365,6 +3914,7 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
       update_local_choice(app, page, kScreenOffOpts, 5, g_screen_off_choice);
     else if (mode == SM_PLAYER_OFF)
       update_local_choice(app, page, kPlayerOffOpts, 5, g_player_off_choice);
+    refresh_view(app, page);
     return;
   }
   switch (screen) {
@@ -3389,9 +3939,12 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
     case UI2_SCR_DIAG: update_diagnostics(app, page, dt); break;
     default: break;
   }
+  refresh_view(app, page);
 }
 
 void ops_draw(Ui2App &app, Ui2Page &page) {
+  // The top bar is drawn by the app; page content starts at y=32.
+  if (hb.rows <= 0 || hb.y + hb.rows <= UI2_BAR_H) return;
   switch (page.screen) {
     case UI2_SCR_SETTINGS: {
       const int mode = page.launch.mode;
@@ -3400,8 +3953,8 @@ void ops_draw(Ui2App &app, Ui2Page &page) {
       else if (mode == SM_SCREEN_SLEEP) draw_screen_sleep_page(app, page);
       else if (mode == SM_LIBRARY) draw_library_info(app, page, false);
       else if (mode == SM_GENERAL) draw_general_page(app, page);
-      else if (mode == SM_SCREEN_OFF) draw_local_choice(page, kScreenOffOpts, 5, g_screen_off_choice);
-      else if (mode == SM_PLAYER_OFF) draw_local_choice(page, kPlayerOffOpts, 5, g_player_off_choice);
+      else if (mode == SM_SCREEN_OFF) draw_local_choice(app, page);
+      else if (mode == SM_PLAYER_OFF) draw_local_choice(app, page);
       break;
     }
     case UI2_SCR_EQ: draw_eq(app, page); break;
@@ -3480,6 +4033,19 @@ void ops_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
     case HUI_EV_SERVICES:
     case HUI_EV_LIVE:
       if (page.screen >= UI2_SCR_SETTINGS && page.screen <= UI2_SCR_DIAG) ui2_app_dirty(app);
+      break;
+    default:
+      break;
+  }
+  switch (ev.type) {
+    case HUI_EV_SCAN:
+    case HUI_EV_BT_LIST:
+    case HUI_EV_WIFI_LIST:
+    case HUI_EV_SETTING:
+    case HUI_EV_SERVICES:
+    case HUI_EV_LIVE:
+      if (page.screen >= UI2_SCR_SETTINGS && page.screen <= UI2_SCR_DIAG)
+        refresh_view(app, page);
       break;
     default:
       break;

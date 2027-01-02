@@ -181,6 +181,14 @@ uint32_t bar_flags_impl(int id) {
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+// Current Halo draw band (16 rows); every draw helper checks its y range first.
+static inline int band_top() { return hb.y < 0 ? 0 : hb.y; }
+static inline int band_bottom() {
+  const int b = hb.y + hb.rows - 1;
+  return b > HALO_H - 1 ? HALO_H - 1 : b;
+}
+static inline bool band_hits_y(int y0, int y1) { return !(y1 < band_top() || y0 > band_bottom()); }
+
 void copy_str(char *dst, size_t n, const char *src) {
   if (!n) return;
   snprintf(dst, n, "%s", src ? src : "");
@@ -739,13 +747,16 @@ void ui2_keyboard_open(Ui2App &app, const char *title, const char *initial, int 
   app.kb_arm = -1;
   app.kb_open = true;
   app.kb_serial++;
+  app.dirty = true;
   g_kb = KbViewState{};
 }
 
 void ui2_keyboard_close(Ui2App &app) {
+  if (!app.kb_open) return;
   app.kb_open = false;
   app.kb_arm = -1;
   app.kb_done = nullptr;
+  app.dirty = true;
   g_kb = KbViewState{};
 }
 
@@ -1103,6 +1114,7 @@ static void fallback_draw(Ui2App &app, Ui2Page &page) {
   (void)app;
   // Black page with the screen name centered (module pending).
   ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0x101418);
+  if (!band_hits_y(190, 265)) return;
   const HaloFont *f17 = ui2_font("bold17");
   const HaloFont *f15 = ui2_font("reg15");
   char msg[96];
@@ -1177,6 +1189,7 @@ int ui2_nav_push(int screen, const Ui2Launch *launch, bool animate) {
   if (screen < 0 || screen >= UI2_SCR_MAX) return -1;
   if (app.depth + 1 >= UI2_MAX_DEPTH) return -1;
   if (app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
+  if (app.kb_open) ui2_keyboard_close(app);
   const int parent_screen = app.depth >= 0 ? app.pages[app.depth].screen : -1;
   const int idx = ++app.depth;
   Ui2Page &p = app.pages[idx];
@@ -1224,6 +1237,7 @@ int ui2_nav_push_library(int screen, hui_lib_kind kind, hui_lib_kind parent_kind
 void ui2_nav_pop(bool animate) {
   Ui2App &app = g_app;
   if (app.depth <= 0) return;
+  if (app.kb_open) ui2_keyboard_close(app);
   if (app.trans_mode != UI2_TRANS_NONE) ui2_nav_finish_transition();
   const bool parent_home = app.depth >= 1 && app.pages[app.depth - 1].screen == UI2_SCR_HOME;
   if (animate && app.transitions_enabled) {
@@ -1252,7 +1266,7 @@ void ui2_nav_home(bool animate) {
   app.confirm_action = UI2_CONFIRM_NONE;
   app.arm_confirm = 0;
   app.battery_low_open = false;
-  app.kb_open = false;
+  ui2_keyboard_close(app);
   app.volume_panel_shown = false;
   for (int i = app.depth; i >= 1; i--) page_close_ui(app.pages[i]);
   for (int i = 1; i < UI2_MAX_DEPTH; i++) app.pages[i] = Ui2Page{};
@@ -1848,8 +1862,16 @@ static int battery_bucket_impl(int pct, int cur) {
 
 
 
+// The bar play sign means music is playing (or a track is loading to play).
+// ui2_art2 has no pause status sprite (UI2-SPEC v2 section 6), so paused shows
+// nothing; a missing sign leaves no gap in the bar and its zone becomes title.
+static bool bar_shows_play(const Ui2App &app, uint32_t flags) {
+  if (!app.has_track || (flags & UI2_BARF_NO_PLAY)) return false;
+  return app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING;
+}
+
 void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
-  if (hb.y >= UI2_BAR_H + 6) return;  // called for each of the 30 bands; the bar and its shadow end here
+  if (!band_hits_y(0, UI2_BAR_H + 5)) return;  // called for each of the 30 bands; the bar and its shadow end here
   uint32_t flags = bar_flags_impl(page.screen);
   if (flags & UI2_BARF_NONE) return;
   const bool dark = (flags & UI2_BARF_DARK) != 0;
@@ -1858,13 +1880,11 @@ void ui2_bar_draw(Ui2App &app, const Ui2Page &page) {
   const bool time_center = (flags & UI2_BARF_TIME_CENTER) != 0;
   const bool charging = (app.diag.battery_charging_ok && app.diag.battery_charging) ||
                         app.services.charging != 0 || page.screen == UI2_SCR_CHARGING;
-  const bool play = app.has_track && !(flags & UI2_BARF_NO_PLAY);
+  const bool play = bar_shows_play(app, flags);
   const bool bt = !(flags & UI2_BARF_NO_BT) &&
                   ((app.services.bt != HUI_LINK_OFF && app.services.bt != HUI_LINK_UNAVAILABLE) ||
-                   (hui_setting_get(HUI_SET_BT_ON) > 0));
-  const int pct = app.diag.battery_percent_ok ? app.diag.battery_percent : -1;
-  const int bucket = battery_bucket_impl(pct, app.battery_bucket);
-  app.battery_bucket = bucket;
+                   app.bt_setting_on);
+  const int bucket = app.battery_bucket;
   Ui2BarSpec s;
   s.mode = dark ? UI2_BAR_DARK : UI2_BAR_LIGHT;
   s.draw_fill = !no_fill;
@@ -1946,6 +1966,7 @@ static void render_kept_chrome(Ui2App &app, int slot, Ui2Page &page, bool with_b
 
 static void draw_toast_overlay(Ui2App &app) {
   if (!app.toast_showing || app.toast_anim <= 0.0f) return;
+  if (!band_hits_y(388, 467)) return;  // toast picture box 388..467 (shadow margin included)
   const HaloFont *f17 = ui2_font("bold17");
   if (!f17) return;
   const int ga = (int)(clampf(app.toast_anim, 0.0f, 1.0f) * 255.0f);
@@ -2030,6 +2051,7 @@ static const char *volume_speaker_name(float v) {
 
 static void draw_volume_overlay(Ui2App &app) {
   if (!app.volume_panel_shown || app.volume_panel_anim <= 0.0f) return;
+  if (!band_hits_y(142, 337)) return;  // 196x196 panel at 82,142
   float v = (float)app.pb.volume / 100.0f;
   v = clampf(v, 0.0f, 1.0f);
   if (app.volume_panel_anim >= 0.999f) {
@@ -2049,6 +2071,7 @@ static void draw_volume_overlay(Ui2App &app) {
 // no pressed/disabled argument yet).
 static void draw_dialog_box(const Ui2DialogSpec &d, int pressed_idx, bool disable_idx1, int ga) {
   if (ga <= 0) return;
+  if (!band_hits_y(d.y, d.y + d.h - 1)) return;
   const float a = (float)ga / 255.0f;
   ui2_nine_a("dialog", d.x, d.y, d.w, d.h, ga);
   const int cx = d.x + d.w / 2;
@@ -2091,6 +2114,7 @@ static void draw_dialog_box(const Ui2DialogSpec &d, int pressed_idx, bool disabl
 
 static void draw_confirm_dialog(Ui2App &app) {
   if (!ui2_confirm_is_open(app)) return;
+  if (!band_hits_y(kDlgY, kDlgY + kDlgH - 1)) return;
   const int ga = (int)(clampf(app.confirm_anim, 0.0f, 1.0f) * 255.0f);
   const bool power = app.confirm_shown_action == UI2_CONFIRM_POWER_OFF;
   Ui2DialogSpec d;
@@ -2122,6 +2146,7 @@ static void draw_confirm_dialog(Ui2App &app) {
 
 static void draw_battery_low(Ui2App &app) {
   if (!ui2_battery_low_is_open(app)) return;
+  if (!band_hits_y(kLowY, kLowY + kLowH - 1)) return;
   const int ga = (int)(clampf(app.battery_low_anim, 0.0f, 1.0f) * 255.0f);
   char title[48];
   snprintf(title, sizeof(title), "%d %% battery left", app.battery_low_pct);
@@ -2184,6 +2209,7 @@ static void kb_activate(Ui2App &app, int key) {
   if (key < 0) return;
   if (key == 205) {
     ui2_keyboard_close(app);
+    app.dirty = true;
     return;
   }
   if (key == 204) {
@@ -2191,20 +2217,26 @@ static void kb_activate(Ui2App &app, int key) {
     char txt[sizeof(app.kb_text)];
     copy_str(txt, sizeof(txt), app.kb_text);
     ui2_keyboard_close(app);
+    app.dirty = true;
     if (done) done(app, txt);
     return;
   }
   if (key == 200) {
     g_kb.shift = !g_kb.shift;
+    app.dirty = true;
     return;
   }
   if (key == 202) {
     g_kb.sym = !g_kb.sym;
+    app.dirty = true;
     return;
   }
   if (key == 201) {
     size_t len = strlen(app.kb_text);
-    if (len > 0) app.kb_text[len - 1] = 0;
+    if (len > 0) {
+      app.kb_text[len - 1] = 0;
+      app.dirty = true;
+    }
     return;
   }
   if (key == 203) key = ' ';
@@ -2216,42 +2248,54 @@ static void kb_activate(Ui2App &app, int key) {
   if (len < (size_t)app.kb_max) {
     app.kb_text[len] = (char)key;
     app.kb_text[len + 1] = 0;
+    app.dirty = true;
   }
 }
 
 static void draw_keyboard(Ui2App &app) {
   if (!app.kb_open) return;
+  const int by0 = band_top(), by1 = band_bottom();
+  if (by0 > HALO_H - 1 || by1 < 0) return;
   // Full-page keyboard (search/login layout): white page above, keyboard below.
-  ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
-  ui2_tile_pic("strip_tool", 0, 32, 360, 52);
-  // Text field (UI2-SPEC v2 search template: field 6,37 250x42; text baseline 65).
-  ui2_field_draw(6, 37, 250, 42);
-  const HaloFont *f17 = ui2_font("bold17");
-  if (app.kb_text[0]) {
-    int w = ui2_text_style(UI2_TS_ROW, app.kb_text, 46, 65, 0, 196);
-    int cx = 46 + w + 2;
-    if (cx > 250) cx = 250;
-    ui2_fill(cx, 48, cx + 1, 68, 0x2466BE);
-  } else if (f17) {
-    ui2_text(*f17, app.kb_title[0] ? app.kb_title : "Search", 46, 65 - f17->ascent, 0x8A8F96,
-             UI2_TEXT_PLAIN, 0, 0, -1, 196.0f);
+  // On Search the page itself draws the white results area and rows; leave them visible while typing.
+  const Ui2Page *top = ui2_nav_top();
+  const bool search_page = top && top->screen == UI2_SCR_SEARCH;
+  if (!search_page) ui2_fill(0, 32, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
+  // Header strip + field + Cancel: y 32..83 (the bar above y 32 stays visible).
+  if (by1 >= 32 && by0 <= 83) {
+    ui2_tile_pic("strip_tool", 0, 32, 360, 52);
+    // Text field (UI2-SPEC v2 search template: field 6,37 250x42; text baseline 65).
+    ui2_field_draw(6, 37, 250, 42);
+    const HaloFont *f17 = ui2_font("bold17");
+    if (app.kb_text[0]) {
+      int w = ui2_text_style(UI2_TS_ROW, app.kb_text, 46, 65, 0, 196);
+      int cx = 46 + w + 2;
+      if (cx > 250) cx = 250;
+      ui2_fill(cx, 48, cx + 1, 68, 0x2466BE);
+    } else if (f17) {
+      ui2_text(*f17, app.kb_title[0] ? app.kb_title : "Search", 46, 65 - f17->ascent, 0x8A8F96,
+               UI2_TEXT_PLAIN, 0, 0, -1, 196.0f);
+    }
+    ui2_tool_button_draw(UI2_TOOL_SLATE, 262, 39, 92, "Cancel", false, 40);
+    // Search field icon.
+    ui2_pic_draw_name("sign_find", 16, 45);
   }
-  ui2_tool_button_draw(UI2_TOOL_SLATE, 262, 39, 92, "Cancel", false, 40);
-  // Search field icon.
-  ui2_pic_draw_name("sign_find", 16, 45);
-  // Keyboard background gradient 276..480.
+  // Keyboard background gradient 276..480 and keys.
+  if (by1 < 276) return;
   ui2_gradient_v(0, 276, HALO_W - 1, HALO_H - 1, 0xB9C2CE, 0x8F9BAB);
   ui2_fill(0, 276, HALO_W - 1, 276, 0x5E6A7A);
   ui2_fill(0, 277, HALO_W - 1, 277, 0xFFFFFF);
 
   const char *const *rows = g_kb.sym ? kKbSymRows : kKbRows;
   for (int r = 0; r < 3; r++) {
+    const int row_y = kKbRowY[r];
+    if (by1 < row_y || by0 > row_y + 45) continue;
     const char *row = rows[r];
     int len = (int)strlen(row);
     int x0 = g_kb.sym ? 1 : kKbX[r];
     for (int i = 0; i < len; i++) {
       int x = x0 + kKbPitch * i;
-      int y = kKbRowY[r];
+      int y = row_y;
       int key = (unsigned char)row[i];
       bool pressed = app.kb_arm == key;
       ui2_key_draw(UI2_KEY_PAPER, x, y, 34, 46, pressed);
@@ -2261,18 +2305,22 @@ static void draw_keyboard(Ui2App &app) {
       ui2_text_style(UI2_TS_KEY, label, x + 17, y + 29, 1, 34);
     }
   }
-  // Row 3: shift + erase.
-  ui2_key_draw(UI2_KEY_SLATE, 1, 380, 50, 46, app.kb_arm == 200);
-  ui2_key_draw(UI2_KEY_SLATE, 309, 380, 50, 46, app.kb_arm == 201);
-  ui2_pic_draw_name("key_shift", 1 + 25 - 14, 388);
-  ui2_pic_draw_name("key_erase", 309 + 25 - 14, 388);
-  // Row 4: 123 / ABC, space, Done.
-  ui2_key_draw(UI2_KEY_SLATE, 1, 430, 70, 46, app.kb_arm == 202);
-  ui2_text_style(UI2_TS_BUTTON, g_kb.sym ? "ABC" : "123", 1 + 35, 458, 1, 62);
-  ui2_key_draw(UI2_KEY_PAPER, 73, 430, 192, 46, app.kb_arm == 203);
-  ui2_text_style(UI2_TS_BUTTON_DARK, "space", 73 + 96, 458, 1, 180);
-  ui2_key_draw(UI2_KEY_SLATE, 267, 430, 92, 46, app.kb_arm == 204);
-  ui2_text_style(UI2_TS_BUTTON, "Done", 267 + 46, 458, 1, 84);
+  // Row 3: shift + erase (y 380..425).
+  if (by1 >= 380 && by0 <= 425) {
+    ui2_key_draw(UI2_KEY_SLATE, 1, 380, 50, 46, app.kb_arm == 200);
+    ui2_key_draw(UI2_KEY_SLATE, 309, 380, 50, 46, app.kb_arm == 201);
+    ui2_pic_draw_name("key_shift", 1 + 25 - 14, 388);
+    ui2_pic_draw_name("key_erase", 309 + 25 - 14, 388);
+  }
+  // Row 4: 123 / ABC, space, Done (y 430..475).
+  if (by1 >= 430 && by0 <= 475) {
+    ui2_key_draw(UI2_KEY_SLATE, 1, 430, 70, 46, app.kb_arm == 202);
+    ui2_text_style(UI2_TS_BUTTON, g_kb.sym ? "ABC" : "123", 1 + 35, 458, 1, 62);
+    ui2_key_draw(UI2_KEY_PAPER, 73, 430, 192, 46, app.kb_arm == 203);
+    ui2_text_style(UI2_TS_BUTTON_DARK, "space", 73 + 96, 458, 1, 180);
+    ui2_key_draw(UI2_KEY_SLATE, 267, 430, 92, 46, app.kb_arm == 204);
+    ui2_text_style(UI2_TS_BUTTON, "Done", 267 + 46, 458, 1, 84);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2285,7 +2333,7 @@ static void bar_input(Ui2App &app) {
   uint32_t flags = bar_flags_impl(top->screen);
   if (flags & UI2_BARF_NONE) return;
   const bool has_back = (flags & UI2_BARF_NO_BACK) == 0;
-  const bool has_play = app.has_track;
+  const bool has_play = bar_shows_play(app, flags);
   if (f.pressed && !f.owner) {
     app.bar_arm = 0;
     app.bar_hold_fired = false;
@@ -2388,25 +2436,54 @@ static void update_battery_low(Ui2App &app, float dt) {
   }
 }
 
+// The keyboard overlay consumes touches only where it is drawn: its header strip
+// (Cancel/field, y 44..83; the top bar owns y 0..43) and its body y >= 276.
+// On Search the live result rows y 84..275 belong to the page; other pages have
+// a blank white keyboard page there, so that area stays consumed.
+static bool kb_consumes_point(const Ui2App &, float x, float y) {
+  (void)x;
+  if (y < 44.0f) return false;
+  if (y < 84.0f) return true;
+  if (y < 276.0f) {
+    const Ui2Page *top = ui2_nav_top();
+    return !(top && top->screen == UI2_SCR_SEARCH);
+  }
+  return true;
+}
+
 static void update_keyboard(Ui2App &app) {
   HaloFinger &f = halo_finger;
   if (!app.kb_open) return;
   if (f.pressed && !f.owner) {
-    app.kb_arm = kb_key_at_impl(app, f.x0, f.y0);
-    halo_finger_claim(&app);
+    if (kb_consumes_point(app, f.x0, f.y0)) {
+      const int k = kb_key_at_impl(app, f.x0, f.y0);
+      if (k != app.kb_arm) app.dirty = true;
+      app.kb_arm = k;
+      halo_finger_claim(&app);
+    } else if (app.kb_arm != -1) {
+      app.kb_arm = -1;
+      app.dirty = true;
+    }
   } else if (f.down && f.owner == &app) {
     // Keep the pressed key while the finger stays inside it.
-    int k = kb_key_at_impl(app, f.x, f.y);
-    if (k != app.kb_arm) app.kb_arm = -1;
+    const int k = kb_key_at_impl(app, f.x, f.y);
+    if (k != app.kb_arm) {
+      app.kb_arm = k;
+      app.dirty = true;
+    }
   }
   if (f.released && f.owner == &app) {
     if (f.tap && app.kb_arm >= 0) {
-      int k = kb_key_at_impl(app, f.x, f.y);
+      const int k = kb_key_at_impl(app, f.x, f.y);
       if (k == app.kb_arm) kb_activate(app, k);
     }
+    if (app.kb_arm != -1) app.dirty = true;
     app.kb_arm = -1;
   }
-  if (!f.down) app.kb_arm = -1;
+  if (!f.down && app.kb_arm != -1) {
+    app.kb_arm = -1;
+    app.dirty = true;
+  }
 }
 
 // Back swipe: rightward horizontal drag on a non-home page, started anywhere
@@ -2670,6 +2747,7 @@ extern "C" void ui2_app_init(void) {
   g_dark_marker = 0;
   ui2_refresh_services(app);
   ui2_refresh_playback(app);
+  app.bt_setting_on = hui_setting_get(HUI_SET_BT_ON) > 0;
   halo_diag_reset();
   ui2_poll_diag(app, true, 0);
   int bl = halo_system_brightness_get();
@@ -2850,6 +2928,21 @@ extern "C" void ui2_app_tick(float dt) {
       changed = true;
   }
 
+  // Setting snapshot for the bar, and battery bucket hysteresis (never read in draw).
+  {
+    const bool bt_on = hui_setting_get(HUI_SET_BT_ON) > 0;
+    if (bt_on != app.bt_setting_on) {
+      app.bt_setting_on = bt_on;
+      changed = true;
+    }
+    const int pct = app.diag.battery_percent_ok ? app.diag.battery_percent : -1;
+    const int bucket = battery_bucket_impl(pct, app.battery_bucket);
+    if (bucket != app.battery_bucket) {
+      app.battery_bucket = bucket;
+      changed = true;
+    }
+  }
+
   // Safety net for delayed list answers.
   for (int i = 0; i <= app.depth; i++) {
     Ui2Page &p = app.pages[i];
@@ -2918,7 +3011,8 @@ extern "C" void ui2_app_tick(float dt) {
 
   if (app.has_track && halo_display_is_on()) app.np_time += dt;
 
-  // ---- updates: overlays first (modal freezes page/bar input) ----
+  // ---- updates: dialogs are modal; the keyboard is an overlay while pages keep ticking ----
+  const bool kb_at_tick_start = app.kb_open;
   const bool was_modal = ui2_overlay_modal(app);
   float old_confirm_anim = app.confirm_anim;
   float old_low_anim = app.battery_low_anim;
@@ -2926,6 +3020,7 @@ extern "C" void ui2_app_tick(float dt) {
   update_battery_low(app, dt);
   update_keyboard(app);
   const bool modal = ui2_overlay_modal(app);
+  const bool hard_modal = ui2_confirm_is_open(app) || ui2_battery_low_is_open(app);
   if (app.confirm_anim != old_confirm_anim || app.battery_low_anim != old_low_anim) changed = true;
   if (modal != was_modal) changed = true;
 
@@ -2939,8 +3034,8 @@ extern "C" void ui2_app_tick(float dt) {
     if (f.x0 >= 82 && f.x0 < 278 && f.y0 >= 142 && f.y0 < 338) halo_finger_claim(&app);
   }
 
-  if (modal) {
-    // Overlay owns input; page update frozen (except animations decay cleanly).
+  if (hard_modal) {
+    // Confirm/battery dialog owns input; page update frozen (except animations decay cleanly).
     app.bar_arm = 0;
     if (f.down || f.pressed || f.released) changed = true;
   } else if (app.trans_mode != UI2_TRANS_NONE) {
@@ -2952,10 +3047,13 @@ extern "C" void ui2_app_tick(float dt) {
     // Fly-in animation; input waits.
     if (f.down || f.pressed || f.released) changed = true;
   } else {
-    bar_input(app);
-
+    const bool kb = app.kb_open;
     Ui2Page *cur = ui2_nav_top();
-    if (cur) {
+    if (!kb) bar_input(app);
+
+    // With the keyboard open the page still updates (live search results as keys arrive) and group ticks run; the
+    // keyboard overlay only consumes touches in its own regions.
+    if (cur && (cur->screen != -1)) {
       const Ui2ScreenOps *ops = ops_for_screen(cur->screen);
       if (ops && ops->update) ops->update(app, *cur, dt);
     }
@@ -2965,11 +3063,16 @@ extern "C" void ui2_app_tick(float dt) {
     ui2_group_nowplaying_tick(app, dt);
     ui2_group_misc_tick(app, dt);
 
-    // Back swipe after the page had a chance to claim controls.
-    if (!modal) back_gesture_update(app);
+    // Bar taps (back/title/play) work above the keyboard too. Run after the page update so a bar back pop closes the
+    // keyboard and leaves the page without a second pop from the page's Cancel path.
+    if (kb) bar_input(app);
+
+    // Back swipe after the page had a chance to claim controls; not from the keyboard
+    // or on a frame where a drag just dismissed it.
+    if (!app.kb_open && !kb_at_tick_start) back_gesture_update(app);
 
     // Previous key hold 0.8 s = back on every page but Now Playing.
-    if (app.depth > 0 && cur && cur->screen != UI2_SCR_NOW_PLAYING) {
+    if (!app.kb_open && !kb_at_tick_start && app.depth > 0 && cur && cur->screen != UI2_SCR_NOW_PLAYING) {
       uint8_t down = halo_hiby_keys_down();
       if (down & HALO_HIBY_KEY_PREV) {
         app.prev_key_hold_ms += (int)(dt * 1000.0f + 0.5f);
@@ -3037,6 +3140,9 @@ extern "C" void ui2_app_draw(void) {
     draw_page_full(app, *top);
   }
   if (app.kb_open) draw_keyboard(app);
+  // Keyboard header strip starts at y 32 and would cover the light bar shadow; keep the
+  // bar + its 6 px shadow on top while the keyboard is open (never over a dim dialog page).
+  if (app.kb_open && !dialog_shadow && top) draw_page_bar(app, *top);
   draw_volume_overlay(app);
   draw_toast_overlay(app);
   if (ui2_confirm_is_open(app)) draw_confirm_dialog(app);

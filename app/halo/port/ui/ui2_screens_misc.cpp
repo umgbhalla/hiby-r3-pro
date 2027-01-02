@@ -26,6 +26,21 @@ const int kH = 480;
 inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 inline float fclamp(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+// Band early-out: ui2_app_draw calls every screen draw once per 16-row band.
+// Skip an element whose screen y range [y0, y1] does not touch the current band
+// before any picture/font name lookup, formatting or layout work (#775/#783).
+inline bool band_hits_y(int y0, int y1) {
+  return !(y1 < hb.y || y0 > hb.y + hb.rows - 1);
+}
+
+// Text guard with the same margins as the widget text band test: the font
+// glyphs and 1 px shadow stay inside top-4 .. top+line+8. Font metrics are the
+// fixed values from ui2_fonts.h (ascent, line), so no font lookup is needed.
+inline bool band_hits_text(int baseline, int ascent, int line) {
+  const int top = baseline - ascent;
+  return band_hits_y(top - 4, top + line + 8);
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
@@ -90,30 +105,38 @@ void charging_draw(Ui2App &app, Ui2Page &) {
   const float level = fclamp((float)pct / 100.0f, 0.0f, 1.0f);
 
   full_bg();
-  ui2_pic_draw_name("charge_empty", 52, 84);
+  if (band_hits_y(84, 84 + 256 - 1)) ui2_pic_draw_name("charge_empty", 52, 84);
   if (pct > 0) {
     // Full disc is cut at y = 300 - 200 * level; the crop comes from the
     // full picture starting at (0, y - 84) with height 300 - y.
     int cut_y = 300 - (int)lroundf(200.0f * level);
     cut_y = iclamp(cut_y, 100, 300);
     if (cut_y < 300) {
-      const int sy = cut_y - 84;
-      const int sh = 300 - cut_y;
-      ui2_crop_draw("charge_full", 0, sy, 256, sh, 52, cut_y);
-      const float d = (float)(cut_y - 200);
-      const float chord = 100.0f * 100.0f - d * d;
-      if (chord > 0.0f) {
-        const int half = (int)sqrtf(chord) - 2;
-        if (half > 0) ui2_fill_alpha(180 - half, cut_y, 180 + half - 1, cut_y + 1, 0xE6FFD0, 140);
+      if (band_hits_y(cut_y, 299)) {
+        const int sy = cut_y - 84;
+        const int sh = 300 - cut_y;
+        ui2_crop_draw("charge_full", 0, sy, 256, sh, 52, cut_y);
+      }
+      if (band_hits_y(cut_y, cut_y + 1)) {
+        const float d = (float)(cut_y - 200);
+        const float chord = 100.0f * 100.0f - d * d;
+        if (chord > 0.0f) {
+          const int half = (int)sqrtf(chord) - 2;
+          if (half > 0) ui2_fill_alpha(180 - half, cut_y, 180 + half - 1, cut_y + 1, 0xE6FFD0, 140);
+        }
       }
     }
   }
 
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%d %%", pct);
-  ui2_text_style(UI2_TS_HUGE, buf, 180, 242, 1, 348);
-  ui2_text_style(UI2_TS_NP_TITLE, "Charging", 180, 356, 1, 348);
-  ui2_text_style(UI2_TS_NP_SUB, "Music keeps playing", 180, 380, 1, 348);
+  if (band_hits_text(242, 39, 49)) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d %%", pct);
+    ui2_text_style(UI2_TS_HUGE, buf, 180, 242, 1, 348);
+  }
+  if (band_hits_text(356, 20, 25))
+    ui2_text_style(UI2_TS_NP_TITLE, "Charging", 180, 356, 1, 348);
+  if (band_hits_text(380, 17, 22))
+    ui2_text_style(UI2_TS_NP_SUB, "Music keeps playing", 180, 380, 1, 348);
 }
 
 void charging_key(Ui2App &app, Ui2Page &, uint8_t mask) {
@@ -132,10 +155,13 @@ void battery_empty_enter(Ui2App &, Ui2Page &) {}
 
 void battery_empty_draw(Ui2App &, Ui2Page &) {
   full_bg();
-  ui2_pic_draw_name("charge_empty", 52, 84);
-  ui2_text_style(UI2_TS_NP_TITLE, "Empty", 180, 250, 1, 160);
-  ui2_text_style(UI2_TS_NP_TITLE, "Switching off", 180, 356, 1, 348);
-  ui2_text_style(UI2_TS_NP_SUB, "Your place in the song is kept", 180, 380, 1, 348);
+  if (band_hits_y(84, 84 + 256 - 1)) ui2_pic_draw_name("charge_empty", 52, 84);
+  if (band_hits_text(250, 20, 25))
+    ui2_text_style(UI2_TS_NP_TITLE, "Empty", 180, 250, 1, 160);
+  if (band_hits_text(356, 20, 25))
+    ui2_text_style(UI2_TS_NP_TITLE, "Switching off", 180, 356, 1, 348);
+  if (band_hits_text(380, 17, 22))
+    ui2_text_style(UI2_TS_NP_SUB, "Your place in the song is kept", 180, 380, 1, 348);
 }
 
 // ---------------------------------------------------------------------------
@@ -218,13 +244,18 @@ void format_count(char *out, size_t n, uint32_t count) {
 }
 
 void empty_library_draw(Ui2App &, Ui2Page &page) {
+  if (!band_hits_y(32, kH - 1)) return;  // page content starts under the 32 px bar
   const EmptyPriv *st = ui2_priv<EmptyPriv>(page);
   ui2_page_empty(32, 448);
-  ui2_pic_draw_name("press_note", 78, 58);
-  ui2_text_style(UI2_TS_EMPTY, "No Music", 180, 312, 1, 348);
-  ui2_text_style(UI2_TS_EMPTY_S, "Copy songs to the memory card,", 180, 336, 1, 348);
-  ui2_text_style(UI2_TS_EMPTY_S, "then scan it.", 180, 355, 1, 348);
-  ui2_button_draw(UI2_BTN_SLATE, 80, 392, 200, "Scan Now", st->pressed, 48);
+  if (band_hits_y(58, 58 + 204 - 1)) ui2_pic_draw_name("press_note", 78, 58);
+  if (band_hits_text(312, 20, 25))
+    ui2_text_style(UI2_TS_EMPTY, "No Music", 180, 312, 1, 348);
+  if (band_hits_text(336, 15, 19))
+    ui2_text_style(UI2_TS_EMPTY_S, "Copy songs to the memory card,", 180, 336, 1, 348);
+  if (band_hits_text(355, 15, 19))
+    ui2_text_style(UI2_TS_EMPTY_S, "then scan it.", 180, 355, 1, 348);
+  if (band_hits_y(392, 392 + 48 - 1))
+    ui2_button_draw(UI2_BTN_SLATE, 80, 392, 200, "Scan Now", st->pressed, 48);
 }
 
 void empty_library_update(Ui2App &app, Ui2Page &page, float dt) {
@@ -261,70 +292,130 @@ int scan_fill_width(const hui_scan_status &sc) {
 }
 
 void empty_scanning_draw(Ui2App &app, Ui2Page &page) {
+  if (!band_hits_y(32, kH - 1)) return;  // page content starts under the 32 px bar
   const EmptyPriv *st = ui2_priv<EmptyPriv>(page);
   ui2_page_empty(32, 448);
-  ui2_pic_draw_name("press_note", 78, 58);
-  ui2_text_style(UI2_TS_EMPTY, "Scanning", 180, 312, 1, 348);
-  char num[24];
-  char line[64];
-  format_count(num, sizeof(num), app.scan.tracks);
-  if (app.scan.tracks == 1u)
-    snprintf(line, sizeof(line), "%s song found", num);
-  else
-    snprintf(line, sizeof(line), "%s songs found", num);
-  ui2_text_style(UI2_TS_EMPTY_S, line, 180, 336, 1, 348);
-  ui2_nine("meter", 60, 352, 240, 16);
-  const int fw = scan_fill_width(app.scan);
-  if (fw > 0) ui2_nine("meter_fill", 60, 352, iclamp(fw, 20, 240), 16);
-  ui2_button_draw(UI2_BTN_SLATE, 80, 392, 200, "Cancel", st->pressed, 48);
+  if (band_hits_y(58, 58 + 204 - 1)) ui2_pic_draw_name("press_note", 78, 58);
+  if (band_hits_text(312, 20, 25))
+    ui2_text_style(UI2_TS_EMPTY, "Scanning", 180, 312, 1, 348);
+  if (band_hits_text(336, 15, 19)) {
+    char num[24];
+    char line[64];
+    format_count(num, sizeof(num), app.scan.tracks);
+    if (app.scan.tracks == 1u)
+      snprintf(line, sizeof(line), "%s song found", num);
+    else
+      snprintf(line, sizeof(line), "%s songs found", num);
+    ui2_text_style(UI2_TS_EMPTY_S, line, 180, 336, 1, 348);
+  }
+  if (band_hits_y(352, 352 + 16 - 1)) {
+    ui2_nine("meter", 60, 352, 240, 16);
+    const int fw = scan_fill_width(app.scan);
+    if (fw > 0) ui2_nine("meter_fill", 60, 352, iclamp(fw, 20, 240), 16);
+  }
+  if (band_hits_y(392, 392 + 48 - 1))
+    ui2_button_draw(UI2_BTN_SLATE, 80, 392, 200, "Cancel", st->pressed, 48);
 }
 
 void empty_no_card_draw(Ui2App &, Ui2Page &) {
+  if (!band_hits_y(32, kH - 1)) return;  // page content starts under the 32 px bar
   ui2_page_empty(32, 448);
-  ui2_pic_draw_name("press_card", 92, 74);
-  ui2_text_style(UI2_TS_EMPTY, "No Memory Card", 180, 312, 1, 348);
-  ui2_text_style(UI2_TS_EMPTY_S, "Put in a card with music.", 180, 336, 1, 348);
-  ui2_text_style(UI2_TS_EMPTY_S, "It is read by itself.", 180, 355, 1, 348);
+  if (band_hits_y(74, 74 + 176 - 1)) ui2_pic_draw_name("press_card", 92, 74);
+  if (band_hits_text(312, 20, 25))
+    ui2_text_style(UI2_TS_EMPTY, "No Memory Card", 180, 312, 1, 348);
+  if (band_hits_text(336, 15, 19))
+    ui2_text_style(UI2_TS_EMPTY_S, "Put in a card with music.", 180, 336, 1, 348);
+  if (band_hits_text(355, 15, 19))
+    ui2_text_style(UI2_TS_EMPTY_S, "It is read by itself.", 180, 355, 1, 348);
 }
 
 // ---------------------------------------------------------------------------
 // Lock screen (optional page; UI2-SPEC v2 lock_screen)
 // ---------------------------------------------------------------------------
-void lock_enter(Ui2App &, Ui2Page &) {}
+// The 240 px cover is fetched in enter/update (may call hui_art on a cache
+// miss) and cached in page priv; draw only reads the cached pixels.
+// Ui2Page::priv is a byte array (alignment 1); keep the cache fields as bytes.
+struct LockPriv {
+  uint8_t art[4] = {};
+  uint8_t px[sizeof(const uint16_t *)] = {};
+  uint8_t has_px = 0;
+  uint8_t primed = 0;
+};
+static_assert(sizeof(LockPriv) <= 1024, "LockPriv fits Ui2Page::priv");
 
-void lock_draw(Ui2App &app, Ui2Page &) {
+void lock_sync_cover(Ui2App &app, Ui2Page &page, bool mark_dirty) {
+  LockPriv *st = ui2_priv<LockPriv>(page);
+  const uint32_t want = (app.has_track && app.tr.art) ? app.tr.art : 0;
+  const uint16_t *px = want ? ui2_cover_get(app, want, 240) : nullptr;
+  uint32_t old_art = 0;
+  const uint16_t *old_px = nullptr;
+  memcpy(&old_art, st->art, sizeof(old_art));
+  if (st->has_px) memcpy(&old_px, st->px, sizeof(old_px));
+  const bool changed = want != old_art || (px != nullptr) != (st->has_px != 0) || px != old_px;
+  if (st->primed && changed && mark_dirty) ui2_app_dirty(app);
+  memcpy(st->art, &want, sizeof(want));
+  memcpy(st->px, &px, sizeof(px));
+  st->has_px = px ? 1 : 0;
+  st->primed = 1;
+}
+
+void lock_enter(Ui2App &app, Ui2Page &page) {
+  LockPriv *st = ui2_priv<LockPriv>(page);
+  *st = LockPriv{};
+  lock_sync_cover(app, page, false);
+}
+
+void lock_update(Ui2App &app, Ui2Page &page, float dt) {
+  (void)dt;
+  lock_sync_cover(app, page, true);
+}
+
+void lock_draw(Ui2App &app, Ui2Page &page) {
   // np_dark (a blurred cover) is made per song on the player; the shipped
   // wall_graphite is the dark full-page backdrop when no blurred page exists.
   full_bg();
 
-  const char *clock = app.clock_buf[0] ? app.clock_buf : "9:41";
-  ui2_text_style(UI2_TS_CLOCK, clock, 180, 92, 1, 300);
+  if (band_hits_text(92, 74, 93)) {
+    const char *clock = app.clock_buf[0] ? app.clock_buf : "9:41";
+    ui2_text_style(UI2_TS_CLOCK, clock, 180, 92, 1, 300);
+  }
 
   // cover_shadow is not shipped (widget helper is a safe no-op).
-  ui2_cover_shadow_draw(46, 114, 268);
-  bool drew_cover = false;
-  if (app.has_track && app.tr.art) {
-    const uint16_t *cp = ui2_cover_get(app, app.tr.art, 240);
-    if (cp) {
+  if (band_hits_y(114, 114 + 268 - 1)) ui2_cover_shadow_draw(46, 114, 268);
+  if (band_hits_y(128, 128 + 240 - 1)) {
+    const LockPriv *st = ui2_priv<LockPriv>(page);
+    uint32_t cached_art = 0;
+    const uint16_t *cp = nullptr;
+    memcpy(&cached_art, st->art, sizeof(cached_art));
+    if (st->has_px) memcpy(&cp, st->px, sizeof(cp));
+    bool drew_cover = false;
+    if (app.has_track && app.tr.art && cp && cached_art == app.tr.art) {
       draw_raw_cover(cp, 240, 60, 128, 240, 240);
       drew_cover = true;
     }
-  }
-  if (!drew_cover) {
-    // Default record: cover_312 shipped whole; crop the 240 x 240 top-left.
-    ui2_crop_draw("cover_312", 0, 0, 240, 240, 60, 128);
+    if (!drew_cover) {
+      // Default record: cover_312 shipped whole; crop the 240 x 240 top-left.
+      ui2_crop_draw("cover_312", 0, 0, 240, 240, 60, 128);
+    }
   }
 
-  const char *title = (app.has_track && app.tr.title[0]) ? app.tr.title : "Amber Hour";
-  const char *artist = (app.has_track && app.tr.artist[0]) ? app.tr.artist : "Copper & Pine";
-  ui2_text_style(UI2_TS_NP_TITLE, title, 180, 400, 1, 336);
-  ui2_text_style(UI2_TS_NP_SUB, artist, 180, 422, 1, 336);
-  ui2_text_style(UI2_TS_NP_TIME, "Swipe to open", 180, 462, 1, 348);
+  if (band_hits_text(400, 20, 25)) {
+    const char *title = (app.has_track && app.tr.title[0]) ? app.tr.title : "Amber Hour";
+    ui2_text_style(UI2_TS_NP_TITLE, title, 180, 400, 1, 336);
+  }
+  if (band_hits_text(422, 17, 22)) {
+    const char *artist = (app.has_track && app.tr.artist[0]) ? app.tr.artist : "Copper & Pine";
+    ui2_text_style(UI2_TS_NP_SUB, artist, 180, 422, 1, 336);
+  }
+  if (band_hits_text(462, 14, 18))
+    ui2_text_style(UI2_TS_NP_TIME, "Swipe to open", 180, 462, 1, 348);
 
-  const int pct = battery_percent(app, 80);
-  int bucket = ui2_battery_bucket(pct);
-  if (!app.diag.battery_percent_ok && app.services.battery < 0) bucket = 80;
-  ui2_battery_draw_bucket(324, 8, true, bucket);
+  if (band_hits_y(8, 8 + 16 - 1)) {
+    const int pct = battery_percent(app, 80);
+    int bucket = ui2_battery_bucket(pct);
+    if (!app.diag.battery_percent_ok && app.services.battery < 0) bucket = 80;
+    ui2_battery_draw_bucket(324, 8, true, bucket);
+  }
 }
 
 void lock_key(Ui2App &app, Ui2Page &, uint8_t mask) {
@@ -345,7 +436,7 @@ const Ui2ScreenOps kEmptyScanningOps = {empty_enter, empty_scanning_update, empt
                                        nullptr, nullptr, nullptr, nullptr, nullptr};
 const Ui2ScreenOps kEmptyNoCardOps = {empty_enter, nullptr, empty_no_card_draw, nullptr, nullptr,
                                      nullptr, nullptr, nullptr};
-const Ui2ScreenOps kLockOps = {lock_enter, nullptr, lock_draw, nullptr, lock_key, nullptr,
+const Ui2ScreenOps kLockOps = {lock_enter, lock_update, lock_draw, nullptr, lock_key, nullptr,
                               nullptr, nullptr};
 
 int push_misc_screen(int screen) {

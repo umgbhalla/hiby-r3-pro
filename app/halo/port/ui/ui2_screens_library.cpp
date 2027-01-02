@@ -98,6 +98,8 @@ struct __attribute__((packed)) LibPriv {
   uint32_t menu_pl_handle;
   int menu_pl_count;
   uint8_t menu_pl_ready;
+  char menu_pl_names[6][40];  // cached chooser labels (updated in menu/event, read in draw)
+  uint8_t menu_pl_names_n;
 
   // Album page metadata.
   uint32_t album_id;
@@ -117,6 +119,24 @@ struct __attribute__((packed)) LibPriv {
   uint32_t thumb_until;
   float last_scroll;
   uint8_t thumb_shown;
+
+  // Cached list/view snapshot (sync_layout in enter/update/event). Draw reads
+  // only these + page/app snapshots: no hui_list_count/halo_ms in draw.
+  uint32_t list_opened_ms;
+  int view_actual;
+  int view_total;
+  uint32_t prefetch_handle;
+  uint32_t prefetch_content;
+  int prefetch_total;
+  int prefetch_screen;
+  float prefetch_scroll;
+  uint8_t list_timed;
+  uint8_t view_loading;
+  uint8_t view_open_fail;
+  uint8_t view_event_err;
+  uint8_t view_data_ok;
+  uint8_t loading_stage;   // 0 answered/idle, 1 white rows (<300 ms), 2 Loading text (>=300 ms)
+  uint8_t test_loading;    // test_state forced stage (0 none, 1 rows, 2 text)
 };
 
 static_assert(sizeof(LibPriv) <= 1024, "LibPriv must fit Ui2Page::priv[1024]");
@@ -143,8 +163,57 @@ static void draw_px_image_clipped(const uint16_t *px, int tw, int th, int dx, in
   }
 }
 
+// Covers warmed in update (prefetch_visible_covers) are remembered here so
+// draw uses the result (including a null "not available" result) without
+// asking the data layer again inside a band draw. The list is rebuilt by the
+// top page's prefetch before draw; misses fall back to the shared cover cache.
+struct CoverRef {
+  uint32_t art;
+  int px;
+  const uint16_t *p;
+};
+static CoverRef g_covrefs[12];
+static int g_covrefs_n;
+static int g_covrefs_next;
+
+static void covref_reset() {
+  g_covrefs_n = 0;
+  g_covrefs_next = 0;
+}
+
+static void covref_put(uint32_t art, int px, const uint16_t *p) {
+  if (!art) return;
+  for (int i = 0; i < g_covrefs_n; i++) {
+    if (g_covrefs[i].art == art && g_covrefs[i].px == px) {
+      g_covrefs[i].p = p;
+      return;
+    }
+  }
+  int slot;
+  if (g_covrefs_n < (int)(sizeof(g_covrefs) / sizeof(g_covrefs[0]))) {
+    slot = g_covrefs_n++;
+  } else {
+    slot = g_covrefs_next;
+    g_covrefs_next = (g_covrefs_next + 1) % (int)(sizeof(g_covrefs) / sizeof(g_covrefs[0]));
+  }
+  g_covrefs[slot].art = art;
+  g_covrefs[slot].px = px;
+  g_covrefs[slot].p = p;
+}
+
+static bool covref_find(uint32_t art, int px, const uint16_t **out) {
+  for (int i = 0; i < g_covrefs_n; i++) {
+    if (g_covrefs[i].art == art && g_covrefs[i].px == px) {
+      *out = g_covrefs[i].p;
+      return true;
+    }
+  }
+  return false;
+}
+
 static void draw_thumb64(Ui2App &app, uint32_t art, int x, int y) {
-  const uint16_t *px = art ? ui2_cover_get(app, art, 64) : nullptr;
+  const uint16_t *px = nullptr;
+  if (art && !covref_find(art, 64, &px)) px = ui2_cover_get(app, art, 64);
   if (px) draw_px_image_clipped(px, 64, 64, x, y);
   else ui2_pic_draw_name("cover_64", x, y);
   // 1 px dark right edge (000000 at 14 %).
@@ -152,7 +221,8 @@ static void draw_thumb64(Ui2App &app, uint32_t art, int x, int y) {
 }
 
 static void draw_cover120(Ui2App &app, uint32_t art, int x, int y) {
-  const uint16_t *px = art ? ui2_cover_get(app, art, 120) : nullptr;
+  const uint16_t *px = nullptr;
+  if (art && !covref_find(art, 120, &px)) px = ui2_cover_get(app, art, 120);
   if (px) draw_px_image_clipped(px, 120, 120, x, y);
   else ui2_pic_draw_name("cover_120", x, y);
 }
@@ -296,7 +366,19 @@ static int compute_virtual_total(int screen, const LibPriv &pv, int actual, bool
   return actual + extra_rows(screen);
 }
 
-static void sync_layout(Ui2Page &page, LibPriv &pv) {
+// Loading placeholder rule (claude #783 item 1): while a list has no answer
+// yet, draw empty white rows for the first 300 ms; show the loading words only
+// from 300 ms on. Answers arriving earlier switch straight to the real content.
+static const uint32_t kListLoadingDelayMs = 300u;
+
+static inline bool band_hits(int y0, int y1) { return hb.y < y1 && hb.y + hb.rows > y0; }
+
+static void mark_list_opened(LibPriv &pv) {
+  pv.list_opened_ms = halo_ms();
+  pv.list_timed = 1;
+}
+
+static void sync_layout(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   const int screen = page.screen;
   const int top = desired_top_y(screen, pv);
   bool loading = false, open_fail = false, event_err = false;
@@ -304,6 +386,34 @@ static void sync_layout(Ui2Page &page, LibPriv &pv) {
   bool data_ok = !loading && !open_fail && !event_err &&
                  (screen == UI2_SCR_MUSIC_MENU || (page.list.open && page.list.answered && page.list.error >= 0));
   int total = compute_virtual_total(screen, pv, actual, data_ok);
+  uint8_t stage = 0;
+  if (loading) {
+    if (!pv.list_timed) {
+      pv.list_opened_ms = halo_ms();
+      pv.list_timed = 1;
+    }
+    stage = (uint32_t)(halo_ms() - pv.list_opened_ms) >= kListLoadingDelayMs ? 2u : 1u;
+  } else {
+    pv.list_timed = 0;
+  }
+  if (pv.test_loading) stage = pv.test_loading;
+  const bool view_changed =
+      pv.view_actual != actual || pv.view_total != total ||
+      pv.view_data_ok != (data_ok ? 1u : 0u) ||
+      pv.view_loading != (loading ? 1u : 0u) ||
+      pv.view_open_fail != (open_fail ? 1u : 0u) ||
+      pv.view_event_err != (event_err ? 1u : 0u) ||
+      pv.loading_stage != stage;
+  if (view_changed) {
+    pv.view_actual = actual;
+    pv.view_total = total;
+    pv.view_data_ok = data_ok ? 1u : 0u;
+    pv.view_loading = loading ? 1u : 0u;
+    pv.view_open_fail = open_fail ? 1u : 0u;
+    pv.view_event_err = event_err ? 1u : 0u;
+    pv.loading_stage = stage;
+    ui2_app_dirty(app);
+  }
   const float expected_h = (float)(total < 1 ? 1 : total) * 64.0f;
   const bool top_changed = page.list.top_y != top;
   const bool need = top_changed || page.list.row_h != 64 || !page.list.list_ready ||
@@ -317,6 +427,7 @@ static void sync_layout(Ui2Page &page, LibPriv &pv) {
     pv.layout_top = top;
     pv.layout_total = (uint32_t)total;
     pv.has_layout = 1;
+    ui2_app_dirty(app);
   }
 }
 
@@ -408,7 +519,18 @@ static void open_screen_list(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   page.launch.parent = q.parent;
   page.list.top_y = desired_top_y(screen, pv);
   page.list.row_h = 64;
+  if (screen == UI2_SCR_SEARCH && !q.search[0]) {
+    // Search with no words has no query and no rows; typing opens one live.
+    page.launch.has_query = false;
+    page.launch.search[0] = 0;
+    ui2_list_close(page.list);
+    page.list.query = q;
+    ui2_list_set_count(page.list, 0, false);
+    pv.list_timed = 0;
+    return;
+  }
   ui2_list_open(app, page.list, q);
+  mark_list_opened(pv);
   ui2_list_ensure_ready(app, page.list);
 
   if (screen == UI2_SCR_ALBUMS) {
@@ -432,6 +554,44 @@ static void open_screen_list(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     copy_str(pv.album_title, sizeof(pv.album_title), page.launch.subtitle);
     copy_str(pv.album_artist, sizeof(pv.album_artist), page.launch.search);
   }
+}
+
+// Live search: make text the current query. Empty text closes the query (no
+// rows, no stale results); every newer call closes the previous handle, so
+// late events from an older query are ignored by ui2_list_on_event.
+static void search_apply_text(Ui2App &app, Ui2Page &page, LibPriv &pv, const char *text) {
+  if (!text) text = "";
+  copy_str(pv.search_text, sizeof(pv.search_text), text);
+  copy_str(pv.kb_last, sizeof(pv.kb_last), text);
+  hui_query q;
+  memset(&q, 0, sizeof(q));
+  q.kind = HUI_LIB_SONGS;
+  q.parent_kind = HUI_LIB_SONGS;
+  q.sort = HUI_SORT_NAME;
+  copy_str(q.search, sizeof(q.search), text);
+  page.launch.kind = q.kind;
+  page.launch.parent_kind = q.parent_kind;
+  page.launch.parent = q.parent;
+  page.launch.query = q;
+  copy_str(page.launch.search, sizeof(page.launch.search), text);
+  page.list.top_y = 84;
+  page.list.row_h = 64;
+  if (!text[0]) {
+    page.launch.has_query = false;
+    ui2_list_close(page.list);
+    page.list.query = q;
+    ui2_list_set_count(page.list, 0, false);
+    pv.list_timed = 0;
+    sync_layout(app, page, pv);
+    ui2_app_dirty(app);
+    return;
+  }
+  page.launch.has_query = true;
+  ui2_list_open(app, page.list, q);
+  mark_list_opened(pv);
+  ui2_list_ensure_ready(app, page.list);
+  sync_layout(app, page, pv);
+  ui2_app_dirty(app);
 }
 
 static void aux_close(LibPriv &pv) {
@@ -598,8 +758,13 @@ static void search_done_cb(Ui2App &app, const char *text) {
   if (!top || top->screen != UI2_SCR_SEARCH) return;
   LibPriv *pv = ui2_priv<LibPriv>(*top);
   copy_str(pv->search_text, sizeof(pv->search_text), text ? text : "");
+  copy_str(pv->kb_last, sizeof(pv->kb_last), pv->search_text);
   pv->kb_done_fired = 1;
   pv->kb_was_open = 0;
+  // Keep the Search page's launch in step for a later back/return; its list
+  // query is synced in update if the last typed text was not polled yet.
+  copy_str(top->launch.search, sizeof(top->launch.search), pv->search_text);
+  copy_str(top->launch.query.search, sizeof(top->launch.query.search), pv->search_text);
   Ui2Launch l;
   l.kind = HUI_LIB_SONGS;
   l.parent_kind = HUI_LIB_SONGS;
@@ -617,11 +782,26 @@ static void search_done_cb(Ui2App &app, const char *text) {
 // ---------------------------------------------------------------------------
 // Row menu (sheet) helpers
 // ---------------------------------------------------------------------------
+static void menu_pl_cache(LibPriv &pv) {
+  pv.menu_pl_names_n = 0;
+  if (!pv.menu_pl_ready || !pv.menu_pl_handle || pv.menu_pl_count <= 0) return;
+  const int n = imin(6, pv.menu_pl_count);
+  for (int i = 0; i < n; i++) {
+    hui_row r;
+    if (hui_list_rows(pv.menu_pl_handle, i, 1, &r) == 1)
+      copy_str(pv.menu_pl_names[i], sizeof(pv.menu_pl_names[i]), r.title[0] ? r.title : "Playlist");
+    else
+      copy_str(pv.menu_pl_names[i], sizeof(pv.menu_pl_names[i]), "Playlist");
+    pv.menu_pl_names_n = (uint8_t)(i + 1);
+  }
+}
+
 static void menu_pl_close(LibPriv &pv) {
   if (pv.menu_pl_handle) hui_list_close(pv.menu_pl_handle);
   pv.menu_pl_handle = 0;
   pv.menu_pl_count = 0;
   pv.menu_pl_ready = 0;
+  pv.menu_pl_names_n = 0;
 }
 
 static void menu_pl_open(LibPriv &pv) {
@@ -643,12 +823,7 @@ static void menu_pl_open(LibPriv &pv) {
   } else {
     pv.menu_pl_ready = 0;
   }
-}
-
-static bool menu_song_track(Ui2App &app, uint32_t id, hui_track *t) {
-  (void)app;
-  if (!id) return false;
-  return hui_get_track(id, t) == HUI_OK;
+  menu_pl_cache(pv);
 }
 
 static int menu_item_count(const LibPriv &pv) {
@@ -659,15 +834,12 @@ static int menu_item_count(const LibPriv &pv) {
   return 4;
 }
 
-static const char *menu_item_label(Ui2App &app, const LibPriv &pv, int i, char *buf, size_t n) {
+static const char *menu_item_label(const LibPriv &pv, int i, char *buf, size_t n) {
   buf[0] = 0;
   if (pv.menu_open == 2) {
-    if (i < pv.menu_pl_count && pv.menu_pl_handle && pv.menu_pl_ready) {
-      hui_row r;
-      if (hui_list_rows(pv.menu_pl_handle, i, 1, &r) == 1) {
-        copy_str(buf, n, r.title[0] ? r.title : "Playlist");
-        return buf;
-      }
+    if (i >= 0 && i < (int)pv.menu_pl_names_n) {
+      copy_str(buf, n, pv.menu_pl_names[i]);
+      return buf;
     }
     copy_str(buf, n, "No Playlists");
     return buf;
@@ -678,14 +850,8 @@ static const char *menu_item_label(Ui2App &app, const LibPriv &pv, int i, char *
       case 0: return "Play Next";
       case 1: return "Add to Queue";
       case 2: return "Add to Playlist";
-      case 3: {
-        bool fav = pv.menu_fav != 0;
-        if (pv.menu_item_id) {
-          hui_track t;
-          if (menu_song_track(app, pv.menu_item_id, &t)) fav = t.favorite != 0;
-        }
-        return fav ? "Unfavourite" : "Favourite";
-      }
+      case 3:
+        return pv.menu_fav != 0 ? "Unfavourite" : "Favourite";
       case 4: return "Go to Album";
       case 5: return "Song Info";
       default: return "";
@@ -941,6 +1107,7 @@ static void menu_update(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   if (pv.menu_pl_handle && !pv.menu_pl_ready && hui_list_ready(pv.menu_pl_handle)) {
     pv.menu_pl_count = hui_list_count(pv.menu_pl_handle);
     pv.menu_pl_ready = 1;
+    menu_pl_cache(pv);
     ui2_app_dirty(app);
   }
   if (pv.menu_hold_release) {
@@ -1325,11 +1492,26 @@ static void draw_album_song_row(Ui2App &app, Ui2Page &page, int data_idx, int y,
 // ---------------------------------------------------------------------------
 // Empty / loading / scanning state
 // ---------------------------------------------------------------------------
-static void draw_centered_empty(const char *title, const char *sub, const char *detail) {
-  ui2_page_empty(32, 448);
+// Centred empty/loading words occupy rows y 200..320. Text and formatting run
+// only when the current band overlaps them (called once per 16-row band).
+static void draw_center_words(const char *title, const char *sub, const char *detail) {
+  if (!band_hits(200, 320)) return;
   if (title && title[0]) ui2_text_style(UI2_TS_EMPTY, title, 180, 236, 1, 328);
   if (sub && sub[0]) ui2_text_style(UI2_TS_EMPTY_S, sub, 180, 264, 1, 328);
   if (detail && detail[0]) ui2_text_style(UI2_TS_EMPTY_S, detail, 180, 292, 1, 328);
+}
+
+static void draw_centered_empty(const char *title, const char *sub, const char *detail) {
+  if (band_hits(32, HALO_H)) ui2_page_empty(32, 448);
+  draw_center_words(title, sub, detail);
+}
+
+// Empty white row strips while a list query is still unanswered (<300 ms).
+static void draw_loading_rows(int top) {
+  for (int y = top; y < HALO_H; y += UI2_ROW_H) {
+    if (!band_hits(y, y + UI2_ROW_H)) continue;
+    ui2_row_white(y, false);
+  }
 }
 
 static bool wide_query(const hui_query &q) {
@@ -1338,7 +1520,28 @@ static bool wide_query(const hui_query &q) {
          q.kind == HUI_LIB_ALBUM_ARTISTS || q.kind == HUI_LIB_GENRES || q.kind == HUI_LIB_FOLDERS;
 }
 
+static bool empty_list_has_text(Ui2App &app, Ui2Page &page, const LibPriv &pv, int screen) {
+  (void)app;
+  (void)page;
+  const Ui2List &l = page.list;
+  if (!l.open || !l.handle) return true;
+  if (!l.answered) return true;
+  if (l.error < 0) return true;
+  if (app.scan.running) return true;
+  if (wide_query(page.launch.query)) return true;
+  if (screen == UI2_SCR_SEARCH || screen == UI2_SCR_SEARCH_RESULTS) {
+    return pv.search_text[0] != 0 || (screen == UI2_SCR_SEARCH && app.kb_open);
+  }
+  return true;
+}
+
 static void draw_empty_list(Ui2App &app, Ui2Page &page, LibPriv &pv, int screen) {
+  if (!empty_list_has_text(app, page, pv, screen)) {
+    ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
+    return;
+  }
+  if (band_hits(32, HALO_H)) ui2_page_empty(32, 448);
+  if (!band_hits(200, 320)) return;  // no strings/formatting outside the words' band
   char title[128], sub[192], detail[128];
   title[0] = sub[0] = detail[0] = 0;
   const Ui2List &l = page.list;
@@ -1424,13 +1627,14 @@ static void draw_empty_list(Ui2App &app, Ui2Page &page, LibPriv &pv, int screen)
     ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
     return;
   }
-  draw_centered_empty(title, sub, detail);
+  draw_center_words(title, sub, detail);
 }
 
 // ---------------------------------------------------------------------------
 // Draw helpers: toolbars, index strip, scroll thumb
 // ---------------------------------------------------------------------------
 static void draw_toolbar(LibPriv &pv, const char *left, const char *right, bool right_blue) {
+  if (!band_hits(32, 84)) return;
   HaloFinger &f = halo_finger;
   const bool can_press = f.down && !f.dragging && !f.owner && f.y0 >= 44.0f && f.y0 < 84.0f;
   const bool pleft = can_press && pv.press_btn == BTN_TOOL_LEFT;
@@ -1452,7 +1656,7 @@ static void draw_scroll_thumb(const HaloList &hl, const LibPriv &pv, int screen,
   if (strip) return;
   if (screen == UI2_SCR_SEARCH || screen == UI2_SCR_SEARCH_RESULTS) return;
   if (!pv.thumb_shown) return;
-  if ((int32_t)(halo_ms() - pv.thumb_until) >= 0) return;
+  if (!band_hits(92, 468)) return;  // before list math/picture lookup outside its track
   if (hl.total <= hl.bottom - hl.top + 1.0f) return;
   float prog = halo_list_progress(hl);
   float vis = halo_list_visible(hl);
@@ -1476,7 +1680,7 @@ static void draw_music_menu_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   for (int v = first; v < total; v++) {
     int y = (int)lroundf(sc) + v * 64;
     if (y >= HALO_H) break;
-    if (y + 64 <= 32) continue;
+    if (!row_in_band(y)) continue;
     draw_standard_row_kept(app, page, pv, page.screen, v, y, page.pressed_row == v, false);
   }
   draw_scroll_thumb(page.list.list, pv, page.screen, false);
@@ -1486,25 +1690,28 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   const int screen = page.screen;
 
   if (screen == UI2_SCR_ALBUM_PAGE) {
+    if (!band_hits(32, HALO_H)) return;
+    ui2_page_empty(32, 448);
+    if (pv.loading_stage == 1) {
+      draw_loading_rows(188);
+      return;
+    }
+    if (pv.loading_stage == 2) {
+      if (band_hits(200, 320)) {
+        ui2_text_style(UI2_TS_EMPTY, "Loading...", 180, 236, 1, 328);
+        ui2_text_style(UI2_TS_EMPTY_S, "Reading library", 180, 264, 1, 328);
+      }
+      return;
+    }
+    if (!pv.view_data_ok || pv.view_actual <= 0) {
+      draw_empty_list(app, page, pv, screen);
+      return;
+    }
+    const int actual = pv.view_actual;
     // Header scrolls away with the rows.
     const float sc = page.list.list.scroll;
     const int hdr_y = (int)lroundf(sc) - 156;
-    if (hdr_y < HALO_H && hdr_y + 156 > 32) {
-      ui2_page_empty(32, 448);
-    } else {
-      ui2_page_empty(32, 448);
-    }
-    bool data_ok = page.list.open && page.list.answered && page.list.error >= 0;
-    int actual = data_ok ? hui_list_count(page.list.handle) : 0;
-    if (data_ok && actual == 0) {
-      draw_empty_list(app, page, pv, screen);
-      return;
-    }
-    if (!data_ok) {
-      draw_empty_list(app, page, pv, screen);
-      return;
-    }
-    if (hdr_y + 156 > 32) {
+    if (hdr_y + 156 > 32 && band_hits(hdr_y, hdr_y + 156)) {
       ui2_cover_shadow_light_draw(8, hdr_y + 10, 136);
       draw_cover120(app, pv.album_art, 16, hdr_y + 18);
       const char *at = pv.album_title[0] ? pv.album_title : "Album";
@@ -1532,7 +1739,7 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     for (int i = first; i < actual; i++) {
       int y = (int)lroundf(sc) + i * 64;
       if (y >= HALO_H) break;
-      if (y + 64 <= 32) continue;
+      if (!row_in_band(y)) continue;
       row_cached(app, page, i, y, (page.pressed_row == i) | 4, [&](int at) {
         hui_row hr;
         if (!ui2_list_row(page.list, i, &hr)) return false;
@@ -1546,55 +1753,79 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
 
   if (is_search_screen(screen)) {
     ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
-    const bool data_ok = page.list.open && page.list.answered && page.list.error >= 0;
-    int actual = data_ok ? hui_list_count(page.list.handle) : 0;
-    // Strip + field header.
-    ui2_tile_pic("strip_tool", 0, 32, 360, 52);
-    ui2_nine("field", 6, 37, 250, 42);
-    ui2_pic_draw_name("sign_find", 16, 45);
-    if (pv.search_text[0]) {
-      int w = ui2_text_style(UI2_TS_ROW, pv.search_text, 46, 65, 0, 196);
-      int cx = 46 + w + 2;
-      if (cx > 246) cx = 246;
-      ui2_fill(cx, 48, cx + 1, 67, 0x2466BE);
-    }
-    const bool cancel_p = halo_finger.down && !halo_finger.dragging && !halo_finger.owner &&
-                          pv.press_btn == BTN_CANCEL;
-    ui2_tool_button_draw(UI2_TOOL_SLATE, 262, 39, 92, "Cancel", cancel_p, 40);
-
-    if (!data_ok) {
-      if (page.list.open && !page.list.answered) {
-        ui2_text_style(UI2_TS_EMPTY_S, "Searching...", 180, 240, 1, 328);
-      } else if (!pv.search_text[0] && screen == UI2_SCR_SEARCH && app.kb_open) {
-        // keyboard overlay covers this area
-      }
-    } else if (actual == 0) {
+    // Strip + field header (only in its 32..84 band).
+    if (band_hits(32, 84)) {
+      ui2_tile_pic("strip_tool", 0, 32, 360, 52);
+      ui2_nine("field", 6, 37, 250, 42);
+      ui2_pic_draw_name("sign_find", 16, 45);
       if (pv.search_text[0]) {
-        ui2_tile_pic("page_empty", 0, 84, 360, 396);
-        ui2_text_style(UI2_TS_EMPTY, "Nothing Found", 180, 236, 1, 328);
-        ui2_text_style(UI2_TS_EMPTY_S, "Try a different search", 180, 264, 1, 328);
+        int w = ui2_text_style(UI2_TS_ROW, pv.search_text, 46, 65, 0, 196);
+        int cx = 46 + w + 2;
+        if (cx > 246) cx = 246;
+        ui2_fill(cx, 48, cx + 1, 67, 0x2466BE);
       }
-    } else {
-      const float sc = page.list.list.scroll;
-      int first = (int)floorf((32.0f - sc) / 64.0f);
-      if (first < 0) first = 0;
-      for (int v = first; v < actual; v++) {
-        int y = (int)lroundf(sc) + v * 64;
-        if (y >= HALO_H) break;
-        if (y + 64 <= 32) continue;
-        draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, false);
+      const bool cancel_p = halo_finger.down && !halo_finger.dragging && !halo_finger.owner &&
+                            pv.press_btn == BTN_CANCEL;
+      ui2_tool_button_draw(UI2_TOOL_SLATE, 262, 39, 92, "Cancel", cancel_p, 40);
+    }
+    // Empty search on the live Search page: idle white results area, no query.
+    if (screen == UI2_SCR_SEARCH && !pv.search_text[0]) return;
+    if (pv.loading_stage == 1) {
+      draw_loading_rows(84);
+      return;
+    }
+    if (pv.loading_stage == 2) {
+      if (band_hits(200, 280)) ui2_text_style(UI2_TS_EMPTY_S, "Searching...", 180, 240, 1, 328);
+      return;
+    }
+    if (!pv.view_data_ok) return;
+    const int actual = pv.view_actual;
+    if (actual <= 0) {
+      if (pv.search_text[0]) {
+        if (band_hits(84, HALO_H)) ui2_tile_pic("page_empty", 0, 84, 360, 396);
+        if (band_hits(200, 320)) {
+          ui2_text_style(UI2_TS_EMPTY, "Nothing Found", 180, 236, 1, 328);
+          ui2_text_style(UI2_TS_EMPTY_S, "Try a different search", 180, 264, 1, 328);
+        }
       }
+      return;
+    }
+    const float sc = page.list.list.scroll;
+    int first = (int)floorf((32.0f - sc) / 64.0f);
+    if (first < 0) first = 0;
+    for (int v = first; v < actual; v++) {
+      int y = (int)lroundf(sc) + v * 64;
+      if (y >= HALO_H) break;
+      if (!row_in_band(y)) continue;
+      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, false);
     }
     return;
   }
 
   // Standard list pages.
   ui2_fill(0, 0, HALO_W - 1, HALO_H - 1, 0xFFFFFF);
-  bool loading = false, open_fail = false, event_err = false;
-  int actual = list_status(page.list, &loading, &open_fail, &event_err);
-  const bool data_ok = !loading && !open_fail && !event_err &&
-                       page.list.open && page.list.answered && page.list.error >= 0;
-  const int total = compute_virtual_total(screen, pv, actual, data_ok);
+  const bool edit_page = screen == UI2_SCR_PLAYLIST_SONGS &&
+                         (pv.edit_mode || pv.pick_mode || pv.toolbar);
+  if (pv.loading_stage == 1) {
+    // Empty white rows first; only after 300 ms do the loading words appear.
+    draw_loading_rows(page.list.top_y);
+    if (screen == UI2_SCR_PLAYLIST_SONGS && (pv.toolbar || pv.edit_mode || pv.pick_mode)) {
+      const char *right = (pv.edit_mode || pv.pick_mode) ? "Done" : "Edit";
+      draw_toolbar(pv, "Add", right, true);
+    }
+    return;
+  }
+  if (pv.loading_stage == 2) {
+    draw_centered_empty("Loading...", "Reading library", nullptr);
+    if (screen == UI2_SCR_PLAYLIST_SONGS && (pv.toolbar || pv.edit_mode || pv.pick_mode)) {
+      const char *right = (pv.edit_mode || pv.pick_mode) ? "Done" : "Edit";
+      draw_toolbar(pv, "Add", right, true);
+    }
+    return;
+  }
+  const bool data_ok = pv.view_data_ok != 0;
+  const int actual = pv.view_actual;
+  const int total = pv.view_total;
   if (!data_ok || total <= 0) {
     draw_empty_list(app, page, pv, screen);
     if (screen == UI2_SCR_PLAYLIST_SONGS && (pv.toolbar || pv.edit_mode || pv.pick_mode)) {
@@ -1604,28 +1835,27 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     }
     return;
   }
+  (void)actual;
   const float sc = page.list.list.scroll;
   const bool strip = strip_shown(screen, total, pv);
-  const bool edit_page = screen == UI2_SCR_PLAYLIST_SONGS &&
-                         (pv.edit_mode || pv.pick_mode || pv.toolbar);
   int first = (int)floorf((32.0f - sc) / 64.0f);
   if (first < 0) first = 0;
   for (int v = first; v < total; v++) {
     int y = (int)lroundf(sc) + v * 64;
     if (y >= HALO_H) break;
-    if (y + 64 <= 32) continue;
+    if (!row_in_band(y)) continue;
     if (screen == UI2_SCR_PLAYLIST_SONGS && pv.edit_mode && !pv.pick_mode) {
-      if (row_in_band(y)) draw_playlist_edit_row(app, page, pv, v, y, false);
+      draw_playlist_edit_row(app, page, pv, v, y, false);
     } else if (screen == UI2_SCR_PLAYLIST_SONGS && pv.pick_mode) {
-      if (row_in_band(y)) draw_playlist_pick_row(app, page, v, y);
+      draw_playlist_pick_row(app, page, v, y);
     } else {
       // Layout for playlists toolbar items start at 84.
       draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, strip);
     }
   }
   if (strip) {
-    ui2_index_strip_draw();
-    if (page.rail_active || pv.force_rail) {
+    if (band_hits(32, HALO_H)) ui2_index_strip_draw();
+    if ((page.rail_active || pv.force_rail) && band_hits(182, 330)) {
       char letter[2] = {page.rail_char ? page.rail_char : 'A', 0};
       ui2_index_tile_draw(letter, true);
     }
@@ -1641,26 +1871,33 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
 }
 
 static void draw_row_menu(Ui2App &app, Ui2Page &page, LibPriv &pv) {
+  (void)app;
   (void)page;
-  // Darken the page copy (static overlay frame, 5-bit alpha blend).
+  // Darken the page copy (static overlay frame, 5-bit alpha blend) everywhere;
+  // the sheet only touches the bands it covers.
   ui2_fill_alpha(0, 0, HALO_W - 1, HALO_H - 1, 0x000000, 153);
   const int n = menu_item_count(pv);
   const int sheet_top = menu_sheet_top(n);
   const int rows_y = menu_rows_y(n);
-  ui2_gradient_v(0, sheet_top, HALO_W - 1, sheet_top + 43, 0x4A4D52, 0x26282B);
-  ui2_fill_alpha(0, sheet_top, HALO_W - 1, sheet_top, 0xFFFFFF, 77);
-  ui2_text_style(UI2_TS_BUTTON, pv.menu_title, 180, sheet_top + 28, 1, 320);
+  if (band_hits(sheet_top, sheet_top + 44)) {
+    ui2_gradient_v(0, sheet_top, HALO_W - 1, sheet_top + 43, 0x4A4D52, 0x26282B);
+    ui2_fill_alpha(0, sheet_top, HALO_W - 1, sheet_top, 0xFFFFFF, 77);
+    ui2_text_style(UI2_TS_BUTTON, pv.menu_title, 180, sheet_top + 28, 1, 320);
+  }
   for (int i = 0; i < n; i++) {
     const int yy = rows_y + 56 * i;
+    if (!band_hits(yy, yy + 56)) continue;
     ui2_tile_pic("sheet_row", 0, yy, 360, 56);
     char label[128];
-    const char *txt = menu_item_label(app, pv, i, label, sizeof(label));
+    const char *txt = menu_item_label(pv, i, label, sizeof(label));
     const bool sel = pv.menu_sel == i;
     ui2_text_style(sel ? UI2_TS_ROW_BLUE : UI2_TS_ROW, txt, 20, yy + 35, 0, 270);
     if (sel) ui2_pic_draw_name("check_blue", 322, yy + 16);
   }
-  ui2_gradient_v(0, 416, HALO_W - 1, HALO_H - 1, 0x2C2E31, 0x0E0F10);
-  ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", false, 48);
+  if (band_hits(416, HALO_H)) {
+    ui2_gradient_v(0, 416, HALO_W - 1, HALO_H - 1, 0x2C2E31, 0x0E0F10);
+    if (band_hits(424, 472)) ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", false, 48);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1872,8 +2109,9 @@ static void activate_button(Ui2App &app, Ui2Page &page, LibPriv &pv, int btn, in
           page.list.top_y = 84;
           page.list.row_h = 64;
           ui2_list_open(app, page.list, q);
+          mark_list_opened(pv);
           ui2_list_ensure_ready(app, page.list);
-          sync_layout(page, pv);
+          sync_layout(app, page, pv);
           if (page.list.list_ready) halo_list_reset(page.list.list);
           ui2_app_dirty(app);
         }
@@ -1900,8 +2138,9 @@ static void activate_button(Ui2App &app, Ui2Page &page, LibPriv &pv, int btn, in
           page.list.top_y = 84;
           page.list.row_h = 64;
           ui2_list_open(app, page.list, page.launch.query);
+          mark_list_opened(pv);
           ui2_list_ensure_ready(app, page.list);
-          sync_layout(page, pv);
+          sync_layout(app, page, pv);
           if (page.list.list_ready) halo_list_reset(page.list.list);
           ui2_app_dirty(app);
         } else if (pv.edit_mode) {
@@ -1910,7 +2149,7 @@ static void activate_button(Ui2App &app, Ui2Page &page, LibPriv &pv, int btn, in
           pv.toolbar = 0;
           pv.delete_row = -1;
           page.list.top_y = 32;
-          sync_layout(page, pv);
+          sync_layout(app, page, pv);
           if (page.list.list_ready) {
             // Keep the playlist query open, just relaid at y=32.
             halo_list_reset(page.list.list);
@@ -1926,7 +2165,7 @@ static void activate_button(Ui2App &app, Ui2Page &page, LibPriv &pv, int btn, in
           pv.pl_edit = 0;
           pv.toolbar = 0;
           page.list.top_y = 32;
-          sync_layout(page, pv);
+          sync_layout(app, page, pv);
           if (page.list.list_ready) halo_list_reset(page.list.list);
         } else {
           pv.pl_edit = 1;
@@ -2011,11 +2250,64 @@ static void maybe_pulldown_toolbar(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     hl.fling_v = 0.0f;
     hl.flinging = false;
     hl.back_on = false;
-    sync_layout(page, pv);
+    sync_layout(app, page, pv);
     if (page.list.list_ready) halo_list_reset(page.list.list);
     ui2_app_dirty(app);
   }
   (void)app;
+}
+
+// Visible-only cover warm-up in update: covers are requested here (not in
+// draw) and only for the rows/header that are on screen at the current scroll.
+static void prefetch_visible_covers(Ui2App &app, Ui2Page &page, LibPriv &pv) {
+  const int screen = page.screen;
+  const float sc = page.list.list.scroll;
+  if (screen == UI2_SCR_ALBUM_PAGE) {
+    if (!pv.view_data_ok || pv.view_actual <= 0) return;
+    if (pv.prefetch_screen == screen && pv.prefetch_total == pv.view_actual &&
+        pv.prefetch_handle == page.list.handle && pv.prefetch_content == app.content_no &&
+        pv.prefetch_scroll == sc && !pv.test_loading)
+      return;
+    pv.prefetch_screen = screen;
+    pv.prefetch_total = pv.view_actual;
+    pv.prefetch_handle = page.list.handle;
+    pv.prefetch_content = app.content_no;
+    pv.prefetch_scroll = sc;
+    covref_reset();
+    const int hdr_y = (int)lroundf(sc) - 156;
+    if (pv.album_art && hdr_y + 156 > 32 && hdr_y < HALO_H) {
+      const uint16_t *p = ui2_cover_get(app, pv.album_art, 120);
+      covref_put(pv.album_art, 120, p);
+    }
+    return;
+  }
+  if (!(screen == UI2_SCR_ARTISTS || screen == UI2_SCR_ALBUM_ARTISTS || screen == UI2_SCR_ALBUMS))
+    return;
+  if (!pv.view_data_ok || pv.view_total <= 0) return;
+  if (pv.prefetch_screen == screen && pv.prefetch_total == pv.view_total &&
+      pv.prefetch_handle == page.list.handle && pv.prefetch_content == app.content_no &&
+      pv.prefetch_scroll == sc && !pv.test_loading)
+    return;
+  pv.prefetch_screen = screen;
+  pv.prefetch_total = pv.view_total;
+  pv.prefetch_handle = page.list.handle;
+  pv.prefetch_content = app.content_no;
+  pv.prefetch_scroll = sc;
+  covref_reset();
+  int first = (int)floorf((32.0f - sc) / 64.0f);
+  if (first < 0) first = 0;
+  for (int v = first; v < pv.view_total; v++) {
+    int y = (int)lroundf(sc) + v * 64;
+    if (y >= HALO_H) break;
+    if (y + UI2_ROW_H <= 32) continue;
+    hui_row hr;
+    memset(&hr, 0, sizeof(hr));
+    if (!get_row(page, screen, v, &hr, nullptr)) continue;
+    if (hr.art) {
+      const uint16_t *p = ui2_cover_get(app, hr.art, 64);
+      covref_put(hr.art, 64, p);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2033,27 +2325,19 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
 
   // ---- search screen: keyboard sync + live results + cancel/drag-hide ----
   if (screen == UI2_SCR_SEARCH) {
-    if (app.kb_open) {
+    const bool kb_open = ui2_keyboard_is_open(app);
+    if (kb_open) {
       pv.kb_was_open = 1;
-      if (strcmp(app.kb_text, pv.kb_last) != 0) {
-        copy_str(pv.kb_last, sizeof(pv.kb_last), app.kb_text);
-        copy_str(pv.search_text, sizeof(pv.search_text), app.kb_text);
-        hui_query q;
-        memset(&q, 0, sizeof(q));
-        q.kind = HUI_LIB_SONGS;
-        q.parent_kind = HUI_LIB_SONGS;
-        q.sort = HUI_SORT_NAME;
-        copy_str(q.search, sizeof(q.search), pv.search_text);
-        page.list.top_y = 84;
-        page.list.row_h = 64;
-        ui2_list_open(app, page.list, q);
-        ui2_list_ensure_ready(app, page.list);
-        sync_layout(page, pv);
-        ui2_app_dirty(app);
+      const char *live = ui2_keyboard_text(app);
+      if (live && strcmp(live, pv.kb_last) != 0) {
+        // Latest typed text wins; the old query handle is closed so its late
+        // events are ignored, and empty text closes the query (no stale rows).
+        search_apply_text(app, page, pv, live);
       }
       if (f.down && f.dragging && f.y0 >= 84.0f && f.y0 < 276.0f) {
-        // Dragging the results hides the keyboard and leaves Search Results.
-        copy_str(pv.search_text, sizeof(pv.search_text), app.kb_text);
+        // Dragging the results hides the keyboard and leaves the live results.
+        const char *cur = ui2_keyboard_text(app);
+        if (cur && strcmp(cur, pv.search_text) != 0) search_apply_text(app, page, pv, cur);
         ui2_keyboard_close(app);
         pv.kb_was_open = 0;
         pv.kb_done_fired = 1;
@@ -2064,6 +2348,11 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
       pv.kb_was_open = 0;
       ui2_nav_pop(true);
       return;
+    } else if (strcmp(page.list.query.search, pv.search_text) != 0 ||
+               (pv.search_text[0] && !page.list.open)) {
+      // Returning from Search Results (or Done right after typing) keeps the
+      // query in step with the text shown in the field.
+      search_apply_text(app, page, pv, pv.search_text);
     }
   }
 
@@ -2074,13 +2363,11 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   if (screen == UI2_SCR_ALBUM_PAGE) album_refresh_meta(app, page, pv);
-  sync_layout(page, pv);
+  sync_layout(app, page, pv);
 
-  bool loading = false, open_fail = false, event_err = false;
-  int actual = list_status(page.list, &loading, &open_fail, &event_err);
-  bool data_ok = !loading && !open_fail && !event_err &&
-                 (page.list.open && page.list.answered && page.list.error >= 0);
-  const int virtual_total = compute_virtual_total(screen, pv, actual, data_ok);
+  const bool data_ok = pv.view_data_ok != 0;
+  const int actual = pv.view_actual;
+  const int virtual_total = pv.view_total;
   const bool strip = strip_shown(screen, virtual_total, pv);
 
   // ---- new touch: work out what was pressed ----
@@ -2281,6 +2568,7 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
       ui2_app_dirty(app);
     }
   }
+  prefetch_visible_covers(app, page, pv);
 }
 
 // ---------------------------------------------------------------------------
@@ -2301,7 +2589,8 @@ static void lib_enter(Ui2App &app, Ui2Page &page) {
     pv.kb_done_fired = 0;
     copy_str(pv.kb_last, sizeof(pv.kb_last), pv.search_text);
   }
-  sync_layout(page, pv);
+  sync_layout(app, page, pv);
+  prefetch_visible_covers(app, page, pv);
 }
 
 static void lib_leave(Ui2App &app, Ui2Page &page) {
@@ -2341,10 +2630,18 @@ static void lib_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
     if (pv.menu_pl_handle && ev.id == pv.menu_pl_handle) {
       pv.menu_pl_count = ev.value >= 0 ? ev.value : 0;
       pv.menu_pl_ready = 1;
+      menu_pl_cache(pv);
       ui2_app_dirty(app);
+    }
+    if (page.list.handle && ev.id == page.list.handle) {
+      // The app already applied the answer to page.list; refresh the cached
+      // view/loading snapshot for a kept-page draw in the same tick.
+      sync_layout(app, page, pv);
     }
   } else if (ev.type == HUI_EV_LIBRARY) {
     if (page.screen == UI2_SCR_ALBUMS) aux_reopen(app, page, pv);
+    if (page.list.open) mark_list_opened(pv);
+    sync_layout(app, page, pv);
     ui2_app_dirty(app);
   } else if (ev.type == HUI_EV_ART || ev.type == HUI_EV_TRACK ||
              ev.type == HUI_EV_STATE || ev.type == HUI_EV_QUEUE) {
@@ -2401,8 +2698,9 @@ static int open_lib_state(int screen, const hui_query &q, const char *title) {
 
 static void force_sync_top(Ui2App &app, Ui2Page &page) {
   LibPriv &pv = *ui2_priv<LibPriv>(page);
-  sync_layout(page, pv);
+  sync_layout(app, page, pv);
   if (page.list.list_ready) halo_list_reset(page.list.list);
+  prefetch_visible_covers(app, page, pv);
   ui2_app_dirty(app);
 }
 
@@ -2496,8 +2794,7 @@ int ui2_group_library_test_state(Ui2App &app, const char *name) {
     return open_lib_state(UI2_SCR_ALBUM_ARTISTS, q, "Album Artists");
   }
   if (strcmp(name, "songs") == 0 || strcmp(name, "large_library") == 0 ||
-      strcmp(name, "large_songs") == 0 || strcmp(name, "library_loading") == 0 ||
-      strcmp(name, "loading_library") == 0 || strcmp(name, "empty_library") == 0) {
+      strcmp(name, "large_songs") == 0 || strcmp(name, "empty_library") == 0) {
     hui_query q = default_query(UI2_SCR_SONGS);
     int rc = open_lib_state(UI2_SCR_SONGS, q, "Songs");
     if (rc == 0 && (strcmp(name, "large_library") == 0 || strcmp(name, "large_songs") == 0)) {
@@ -2505,6 +2802,22 @@ int ui2_group_library_test_state(Ui2App &app, const char *name) {
         LibPriv &pv = *ui2_priv<LibPriv>(*ui2_nav_top());
         pv.force_strip = 1;
       }
+    }
+    return rc;
+  }
+  if (strcmp(name, "library_loading") == 0 || strcmp(name, "loading_library") == 0 ||
+      strcmp(name, "loading_songs") == 0 || strcmp(name, "library_loading_rows") == 0 ||
+      strcmp(name, "loading_library_rows") == 0) {
+    // Named loading state shows the >300 ms Loading... text; *_rows is the
+    // first 300 ms (empty white rows, no words).
+    const bool rows = strstr(name, "_rows") != nullptr;
+    hui_query q = default_query(UI2_SCR_SONGS);
+    int rc = open_lib_state(UI2_SCR_SONGS, q, "Songs");
+    if (rc == 0 && ui2_nav_top()) {
+      Ui2Page &p = *ui2_nav_top();
+      LibPriv &pv = *ui2_priv<LibPriv>(p);
+      pv.test_loading = rows ? 1 : 2;
+      force_sync_top(app, p);
     }
     return rc;
   }
@@ -2524,7 +2837,7 @@ int ui2_group_library_test_state(Ui2App &app, const char *name) {
     return rc;
   }
   if (strcmp(name, "empty_library_songs") == 0 || strcmp(name, "library_empty") == 0 ||
-      strcmp(name, "empty_songs") == 0 || strcmp(name, "loading_songs") == 0) {
+      strcmp(name, "empty_songs") == 0) {
     hui_query q = default_query(UI2_SCR_SONGS);
     return open_lib_state(UI2_SCR_SONGS, q, "Songs");
   }
@@ -2650,6 +2963,7 @@ int ui2_group_library_test_state(Ui2App &app, const char *name) {
       aq.sort = HUI_SORT_NAME;
       p.list.top_y = 84;
       ui2_list_open(app, p.list, aq);
+      mark_list_opened(pv);
       ui2_list_ensure_ready(app, p.list);
       force_sync_top(app, p);
     }
@@ -2708,7 +3022,7 @@ int ui2_group_library_test_state(Ui2App &app, const char *name) {
         ui2_keyboard_open(app, "Search", "har", 40, search_done_cb);
         pv.kb_was_open = 1;
       }
-      sync_layout(p, pv);
+      sync_layout(app, p, pv);
     }
     return rc;
   }

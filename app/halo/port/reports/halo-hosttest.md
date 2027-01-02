@@ -1600,3 +1600,187 @@ Host-only: no device, adb, emulator, audio, panel timing or physical touch; `HIB
 built and linked through a fresh scratch core (not committed) but not run on device.
 Direct MIPS timing/60 fps was not measured. All geometry/widget/motion claims are
 from the host framebuffer/shadow and hooks with the fake data provider.
+
+# R9. Round 9 (#783): harness flake, UI2 update tests and verification
+
+Owner: `ui2-r9-hosttest`. Date: 2027-01-02. Files written by this role only:
+`app/halo/port/hosttest/hosttest.cpp` and this report. No UI/data/module/vendor/core/
+`build.sh`/docs edits, no commit/push, no device/adb. Parallel module agents' edits
+were present in the working tree when the final runs were made.
+
+## R9.1 Intermittent "home pager drag not observed (0 frames)" - root cause and fix
+
+Reproduced deterministically from the reused output directory, not wall-clock time.
+On a fresh output directory the old harness failed:
+`frames=43891 checks=5120 fails=2`:
+`FAIL: home pager drag not observed (0 frames)` and
+`FAIL: home drag release page=0 off=0.000 expected page 1`.
+Rerunning the same binary in the same output directory passed:
+`frames=43793 checks=5120 fails=0`.
+
+Fixture isolation found the persisted file `out/fixtures/sys/halo.prefs` as the
+cause. Specifically only `display/screen_off_choice=1` made the difference.
+
+```text
+fresh out dir (no halo.prefs)
+  check_settings_actions: Settings / Screen Off choice is 2 -> tap row 1 ("After 15 seconds")
+  settings handler: halo_system_set_idle(dim, 15000, standby, dim_bright)  // off_ms = 15 s
+  check_navigation_and_damage drives > 15 s of virtual time with no touch activity
+  halo_system_tick -> enter_off -> halo_display_is_on() == false
+  motion_home first drag touch: wakes display, hu_swallow_touch() eats the gesture
+  drag frames = 0, pager stays page 0
+
+stale out dir (halo.prefs had display/screen_off_choice=1)
+  Settings test taps row 1 again: i == choice -> settings code takes no action
+  off_ms stays 0 from main's halo_system_set_idle(0,0,0,40) -> drag passes
+```
+
+This is a run-order/first-run fixture-state bug, not a real-time dependency: the
+harness uses `g_now_us` + `HALO_HIBY_TICK_US` deterministically, `halo_ms()` is the
+virtual animation clock, input/system/diagnostics clocks are fake or fixed, and the
+hosttest path has no real `sleep/usleep/clock_gettime`. Fix in `hosttest.cpp` only:
+1. `setup_fixtures()` unlinks `fixtures/sys/halo.prefs` before `halo_hiby_setup_app()`
+   so every invocation starts with default prefs (all other fixture files are
+   rewritten by `setup_fixtures`).
+2. Immediately after the Screen Off choice test restores the harness awake setting
+   with `halo_system_set_idle(0, 0, 0, 40)`.
+
+Repeated-run evidence after the fix (Hyperion, final tree): 20/20 runs in the same
+output directory and 5/5 fresh output directories all
+`frames=45594 checks=5564 fails=0`; the 20 same-directory run logs are byte-identical
+(md5 `4190ddd3d4fca1f2e9e5efca6b725d06`). The 5 fresh logs differ only in their PNG
+output path strings and have identical counts/frames/checks.
+
+## R9.2 Hosttest updates for the round 9 UI rules
+
+- **List loading 300 ms rule (#783 item 1).** Replaced the old 2-frame loading check
+  with a deterministic delay sweep `hui_fake_set_delay_frames(0..20)` on Songs.
+  Every frame is compared to the immediate reference. `<300 ms` shows only empty
+  `row_white` rows at all 64 px row slots (no text/marks), and `0..18` frame answers
+  never flash loading words (`fast_no_flash=19`). Answers at frames 19 and 20 show
+  `Loading...`/`Reading library` only at/after the 300 ms threshold
+  (`after300_text=2`, 3 text frames total). Every loading frame is also checked with
+  paused full-redraw damage parity; filled screens equal the immediate reference
+  pixel-for-pixel (`snap_diff==0`), damage clean and idle clean.
+  Log: `// list loading delays 0..20: fast_no_flash=19 after300_text=2
+  white_frames=187 text_frames=3`.
+- **Search live results and top bar (#783 item 2).** `check_bars_screens()` now
+  validates Search's own light bar over y 0..31 (fill/back/title/battery; bar light
+  count 37) in addition to the keyboard keys below. Live keyboard typing
+  `h` -> `ha` -> `har` updates result rows while the keyboard stays open; `z`
+  changes to the no-match view; erase returns the exact previous result-row pixels
+  and text; the top bar rows y 0..31 remain byte-identical while typing. Top-bar
+  back at (30,20) closes the keyboard and pops Home. Tapping the first live result
+  row while the keyboard is open starts playback, closes the keyboard and opens Now
+  Playing (17).
+- **One-line row centring (#783 item 3).** Measured title ink boxes in the 64 px
+  rows: Switch Off (`settings_end`, row y 400..463): ink y 423..438, center sum 861
+  vs row want 863 (diff -2), 287 ink px. Replay Gain (`settings_sound` scrolled to
+  bottom, row y 69..132): ink y 92..111, sum 203 vs want 201 (diff +2), 334 ink px.
+  Both one-line rows have no second-line ink; two-line layout stays via the shared
+  row renderer.
+- **Bar play sign (#783 item 5).** Playing Music-menu bar matches the opaque pixels
+  of `stat_play_light` at (304,8) and its zone opens Now Playing (17). Paused bar
+  has no play-sign match, the rest of the light bar outside the sign is unchanged,
+  and tapping the right zone while paused stays on the screen. (No pause sprite
+  ships in `ui2_art2`, so paused renders nothing.)
+- **Now Playing blurred-cover cached backdrop (#783 item 4).** Real-cover paused NP
+  differs from the no-cover default-record backdrop in the side panels, title panel
+  and control panel (`side_diff=14968`, `top_diff=12650`, `bot_diff=24089` px). Side
+  panels are a smooth non-flat blur (`avg_step=1.49`, luma range 28..75, span 47).
+  A full 30-band paused redraw and 20 idle frames cause 0 cover-art requests; next
+  track art 1001->1002 reads the cover 1 time (`art_requests=1`); after the new art
+  settles, the full redraw is 0 art requests, damage 0/0 and the side backdrop
+  changed. Renders/damage/idle remain exact for all NP states.
+- **Lazy reads / update-not-draw (#783 item 7).** Paused full-redraw snapshot tests:
+  changing Gapless via `hui_setting_set()` without an update leaves Sound's paused
+  redraw byte-identical (0 changed px), then the next update refreshes the row;
+  changing scan tracks (`42` songs) without an update leaves Settings paused redraw
+  unchanged, then updates the Library row. Misc pages (`charging`, `battery_empty`,
+  `empty_library`, `empty_scanning`, `empty_no_card`, `lock`) full 30-band redraw
+  with 0 cover-art requests and damage 0/0 (lock cover is cached in update; misc
+  pages have band guards). All existing 38 catalogue screens/145 named states still
+  render, all 1406 ordered screen pairs have damage 0/0, idle static states remain
+  clean, and motion tests remain unchanged.
+- **Existing checks:** 5120 -> 5564 checks; damage 1926 -> 2144 checks; idle frames
+  11915 -> 12095, static idle states 169 -> 189 (new delay/idle checks). 183 state
+  renders and 198 PNGs unchanged (all 38 catalogue screens/states still 360x480).
+
+## R9.3 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+All heavy runs used `third_party/remote/run nice -n10 ...`; work/scratch directory
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-hosttest-r9-final`.
+
+Hosttest build + 20 same-dir cycles + 5 fresh-dir cycles:
+
+```text
+$ third_party/remote/run nice -n10 sh -c '... build.sh; for 1..20 run; for fresh 1..5 ...'
+  patch 0001-thick-arc-edge.patch .. patch 0005-glyph-fallback.patch applied
+  pre-existing vendor halo_draw.cpp HALO_INLINE warning only
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-hosttest-r9-final/work/halo-hosttest
+hosttest_build_rc=0
+cycle 1..20: rc=0 frames=45594 checks=5564 fails=0  (all 20 identical)
+fresh 1..5: rc=0 frames=45594 checks=5564 fails=0
+// bar kinds seen: light=37 dark=3 nofill=2 none=2
+// NP blurred backdrop vs no-cover: side_diff=14968 top_diff=12650 bot_diff=24089
+// NP side blur: avg_step=1.49 luma_range=28..75 (span=47)
+// NP new art song: art 1001->1002 art_requests=1
+// row centre Switch Off: ink_y=423..438 sum=861 want=863 (diff=-2) px=287
+// row centre Replay Gain: ink_y=92..111 sum=203 want=201 (diff=2) px=334
+// list loading delays 0..20: fast_no_flash=19 after300_text=2 white_frames=187 text_frames=3
+all_pairs=1406 total_shadow_mismatch=0 total_fb_mismatch=0
+states_rendered=183 pngs=198
+damage: checks=2144 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=12095 static_states=189 static_dirty=0 live_states=17 live_dirty=17 live_presents=683
+frames=45594 checks=5564 fails=0
+```
+
+Output files: `.../hibybuild-hosttest-r9-final/out/` (198 PNGs, `pngs.txt` 198 lines,
+`run.log`), all 198 validated by the stdlib Python PNG reader: signature/CRC/IHDR
+360x480 depth 8 colour 2, zlib inflate, raw length 480*(1+360*3), filter 0 each row;
+`png_validated=198 bad=0`, every file 518,983 B.
+
+Required builds (final tree):
+
+```text
+$ third_party/remote/run nice -n10 env HIBY_BUILD_DIR=.../hibybuild-r9-default \
+    ./app/halo/port/build.sh all
+build.sh: compiled 29 sources for host
+build.sh: linked .../hibybuild-r9-default/host/halo_host
+build.sh: compiled 29 sources for mips
+build.sh: linked .../hibybuild-r9-default/mips/hibyui
+default_rc=0
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=.../hibybuild-r9-core HIBY_BUILD_DIR=.../hibybuild-r9-corebuild \
+    ./app/halo/port/build.sh all
+== plain: 262 objects, 8 programs
+build.sh: compiled 28 sources for host
+build.sh: linked .../hibybuild-r9-corebuild/host/halo_host
+== mips: 262 objects, 8 programs
+build.sh: compiled 28 sources for mips
+build.sh: linked .../hibybuild-r9-corebuild/mips/hibyui
+core_rc=0
+```
+
+Both builds emitted only the pre-existing vendor `HALO_INLINE` macro warning.
+
+## R9.4 Limits / gaps
+
+- Host-only as before: no device/adb/emulator, no on-device timing, no physical
+  touch; `HIBY_CORE=1` was compile/link verified through a fresh scratch core, not
+  run with hosttest on device.
+- Early-out checks are behavioural/render checks (full vs band-redraw damage parity
+  for all states/pairs, idle clean, paused-redraw snapshot tests, art-request counts)
+  plus the module agents' own harnesses. Hosttest does not count individual
+  `hui_*`/format calls inside draw; `hui_get_storage()` fake output is fixed at
+  18 GB so the storage value itself could not be varied, only the scan-count sibling
+  row field was changed for the snapshot-staleness check.
+- `hui_fake_art_requests()` counts misses into the fake data provider, not app-level
+  cover-cache reads; the NP zero-read result plus the observed source (draw blits
+  cached panels only) is the evidence for the no per-frame whole-cover-read rule.
+  The new-art change path was exercised (art 1001->1002, 1 request); the same-art
+  next-track branch was not hit because the first next track already changed art.
+- Parallel agents' working-tree edits (`ui2-r9-app/library/settings/now/misc` plus
+  core and vendor patches) were present during final runs; this role did not edit or
+  commit them.

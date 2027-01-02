@@ -187,9 +187,9 @@ const hui_setting_def kDefs[HUI_SET_COUNT] = {
     HUI_DEF_ROW(HUI_SET_SHUFFLE, "shuffle", "Shuffle", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_REPEAT, "repeat", "Repeat", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptRepeat, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_USB_MODE, "usb_mode", "USB mode", HUI_SET_CHOICE, 0, 2, 1, 0, 3, kOptUsbMode, 0, nullptr, 1, "USB modes unavailable"),
-    HUI_DEF_ROW(HUI_SET_BT_ON, "bt_on", "Bluetooth", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Bluetooth unavailable"),
-    HUI_DEF_ROW(HUI_SET_BT_CODEC, "bt_codec", "Bluetooth codec", HUI_SET_CHOICE, 0, 4, 1, 0, 5, kOptBtCodec, 0, nullptr, 1, "Bluetooth unavailable"),
-    HUI_DEF_ROW(HUI_SET_WIFI_ON, "wifi_on", "Wi-Fi", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 1, "Wi-Fi unavailable"),
+    HUI_DEF_ROW(HUI_SET_BT_ON, "bt_on", "Bluetooth", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_BT_CODEC, "bt_codec", "Bluetooth codec", HUI_SET_CHOICE, 0, 4, 1, 0, 5, kOptBtCodec, 0, nullptr, 0, nullptr),
+    HUI_DEF_ROW(HUI_SET_WIFI_ON, "wifi_on", "Wi-Fi", HUI_SET_TOGGLE, 0, 1, 1, 0, 0, nullptr, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_SLEEP_TIMER, "sleep_timer", "Sleep timer", HUI_SET_CHOICE, 0, 5, 1, 0, 6, kOptSleep, 0, nullptr, 0, nullptr),
     HUI_DEF_ROW(HUI_SET_LANGUAGE, "language", "Language", HUI_SET_CHOICE, 0, 6, 1, 0, 7, kOptLanguage, 0, nullptr, 0, "UI text is English only"),
     HUI_DEF_ROW(HUI_SET_SCAN_AUTO, "scan_auto", "Auto rescan", HUI_SET_TOGGLE, 0, 1, 1, 1, 0, nullptr, 0, nullptr, 0, nullptr),
@@ -252,14 +252,13 @@ static int32_t set_setting(cfg_id id, int32_t v) {
 }
 
 // Switch off or restart. /tmp/poweroff tells app/test/ui_data_player.sh to start nothing more when this
-// program ends. Silent mode runs no services, so there init is asked directly; its SIGTERM ends us the usual way.
+// program ends. Without services init is asked directly; its SIGTERM ends us the usual way.
 static int power_down(bool restart) {
 #if defined(__mips__)
   int rc = HUI_OK;
   close(open("/tmp/poweroff", O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
-  if (!g_silent) {
-    rc = restart ? pl_reboot() : pl_power_off();
-  } else {
+  rc = restart ? pl_reboot() : pl_power_off();
+  if (rc == HUI_ERR_STATE) {  // no services: ask init directly
     // sync() can hang for ever on a broken card, so it runs beside the shutdown and gets 10 s
     char sh[] = "sh", c[] = "-c", cmd[200];
     snprintf(cmd, sizeof cmd, "(sync; >/tmp/synced) & n=0; while [ ! -e /tmp/synced ] && [ $n -lt 10 ]; do sleep 1; n=$((n+1)); done; "
@@ -287,13 +286,16 @@ void hui_init(void) {
   g_lyrics_loading = 0;
   // Silent until the owner has approved sound on this unit: then /ui_data/sound_on exists. A number in
   // that file is the volume limit in percent; an empty or odd file means 49. Silent
-  // mode plays at real speed but opens no sound device and starts no service.
+  // mode plays at real speed but opens no sound device; Bluetooth, Wi-Fi and battery work as always.
   pl_config c = {};
   c.music_dir = getenv("HIBY_MUSIC_DIR");
   c.wav_out = getenv("HIBY_WAV_OUT");
   if (!c.wav_out && access("/ui_data/sound_on", F_OK) != 0) c.wav_out = "/dev/null";
   if (!c.music_dir && access("/data/testmusic", F_OK) == 0) c.music_dir = "/data/testmusic";
   g_silent = c.wav_out != nullptr;
+#if defined(__mips__)
+  c.services = 1;
+#endif
   g_cap = 0;
   if (!g_silent) {
     int cap = 0;
@@ -314,6 +316,8 @@ void hui_shutdown(void) {
   pl_shutdown();
 }
 
+void hui_activity(void) { pl_activity(); }
+
 void hui_screen(int on) { pl_screen(on); }
 
 void hui_tick(uint32_t dt_ms) {
@@ -333,6 +337,9 @@ int hui_poll_event(hui_event *out) {
   if (!out) return 0;
   pl_event pe;
   if (!pl_poll(&pe)) return 0;
+#if defined(__mips__)
+  if (pe.type == PL_EV_POWER_OFF) close(open("/tmp/poweroff", O_WRONLY | O_CREAT | O_CLOEXEC, 0644));  // see power_down
+#endif
   if (pe.type == PL_EV_LIST) {
     OpenList *l = find_list(pe.id);
     if (l) {
@@ -663,10 +670,10 @@ void hui_get_caps(hui_caps *out) {
   out->spdif = (svc.jacks & JACK_SPDIF) ? 1 : 0;
   out->usb_dac = (svc.jacks & JACK_USB_DAC) ? 1 : 0;
   out->storage_info = 1;
+  out->bt = out->bt_codecs = out->wifi = 1;
   out->about = 1;
   out->diagnostics = 1;
-  // bt, bt_codecs, wifi, airplay, dlna, usb_storage, usb_charge, dsd_dop,
-  // dsd_native, mic, pedometer, ebook stay 0 until their checks pass.
+  // airplay, dlna, usb_storage, usb_charge, dsd_dop, dsd_native, mic, pedometer, ebook stay 0 until their checks pass.
 }
 
 void hui_get_services(hui_services *out) {
@@ -695,6 +702,8 @@ void hui_get_services(hui_services *out) {
   out->card_free = svc.card_free;
   out->card_size = svc.card_size;
   out->sleep_left_s = svc.sleep_left_s;
+  out->bt_scanning = svc.bt_scanning;
+  out->wifi_scanning = svc.wifi_scanning;
 }
 
 int hui_bt_enable(int on) { return pl_bt_enable(on); }

@@ -2191,6 +2191,7 @@ int hui_sleep_timer(int minutes) {
   return HUI_OK;
 }
 
+void hui_activity(void) {}
 void hui_screen(int) {}
 int hui_power_off(void) { return g_power_result; }
 int hui_reboot(void) { return g_power_result; }

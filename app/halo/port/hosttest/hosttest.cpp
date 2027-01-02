@@ -317,6 +317,11 @@ static void setup_fixtures(void) {
   s_sys_usb = g_fx + "/sys/usb";
   s_sys_bl = g_fx + "/sys/backlight";
   s_sys_prefs = g_fx + "/sys/halo.prefs";
+  // Start every invocation from the same default prefs. A previous run's output directory
+  // may contain halo.prefs written by the Settings tests (screen_off_choice, brightness),
+  // and a stale choice changes whether the Settings test taps a different row and therefore
+  // whether it arms a 15 s virtual idle timeout (first-run flake, round 9 #783).
+  unlink(s_sys_prefs.c_str());
 
   s_miss_bat = g_fx + "/missing/battery";
   s_miss_usb = g_fx + "/missing/usb";
@@ -3625,6 +3630,42 @@ static void check_damage_clean(const char *what) {
         what, (unsigned long long)d.shadow_diff, (unsigned long long)d.fb_diff, d.fx, d.fy);
 }
 
+// Sprite pixel match at (x,y): counts opaque sprite pixels and how many of them
+// equal the snapshot. Used for bar signs (play/pause) over the bar fill.
+static void sprite_opaque_match(const Snap &s, const char *name, int x, int y, int *opaque,
+                                int *matched) {
+  *opaque = 0;
+  *matched = 0;
+  const Ui2Pic *p = ui2_pic(name);
+  if (!p) return;
+  for (int sy = 0; sy < p->h; sy++)
+    for (int sx = 0; sx < p->w; sx++) {
+      uint16_t c;
+      int a;
+      if (!u2ref_lookup(*p, sy, sx, &c, &a) || a < 200) continue;
+      int px = x + sx, py = y + sy;
+      if (px < 0 || px >= W || py < 0 || py >= H) continue;
+      (*opaque)++;
+      if (s.fb[py * W + px] == c) (*matched)++;
+    }
+}
+
+// Count non-background text ink in a rectangle and report the vertical extent.
+static void ink_bbox_y(const Snap &s, int x0, int y0, int x1, int y1, int luma_max, int *ymin,
+                       int *ymax, int *count) {
+  *ymin = H;
+  *ymax = -1;
+  *count = 0;
+  for (int y = y0; y < y1 && y < H; y++)
+    for (int x = x0; x < x1 && x < W; x++) {
+      uint16_t c = s.fb[y * W + x];
+      if (c == 0 || luma(c) >= luma_max) continue;
+      (*count)++;
+      if (y < *ymin) *ymin = y;
+      if (y > *ymax) *ymax = y;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Home: 2 pages x 6 glass icon pictures over fixed graphite wallpaper
 // ---------------------------------------------------------------------------
@@ -3846,10 +3887,10 @@ static void check_bars_screens(void) {
     char label[48];
     snprintf(label, sizeof label, "screen_%02d", i);
     if (i == 14) {
-      // Search opens the full-page keyboard overlay (own strip/field/Cancel, no bar).
+      // Search opens the keyboard overlay below the top bar; the page + light bar y0..31
+      // must stay visible above the keyboard strip (round 9 #783 item 2).
       check(ui2_keyboard_is_open(ui2_app()), "screen_14 search keyboard not open");
       check(bright_count(s, 1, 280, 359, 478) > 100, "screen_14 keyboard keys missing");
-      continue;
     }
     check_one(i, s, label);
   }
@@ -3867,6 +3908,44 @@ static void check_bars_screens(void) {
        bar_nofill_seen, bar_none_seen);
   check(bar_light_seen > 25 && bar_dark_seen >= 3 && bar_nofill_seen >= 2 && bar_none_seen >= 2,
         "bar kinds coverage unexpected");
+
+  // ROUND 9: the bar play sign means playing; paused shows no play sign (and its
+  // right zone stops acting as the Now Playing shortcut).
+  hui_play();
+  ui2_refresh_playback(ui2_app());
+  show_screen(1);  // Music menu: light bar, play sign allowed
+  {
+    Snap playing = take_snap();
+    int op = 0, match = 0;
+    sprite_opaque_match(playing, "stat_play_light", 304, 8, &op, &match);
+    check(op > 20 && match * 4 >= op * 3, "bar play sign missing while playing (%d/%d px)",
+          match, op);
+    tap(320, 20);
+    check(halo_music_ui_screen_current() == 17,
+          "bar play zone while playing cur=%d expected 17", halo_music_ui_screen_current());
+    show_screen(1);
+    hui_pause();
+    ui2_refresh_playback(ui2_app());
+    frame_once();
+    settle();
+    Snap paused = take_snap();
+    int pop = 0, pmatch = 0;
+    sprite_opaque_match(paused, "stat_play_light", 304, 8, &pop, &pmatch);
+    check(pop > 20 && pmatch * 4 < pop, "bar still shows the play sign while paused (%d/%d px)",
+          pmatch, pop);
+    // The rest of the light bar (fill/title/back/battery) is unchanged; only the sign zone differs.
+    uint64_t outside = snap_diff_region(playing, paused, 0, 0, 280, 32) +
+                       snap_diff_region(playing, paused, 320, 0, 360, 32);
+    check(outside == 0, "paused bar changed outside the play sign (%llu px)",
+          (unsigned long long)outside);
+    tap(320, 20);
+    check(halo_music_ui_screen_current() == 1,
+          "bar play zone acted while paused (cur=%d)", halo_music_ui_screen_current());
+    hui_play();
+    ui2_refresh_playback(ui2_app());
+    frame_once();
+    settle();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4183,6 +4262,100 @@ static void check_search_and_keyboard(void) {
     int ink2 = bright_count(s, 267, 430, 359, 476);
     check(ink2 > 20, "keyboard Done key has no ink");
   }
+  // ROUND 9 #783 item 2: live search results while the keyboard stays open, and the
+  // top bar over y0..31 present/working on Search.
+  state_ok("search");
+  {
+    check(ui2_keyboard_is_open(app), "live search keyboard not open");
+    Snap empty = take_snap();
+    static const int bpts[4][2] = {{2, 2}, {357, 2}, {2, 29}, {357, 29}};
+    for (auto &pt : bpts) {
+      uint16_t want;
+      if (pic_tile_pixel("bar_light", pt[0], pt[1], &want))
+        check(empty.fb[pt[1] * W + pt[0]] == want,
+              "search top bar fill (%d,%d)=%04x != %04x", pt[0], pt[1],
+              empty.fb[pt[1] * W + pt[0]], want);
+    }
+    check(dark_count(empty, 8, 8, 24, 24, 110) > 12, "search top bar back arrow missing");
+    check(dark_count(empty, 26, 4, 276, 29, 110) > 30, "search top bar title ink missing");
+    check(dark_count(empty, 16, 86, 330, 270, 150) < 10,
+          "search results area not empty before typing");
+    // h
+    tap(19 + 5 * 36 + 17, 355);
+    settle();
+    check(ui2_keyboard_is_open(app) && strcmp(ui2_keyboard_text(app), "h") == 0,
+          "live search after h: kb=%d text='%s'", (int)ui2_keyboard_is_open(app),
+          ui2_keyboard_text(app));
+    Snap s_h = take_snap();
+    check(snap_diff_region(empty, s_h, 0, 84, W, 276) > 500,
+          "no live results while typing 'h' (%llu px)",
+          (unsigned long long)snap_diff_region(empty, s_h, 0, 84, W, 276));
+    check(dark_count(s_h, 16, 86, 330, 270, 150) > 20, "live 'h' result rows have no ink");
+    check(snap_diff_region(empty, s_h, 0, 0, W, 32) == 0, "typing changed the Search top bar");
+    // ha
+    tap(19 + 17, 355);
+    settle();
+    check(strcmp(ui2_keyboard_text(app), "ha") == 0, "live search text '%s' expected ha",
+          ui2_keyboard_text(app));
+    Snap s_ha = take_snap();
+    check(snap_diff_region(s_h, s_ha, 0, 84, W, 276) > 200, "typing 'a' did not update results");
+    // har
+    tap(1 + 3 * 36 + 17, 305);
+    settle();
+    check(strcmp(ui2_keyboard_text(app), "har") == 0, "live search text '%s' expected har",
+          ui2_keyboard_text(app));
+    Snap s_har = take_snap();
+    check(dark_count(s_har, 16, 86, 330, 270, 150) > 20, "live 'har' result rows have no ink");
+    check(ui2_keyboard_is_open(app), "keyboard closed while typing");
+    // 'z' narrows to no matches live (Nothing Found), then erase returns the 'har' rows.
+    tap(55 + 17, 405);
+    settle();
+    check(strcmp(ui2_keyboard_text(app), "harz") == 0, "live search text '%s' expected harz",
+          ui2_keyboard_text(app));
+    Snap s_harz = take_snap();
+    check(snap_diff_region(s_har, s_harz, 0, 84, W, 276) > 200,
+          "typing 'z' did not update results live (%llu px)",
+          (unsigned long long)snap_diff_region(s_har, s_harz, 0, 84, W, 276));
+    tap(309 + 25, 403);
+    settle();
+    check(strcmp(ui2_keyboard_text(app), "har") == 0, "live erase text '%s' expected har",
+          ui2_keyboard_text(app));
+    Snap s_har2 = take_snap();
+    check(snap_diff_region(s_har, s_har2, 0, 84, W, 276) == 0,
+          "live erase did not restore 'har' results (%llu px)",
+          (unsigned long long)snap_diff_region(s_har, s_har2, 0, 84, W, 276));
+    // Erase twice more back to "h", matching the earlier 'h' list.
+    tap(309 + 25, 403);
+    tap(309 + 25, 403);
+    settle();
+    check(strcmp(ui2_keyboard_text(app), "h") == 0, "live erase text '%s' expected h",
+          ui2_keyboard_text(app));
+    Snap s_h2 = take_snap();
+    check(snap_diff_region(s_h, s_h2, 0, 84, W, 276) == 0,
+          "live erase did not restore 'h' results (%llu px)",
+          (unsigned long long)snap_diff_region(s_h, s_h2, 0, 84, W, 276));
+    // Back arrow on the Search top bar works while the keyboard is open.
+    tap(30, 20);
+    settle();
+    check(halo_music_ui_screen_current() == 0 && !ui2_keyboard_is_open(app),
+          "Search top-bar back did not close keyboard and pop Home (cur=%d kb=%d)",
+          halo_music_ui_screen_current(), (int)ui2_keyboard_is_open(app));
+    // A live result row is tappable while the keyboard is open: plays and opens Now Playing.
+    state_ok("search");
+    tap(19 + 5 * 36 + 17, 355);
+    tap(19 + 17, 355);
+    tap(1 + 3 * 36 + 17, 305);
+    settle();
+    tap(180, 84 + 32);
+    settle();
+    check(!ui2_keyboard_is_open(app) && halo_music_ui_screen_current() == 17,
+          "live result tap: kb=%d cur=%d expected closed/NowPlaying",
+          (int)ui2_keyboard_is_open(app), halo_music_ui_screen_current());
+    hui_playback lpb;
+    hui_get_playback(&lpb);
+    check(lpb.state == HUI_ENG_PLAYING, "live result tap did not start playback (state=%d)",
+          (int)lpb.state);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4472,6 +4645,100 @@ static void check_now_playing_actions(void) {
 }
 
 // ---------------------------------------------------------------------------
+// ROUND 9 Now Playing blurred-cover cached backdrop
+// ---------------------------------------------------------------------------
+static void check_round9_np_backdrop(void) {
+  logf("\n// ROUND 9 NP blurred-cover backdrop checks\n");
+  state_ok("now_playing_paused");
+  Snap np = take_snap();
+  uint32_t art0 = ui2_app().tr.art;
+  check(art0 != 0, "NP paused track has no art");
+  // A full 30-band paused redraw (damage parity) must not read the cover again.
+  hui_fake_reset_stats();
+  DamageRes dm = damage_check();
+  check(dm.shadow_diff == 0 && dm.fb_diff == 0,
+        "NP blurred backdrop damage shadow=%llu fb=%llu", (unsigned long long)dm.shadow_diff,
+        (unsigned long long)dm.fb_diff);
+  check(hui_fake_art_requests() == 0,
+        "NP full redraw read cover art %u times (must be cached)", hui_fake_art_requests());
+  // Idle frames also do not re-read the cover.
+  for (int i = 0; i < 20; i++) frame_once();
+  check(hui_fake_art_requests() == 0, "NP idle frames read cover art %u times",
+        hui_fake_art_requests());
+  // Real cover backdrop differs from the no-cover default-record backdrop in the
+  // side panels, title strip and control panel (blurred cover fills them all).
+  state_ok("now_playing_no_cover");
+  Snap nc = take_snap();
+  state_ok("now_playing_paused");
+  Snap np2 = take_snap();
+  uint64_t side_diff = snap_diff_region(np2, nc, 0, 76, 24, 388) +
+                       snap_diff_region(np2, nc, 336, 76, 360, 388);
+  uint64_t top_diff = snap_diff_region(np2, nc, 24, 32, 336, 76);
+  uint64_t bot_diff = snap_diff_region(np2, nc, 24, 388, 336, 480);
+  logf("// NP blurred backdrop vs no-cover: side_diff=%llu top_diff=%llu bot_diff=%llu\n",
+       (unsigned long long)side_diff, (unsigned long long)top_diff,
+       (unsigned long long)bot_diff);
+  check(side_diff > 2500, "NP side blurred backdrop missing/default (%llu px)",
+        (unsigned long long)side_diff);
+  check(top_diff > 500, "NP title-panel blurred backdrop missing/default (%llu px)",
+        (unsigned long long)top_diff);
+  check(bot_diff > 500, "NP control-panel blurred backdrop missing/default (%llu px)",
+        (unsigned long long)bot_diff);
+  // The side panels are a smooth blurred field: low adjacent-step average, not flat.
+  {
+    long step_sum = 0;
+    int step_n = 0, lmin = 999, lmax = -1;
+    for (int y = 80; y < 384; y++) {
+      int prev = luma(np2.fb[y * W + 0]);
+      for (int x = 1; x < 24; x++) {
+        int l = luma(np2.fb[y * W + x]);
+        step_sum += abs(l - prev);
+        step_n++;
+        prev = l;
+        if (l < lmin) lmin = l;
+        if (l > lmax) lmax = l;
+      }
+    }
+    double avg_step = step_n ? (double)step_sum / step_n : 0.0;
+    logf("// NP side blur: avg_step=%.2f luma_range=%d..%d (span=%d)\n", avg_step, lmin, lmax,
+         lmax - lmin);
+    check(avg_step > 0.01 && avg_step < 8.0, "NP side panel not a smooth blur (avg step %.2f)",
+          avg_step);
+    check(lmax - lmin > 8, "NP side panel is flat/blank (range %d)", lmax - lmin);
+  }
+  // Once per song/art: next track with a different art reads the cover once, then
+  // a full redraw reads nothing; same-art track changes read nothing.
+  {
+    int changed = 0;
+    for (int tries = 0; tries < 8 && !changed; tries++) {
+      hui_fake_reset_stats();
+      tap(300, 405);  // next
+      settle();
+      uint32_t art1 = ui2_app().tr.art;
+      uint32_t req = hui_fake_art_requests();
+      if (art1 != art0) {
+        logf("// NP new art song: art %u->%u art_requests=%u\n", (unsigned)art0, (unsigned)art1,
+             req);
+        check(req >= 1 && req <= 6, "NP new song art read cover %u times (expected once)", req);
+        changed = 1;
+        hui_fake_reset_stats();
+        DamageRes d2 = damage_check();
+        check(d2.shadow_diff == 0 && d2.fb_diff == 0, "NP new-art damage mismatch");
+        check(hui_fake_art_requests() == 0, "NP new art full redraw re-read cover %u times",
+              hui_fake_art_requests());
+        Snap np_new = take_snap();
+        uint64_t nd = snap_diff_region(np2, np_new, 0, 76, 24, 388);
+        check(nd > 100, "NP backdrop did not change with new song art (%llu px)",
+              (unsigned long long)nd);
+      } else {
+        check(req == 0, "NP same-art song change re-read cover %u times", req);
+      }
+    }
+    check(changed == 1, "NP next track never changed art within 8 taps");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Settings: cards, subpages, EQ, choices, sliders, diagnostics
 // ---------------------------------------------------------------------------
 static void check_settings_actions(void) {
@@ -4623,6 +4890,10 @@ static void check_settings_actions(void) {
     settle();
     tap(30, 20);
     settle();
+    // Choosing "After 15 seconds" calls halo_system_set_idle(..., 15000, ...). Later checks
+    // drive many minutes of virtual time without touches; an armed 15 s timeout would power
+    // the display off and swallow the Home drag. Restore the harness's awake setting.
+    halo_system_set_idle(0, 0, 0, 40);
     state_ok("slider_page");
     tap(180, 272);
     settle();
@@ -4755,6 +5026,108 @@ static void check_settings_actions(void) {
     tap(308, 59);
     settle();
     check(!ui2_keyboard_is_open(ui2_app()), "playlist rename keyboard Cancel did not close");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ROUND 9: one-line row centring, lazy reads (draw v snapshot), misc cached cover
+// ---------------------------------------------------------------------------
+static void check_round9_rows_and_lazy(void) {
+  logf("\n// ROUND 9 row centring / update-not-draw checks\n");
+  // Switch Off at the end of Settings: single-line title centred in its 64 px row.
+  state_ok("settings_end");
+  {
+    Snap s = take_snap();
+    const int row_y = 400;  // card row at 446 - max_scroll 46
+    int ymin = 0, ymax = 0, ink = 0;
+    ink_bbox_y(s, 40, row_y + 2, 320, row_y + 61, 185, &ymin, &ymax, &ink);
+    int sum = ymin + ymax, want = 2 * row_y + 63;
+    logf("// row centre Switch Off: ink_y=%d..%d sum=%d want=%d (diff=%d) px=%d\n", ymin, ymax,
+         sum, want, sum - want, ink);
+    check(ink > 60, "Switch Off title ink missing (%d px)", ink);
+    check(abs(sum - want) <= 10, "Switch Off title not centred in 64 px row (ink %d..%d, row %d..%d)",
+          ymin, ymax, row_y, row_y + 63);
+    // Single line: no ink in the second-line zone (excluding the card edge).
+    check(dark_count(s, 40, row_y + 46, 320, row_y + 61, 185) == 0,
+          "Switch Off one-line row has a second text line");
+  }
+  // Replay Gain in Sound: single line title centred too (after scrolling to the end).
+  state_ok("settings_sound");
+  {
+    for (int i = 0; i < 3; i++) {
+      drag(180, 460, 180, 60, 12, true);
+      settle();
+    }
+    Snap s = take_snap();
+    // Group 2 row 6 at 446 - max_scroll 377 = 69..132.
+    const int row_y = 69;
+    int ymin = 0, ymax = 0, ink = 0;
+    ink_bbox_y(s, 20, row_y + 2, 300, row_y + 61, 185, &ymin, &ymax, &ink);
+    int sum = ymin + ymax, want = 2 * row_y + 63;
+    logf("// row centre Replay Gain: ink_y=%d..%d sum=%d want=%d (diff=%d) px=%d\n", ymin, ymax,
+         sum, want, sum - want, ink);
+    check(ink > 60, "Replay Gain title ink missing (%d px)", ink);
+    check(abs(sum - want) <= 10,
+          "Replay Gain title not centred in 64 px row (ink %d..%d, row %d..%d)", ymin, ymax,
+          row_y, row_y + 63);
+    check(dark_count(s, 20, row_y + 46, 300, row_y + 61, 185) == 0,
+          "Replay Gain one-line row has a second text line");
+  }
+  // Card rows are built in update(): a paused full redraw must use the snapshot,
+  // not read hui_setting_get/hui_get_storage live from draw.
+  state_ok("settings_sound");
+  {
+    int32_t g0 = hui_setting_get(HUI_SET_GAPLESS);
+    Snap before = take_snap();
+    hui_setting_set(HUI_SET_GAPLESS, g0 ? 0 : 1);
+    halo_hiby_command("pause");
+    halo_hiby_command("redraw");
+    frame_once();
+    Snap paused = take_snap();
+    halo_hiby_command("resume");
+    uint64_t d = snap_diff(before, paused);
+    check(d == 0, "Sound row draws live setting during paused redraw (%llu px changed)",
+          (unsigned long long)d);
+    frame_once();
+    settle();
+    Snap after = take_snap();
+    check(snap_diff(paused, after) > 80, "Sound row snapshot did not refresh after update (%llu)",
+          (unsigned long long)snap_diff(paused, after));
+    hui_setting_set(HUI_SET_GAPLESS, g0);
+    frame_once();
+    settle();
+  }
+  state_ok("settings");
+  {
+    Snap before = take_snap();
+    hui_fake_set_scan_status(0, 0, 42, 0, "");
+    halo_hiby_command("pause");
+    halo_hiby_command("redraw");
+    frame_once();
+    Snap paused = take_snap();
+    halo_hiby_command("resume");
+    uint64_t d = snap_diff(before, paused);
+    check(d == 0, "Settings rows draw live scan/storage data during paused redraw (%llu px)",
+          (unsigned long long)d);
+    frame_once();
+    settle();
+    Snap after = take_snap();
+    check(snap_diff(paused, after) > 40, "Settings row snapshot did not refresh (%llu)",
+          (unsigned long long)snap_diff(paused, after));
+    hui_fake_set_scan_status(0, 0, 0, 0, "");
+    frame_once();
+    settle();
+  }
+  // Misc pages: lock cover cached in enter/update, no cover read in draw.
+  for (const char *nm : {"charging", "battery_empty", "empty_library", "empty_scanning",
+                         "empty_no_card", "lock"}) {
+    state_ok(nm);
+    hui_fake_reset_stats();
+    DamageRes dm = damage_check();
+    check(dm.shadow_diff == 0 && dm.fb_diff == 0, "%s full redraw damage shadow=%llu fb=%llu",
+          nm, (unsigned long long)dm.shadow_diff, (unsigned long long)dm.fb_diff);
+    check(hui_fake_art_requests() == 0, "%s draw read cover art during full redraw (%u)",
+          nm, hui_fake_art_requests());
   }
 }
 
@@ -4999,39 +5372,103 @@ static void check_library_modes(void) {
   logf("\n// ROUND 8 delayed answers, empty, scanning and large library checks\n");
   fake_restore_defaults();
   // Immediate reference for Songs.
-  show_screen(5);
-  Snap ref = take_snap();
-  // Delayed list open: Loading... frame then filled equals immediate reference.
-  hui_fake_set_delay_frames(20);
-  int rc = halo_music_ui_screen_show(5);
-  check(rc == 0, "screen_show songs delayed rc=%d", rc);
-  frame_once();
-  frame_once();
-  Snap loading = take_snap();
-  save_png(g_out + "/state_library_loading.png", loading.fb);
-  check(snap_diff(loading, ref) > 1000, "delayed loading frame looks filled");
-  check(bright_count(loading, 80, 190, 280, 260) + dark_count(loading, 80, 190, 280, 260, 140) > 20,
-        "loading placeholder text missing");
-  check_damage_clean("delayed loading");
-  for (int i = 0; i < 25; i++) frame_once();
+  hui_fake_set_delay_frames(0);
+  halo_music_ui_screen_show(5);
   settle();
-  Snap filled = take_snap();
-  check(snap_diff(filled, ref) <= 2, "delayed filled screen differs from immediate (%llu)",
-        (unsigned long long)snap_diff(filled, ref));
-  check_damage_clean("delayed filled");
-  {
-    IdleRes idle = idle_frames(30);
-    g_idle_frames += 30;
+  Snap ref = take_snap();
+  // ROUND 9 #783 item 1: list loading delay answers 0..20 frames. Until the
+  // answer, the page shows empty white rows; "Loading..." (+ Reading library)
+  // appears only once the list has been unanswered for >= 300 ms.
+  int fast_clean = 0, after300_text = 0, white_frames = 0, text_frames = 0;
+  for (int d = 0; d <= 20; d++) {
+    hui_fake_set_delay_frames(d);
+    int rc = halo_music_ui_screen_show(5);
+    check(rc == 0, "screen_show songs delay %d rc=%d", d, rc);
+    int filled_at = -1, first_text = -1, bad_text_early = 0, bad_white = 0;
+    uint16_t row_want = 0;
+    bool have_row_want = pic_tile_pixel("row_white", 100, 40, &row_want);
+    for (int f = 1; f <= d + 6; f++) {
+      frame_once();
+      Snap s = take_snap();
+      if (snap_diff(s, ref) == 0) {
+        filled_at = f;
+        break;
+      }
+      int words_ink = dark_count(s, 60, 200, 300, 280, 150);
+      int row_ink = dark_count(s, 20, 100, 330, 280, 170);
+      if (words_ink > 25) {
+        // Words stage: must not occur before the 300 ms unanswered threshold.
+        if ((uint64_t)f * HALO_HIBY_TICK_US < 300000ull) bad_text_early++;
+        if (first_text < 0) first_text = f;
+        text_frames++;
+      } else {
+        // Empty white row stage: no text/detail ink, row_white fills every 64 px row.
+        if (row_ink != 0) bad_white++;
+        if (have_row_want) {
+          static const int row_probe_y[7] = {40, 104, 168, 232, 296, 360, 424};
+          for (int py : row_probe_y) {
+            uint16_t pw;
+            if (pic_tile_pixel("row_white", 100, py - 32, &pw) && s.fb[py * W + 100] != pw)
+              bad_white++;
+          }
+        }
+        white_frames++;
+      }
+      DamageRes dm = damage_check();
+      check(dm.shadow_diff == 0 && dm.fb_diff == 0,
+            "delay %d frame %d loading damage shadow=%llu fb=%llu", d, f,
+            (unsigned long long)dm.shadow_diff, (unsigned long long)dm.fb_diff);
+    }
+    check(filled_at > 0, "delay %d never reached filled rows within %d frames", d, d + 6);
+    check(bad_text_early == 0, "delay %d showed loading text before 300 ms (%d frames)", d,
+          bad_text_early);
+    check(bad_white == 0, "delay %d loading rows not empty white rows (%d bad frames)", d,
+          bad_white);
+    if (d <= 18) {
+      // Doubles as the 18-frame / 300 ms boundary: the answer wins before the
+      // words, so fast lists never flash "Loading...".
+      check(first_text < 0, "delay %d flashed loading text at frame %d", d, first_text);
+      fast_clean++;
+    } else {
+      check(first_text > 0, "delay %d never showed loading text before answer", d);
+      after300_text++;
+    }
+    Snap filled = take_snap();
+    check(snap_diff(filled, ref) == 0, "delay %d filled differs from immediate (%llu px)", d,
+          (unsigned long long)snap_diff(filled, ref));
+    check_damage_clean("delayed filled");
+    IdleRes idle = idle_frames(10);
+    g_idle_frames += 10;
     g_idle_static_states++;
     if (idle.dirty_frames) g_idle_static_dirty++;
-    check(idle.bands == 0 && idle.dirty_frames == 0, "delayed filled idle not clean bands=%u d=%u",
-          idle.bands, idle.dirty_frames);
+    check(idle.bands == 0 && idle.dirty_frames == 0, "delay %d filled idle not clean bands=%u d=%u",
+          d, idle.bands, idle.dirty_frames);
+    hui_fake_set_delay_frames(0);
   }
+  // Keep the >300 ms visual capture for PNG/state review.
+  hui_fake_set_delay_frames(20);
+  halo_music_ui_screen_show(5);
+  for (int i = 0; i < 19; i++) frame_once();  // frame 19 > 300 ms, answer due frame 20
+  {
+    Snap loading = take_snap();
+    save_png(g_out + "/state_library_loading.png", loading.fb);
+    check(dark_count(loading, 60, 200, 300, 280, 150) > 25,
+          "loading state screenshot missing Loading... text");
+    check_damage_clean("delayed loading screenshot");
+  }
+  hui_fake_set_delay_frames(0);
+  for (int i = 0; i < 4; i++) frame_once();
+  settle();
+  logf("// list loading delays 0..20: fast_no_flash=%d after300_text=%d white_frames=%d text_frames=%d\n",
+       fast_clean, after300_text, white_frames, text_frames);
+  check(fast_clean == 19 && after300_text == 2 && white_frames > 0 && text_frames > 0,
+        "loading delay coverage unexpected (%d/%d w=%d t=%d)", fast_clean, after300_text,
+        white_frames, text_frames);
   fake_restore_defaults();
   // Delayed track info/art on Now Playing: placeholder/loading then filled, damage clean.
   hui_fake_set_delay_frames(20);
-  rc = halo_music_ui_test_state("now_playing_paused");
-  check(rc == 0, "now_playing delayed rc=%d", rc);
+  int np_rc = halo_music_ui_test_state("now_playing_paused");
+  check(np_rc == 0, "now_playing delayed rc=%d", np_rc);
   frame_once();
   frame_once();
   Snap np_load = take_snap();
@@ -6025,7 +6462,9 @@ int main(int argc, char **argv) {
   check_search_and_keyboard();
   check_queue_and_rowmenu();
   check_now_playing_actions();
+  check_round9_np_backdrop();
   check_settings_actions();
+  check_round9_rows_and_lazy();
   check_diagnostics_and_misc();
   check_library_modes();
   check_navigation_and_damage();

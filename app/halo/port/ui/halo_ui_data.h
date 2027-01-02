@@ -264,6 +264,7 @@ typedef struct hui_services {     /* svc_status */
   char wifi_ssid[33], wifi_ip[16];
   uint64_t card_free, card_size;
   int32_t sleep_left_s;           /* -1 off */
+  uint8_t bt_scanning, wifi_scanning;  /* a search runs or is about to: show the busy sign only then */
 } hui_services;
 
 /* Hardware/service capability flags.  0 means the feature is unavailable: the UI
@@ -379,6 +380,7 @@ typedef struct hui_setting_def {
 void hui_init(void);              /* pl_init(NULL) */
 void hui_shutdown(void);          /* pl_shutdown() */
 void hui_tick(uint32_t dt_ms);    /* advance fake clock; adapter drains pl_poll */
+void hui_activity(void);          /* pl_activity: a touch or key. Restarts the idle timer, ends the fade of the sleep timer */
 void hui_screen(int on);          /* pl_screen: dark lets music be decoded in long bursts, lit in small pieces */
 int  hui_poll_event(hui_event *out); /* pl_poll */
 

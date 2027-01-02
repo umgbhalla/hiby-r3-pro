@@ -41,6 +41,12 @@ inline float quad_out(float u) {
   u = fclampf(u, 0.0f, 1.0f);
   return 1.0f - (1.0f - u) * (1.0f - u);
 }
+// True when the current Halo band overlaps inclusive rows [y0, y1].
+inline bool band_hits(int y0, int y1) {
+  const int by0 = hb.y;
+  const int by1 = hb.y + hb.rows - 1;
+  return !(y1 < by0 || y0 > by1);
+}
 
 uint32_t rgb_mix(uint32_t a, uint32_t b, float t) {
   t = fclampf(t, 0.0f, 1.0f);
@@ -155,17 +161,45 @@ NowState &now_state(Ui2Page &page) {
 }
 
 // ---------------------------------------------------------------------------
-// 312 px exact-size Now Playing cover cache + dark lyrics copy
+// 312 px exact-size Now Playing cover cache + per-song backdrop panels
 // ---------------------------------------------------------------------------
+// Built once per song/art in update/enter/event, never in draw. Draw only blits
+// these cached RGB565 arrays band-clipped.
+//
+// Static memory (bytes):
+//   g_np_px        312*312*2  = 194,688  sharp cover, exact size, 1:1
+//   g_np_title_px  360*44*2   =  31,680  np_title      (y 32..75)
+//   g_np_ctrl_px   360*92*2   =  66,240  np_controls   (y 388..479)
+//   g_np_side_px   2*24*312*2 =  29,952  sides + cover shadow (y 76..387)
+//   g_np_big_px    360*312*2  = 224,640  np_overlay (y 76..199) or np_cover_dark
+//   g_np_soft/tmp  2*45*60*3  =  16,200  low-res mirrored blur field + scratch
+// Total module arrays 563,400 B; app kept pages + cover cache 1,819,392 B ->
+// 2,382,792 B = 2.272 MiB (< 2.5 MiB).
+const int kLowW = 45, kLowH = 60;
+
 uint16_t g_np_px[kCoverSize * kCoverSize];
-uint16_t g_np_dark_px[kCoverSize * kCoverSize];
+uint16_t g_np_title_px[360 * 44];
+uint16_t g_np_ctrl_px[360 * 92];
+uint16_t g_np_side_px[2][24 * 312];
+uint16_t g_np_big_px[360 * 312];
+uint8_t g_np_soft[kLowW * kLowH * 3];
+uint8_t g_np_soft_tmp[kLowW * kLowH * 3];
+uint8_t g_pow_lut[256];
+bool g_pow_lut_ready = false;
+
 bool g_np_valid = false;
 bool g_np_show_cover = false;
-bool g_np_dark_valid = false;
 uint32_t g_np_art = 0;
 int g_np_src_px = 0;
 uint32_t g_np_bg_top = kDefTop;
 uint32_t g_np_bg_bot = kDefBot;
+
+bool g_np_base_valid = false;
+bool g_np_panel_valid = false;
+bool g_np_panel_default = false;
+uint32_t g_np_panel_art = 0;
+int g_np_big_kind = 0;  // 0 none, 1 np_overlay rows 0..123, 2 np_cover_dark rows 0..311
+bool g_np_probe = true;
 
 void compute_np_bg() {
   uint64_t sr = 0, sg = 0, sb = 0;
@@ -193,41 +227,395 @@ void compute_np_bg() {
   g_np_bg_bot = rgb_darken(g_np_bg_top, 0.58f);
 }
 
-void build_np_dark() {
-  for (int i = 0; i < kCoverSize * kCoverSize; i++) {
-    int r, g, b;
-    unpack565(g_np_px[i], r, g, b);
-    g_np_dark_px[i] = pack565((r * 158) / 255, (g * 158) / 255, (b * 158) / 255);
+void ensure_pow_lut() {
+  if (g_pow_lut_ready) return;
+  for (int i = 0; i < 256; i++) {
+    const float v = (float)i / 255.0f;
+    g_pow_lut[i] = (uint8_t)iclamp((int)lroundf(powf(v, 1.45f) * 255.0f), 0, 255);
   }
-  g_np_dark_valid = true;
+  g_pow_lut_ready = true;
 }
 
-// Build the 312 x 312 cover once per song from the best available source:
-// native 312 first (future core/pl_art), then 240, then 360; never live-scaled.
+// numpy "symmetric" mirror pad over the cover at (24,76) inside 360x480.
+inline int mirror_idx(int v, int pad_lo, int n) {
+  if (v < pad_lo) return pad_lo - 1 - v;
+  const int u = v - pad_lo;
+  if (u < n) return u;
+  return n - 1 - (u - n);
+}
+
+inline int curve_byte(float v) {
+  v = fclampf(v, 0.0f, 1.0f);
+  const int idx = iclamp((int)lroundf(v * 255.0f), 0, 255);
+  return g_pow_lut[idx];
+}
+
+// Mirrored cover -> 45x60 average -> separable blur (sigma 15/8 = 1.875) ->
+// grey/mix ^1.45 curve -> scale so the 92nd percentile max lands <= 0.26.
+void build_soft_from_cover(const uint16_t *cover) {
+  static const int off[4] = {1, 3, 5, 7};
+  for (int ly = 0; ly < kLowH; ly++) {
+    for (int lx = 0; lx < kLowW; lx++) {
+      int sr = 0, sg = 0, sb = 0;
+      for (int oy = 0; oy < 4; oy++) {
+        const int cy = mirror_idx(ly * 8 + off[oy], kCoverY, kCoverSize);
+        for (int ox = 0; ox < 4; ox++) {
+          const int cx = mirror_idx(lx * 8 + off[ox], kCoverX, kCoverSize);
+          const uint16_t c = cover[cy * kCoverSize + cx];
+          const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+          sr += (r5 << 3) | (r5 >> 2);
+          sg += (g6 << 2) | (g6 >> 4);
+          sb += (b5 << 3) | (b5 >> 2);
+        }
+      }
+      uint8_t *p = g_np_soft + (ly * kLowW + lx) * 3;
+      p[0] = (uint8_t)((sr + 8) / 16);
+      p[1] = (uint8_t)((sg + 8) / 16);
+      p[2] = (uint8_t)((sb + 8) / 16);
+    }
+  }
+  static const int kw[13] = {5, 25, 90, 242, 494, 756, 872, 756, 494, 242, 90, 25, 5};
+  for (int ly = 0; ly < kLowH; ly++) {
+    for (int lx = 0; lx < kLowW; lx++) {
+      int ar = 0, ag = 0, ab = 0;
+      for (int k = -6; k <= 6; k++) {
+        const int xx = iclamp(lx + k, 0, kLowW - 1);
+        const uint8_t *s = g_np_soft + (ly * kLowW + xx) * 3;
+        const int w = kw[k + 6];
+        ar += (int)s[0] * w;
+        ag += (int)s[1] * w;
+        ab += (int)s[2] * w;
+      }
+      uint8_t *d = g_np_soft_tmp + (ly * kLowW + lx) * 3;
+      d[0] = (uint8_t)((ar + 2048) >> 12);
+      d[1] = (uint8_t)((ag + 2048) >> 12);
+      d[2] = (uint8_t)((ab + 2048) >> 12);
+    }
+  }
+  for (int ly = 0; ly < kLowH; ly++) {
+    for (int lx = 0; lx < kLowW; lx++) {
+      int ar = 0, ag = 0, ab = 0;
+      for (int k = -6; k <= 6; k++) {
+        const int yy = iclamp(ly + k, 0, kLowH - 1);
+        const uint8_t *s = g_np_soft_tmp + (yy * kLowW + lx) * 3;
+        const int w = kw[k + 6];
+        ar += (int)s[0] * w;
+        ag += (int)s[1] * w;
+        ab += (int)s[2] * w;
+      }
+      uint8_t *d = g_np_soft + (ly * kLowW + lx) * 3;
+      d[0] = (uint8_t)((ar + 2048) >> 12);
+      d[1] = (uint8_t)((ag + 2048) >> 12);
+      d[2] = (uint8_t)((ab + 2048) >> 12);
+    }
+  }
+  ensure_pow_lut();
+  int hist[256];
+  memset(hist, 0, sizeof(hist));
+  const int n = kLowW * kLowH;
+  for (int i = 0; i < n; i++) {
+    const float r = (float)g_np_soft[i * 3] / 255.0f;
+    const float g = (float)g_np_soft[i * 3 + 1] / 255.0f;
+    const float b = (float)g_np_soft[i * 3 + 2] / 255.0f;
+    const float grey = (r + g + b) * (1.0f / 3.0f);
+    const int rb = curve_byte(grey + (r - grey) * 1.1f);
+    const int gb = curve_byte(grey + (g - grey) * 1.1f);
+    const int bb = curve_byte(grey + (b - grey) * 1.1f);
+    g_np_soft_tmp[i * 3] = (uint8_t)rb;
+    g_np_soft_tmp[i * 3 + 1] = (uint8_t)gb;
+    g_np_soft_tmp[i * 3 + 2] = (uint8_t)bb;
+    int mx = rb > gb ? rb : gb;
+    if (bb > mx) mx = bb;
+    hist[mx]++;
+  }
+  const int rank = (int)(0.92f * (float)(n - 1));
+  int cum = 0, pv = 0;
+  for (int v = 0; v < 256; v++) {
+    cum += hist[v];
+    if (cum > rank) { pv = v; break; }
+  }
+  const float p92 = (float)pv / 255.0f;
+  const float scale = 0.26f / fmaxf(0.26f, p92 * 0.74f);
+  for (int i = 0; i < n * 3; i++) {
+    int v = (int)lroundf((float)g_np_soft_tmp[i] * scale);
+    g_np_soft[i] = (uint8_t)iclamp(v, 0, 255);
+  }
+}
+
+// Bilinear expansion of the 45x60 soft field (cell centres 8 px apart) to one
+// screen row 0..359. Only called while building cached panels, never in draw.
+void soft_row(int y, int *rr, int *gg, int *bb) {
+  const int fy = 32 * y - 112;
+  int y0, y1, wy;
+  if (fy <= 0) {
+    y0 = y1 = 0;
+    wy = 0;
+  } else {
+    y0 = fy >> 8;
+    if (y0 >= kLowH - 1) {
+      y0 = y1 = kLowH - 1;
+      wy = 0;
+    } else {
+      y1 = y0 + 1;
+      wy = fy & 255;
+    }
+  }
+  int tr[kLowW], tg[kLowW], tb[kLowW];
+  const uint8_t *p0 = g_np_soft + y0 * kLowW * 3;
+  const uint8_t *p1 = g_np_soft + y1 * kLowW * 3;
+  for (int lx = 0; lx < kLowW; lx++) {
+    const int r0 = p0[lx * 3], g0 = p0[lx * 3 + 1], b0 = p0[lx * 3 + 2];
+    const int r1 = p1[lx * 3], g1 = p1[lx * 3 + 1], b1 = p1[lx * 3 + 2];
+    tr[lx] = r0 + (((r1 - r0) * wy + 128) >> 8);
+    tg[lx] = g0 + (((g1 - g0) * wy + 128) >> 8);
+    tb[lx] = b0 + (((b1 - b0) * wy + 128) >> 8);
+  }
+  for (int x = 0; x < 360; x++) {
+    const int fx = 32 * x - 112;
+    int x0, x1, wx;
+    if (fx <= 0) {
+      x0 = x1 = 0;
+      wx = 0;
+    } else {
+      x0 = fx >> 8;
+      if (x0 >= kLowW - 1) {
+        x0 = x1 = kLowW - 1;
+        wx = 0;
+      } else {
+        x1 = x0 + 1;
+        wx = fx & 255;
+      }
+    }
+    const int r0 = tr[x0], g0 = tg[x0], b0 = tb[x0];
+    rr[x] = r0 + (((tr[x1] - r0) * wx + 128) >> 8);
+    gg[x] = g0 + (((tg[x1] - g0) * wx + 128) >> 8);
+    bb[x] = b0 + (((tb[x1] - b0) * wx + 128) >> 8);
+  }
+}
+
+void build_title_panel() {
+  int rr[360], gg[360], bb[360];
+  for (int y = 32; y < 76; y++) {
+    soft_row(y, rr, gg, bb);
+    int aq;
+    if (y == 32) {
+      aq = 75;  // 0.16 top + 0.16 line = 0.2944 white
+    } else {
+      float a = 0.16f * (1.0f - (float)(y - 32) / 26.4f);
+      if (a < 0.0f) a = 0.0f;
+      aq = (int)lroundf(a * 256.0f);
+    }
+    uint16_t *d = g_np_title_px + (y - 32) * 360;
+    for (int x = 0; x < 360; x++) {
+      int r = rr[x], g = gg[x], b = bb[x];
+      r += ((255 - r) * aq + 128) >> 8;
+      g += ((255 - g) * aq + 128) >> 8;
+      b += ((255 - b) * aq + 128) >> 8;
+      d[x] = pack565(r, g, b);
+    }
+  }
+}
+
+void build_ctrl_panel() {
+  int rr[360], gg[360], bb[360];
+  for (int y = 388; y < 480; y++) {
+    soft_row(y, rr, gg, bb);
+    int ds, aq = 0;
+    if (y == 388) {
+      ds = 115;  // 0.45 (55% black line)
+    } else {
+      const float t = (float)(y - 388) / 92.0f;
+      const float sm = t * t * (3.0f - 2.0f * t);
+      ds = (int)lroundf((1.0f - 0.22f * sm) * 256.0f);
+      float a = 0.15f * (1.0f - (float)(y - 389) / 54.6f);
+      if (a < 0.0f) a = 0.0f;
+      float lit = a;
+      if (y == 389) lit = 1.0f - (1.0f - a) * (1.0f - 0.20f);
+      aq = (int)lroundf(lit * 256.0f);
+    }
+    uint16_t *d = g_np_ctrl_px + (y - 388) * 360;
+    for (int x = 0; x < 360; x++) {
+      int r = (rr[x] * ds + 128) >> 8;
+      int g = (gg[x] * ds + 128) >> 8;
+      int b = (bb[x] * ds + 128) >> 8;
+      r += ((255 - r) * aq + 128) >> 8;
+      g += ((255 - g) * aq + 128) >> 8;
+      b += ((255 - b) * aq + 128) >> 8;
+      d[x] = pack565(r, g, b);
+    }
+  }
+}
+
+void build_side_panels() {
+  int fac[25];
+  for (int d = 1; d <= 24; d++) {
+    const float a = 0.62f * expf(-(float)d / 5.5f);
+    int f = (int)lroundf((1.0f - a) * 256.0f);
+    fac[d] = iclamp(f, 0, 256);
+  }
+  int rr[360], gg[360], bb[360];
+  for (int y = 76; y < 388; y++) {
+    soft_row(y, rr, gg, bb);
+    const int dy = (y - 76) * 24;
+    for (int ix = 0; ix < 24; ix++) {
+      const int fl = fac[24 - ix];
+      int r = (rr[ix] * fl + 128) >> 8;
+      int g = (gg[ix] * fl + 128) >> 8;
+      int b = (bb[ix] * fl + 128) >> 8;
+      g_np_side_px[0][dy + ix] = pack565(r, g, b);
+      const int fr = fac[ix + 1];
+      r = (rr[336 + ix] * fr + 128) >> 8;
+      g = (gg[336 + ix] * fr + 128) >> 8;
+      b = (bb[336 + ix] * fr + 128) >> 8;
+      g_np_side_px[1][dy + ix] = pack565(r, g, b);
+    }
+  }
+}
+
+void build_overlay_panel() {
+  int rr[360], gg[360], bb[360];
+  for (int y = 76; y < 200; y++) {
+    soft_row(y, rr, gg, bb);
+    int aq;
+    if (y == 199) {
+      aq = 61;  // 0.24 white foot line
+    } else {
+      float a = 0.10f * (1.0f - (float)(y - 76) / 74.4f);
+      if (a < 0.0f) a = 0.0f;
+      aq = (int)lroundf(a * 256.0f);
+    }
+    uint16_t *d = g_np_big_px + (y - 76) * 360;
+    for (int x = 0; x < 360; x++) {
+      int r = (rr[x] + 1) >> 1, g = (gg[x] + 1) >> 1, b = (bb[x] + 1) >> 1;
+      r += ((255 - r) * aq + 128) >> 8;
+      g += ((255 - g) * aq + 128) >> 8;
+      b += ((255 - b) * aq + 128) >> 8;
+      d[x] = pack565(r, g, b);
+    }
+  }
+}
+
+void build_dark_panel() {
+  int rr[360], gg[360], bb[360];
+  for (int y = 76; y < 388; y++) {
+    soft_row(y, rr, gg, bb);
+    uint16_t *d = g_np_big_px + (y - 76) * 360;
+    for (int x = 0; x < 360; x++) {
+      d[x] = pack565((rr[x] * 158 + 127) / 255, (gg[x] * 158 + 127) / 255,
+                     (bb[x] * 158 + 127) / 255);
+    }
+  }
+}
+
+void build_base_panels(const uint16_t *cover) {
+  build_soft_from_cover(cover);
+  build_title_panel();
+  build_ctrl_panel();
+  build_side_panels();
+  g_np_big_kind = 0;
+}
+
+bool decode_default_cover() {
+  const Ui2Pic *p = ui2_app_pic("cover_312");
+  if (!p || p->w != kCoverSize || p->h != kCoverSize || !p->row_off || !p->runs || !p->px)
+    return false;
+  memset(g_np_px, 0, sizeof(g_np_px));
+  for (int y = 0; y < kCoverSize; y++) {
+    uint16_t *drow = g_np_px + y * kCoverSize;
+    const uint32_t a = p->row_off[y], b = p->row_off[y + 1];
+    for (uint32_t ri = a; ri < b; ri++) {
+      const Ui2Run &r = p->runs[ri];
+      int x0 = r.x;
+      int len = r.len;
+      if (x0 < 0) { len += x0; x0 = 0; }
+      if (len <= 0 || x0 >= kCoverSize) continue;
+      if (x0 + len > kCoverSize) len = kCoverSize - x0;
+      for (int j = 0; j < len; j++) drow[x0 + j] = p->px[r.px + j];
+    }
+  }
+  return true;
+}
+
+bool ensure_default_panels(uint32_t art_key) {
+  if (g_np_base_valid && g_np_panel_default && g_np_panel_art == art_key) return false;
+  if (!decode_default_cover()) {
+    g_np_base_valid = false;
+    g_np_panel_valid = false;
+    g_np_panel_default = false;
+    g_np_big_kind = 0;
+    return false;
+  }
+  compute_np_bg();
+  build_base_panels(g_np_px);
+  g_np_base_valid = true;
+  g_np_panel_valid = true;
+  g_np_panel_default = true;
+  g_np_panel_art = art_key;
+  return true;
+}
+
+bool ensure_np_big(int want) {
+  if (!g_np_base_valid) return false;
+  if (g_np_big_kind == want) return false;
+  if (want == 1) build_overlay_panel();
+  else if (want == 2) build_dark_panel();
+  else return false;
+  g_np_big_kind = want;
+  return true;
+}
+
+// Build the 312 x 312 cover and its backdrop panels once per song/art from the
+// best available source: native 312 first (future core/pl_art), then 240, then
+// 360; never live-scaled. No-track clears them; no-cover uses the default record
+// blur. Late HUI_EV_ART sets g_np_probe so a new art is picked up once.
 bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   bool changed = false;
   if (!app.has_track) {
-    // No track: drop the previous song's cover so it cannot stay on screen.
-    changed = g_np_valid || g_np_show_cover || g_np_dark_valid || g_np_art != 0;
+    const bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_base_valid ||
+                     g_np_panel_valid || g_np_big_kind != 0 || g_np_bg_top != kDefTop ||
+                     g_np_bg_bot != kDefBot;
     g_np_valid = false;
     g_np_show_cover = false;
-    g_np_dark_valid = false;
     g_np_art = 0;
     g_np_src_px = 0;
-    return changed;
+    g_np_base_valid = false;
+    g_np_panel_valid = false;
+    g_np_panel_default = false;
+    g_np_panel_art = 0;
+    g_np_big_kind = 0;
+    g_np_bg_top = kDefTop;
+    g_np_bg_bot = kDefBot;
+    g_np_probe = true;
+    return had;
   }
   const uint32_t art = no_cover_forced ? 0 : app.tr.art;
   if (art == 0) {
-    return false;
+    bool had = g_np_valid || g_np_show_cover || g_np_art != 0 ||
+               (g_np_base_valid && !g_np_panel_default);
+    g_np_valid = false;
+    g_np_show_cover = false;
+    g_np_art = 0;
+    g_np_src_px = 0;
+    if (ensure_default_panels(0)) had = true;
+    g_np_probe = false;
+    return had;
   }
   if (g_np_art != art) {
     if (g_np_valid || g_np_show_cover) changed = true;
     g_np_art = art;
     g_np_valid = false;
     g_np_show_cover = false;
-    g_np_dark_valid = false;
     g_np_src_px = 0;
+    g_np_probe = true;
   }
+  if (!g_np_probe) {
+    if (g_np_valid && g_np_show_cover && g_np_base_valid && !g_np_panel_default &&
+        g_np_panel_art == art)
+      return changed;
+    if (g_np_base_valid && g_np_panel_default && g_np_panel_art == art) return changed;
+    g_np_probe = true;
+  }
+  g_np_probe = false;
   const uint16_t *src = ui2_cover_get(app, art, 312);
   int kind = 312;
   if (!src) {
@@ -247,20 +635,30 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
       if (g_np_show_cover) {
         g_np_show_cover = false;
         g_np_valid = false;
-        g_np_dark_valid = false;
         changed = true;
       }
     } else if (g_np_valid && g_np_show_cover) {
       // Keep the old cover while the new one is still decoding.
+      return changed;
     } else if (g_np_show_cover) {
       g_np_show_cover = false;
       changed = true;
     }
+    if (ensure_default_panels(art)) changed = true;
     return changed;
   }
   if (g_np_valid && g_np_show_cover && g_np_art == art) {
-    if (g_np_src_px == 312 || kind != 312) return changed;
-    // A native 312 source just became available: rebuild once from it.
+    if (g_np_src_px == 312 || kind != 312) {
+      if (!(g_np_base_valid && !g_np_panel_default && g_np_panel_art == art)) {
+        build_base_panels(g_np_px);
+        g_np_base_valid = true;
+        g_np_panel_valid = true;
+        g_np_panel_default = false;
+        g_np_panel_art = art;
+        changed = true;
+      }
+      return changed;
+    }
   }
   const int n = kCoverSize;
   if (kind == 312) {
@@ -278,10 +676,23 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   g_np_src_px = kind;
   g_np_valid = true;
   g_np_show_cover = true;
-  g_np_dark_valid = false;
   compute_np_bg();
+  build_base_panels(g_np_px);
+  g_np_base_valid = true;
+  g_np_panel_valid = true;
+  g_np_panel_default = false;
+  g_np_panel_art = art;
   changed = true;
   return changed;
+}
+
+inline uint16_t blend565_mix(uint16_t d, uint16_t s, int A) {
+  const uint32_t a = (uint32_t)(A + 4) >> 3;
+  const uint32_t M = 0x07E0F81Fu;
+  uint32_t dd = ((uint32_t)d | ((uint32_t)d << 16)) & M;
+  const uint32_t ss = ((uint32_t)s | ((uint32_t)s << 16)) & M;
+  const uint32_t t = (((dd << 5) + (ss - dd) * a + 0x02008010u) >> 5) & M;
+  return (uint16_t)(t | (t >> 16));
 }
 
 // Band-clipped raw RGB565 copy (native host order; HALO_PX is identity).
@@ -296,6 +707,27 @@ void blit565_band(const uint16_t *src, int sw, int sh, int dx, int dy, int clip_
     const uint16_t *srow = src + (size_t)(y - dy) * sw + (x0 - dx);
     uint16_t *drow = halo_row(y);
     for (int x = x0; x <= x1; x++) drow[x] = srow[x - x0];
+  }
+}
+
+// Same, with a global opacity 0..255 for the controls-overlay fade.
+void blit565_band_a(const uint16_t *src, int sw, int sh, int dx, int dy, int clip_y0, int clip_y1,
+                    int alpha) {
+  if (alpha <= 0) return;
+  if (alpha >= 255) {
+    blit565_band(src, sw, sh, dx, dy, clip_y0, clip_y1);
+    return;
+  }
+  if (!src || sw <= 0 || sh <= 0) return;
+  const int y0 = imax(hb.y, imax(clip_y0, dy));
+  const int y1 = imin(hb.y + hb.rows - 1, imin(clip_y1, dy + sh - 1));
+  const int x0 = imax(hb.x0, imax(0, dx));
+  const int x1 = imin(hb.x1, imin(HALO_W - 1, dx + sw - 1));
+  if (y0 > y1 || x0 > x1) return;
+  for (int y = y0; y <= y1; y++) {
+    const uint16_t *srow = src + (size_t)(y - dy) * sw + (x0 - dx);
+    uint16_t *drow = halo_row(y);
+    for (int x = x0; x <= x1; x++) drow[x] = blend565_mix(drow[x], srow[x - x0], alpha);
   }
 }
 
@@ -333,38 +765,40 @@ void draw_title_panel_colors(bool with_cover) {
   ui2_fill_alpha(0, 32, 359, 32, 0xFFFFFF, 41);
 }
 
-void draw_np_background(bool with_cover) {
+void draw_np_mid_colors(bool with_cover) {
   const uint32_t top = with_cover ? g_np_bg_top : kDefTop;
   const uint32_t bot = with_cover ? g_np_bg_bot : kDefBot;
-  draw_title_panel_colors(with_cover);
   ui2_gradient_v(0, 76, 359, 387, top, bot);
+}
+
+void draw_np_bottom_colors(bool with_cover) {
+  const uint32_t bot = with_cover ? g_np_bg_bot : kDefBot;
   ui2_fill(0, 388, 359, 388, rgb_darken(bot, 0.55f));
   ui2_fill_alpha(0, 389, 359, 389, 0xFFFFFF, 51);
   ui2_gradient_v(0, 390, 359, 479, rgb_lighten(bot, 0.15f), bot);
 }
 
-void draw_cover_frame(bool dark, bool with_cover) {
-  // Subtle shadow around the 312 cover (outside the cover rectangle only).
+void draw_cover_shadow_legacy() {
   ui2_fill_alpha(19, 78, 23, 385, 0x000000, 90);
   ui2_fill_alpha(336, 78, 340, 385, 0x000000, 90);
   ui2_fill_alpha(24, 72, 335, 75, 0x000000, 66);
+}
+void draw_np_cover(Ui2App &app, bool with_cover) {
+  (void)app;
   if (with_cover) {
-    if (dark) {
-      if (!g_np_dark_valid) build_np_dark();
-      blit565_band(g_np_dark_px, kCoverSize, kCoverSize, kCoverX, kCoverY, kCoverY,
-                   kCoverY + kCoverSize - 1);
-    } else {
-      blit565_band(g_np_px, kCoverSize, kCoverSize, kCoverX, kCoverY, kCoverY,
-                   kCoverY + kCoverSize - 1);
-    }
-    return;
-  }
-  if (!ui2_pic_draw_name("cover_312", kCoverX, kCoverY)) {
+    blit565_band(g_np_px, kCoverSize, kCoverSize, kCoverX, kCoverY, kCoverY,
+                 kCoverY + kCoverSize - 1);
+  } else if (!ui2_pic_draw_name("cover_312", kCoverX, kCoverY)) {
     ui2_gradient_v(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverSize - 1, 0x3A3E45,
                    0x111316);
   }
-  if (dark) ui2_fill_alpha(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverSize - 1,
-                          0x000000, 97);
+  // 1 px dark edge round the sharp cover (song_art() d == 0, 30% black).
+  ui2_fill_alpha(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY, 0x000000, 77);
+  ui2_fill_alpha(kCoverX, kCoverY + kCoverSize - 1, kCoverX + kCoverSize - 1,
+                 kCoverY + kCoverSize - 1, 0x000000, 77);
+  ui2_fill_alpha(kCoverX, kCoverY + 1, kCoverX, kCoverY + kCoverSize - 2, 0x000000, 77);
+  ui2_fill_alpha(kCoverX + kCoverSize - 1, kCoverY + 1, kCoverX + kCoverSize - 1,
+                 kCoverY + kCoverSize - 2, 0x000000, 77);
 }
 
 // Raw 64 px cover for Queue rows; falls back to the shipped default record.
@@ -494,39 +928,43 @@ int queue_row_at(const Ui2Page &page, const NowState &st, int count, float x, fl
 // ---------------------------------------------------------------------------
 void draw_queue_row(Ui2App &app, NowState &st, const hui_row &row, int idx, int y, bool edit) {
   if (edit) {
-    ui2_tile_pic("row_dark", 0, y, 360, kQueueRowH);
-    ui2_pic_draw_name("sign_minus", 10, y + 16);
-    ui2_text_style(UI2_TS_ROW_DARK, row.title, 54, y + 27, 0, 250);
-    ui2_text_style(UI2_TS_SUB_DARK, row.subtitle, 54, y + 50, 0, 250);
-    ui2_pic_draw_name("sign_grip", 320, y + 16);
-    if (st.delete_arm_row == idx) {
+    if (band_hits(y, y + kQueueRowH - 1)) ui2_tile_pic("row_dark", 0, y, 360, kQueueRowH);
+    if (band_hits(y + 16, y + 47)) ui2_pic_draw_name("sign_minus", 10, y + 16);
+    if (band_hits(y + 3, y + 40))
+      ui2_text_style(UI2_TS_ROW_DARK, row.title, 54, y + 27, 0, 250);
+    if (band_hits(y + 29, y + 63))
+      ui2_text_style(UI2_TS_SUB_DARK, row.subtitle, 54, y + 50, 0, 250);
+    if (band_hits(y + 16, y + 47)) ui2_pic_draw_name("sign_grip", 320, y + 16);
+    if (st.delete_arm_row == idx && band_hits(y + 76, y + 115)) {
       ui2_tool_button_draw(UI2_TOOL_RED, 264, y + 76, 88, "Delete", false, 40);
     }
     return;
   }
-  ui2_tile_pic("row_dark", 0, y, 360, kQueueRowH);
-  draw_cover64(app, row.art, 0, y);
-  ui2_fill(0, y + 63, 63, y + 63, kQueueLine);
+  if (band_hits(y, y + kQueueRowH - 1)) ui2_tile_pic("row_dark", 0, y, 360, kQueueRowH);
+  if (band_hits(y, y + 63)) draw_cover64(app, row.art, 0, y);
+  if (band_hits(y + 63, y + 63)) ui2_fill(0, y + 63, 63, y + 63, kQueueLine);
   const bool cur = app.pb.index >= 0 && idx == app.pb.index;
-  if (cur) {
-    ui2_text_style(UI2_TS_ROW_DARK, row.title, 76, y + 27, 0, 192);
-    ui2_text_style(UI2_TS_SUB_DARK, row.subtitle, 76, y + 50, 0, 216);
-    ui2_pic_draw_name("mark_playing_dark", 272, y + 20);
-  } else {
-    ui2_text_style(UI2_TS_ROW_DARK, row.title, 76, y + 27, 0, 216);
-    ui2_text_style(UI2_TS_SUB_DARK, row.subtitle, 76, y + 50, 0, 216);
+  if (band_hits(y + 3, y + 40)) {
+    if (cur) ui2_text_style(UI2_TS_ROW_DARK, row.title, 76, y + 27, 0, 192);
+    else ui2_text_style(UI2_TS_ROW_DARK, row.title, 76, y + 27, 0, 216);
   }
-  char dur[16];
-  ui2_fmt_time(dur, (int)(row.duration_ms / 1000u), false);
-  ui2_text_style(UI2_TS_DUR_DARK, dur, 348, y + 39, 2, 48);
-  if (st.pressed_row == idx) {
+  if (band_hits(y + 29, y + 63))
+    ui2_text_style(UI2_TS_SUB_DARK, row.subtitle, 76, y + 50, 0, 216);
+  if (cur && band_hits(y + 20, y + 43)) ui2_pic_draw_name("mark_playing_dark", 272, y + 20);
+  if (band_hits(y + 18, y + 52)) {
+    char dur[16];
+    ui2_fmt_time(dur, (int)(row.duration_ms / 1000u), false);
+    ui2_text_style(UI2_TS_DUR_DARK, dur, 348, y + 39, 2, 48);
+  }
+  if (st.pressed_row == idx && band_hits(y, y + 63)) {
     // Light pressed wash over the charcoal row.
     ui2_fill_alpha(0, y, 359, y + 63, 0xFFFFFF, 20);
   }
 }
 
 void draw_queue_toolbar(const NowState &st) {
-  ui2_tile_pic("strip_tool", 0, 32, 360, 52);
+  if (band_hits(32, 83)) ui2_tile_pic("strip_tool", 0, 32, 360, 52);
+  if (!band_hits(39, 78)) return;
   const bool clear_p = st.q_arm_tool == 1;
   const bool edit_p = st.q_arm_tool == 2;
   ui2_tool_button_draw(UI2_TOOL_SLATE, 8, 39, 100, "Clear", clear_p, 40);
@@ -534,22 +972,33 @@ void draw_queue_toolbar(const NowState &st) {
 }
 
 void draw_queue_header(const NowState &st) {
-  draw_title_panel_colors(false);
-  ui2_text_style(UI2_TS_NP_TITLE, "Queue", 180, kTitleBase, 1, 348);
-  char sub[64];
-  int mins = (int)(st.q_total_ms / 60000);
-  if (mins < 0) mins = 0;
-  snprintf(sub, sizeof(sub), "%d song%s, %d min", st.q_count, st.q_count == 1 ? "" : "s", mins);
-  ui2_text_style(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 348);
+  if (g_np_base_valid) {
+    blit565_band(g_np_title_px, 360, 44, 0, 32, 32, 75);
+  } else {
+    draw_title_panel_colors(false);
+  }
+  if (band_hits(28, 65))
+    ui2_text_style(UI2_TS_NP_TITLE, "Queue", 180, kTitleBase, 1, 348);
+  if (band_hits(49, 83)) {
+    char sub[64];
+    int mins = (int)(st.q_total_ms / 60000);
+    if (mins < 0) mins = 0;
+    snprintf(sub, sizeof(sub), "%d song%s, %d min", st.q_count, st.q_count == 1 ? "" : "s", mins);
+    ui2_text_style(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 348);
+  }
 }
 
 void draw_queue_empty(bool loading) {
   if (loading) {
-    ui2_text_style(UI2_TS_NP_TITLE, "Loading...", 180, 236, 1, 300);
-    ui2_text_style(UI2_TS_NP_SUB, "Preparing queue", 180, 264, 1, 300);
+    if (band_hits(212, 249))
+      ui2_text_style(UI2_TS_NP_TITLE, "Loading...", 180, 236, 1, 300);
+    if (band_hits(243, 277))
+      ui2_text_style(UI2_TS_NP_SUB, "Preparing queue", 180, 264, 1, 300);
   } else {
-    ui2_text_style(UI2_TS_NP_TITLE, "Queue is empty", 180, 236, 1, 300);
-    ui2_text_style(UI2_TS_NP_SUB, "Play a song to fill the queue", 180, 264, 1, 300);
+    if (band_hits(212, 249))
+      ui2_text_style(UI2_TS_NP_TITLE, "Queue is empty", 180, 236, 1, 300);
+    if (band_hits(243, 277))
+      ui2_text_style(UI2_TS_NP_SUB, "Play a song to fill the queue", 180, 264, 1, 300);
   }
 }
 
@@ -565,24 +1014,31 @@ void queue_menu_geometry(const char *labels[6]) {
 void draw_queue_menu(const Ui2App &app, const NowState &st) {
   // Darken the page once (static while the menu is open).
   ui2_fill_alpha(0, 0, 359, 479, 0x000000, 153);
-  ui2_gradient_v(0, 36, 359, 79, 0x4A4D52u, 0x26282Bu);
-  ui2_fill_alpha(0, 36, 359, 36, 0xFFFFFF, 77);
-  ui2_text_style(UI2_TS_BUTTON, st.menu_title[0] ? st.menu_title : "Song", 180, 64, 1, 320);
+  if (band_hits(36, 79)) {
+    ui2_gradient_v(0, 36, 359, 79, 0x4A4D52u, 0x26282Bu);
+    if (band_hits(36, 36)) ui2_fill_alpha(0, 36, 359, 36, 0xFFFFFF, 77);
+    if (band_hits(43, 77))
+      ui2_text_style(UI2_TS_BUTTON, st.menu_title[0] ? st.menu_title : "Song", 180, 64, 1, 320);
+  }
   const char *labels[6];
   queue_menu_geometry(labels);
   for (int i = 0; i < 6; i++) {
     const int y = 80 + 56 * i;
-    ui2_tile_pic("sheet_row", 0, y, 360, 56);
+    if (band_hits(y, y + 55)) ui2_tile_pic("sheet_row", 0, y, 360, 56);
+    if (!band_hits(y + 11, y + 48)) continue;
     const bool pressed = st.menu_arm == i + 1;
     ui2_text_style(pressed ? UI2_TS_ROW_BLUE : UI2_TS_ROW, labels[i], 20, y + 35, 0, 270);
   }
-  ui2_gradient_v(0, 416, 359, 479, 0x2C2E31u, 0x0E0F10u);
-  ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", st.menu_arm == 20, 48);
+  if (band_hits(416, 479)) {
+    ui2_gradient_v(0, 416, 359, 479, 0x2C2E31u, 0x0E0F10u);
+    if (band_hits(424, 471))
+      ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", st.menu_arm == 20, 48);
+  }
   (void)app;
 }
 
 void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
-  ui2_fill(0, 32, 359, 479, kQueueBg);
+  if (band_hits(32, 479)) ui2_fill(0, 32, 359, 479, kQueueBg);
   const int count = app.pb.count > 0 ? app.pb.count : 0;
   const bool loading = st.force_loading || (count == 0 && app.pb.state == HUI_ENG_LOADING);
   const int rows_top = st.toolbar_open ? kQueueToolbarRowsY : kQueueRowsY;
@@ -610,10 +1066,8 @@ void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
       ui2_tile_pic("bar_shadow", 0, 76, 360, 6);
     }
   }
-  if (loading) {
-    draw_queue_empty(true);
-  } else if (count == 0) {
-    draw_queue_empty(false);
+  if ((loading || count == 0) && band_hits(212, 277)) {
+    draw_queue_empty(loading);
   }
   if (st.menu_row >= 0) draw_queue_menu(app, st);
 }
@@ -623,29 +1077,41 @@ void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
 // ---------------------------------------------------------------------------
 void draw_np_titles(const Ui2App &app) {
   if (app.has_track) {
-    char sub[320];
-    np_subtitle(app, sub, sizeof(sub));
-    const char *title = app.tr.title[0] ? app.tr.title : "Unknown Title";
-    ui2_text_fade(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328);
-    ui2_text_fade(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 328);
+    if (band_hits(28, 65)) {
+      const char *title = app.tr.title[0] ? app.tr.title : "Unknown Title";
+      ui2_text_fade(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328);
+    }
+    if (band_hits(49, 83)) {
+      char sub[320];
+      np_subtitle(app, sub, sizeof(sub));
+      ui2_text_fade(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 328);
+    }
   } else {
     const bool loading = app.pb.state == HUI_ENG_LOADING || app.track_id != 0;
-    ui2_text_style(UI2_TS_NP_TITLE, loading ? "Loading..." : "Nothing playing", 180, kTitleBase, 1, 328);
-    ui2_text_style(UI2_TS_NP_SUB, loading ? "Opening track" : "Tap play to start", 180, kSubBase, 1, 328);
+    if (band_hits(28, 65))
+      ui2_text_style(UI2_TS_NP_TITLE, loading ? "Loading..." : "Nothing playing", 180, kTitleBase, 1, 328);
+    if (band_hits(49, 83))
+      ui2_text_style(UI2_TS_NP_SUB, loading ? "Opening track" : "Tap play to start", 180, kSubBase, 1, 328);
   }
 }
 
 void draw_lyrics_text(Ui2App &app, NowState &st) {
   if (st.lyrics_force_loading) {
-    ui2_text_style(UI2_TS_NP_SUB, "Loading lyrics...", 180, 240, 1, 300);
+    if (band_hits(219, 253))
+      ui2_text_style(UI2_TS_NP_SUB, "Loading lyrics...", 180, 240, 1, 300);
     return;
   }
   if (st.lyrics_force_unavailable) {
-    ui2_text_style(UI2_TS_NP_SUB, "Lyrics unavailable", 180, 240, 1, 300);
+    if (band_hits(219, 253))
+      ui2_text_style(UI2_TS_NP_SUB, "Lyrics unavailable", 180, 240, 1, 300);
     return;
   }
   const int lstate = app.lyrics_state;
   if (lstate == 2 && app.lyrics_count > 0) {
+    const float base0 = (float)kLyricsTopBase + st.lyrics_scroll + st.lyrics_anim_px;
+    const float base_last = base0 + (float)((kLyricsVisible - 1) * kLyricsLinePitch);
+    // Quick early-out before the timed-line lookup when no lyric row is in the band.
+    if (!band_hits((int)lroundf(base0) - 24, (int)lroundf(base_last) + 13)) return;
     const int64_t pos = (int64_t)app.pb.position_ms;
     int cur = ui2_lyrics_current_line(app, pos);
     int count = app.lyrics_count;
@@ -661,60 +1127,81 @@ void draw_lyrics_text(Ui2App &app, NowState &st) {
       const bool is_cur = idx == cur;
       const int baseline = (int)lroundf((float)(kLyricsTopBase + i * kLyricsLinePitch) +
                                         st.lyrics_scroll + st.lyrics_anim_px);
+      if (!band_hits(baseline - 24, baseline + 13)) continue;
       ui2_text_fade(is_cur ? UI2_TS_LYRIC_ON : UI2_TS_LYRIC, app.lyrics_text[idx], 180, baseline, 1, 328);
     }
   } else if (lstate == 1 || lstate == 5) {
-    ui2_text_style(UI2_TS_NP_SUB, "Loading lyrics...", 180, 240, 1, 300);
+    if (band_hits(219, 253))
+      ui2_text_style(UI2_TS_NP_SUB, "Loading lyrics...", 180, 240, 1, 300);
   } else if (lstate == 3) {
-    ui2_text_style(UI2_TS_NP_SUB, "No lyrics for this track", 180, 232, 1, 320);
-    ui2_text_style(UI2_TS_LYRIC, "This track has no lyrics", 180, 264, 1, 320);
+    if (band_hits(208, 245))
+      ui2_text_style(UI2_TS_NP_SUB, "No lyrics for this track", 180, 232, 1, 320);
+    if (band_hits(240, 277))
+      ui2_text_style(UI2_TS_LYRIC, "This track has no lyrics", 180, 264, 1, 320);
   } else {
-    ui2_text_style(UI2_TS_NP_SUB, "Lyrics unavailable", 180, 240, 1, 300);
+    if (band_hits(219, 253))
+      ui2_text_style(UI2_TS_NP_SUB, "Lyrics unavailable", 180, 240, 1, 300);
   }
 }
 
 void draw_controls_overlay(const Ui2App &app, NowState &st) {
   const float a = fclampf(st.controls_anim, 0.0f, 1.0f);
   if (a <= 0.0f) return;
-  const int alpha = (int)lroundf(a * 255.0f);
-  // np_overlay: dark glass over the top of the cover (76..199).
-  ui2_fill_alpha(0, kControlsY0, 359, kControlsY1 - 1, 0x0A0C0E, (int)lroundf(158.0f * a));
-  ui2_fill_alpha(0, kControlsY0, 359, 94, 0xFFFFFF, (int)lroundf(26.0f * a));
-  ui2_fill_alpha(0, kControlsY1 - 1, 359, kControlsY1 - 1, 0xFFFFFF, (int)lroundf(61.0f * a));
-  ui2_tile_pic("bar_shadow", 0, 200, 360, 6);
+  const int alpha = fclampf(a, 0.0f, 1.0f) >= 1.0f ? 255 : (int)lroundf(a * 255.0f);
+  // np_overlay: blurred cover x0.50 + glass (76..199), cached per song.
+  if (band_hits(kControlsY0, kControlsY1 - 1)) {
+    if (g_np_base_valid && g_np_big_kind == 1) {
+      blit565_band_a(g_np_big_px, 360, 124, 0, 76, 76, 199, alpha);
+    } else {
+      ui2_fill_alpha(0, kControlsY0, 359, kControlsY1 - 1, 0x0A0C0E, (int)lroundf(158.0f * a));
+      ui2_fill_alpha(0, kControlsY0, 359, 94, 0xFFFFFF, (int)lroundf(26.0f * a));
+      ui2_fill_alpha(0, kControlsY1 - 1, 359, kControlsY1 - 1, 0xFFFFFF, (int)lroundf(61.0f * a));
+    }
+  }
+  if (band_hits(200, 205)) ui2_tile_pic("bar_shadow", 0, 200, 360, 6);
 
-  char line[32];
-  int idx = app.pb.index >= 0 ? app.pb.index + 1 : 0;
-  int count = app.pb.count > 0 ? app.pb.count : 0;
-  if (count > 0 && idx < 1) idx = 1;
-  if (idx > count) idx = count;
-  snprintf(line, sizeof(line), "%d of %d", idx, count);
-  ui2_text_style_a(UI2_TS_NP_TIME, line, 180, 96, 1, 348, a);
+  if (band_hits(78, 108)) {
+    char line[32];
+    int idx = app.pb.index >= 0 ? app.pb.index + 1 : 0;
+    int count = app.pb.count > 0 ? app.pb.count : 0;
+    if (count > 0 && idx < 1) idx = 1;
+    if (idx > count) idx = count;
+    snprintf(line, sizeof(line), "%d of %d", idx, count);
+    ui2_text_style_a(UI2_TS_NP_TIME, line, 180, 96, 1, 348, a);
+  }
 
-  char elapsed[16], remaining[16];
-  float frac = 0.0f;
-  make_time_strings(app, st, elapsed, sizeof(elapsed), remaining, sizeof(remaining), &frac);
-  ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 58, 128, 2, 46, a);
-  ui2_text_style_a(UI2_TS_NP_TIME, remaining, 302, 128, 0, 50, a);
-  draw_scrubber_alpha(frac, alpha);
+  const bool time_hit = band_hits(110, 140);
+  const bool scrub_hit = band_hits(105, 145);
+  if (time_hit || scrub_hit) {
+    char elapsed[16], remaining[16];
+    float frac = 0.0f;
+    make_time_strings(app, st, elapsed, sizeof(elapsed), remaining, sizeof(remaining), &frac);
+    if (time_hit) {
+      ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 58, 128, 2, 46, a);
+      ui2_text_style_a(UI2_TS_NP_TIME, remaining, 302, 128, 0, 50, a);
+    }
+    if (scrub_hit) draw_scrubber_alpha(frac, alpha);
+  }
 
-  const bool one_repeat = app.pb.repeat == HUI_REPEAT_ONE;
-  const char *icon = "sym_repeat";
-  if (one_repeat)
-    icon = "sym_repeat_one_on";
-  else if (app.pb.repeat == HUI_REPEAT_ALL)
-    icon = "sym_repeat_on";
-  const char *icons[5];
-  icons[0] = icon;
-  icons[1] = app.pb.shuffle ? "sym_shuffle_on" : "sym_shuffle";
-  icons[2] = app.has_track && app.tr.favorite ? "sym_heart_on" : "sym_heart";
-  icons[3] = st.lyrics_open ? "sym_lyrics_on" : "sym_lyrics";
-  icons[4] = "sym_list";
-  for (int i = 0; i < 5; i++) {
-    const int x = 16 + 72 * i;
-    const int cx = x + 20, cy = 152 + 20;
-    if (st.controls_arm == i + 1) halo_circle((float)cx, (float)cy, 24.0f, 0xFFFFFF, 0.14f * a);
-    ui2_pic_draw_name_a(icons[i], x, 152, alpha);
+  if (band_hits(148, 196)) {
+    const bool one_repeat = app.pb.repeat == HUI_REPEAT_ONE;
+    const char *icon = "sym_repeat";
+    if (one_repeat)
+      icon = "sym_repeat_one_on";
+    else if (app.pb.repeat == HUI_REPEAT_ALL)
+      icon = "sym_repeat_on";
+    const char *icons[5];
+    icons[0] = icon;
+    icons[1] = app.pb.shuffle ? "sym_shuffle_on" : "sym_shuffle";
+    icons[2] = app.has_track && app.tr.favorite ? "sym_heart_on" : "sym_heart";
+    icons[3] = st.lyrics_open ? "sym_lyrics_on" : "sym_lyrics";
+    icons[4] = "sym_list";
+    for (int i = 0; i < 5; i++) {
+      const int x = 16 + 72 * i;
+      const int cx = x + 20, cy = 152 + 20;
+      if (st.controls_arm == i + 1) halo_circle((float)cx, (float)cy, 24.0f, 0xFFFFFF, 0.14f * a);
+      ui2_pic_draw_name_a(icons[i], x, 152, alpha);
+    }
   }
 }
 
@@ -736,14 +1223,18 @@ void draw_transport(const Ui2App &app, const NowState &st) {
 void draw_volume_row(Ui2App &app, NowState &st) {
   const bool fixed = app.pb.volume_fixed != 0;
   const int spk_alpha = fixed ? 120 : 255;
-  ui2_pic_draw_name_a("sym_speaker_0", 8, 442, spk_alpha);
-  if (st.arm_speaker == 2 && halo_finger.down && !halo_finger.dragging)
+  if (band_hits(442, 473)) {
+    ui2_pic_draw_name_a("sym_speaker_0", 8, 442, spk_alpha);
+    ui2_pic_draw_name_a("sym_speaker_3", 320, 442, spk_alpha);
+  }
+  if (st.arm_speaker == 2 && halo_finger.down && !halo_finger.dragging && band_hits(438, 478))
     halo_circle(336.0f, 458.0f, 20.0f, 0xFFFFFF, 0.16f);
-  ui2_pic_draw_name_a("sym_speaker_3", 320, 442, spk_alpha);
   if (fixed) {
-    ui2_text_style(UI2_TS_NP_SUB, "Fixed volume", 180, 465, 1, 240);
+    if (band_hits(444, 478))
+      ui2_text_style(UI2_TS_NP_SUB, "Fixed volume", 180, 465, 1, 240);
     return;
   }
+  if (!band_hits(440, 478)) return;
   float frac = app.pb.volume / 100.0f;
   if (st.vol_drag) frac = st.vol_frac;
   frac = fclampf(frac, 0.0f, 1.0f);
@@ -754,44 +1245,57 @@ void draw_output_sheet(Ui2App &app, NowState &st) {
   const float a = fclampf(st.output_anim, 0.0f, 1.0f);
   if (a <= 0.0f) return;
   // Darkened page behind the sheet (top strip visible above y=92).
-  const uint32_t base = g_np_show_cover ? g_np_bg_top : kDefTop;
-  ui2_gradient_v(0, 32, 359, 479, rgb_darken(base, 0.45f), rgb_darken(base, 0.72f));
+  if (band_hits(32, 479)) {
+    const uint32_t base = g_np_show_cover ? g_np_bg_top : kDefTop;
+    ui2_gradient_v(0, 32, 359, 479, rgb_darken(base, 0.45f), rgb_darken(base, 0.72f));
+  }
   if (app.has_track) {
-    char sub[320];
-    np_subtitle(app, sub, sizeof(sub));
     const char *title = app.tr.title[0] ? app.tr.title : "Unknown Title";
-    ui2_text_style_a(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328, 0.45f);
-    ui2_text_style_a(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 328, 0.45f);
+    if (band_hits(28, 65))
+      ui2_text_style_a(UI2_TS_NP_TITLE, title, 180, kTitleBase, 1, 328, 0.45f);
+    if (band_hits(49, 83)) {
+      char sub[320];
+      np_subtitle(app, sub, sizeof(sub));
+      ui2_text_style_a(UI2_TS_NP_SUB, sub, 180, kSubBase, 1, 328, 0.45f);
+    }
   }
   const int off = (int)lroundf((1.0f - quad_out(a)) * 388.0f);
   const int y0 = 92 + off;
-  if (y0 <= 479 && y0 + 43 >= hb.y) {
+  if (band_hits(y0, y0 + 43)) {
     ui2_gradient_v(0, y0, 359, y0 + 43, 0x4A4D52u, 0x26282Bu);
-    ui2_fill_alpha(0, y0, 359, y0, 0xFFFFFF, 77);
-    ui2_text_style(UI2_TS_BUTTON, "Play On", 180, y0 + 28, 1, 320);
+    if (band_hits(y0, y0)) ui2_fill_alpha(0, y0, 359, y0, 0xFFFFFF, 77);
+    if (band_hits(y0 + 7, y0 + 41))
+      ui2_text_style(UI2_TS_BUTTON, "Play On", 180, y0 + 28, 1, 320);
   }
-  OutOption opts[5];
-  output_options(app, opts);
-  if (st.out_selected < 0 || st.out_selected > 4) st.out_selected = 0;
-  for (int i = 0; i < 5; i++) {
-    const int y = y0 + 44 + 56 * i;
-    if (y > 479 || y + 55 < hb.y) continue;
-    ui2_tile_pic("sheet_row", 0, y, 360, 56);
-    const bool sel = i == st.out_selected;
-    Ui2TextStyle ts = !opts[i].available ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_BLUE : UI2_TS_ROW);
-    ui2_text_style(ts, opts[i].label, 20, y + 35, 0, 270);
-    if (sel && !st.out_waiting) {
-      ui2_pic_draw_name("check_blue", 322, y + 16);
-    } else if (st.out_waiting && i == st.out_row_pending) {
-      char bname[24];
-      snprintf(bname, sizeof(bname), "busy_%d", iclamp(st.out_spin_idx, 0, 11));
-      ui2_pic_draw_name(bname, 322, y + 16);
+  if (band_hits(y0 + 44, y0 + 323)) {
+    OutOption opts[5];
+    output_options(app, opts);
+    if (st.out_selected < 0 || st.out_selected > 4) st.out_selected = 0;
+    for (int i = 0; i < 5; i++) {
+      const int y = y0 + 44 + 56 * i;
+      if (y > 479 || !band_hits(y, y + 55)) continue;
+      ui2_tile_pic("sheet_row", 0, y, 360, 56);
+      const bool sel = i == st.out_selected;
+      if (band_hits(y + 11, y + 48)) {
+        Ui2TextStyle ts = !opts[i].available ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_BLUE : UI2_TS_ROW);
+        ui2_text_style(ts, opts[i].label, 20, y + 35, 0, 270);
+      }
+      if (sel && !st.out_waiting) {
+        if (band_hits(y + 12, y + 47)) ui2_pic_draw_name("check_blue", 322, y + 16);
+      } else if (st.out_waiting && i == st.out_row_pending) {
+        if (band_hits(y + 12, y + 47)) {
+          char bname[24];
+          snprintf(bname, sizeof(bname), "busy_%d", iclamp(st.out_spin_idx, 0, 11));
+          ui2_pic_draw_name(bname, 322, y + 16);
+        }
+      }
     }
   }
   const int fy = y0 + 324;
-  if (fy <= 479 && fy + 63 >= hb.y) {
+  if (band_hits(fy, fy + 63)) {
     ui2_gradient_v(0, fy, 359, fy + 63, 0x2C2E31u, 0x0E0F10u);
-    ui2_button_draw(UI2_BTN_BLACK, 16, fy + 8, 328, "Cancel", st.out_arm == 20, 48);
+    if (band_hits(fy + 8, fy + 55))
+      ui2_button_draw(UI2_BTN_BLACK, 16, fy + 8, 328, "Cancel", st.out_arm == 20, 48);
   }
 }
 
@@ -802,14 +1306,55 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
     return;
   }
   const bool with_cover = app.has_track && !st.no_cover_forced && g_np_show_cover && g_np_valid;
-  draw_np_background(with_cover);
-  const bool lyrics_dark = st.lyrics_open;
-  draw_cover_frame(lyrics_dark, with_cover);
-  draw_np_titles(app);
-  if (st.lyrics_open) draw_lyrics_text(app, st);
-  if (st.controls_anim > 0.001f && !st.lyrics_open) draw_controls_overlay(app, st);
-  draw_transport(app, st);
-  draw_volume_row(app, st);
+  const bool lyrics = st.lyrics_open;
+  const bool panels = g_np_base_valid;
+  // Title panel y 32..75 (cached np_title; queue header uses the same panel).
+  if (band_hits(32, 75)) {
+    if (panels) blit565_band(g_np_title_px, 360, 44, 0, 32, 32, 75);
+    else draw_title_panel_colors(with_cover);
+  }
+  if (band_hits(76, 387)) {
+    if (lyrics) {
+      if (panels && g_np_big_kind == 2) {
+        blit565_band(g_np_big_px, 360, 312, 0, 76, 76, 387);
+      } else {
+        draw_np_mid_colors(with_cover);
+        draw_cover_shadow_legacy();
+        if (with_cover) {
+          blit565_band(g_np_px, kCoverSize, kCoverSize, kCoverX, kCoverY, kCoverY,
+                       kCoverY + kCoverSize - 1);
+        } else if (!ui2_pic_draw_name("cover_312", kCoverX, kCoverY)) {
+          ui2_gradient_v(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverSize - 1,
+                         0x3A3E45, 0x111316);
+        }
+        ui2_fill_alpha(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverSize - 1,
+                       0x000000, 97);
+      }
+    } else {
+      const bool skip_mid = panels && g_np_big_kind == 1 && st.controls_anim >= 1.0f &&
+                            hb.y >= 76 && hb.y + hb.rows - 1 <= 199;
+      if (!skip_mid) {
+        if (panels) {
+          blit565_band(g_np_side_px[0], 24, 312, 0, 76, 76, 387);
+          blit565_band(g_np_side_px[1], 24, 312, 336, 76, 76, 387);
+        } else {
+          draw_np_mid_colors(with_cover);
+          draw_cover_shadow_legacy();
+        }
+        draw_np_cover(app, with_cover);
+      }
+    }
+  }
+  // Control panel y 388..479 (cached np_controls).
+  if (band_hits(388, 479)) {
+    if (panels) blit565_band(g_np_ctrl_px, 360, 92, 0, 388, 388, 479);
+    else draw_np_bottom_colors(with_cover);
+  }
+  if (band_hits(28, 83)) draw_np_titles(app);
+  if (lyrics) draw_lyrics_text(app, st);
+  if (st.controls_anim > 0.001f && !lyrics) draw_controls_overlay(app, st);
+  if (band_hits(385, 441)) draw_transport(app, st);
+  if (band_hits(438, 478)) draw_volume_row(app, st);
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,10 +1719,6 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
 void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
   bool dirty = false;
   if (ensure_np_cover(app, st.no_cover_forced)) dirty = true;
-  if (st.lyrics_open && g_np_valid && !g_np_dark_valid) {
-    build_np_dark();
-    dirty = true;
-  }
 
   // Lyrics lifecycle on track change / late track info / late load.
   if (st.lyrics_open && !st.lyrics_force_loading) {
@@ -1279,6 +1820,13 @@ void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
   }
 
   np_touch_update(app, page, st, dt);
+
+  // Build the per-song overlay/dark panels once per mode change (never in draw).
+  if (st.lyrics_open) {
+    if (ensure_np_big(2)) dirty = true;
+  } else if (st.controls_anim > 0.001f) {
+    if (ensure_np_big(1)) dirty = true;
+  }
 
   // Motion / geometry hooks for host tests.
   app.test_sheet_amount = (st.output_open || st.output_anim > 0.001f) ? st.output_anim : st.controls_anim;
@@ -1404,13 +1952,14 @@ void queue_menu_touch(Ui2App &app, Ui2Page &page, NowState &st, const HaloFinger
 
 void queue_update(Ui2App &app, Ui2Page &page, NowState &st, bool from_np_mode, float dt) {
   HaloFinger &f = halo_finger;
-  bool dirty = false;
+  bool dirty = ensure_np_cover(app, false);
   const int count = app.pb.count > 0 ? app.pb.count : 0;
   queue_sync_list(app, page, st, false);
 
   if (st.menu_row >= 0) {
     // Row menu is modal inside the queue page.
     queue_menu_touch(app, page, st, f);
+    if (dirty) app.dirty = true;
     return;
   }
 
@@ -1647,6 +2196,8 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     st.toolbar_open = (page.launch.mode == 1) || ((page.launch.arg & 2) != 0);
     st.edit_mode = (page.launch.mode == 1);
     queue_sync_list(app, page, st, true);
+    g_np_probe = true;
+    ensure_np_cover(app, false);
   } else {
     const int mode = page.launch.mode;
     const int arg = page.launch.arg;
@@ -1673,8 +2224,14 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     }
     st.out_selected = port_to_option(app.pb.port);
     st.vol_frac = app.pb.volume / 100.0f;
-    if (ensure_np_cover(app, st.no_cover_forced)) app.dirty = true;
-    if (st.lyrics_open && g_np_valid && !g_np_dark_valid) build_np_dark();
+    g_np_probe = true;
+    if (ensure_np_cover(app, mode == UI2_NP_MODE_QUEUE ? false : st.no_cover_forced))
+      app.dirty = true;
+    if (st.lyrics_open) {
+      ensure_np_big(2);
+    } else if (!st.output_open && st.controls_anim > 0.001f) {
+      ensure_np_big(1);
+    }
     const int64_t dur = app.pb.duration_ms > 0 ? app.pb.duration_ms : (int64_t)app.tr.duration_ms;
     const int64_t pos = app.pb.position_ms;
     const float frac = dur > 0 ? fclampf((float)pos / (float)dur, 0.0f, 1.0f) : 0.0f;
@@ -1734,7 +2291,8 @@ void now_leave(Ui2App &app, Ui2Page &page) {
 void now_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
   NowState &st = now_state(page);
   if (ev.type == HUI_EV_ART) {
-    // Re-evaluate the cover on the next update; force a dirty frame.
+    // Re-evaluate the cover once on the next update; force a dirty frame.
+    g_np_probe = true;
     if (ev.value > 0) app.dirty = true;
   } else if (ev.type == HUI_EV_QUEUE) {
     st.q_summary_valid = false;
