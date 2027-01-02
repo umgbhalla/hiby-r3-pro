@@ -208,7 +208,7 @@ static _Thread_local sortctx sc;
 
 static int cmp_names(const char *p, const char *q)
 {
-    int a = lib_letter(p) != '#', b = lib_letter(q) != '#';
+    int a = lib_letter(p) == '#', b = lib_letter(q) == '#';     /* as cmp_title */
     return a != b ? a - b : lib_natcmp(p, q);
 }
 

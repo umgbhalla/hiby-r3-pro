@@ -299,7 +299,7 @@ static void test_library(void)
         CHECK(lib_list_rows(l, s, i, 1, &r) == 1);
         CHECK(strcmp(r.title, "eleven"));
         CHECK(!strstr(r.title, "hidden"));
-        if (i && (prev.letter != '#') && r.letter == '#') CHECK(!"# rows must come first");
+        if (i && prev.letter == '#' && r.letter != '#') CHECK(!"# rows must come last");
         if (i && prev.letter == r.letter) CHECK(lib_natcmp(prev.title, r.title) <= 0);
         prev = r;
     }

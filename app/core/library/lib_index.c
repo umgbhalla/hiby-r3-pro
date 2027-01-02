@@ -140,7 +140,7 @@ static int cmp_title(const void *a, const void *b)
 {
     const lib_trk *x = &sort_ix->t[*(const uint32_t *)a], *y = &sort_ix->t[*(const uint32_t *)b];
     const char *p = lib_trk_title(sort_ix, x), *q = lib_trk_title(sort_ix, y);
-    int la = lib_letter(p) != '#', lb = lib_letter(q) != '#';   /* the '#' block leads the rail */
+    int la = lib_letter(p) == '#', lb = lib_letter(q) == '#';   /* A to Z first, then the rest, as on an iPod */
     if (la != lb) return la - lb;
     int d = lib_natcmp(p, q);
     return d ? d : (x->id > y->id) - (x->id < y->id);
@@ -250,7 +250,7 @@ typedef struct ix_head {
     char     magic[4];
     uint32_t version, trk_size, n, nd, npl, slen, next_id, gen, crc;
 } ix_head;
-#define IX_VERSION 1u
+#define IX_VERSION 2u      /* 2: names that do not start with A to Z come last */
 #define IX_FILE_MAX (10u << 20)
 
 int lib_ix_save(const lib_index *x, uint32_t next_id, const char *dir)
