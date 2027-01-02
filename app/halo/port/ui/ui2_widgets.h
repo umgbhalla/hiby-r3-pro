@@ -286,6 +286,8 @@ enum Ui2ButtonKind {
   UI2_BTN_NAVY,
   UI2_BTN_BLACK,
   UI2_BTN_SMALL,
+  UI2_BTN_PLAYLIST,      // UI3 7.3 #9: 95A7CB->678CB6 step 597FAC->5681AE, border 526271
+  UI2_BTN_PLAYLIST_LIT,  // Done/edit lit blue: 85ADEA->3B8FEF step 1F7BDE->0F78E1 (r-gaps)
   UI2_BTN_COUNT
 };
 // One rule for everything that lights up or darkens under a finger (icons, rows, covers, buttons): only after the finger has
@@ -321,6 +323,12 @@ void ui2_key_draw(Ui2KeyKind kind, int x, int y, int w, int h = 46, bool pressed
 #define UI2_SWITCH_W 62
 #define UI2_SWITCH_H 36
 void ui2_switch_draw(int x, int y, bool on, bool with_label = true);
+// UI3 7.3 #8: the knob slides in 8 frames. knob_t is 0 (left/off) .. 1
+// (right/on) for the target state `on`; track uses switch_track_on/off and
+// the knob uses switch_knob (24x36: 20x34 knob at offset 2,1). At 0/1 the
+// exact switch_off/switch_on pictures are used. Callers advance knob_t over
+// 8 frames in update and redraw while it is moving.
+void ui2_switch_draw_anim(int x, int y, bool on, float knob_t, bool with_label = true);
 
 // Busy sign: 12 still pictures busy_0..busy_11, one each 83 ms (UI2-SPEC v5/8).
 // Shown only while a radio search runs (app.services.bt_scanning / wifi_scanning).
@@ -438,6 +446,7 @@ struct Ui2ToastSpec {
   int y = 388;               // top of 80 px picture box (face top = y + 16)
   bool show_check = true;
   int alpha = 255;           // fade out 0..255
+  bool error = false;        // UI3 7.3 #5: white ! in a triangle (toast_error)
 };
 void ui2_toast_draw(const Ui2ToastSpec &t);
 Ui2TouchRect ui2_toast_touch(const Ui2ToastSpec &t);
@@ -448,13 +457,50 @@ void ui2_volume_draw(float volume);  // volume 0..1
 Ui2TouchRect ui2_volume_touch();     // 98,158 164x164
 
 // Letter index strip: index_strip at 336,32 (24x448); touch 328,32 32x448;
-// row = floor((clamp(y,32,479)-32) * rows / 448). Letter tile: index_tile
-// (148x148) at 106,182, letter style tile centred at 180,279.
+// row = floor((clamp(y,32,479)-32) * rows / 448). Letter tile (UI3 7.3 #4):
+// index_tile 116x116 at 16,182, radius 19, letter style tile centred at 74,264.
+// `alpha` is the tile opacity (caller passes 255 while the list moves and
+// 214 = 84 % once it stands); the letter stays at the same opacity.
 void ui2_index_strip_draw();
 Ui2TouchRect ui2_index_touch_rect();
 int ui2_index_row_from_y(int y, int rows);
 int ui2_index_y_from_row(int row, int rows);
 void ui2_index_tile_draw(const char *letter, bool visible = true);
+void ui2_index_tile_draw_a(const char *letter, bool visible, int alpha);
+
+// ---------------------------------------------------------------------------
+// Inset card sheet (UI3 7.2): output sheet, row menu and the panel's child
+// sheets/dialogs call this same card from anywhere.
+// Card x 21..338 (318 wide), one gradient FAFAFA->B7B7B7 over all rows, 1 px
+// edge 8C8C8C, radius 10, rows 52 high, bottom at 404; separators ACACAC +
+// E2E2E2; row words centred x=180 baseline row_y+33, max 230; black tick at
+// 300,row_y+12 or busy spinner. Cancel card x 21, y 416, 318x52, gradient
+// 626262->2A2A2A step 000000->1A1A1A, black edge, white "Cancel" baseline 448.
+// The caller draws the ready darkened background and handles the returned hit.
+struct Ui2SheetRow {
+  const char *label = nullptr;
+  bool grey = false;       // grey head / disabled label (UI2_TS_ROW_OFF)
+  bool tick = false;       // black tick at (300, row_y + 12)
+  bool blue = false;       // blue label (row-menu pressed/selected)
+  int busy_frame = -1;     // >=0: busy_<frame> at (300,row_y+12) instead of tick
+};
+struct Ui2InsetSheet {
+  const Ui2SheetRow *rows = nullptr;
+  int nrows = 0;           // 1..7 (head row counts as one if the caller adds it)
+  int pressed_row = -1;    // optional blue label override
+  bool cancel_pressed = false;
+};
+enum { UI2_INSET_HIT_OUTSIDE = -1, UI2_INSET_HIT_CANCEL = -2 };
+#define UI2_INSET_X 21
+#define UI2_INSET_W 318
+#define UI2_INSET_ROW_H 52
+#define UI2_INSET_BOTTOM 404
+#define UI2_INSET_CANCEL_Y 416
+int ui2_inset_card_y(int nrows);  // 404 - 52 * nrows
+void ui2_inset_sheet_draw(const Ui2InsetSheet &s);
+// Hit test: >=0 row index inside the card, UI2_INSET_HIT_CANCEL on Cancel,
+// UI2_INSET_HIT_OUTSIDE anywhere else (above card, gap, outside).
+int ui2_inset_hit(const Ui2InsetSheet &s, int x, int y);
 // Thin scroll indicator while a list moves: 4 px wide at x=353, 60+ high,
 // 8A9098 at 60 %; caller hides it after 0.6 s.
 void ui2_scroll_thumb_draw(int y, int h);
@@ -470,6 +516,12 @@ void ui2_cover64_scale(const uint16_t *src64, uint16_t *dst, int size, int origi
 // ui2_pic_draw using its premade cover picture, stored at exact size).
 void ui2_cover_shadow_light_draw(int x, int y, int size);
 void ui2_cover_shadow_draw(int x, int y, int size);
+
+// Inset sheet helper for callers that build a row list with a head (row menu
+// song name): returns the card top for n action rows plus one optional head.
+static inline int ui2_inset_menu_top(int action_rows, bool head) {
+  return ui2_inset_card_y(action_rows + (head ? 1 : 0));
+}
 
 // ---------------------------------------------------------------------------
 // Round 14 hooks (now playing output sheet)

@@ -151,6 +151,10 @@ struct __attribute__((packed)) LibPriv {
   uint8_t ret_pending;     // navigation pushed from a row; waiting to return
   uint8_t ret_shown;       // child was really shown (not a cancelled push wait)
   uint8_t ret_active;      // fade running
+
+  // Letter tile opacity (UI3 7.3 #4): 1 while the list is moving (solid 255),
+  // 0 once it stands (alpha 214). Only used to dirty the frame on a change.
+  uint8_t tile_moving;
 };
 
 static_assert(sizeof(LibPriv) <= 1024, "LibPriv must fit Ui2Page::priv[1024]");
@@ -181,6 +185,16 @@ static void ret_record_nav(LibPriv &pv, int v) {
 static inline float row_fade_for(const LibPriv &pv, int v) {
   if (!pv.ret_active || pv.ret_row != v) return 0.0f;
   return pv.ret_fade;
+}
+
+// Letter tile rule (UI3 7.3 #4): solid 255 while the list moves (scroll
+// physics, a finger dragging, the grip or the index rail held), 214 once it
+// stands. Read by draw and update (update dirties the frame on a change).
+static bool tile_list_moving(const Ui2Page &page, const LibPriv &pv) {
+  const HaloList &hl = page.list.list;
+  const HaloFinger &f = halo_finger;
+  return hl.moving || hl.flinging || hl.back_on || page.rail_active ||
+         pv.grip_drag != 0 || (f.down && f.dragging);
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +597,7 @@ static void open_screen_list(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   pv.menu_arm = 0;
   pv.menu_item_kind = HUI_LIB_SONGS;
   pv.menu_v = -1;
+  pv.tile_moving = 0;
   ret_reset(pv);
 
   if (screen == UI2_SCR_MUSIC_MENU) {
@@ -1199,9 +1214,15 @@ static void menu_activate(Ui2App &app, Ui2Page &page, LibPriv &pv, int idx) {
   ui2_app_dirty(app);
 }
 
-// Menu geometry: n rows, header 44 high, rows 56, bottom 64 (UI2-SPEC row_menu).
-static int menu_sheet_top(int n) { return 480 - 64 - 56 * n - 44; }
-static int menu_rows_y(int n) { return menu_sheet_top(n) + 44; }
+// Inset card geometry (UI3 7.2): card x 21..338, 52 px rows, bottom at 404;
+// row 0 is the grey head (song/menu name), rows 1..n are the n actions.
+// Cancel is the separate card at y 416. ui2_inset_hit returns the card row
+// index, UI2_INSET_HIT_CANCEL on Cancel, UI2_INSET_HIT_OUTSIDE elsewhere.
+static int menu_hit(const LibPriv &pv, float xf, float yf) {
+  Ui2InsetSheet s;
+  s.nrows = menu_item_count(pv) + 1;
+  return ui2_inset_hit(s, (int)xf, (int)yf);
+}
 
 static void menu_update(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   HaloFinger &f = halo_finger;
@@ -1216,29 +1237,24 @@ static void menu_update(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     return;
   }
   const int n = menu_item_count(pv);
-  const int sheet_top = menu_sheet_top(n);
-  const int rows_y = menu_rows_y(n);
-  const int rows_end = rows_y + 56 * n;
   if (f.pressed && !f.owner) {
     pv.menu_arm = 0;
     pv.menu_sel = -1;
-    if (f.y0 >= (float)rows_y && f.y0 < (float)rows_end) {
-      int idx = (int)((f.y0 - (float)rows_y) / 56.0f);
-      if (idx >= 0 && idx < n) {
-        pv.menu_arm = idx + 1;
-        pv.menu_sel = idx;
-      }
-    } else if (f.y0 < (float)sheet_top || f.y0 >= 416.0f) {
+    const int hit = menu_hit(pv, f.x0, f.y0);
+    if (hit >= 1 && hit <= n) {
+      // Action i sits on card row i + 1; keep arm as action index + 1.
+      pv.menu_arm = hit;
+      pv.menu_sel = hit - 1;
+    } else {
+      // Head row 0 closes on tap like Cancel, outside and above the card.
       pv.menu_arm = 100;
     }
     if (pv.menu_arm) halo_finger_claim(&pv);
     ui2_app_dirty(app);
   } else if (f.down && f.owner == &pv) {
     if (pv.menu_arm >= 1 && pv.menu_arm <= n) {
-      int idx = (f.y >= (float)rows_y && f.y < (float)rows_end)
-                    ? (int)((f.y - (float)rows_y) / 56.0f)
-                    : -1;
-      pv.menu_sel = (idx >= 0 && idx < n) ? idx : -1;
+      const int hit = menu_hit(pv, f.x, f.y);
+      pv.menu_sel = (hit >= 1 && hit <= n) ? hit - 1 : -1;
     }
   }
   if (f.released && (f.owner == &pv || pv.menu_arm)) {
@@ -1249,9 +1265,8 @@ static void menu_update(Ui2App &app, Ui2Page &page, LibPriv &pv) {
         menu_close(pv);
         ui2_app_dirty(app);
       } else if (arm >= 1 && arm <= n) {
-        int idx = (f.y >= (float)rows_y && f.y < (float)rows_end)
-                      ? (int)((f.y - (float)rows_y) / 56.0f)
-                      : -1;
+        const int hit = menu_hit(pv, f.x, f.y);
+        const int idx = (hit >= 1 && hit <= n) ? hit - 1 : -1;
         if (idx == arm - 1) menu_activate(app, page, pv, idx);
         else ui2_app_dirty(app);
       }
@@ -1795,8 +1810,10 @@ static void draw_toolbar(LibPriv &pv, const char *left, const char *right, bool 
   const bool pleft = can_press && pv.press_btn == BTN_TOOL_LEFT;
   const bool pright = can_press && pv.press_btn == BTN_TOOL_RIGHT;
   ui2_tile_pic("strip_tool", 0, 32, 360, 52);
-  ui2_tool_button_draw(UI2_TOOL_SLATE, 8, 39, 100, left, pleft, 40);
-  ui2_tool_button_draw(right_blue ? UI2_TOOL_BLUE : UI2_TOOL_SLATE, 252, 39, 100, right, pright, 40);
+  // UI3 7.3 #9: two equal buttons x 8..172 and 188..352, 38 high at y 39.
+  ui2_button_draw(UI2_BTN_PLAYLIST, 8, 39, 164, left, pleft, 38);
+  ui2_button_draw(right_blue ? UI2_BTN_PLAYLIST_LIT : UI2_BTN_PLAYLIST, 188, 39, 164, right,
+                  pright, 38);
 }
 
 static bool strip_shown(int screen, int virtual_total, const LibPriv &pv, bool rail_active) {
@@ -2021,7 +2038,8 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     if (band_hits(32, HALO_H)) ui2_index_strip_draw();
     if ((page.rail_active || pv.force_rail) && band_hits(182, 330)) {
       char letter[2] = {page.rail_char ? page.rail_char : 'A', 0};
-      ui2_index_tile_draw(letter, true);
+      // UI3 7.3 #4: solid while the list moves, 84 % (214) once it stands.
+      ui2_index_tile_draw_a(letter, true, tile_list_moving(page, pv) ? 255 : 214);
     }
   }
   draw_scroll_thumb(page.list.list, pv, screen, strip);
@@ -2038,30 +2056,27 @@ static void draw_row_menu(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   (void)app;
   (void)page;
   // Darken the page copy (static overlay frame, 5-bit alpha blend) everywhere;
-  // the sheet only touches the bands it covers.
+  // the inset card only touches the bands it covers.
   ui2_fill_alpha(0, 0, HALO_W - 1, HALO_H - 1, 0x000000, 153);
   const int n = menu_item_count(pv);
-  const int sheet_top = menu_sheet_top(n);
-  const int rows_y = menu_rows_y(n);
-  if (band_hits(sheet_top, sheet_top + 44)) {
-    ui2_gradient_v(0, sheet_top, HALO_W - 1, sheet_top + 43, 0x4A4D52, 0x26282B);
-    ui2_fill_alpha(0, sheet_top, HALO_W - 1, sheet_top, 0xFFFFFF, 77);
-    ui2_text_style(UI2_TS_BUTTON, pv.menu_title, 180, sheet_top + 28, 1, 320);
-  }
+  Ui2SheetRow rows[7] = {};
+  char labels[6][128] = {};
+  rows[0].label = pv.menu_title;
+  rows[0].grey = true;
   for (int i = 0; i < n; i++) {
-    const int yy = rows_y + 56 * i;
-    if (!band_hits(yy, yy + 56)) continue;
-    ui2_tile_pic("sheet_row", 0, yy, 360, 56);
-    char label[128];
-    const char *txt = menu_item_label(pv, i, label, sizeof(label));
-    const bool sel = pv.menu_sel == i;
-    ui2_text_style(sel ? UI2_TS_ROW_BLUE : UI2_TS_ROW, txt, 20, yy + 35, 0, 270);
-    if (sel) ui2_pic_draw_name("check_blue", 322, yy + 16);
+    Ui2SheetRow &r = rows[i + 1];
+    r.label = menu_item_label(pv, i, labels[i], sizeof(labels[i]));
+    r.grey = false;
+    r.tick = false;
+    r.blue = pv.menu_sel == i;
+    r.busy_frame = -1;
   }
-  if (band_hits(416, HALO_H)) {
-    ui2_gradient_v(0, 416, HALO_W - 1, HALO_H - 1, 0x2C2E31, 0x0E0F10);
-    if (band_hits(424, 472)) ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", false, 48);
-  }
+  Ui2InsetSheet s;
+  s.rows = rows;
+  s.nrows = n + 1;
+  s.pressed_row = -1;
+  s.cancel_pressed = pv.menu_arm == 100;
+  ui2_inset_sheet_draw(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -2623,8 +2638,9 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
       } else if (screen == UI2_SCR_PLAYLIST_SONGS &&
                  (pv.toolbar || pv.edit_mode || pv.pick_mode)) {
         if (f.y0 < 84.0f) {
-          if (f.x0 < 120.0f) pv.press_btn = BTN_TOOL_LEFT;
-          else if (f.x0 >= 240.0f && f.x0 < 360.0f) pv.press_btn = BTN_TOOL_RIGHT;
+          // UI3 7.3 #9 strict button rects: x 8..172 left, 188..352 right.
+          if (f.x0 >= 8.0f && f.x0 < 172.0f) pv.press_btn = BTN_TOOL_LEFT;
+          else if (f.x0 >= 188.0f && f.x0 < 352.0f) pv.press_btn = BTN_TOOL_RIGHT;
         } else if (data_ok && virtual_total > 0) {
           int v = (int)floorf((f.y0 - sc) / 64.0f);
           if (v >= 0 && v < virtual_total) {
@@ -2650,8 +2666,9 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
           }
         }
       } else if (screen == UI2_SCR_PLAYLISTS && pv.toolbar && f.y0 < 84.0f) {
-        if (f.x0 < 120.0f) pv.press_btn = BTN_TOOL_LEFT;
-        else if (f.x0 >= 240.0f && f.x0 < 360.0f) pv.press_btn = BTN_TOOL_RIGHT;
+        // UI3 7.3 #9 strict button rects: x 8..172 left, 188..352 right.
+        if (f.x0 >= 8.0f && f.x0 < 172.0f) pv.press_btn = BTN_TOOL_LEFT;
+        else if (f.x0 >= 188.0f && f.x0 < 352.0f) pv.press_btn = BTN_TOOL_RIGHT;
       } else if (strip && f.x0 >= 328.0f && !is_search_screen(screen)) {
         if (halo_finger_claim(&pv)) {
           page.rail_active = true;
@@ -2748,6 +2765,14 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   if (page.list.list.moving || page.list.list.flinging || page.list.list.back_on) ui2_app_dirty(app);
+  // Letter tile solid <-> 84 %: dirty the frame when the moving state flips.
+  {
+    const bool tile_moving = tile_list_moving(page, pv);
+    if (tile_moving != (pv.tile_moving != 0)) {
+      pv.tile_moving = tile_moving ? 1 : 0;
+      ui2_app_dirty(app);
+    }
+  }
 
   // ---- pressed row visual (ui2_press_shown) ----
   int new_pressed = -1;

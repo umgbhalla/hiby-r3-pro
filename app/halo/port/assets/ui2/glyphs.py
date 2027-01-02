@@ -478,6 +478,13 @@ def shift_key():
     return '<path d="M50 10 L90 52 H68 V84 H32 V52 H10Z" fill="none" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>'
 
 
+def warning():
+    """Warning triangle with the exclamation mark cut out (UI3 7.3 #5)."""
+    body = ('<path d="M46.5 10 Q50 4 53.5 10 L93 79 Q97.5 87 88 87 H12 Q2.5 87 7 79Z"/>')
+    holes = rr(46.2, 31, 7.6, 27, 3.8) + circ(50, 73.2, 4.5)
+    return cut(body, holes, "warn")
+
+
 def magnifier():
     return ('<circle cx="42" cy="41" r="26.5" fill="none" stroke="#fff" stroke-width="9"/>'
             + line([(66, 65), (84, 83)], 14) + line([(60, 59), (66, 65)], 7, cap="butt")
@@ -553,7 +560,7 @@ CONTROLS = dict(play=play, pause=pause, next=next_, previous=previous, shuffle=s
                 speaker_1=lambda: speaker(1), speaker_2=lambda: speaker(2), speaker_3=lambda: speaker(3),
                 lock=lock_legacy, wifi_1=wifi_bars(1), wifi_2=wifi_bars(2), wifi_3=wifi_bars(3),
                 sun_small=sun(2), sun_big=sun(12), back=back, grip=grip, erase=erase, shift_key=shift_key,
-                magnifier=magnifier)
+                magnifier=magnifier, warning=warning)
 
 
 # Signs of the title bar on a field of 16 x 16 screen pixels: sharp, full pixel sizes.

@@ -43,14 +43,16 @@ static inline int alpha_to_5(int a255) {
   int a = (a255 * 32 + 127) / 255;
   return a < 0 ? 0 : a > 32 ? 32 : a;
 }
-// dst := dst*(32-a)/32 + floor(src*a/32), one multiply for dst, 5-bit alpha.
-static inline uint16_t blend565(uint16_t dst, uint16_t src, int a255) {
+// One multiply for each of the two, 5-bit alpha. The rounding follows the fixed 4x4 pattern of the screen (as ui2_draw.cpp):
+// rounded at one half, soft edges get coloured rings and a veil over a gradient shows its steps.
+static inline uint16_t blend565(uint16_t dst, uint16_t src, int a255, int x, int y) {
+  static const uint8_t kBayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
   const int a = alpha_to_5(a255);
   if (a <= 0) return dst;
   if (a >= 32) return src;
-  const uint32_t sp = ((spread565(src) * (uint32_t)a) >> 5) & UI2_SPREAD_M;
-  const uint32_t t = ((spread565(dst) * (uint32_t)(32 - a) + 0x02008010u) >> 5) & UI2_SPREAD_M;
-  return (uint16_t)(((t | (t >> 16)) + (sp | (sp >> 16))) & 0xFFFFu);
+  const uint32_t rnd = (uint32_t)((15 - kBayer[y & 3][x & 3]) * 2 + 1) * 0x00200801u;
+  const uint32_t t = ((spread565(src) * (uint32_t)a + spread565(dst) * (uint32_t)(32 - a) + rnd) >> 5) & UI2_SPREAD_M;
+  return (uint16_t)(t | (t >> 16));
 }
 
 // Cover fallback: 64 px cover enlarged with bilinear sampling and the fixed
@@ -96,10 +98,10 @@ void ui2_cover64_scale(const uint16_t *src64, uint16_t *dst, int size, int origi
       const uint16_t a = r0[x0], b = r0[x1], c = r1[x0], d = r1[x1];
       const int w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
       const int tot = den * den, half = tot / 2;
-      const int r = (((a >> 11) & 31) * 255 / 31 * w00 + (((b >> 11) & 31) * 255 / 31) * w01 +
+      const int r = ((((a >> 11) & 31) * 255 / 31) * w00 + (((b >> 11) & 31) * 255 / 31) * w01 +
                      (((c >> 11) & 31) * 255 / 31) * w10 + (((d >> 11) & 31) * 255 / 31) * w11 +
                      half) / tot;
-      const int g = (((a >> 5) & 63) * 255 / 63 * w00 + (((b >> 5) & 63) * 255 / 63) * w01 +
+      const int g = ((((a >> 5) & 63) * 255 / 63) * w00 + (((b >> 5) & 63) * 255 / 63) * w01 +
                      (((c >> 5) & 63) * 255 / 63) * w10 + (((d >> 5) & 63) * 255 / 63) * w11 +
                      half) / tot;
       const int bl = (((a & 31) * 255 / 31) * w00 + ((b & 31) * 255 / 31) * w01 +
@@ -129,7 +131,7 @@ void ui2_fill_alpha(int x0, int y0, int x1, int y1, uint32_t rgb, int alpha) {
   const uint16_t c = ui2_rgb565(rgb);
   for (int y = cy0; y <= cy1; y++) {
     uint16_t *row = halo_row(y);
-    for (int x = cx0; x <= cx1; x++) row[x] = blend565(row[x], c, alpha);
+    for (int x = cx0; x <= cx1; x++) row[x] = blend565(row[x], c, alpha, x, y);
   }
 }
 
@@ -158,10 +160,10 @@ static bool decode_pic_row(const Ui2Pic &p, int sr, uint16_t *sc, uint8_t *sa) {
 }
 
 // Write dest pixel with alpha ga (0..255) already combined with picture alpha.
-static inline void put_pixel(uint16_t *d, uint16_t c, int a) {
+static inline void put_pixel(uint16_t *d, uint16_t c, int a, int x, int y) {
   if (a <= 0) return;
   if (a >= 255) *d = c;
-  else *d = blend565(*d, c, a);
+  else *d = blend565(*d, c, a, x, y);
 }
 
 // Draw source region (sx0,sy0,w,h) at (dx,dy), clipped to [clip_x0..clip_x1] x
@@ -186,7 +188,7 @@ static void draw_pic_region(const Ui2Pic &p, int sx0, int sy0, int w, int h, int
       const int pa = sa[sx];
       if (pa <= 0) continue;
       const int A = alpha >= 255 ? pa : (pa * alpha + 127) / 255;
-      put_pixel(drow + dx + ix, sc[sx], A);
+      put_pixel(drow + dx + ix, sc[sx], A, dx + ix, dy + iy);
     }
   }
 }
@@ -256,6 +258,7 @@ static const struct {
     {"field", 20, 20, 21, 21},            {"cover_shadow", 30, 30, 34, 34},
     {"cover_shadow_light", 20, 20, 22, 22}, {"well", 18, 18, 24, 24},
     {"vtrack_dark", 12, 0, 10, 10},       {"vtrack_fill", 12, 0, 10, 10},
+    {"vtrack_fill_off", 12, 0, 10, 10},
     {"track_dark", 10, 10, 12, 0},        {"track_light", 10, 10, 12, 0},
     {"track_fill", 10, 10, 12, 0},        {"track_fill_white", 10, 10, 12, 0},
     {"silver_track", 7, 7, 14, 0},        {"silver_fill", 7, 7, 14, 0},
@@ -266,7 +269,8 @@ static const struct {
     {"btn_green", 18, 18, 48, 0},         {"btn_grey", 18, 18, 48, 0},
     {"btn_light", 18, 18, 48, 0},         {"btn_small", 18, 18, 42, 0},
     {"tool_slate", 18, 18, 40, 0},        {"tool_blue", 18, 18, 40, 0},
-    {"tool_red", 18, 18, 40, 0},          {"key_paper", 16, 16, 46, 0},
+    {"tool_red", 18, 18, 40, 0},          {"btn_playlist", 18, 18, 40, 0},
+    {"btn_playlist_lit", 18, 18, 40, 0},  {"key_paper", 16, 16, 46, 0},
     {"key_slate", 16, 16, 46, 0},
 };
 
@@ -295,7 +299,7 @@ bool ui2_nine_insets(const char *name, Ui2Insets *out) { return nine_insets_for(
 
 // Emit dest columns [dx0,dx1] (inclusive) mapped to source columns starting
 // at sx0, advancing by 1 and wrapping every `period` columns when period > 0.
-static void nine_emit(uint16_t *drow, int dx0, int dx1, int sx0, int period, int cx0, int cx1, const uint16_t *sc,
+static void nine_emit(uint16_t *drow, int y, int dx0, int dx1, int sx0, int period, int cx0, int cx1, const uint16_t *sc,
                       const uint8_t *sa, int ga) {
   const int a = imax(dx0, cx0), b = imin(dx1, cx1);
   if (a > b || b < cx0 || a > cx1) return;
@@ -321,14 +325,14 @@ static void nine_emit(uint16_t *drow, int dx0, int dx1, int sx0, int period, int
     for (int dx = a; dx <= b; dx++) {
       const int pa = sa[sx];
       if (pa >= 255) drow[dx] = sc[sx];
-      else if (pa > 0) drow[dx] = blend565(drow[dx], sc[sx], pa);
+      else if (pa > 0) drow[dx] = blend565(drow[dx], sc[sx], pa, dx, y);
       sx++;
       if (period > 0 && sx >= sx0 + period) sx = sx0;
     }
   } else {
     for (int dx = a; dx <= b; dx++) {
       const int pa = sa[sx];
-      if (pa > 0) put_pixel(drow + dx, sc[sx], (pa * ga + 127) / 255);
+      if (pa > 0) put_pixel(drow + dx, sc[sx], (pa * ga + 127) / 255, dx, y);
       sx++;
       if (period > 0 && sx >= sx0 + period) sx = sx0;
     }
@@ -367,12 +371,12 @@ void ui2_nine_pic(const Ui2Pic &p, const Ui2Insets &in, int x, int y, int w, int
     if (sr >= p.h) sr = p.h - 1;
     if (!decode_pic_row(p, sr, sc, sa)) continue;
     uint16_t *drow = halo_row(dy);
-    if (lt > 0) nine_emit(drow, x, left_dx1, 0, 0, cx0, cx1, sc, sa, ga);
+    if (lt > 0) nine_emit(drow, dy, x, left_dx1, 0, 0, cx0, cx1, sc, sa, ga);
     if (mid_dx0 <= mid_dx1 && rt >= 0) {
-      if (mw_eff > 0) nine_emit(drow, mid_dx0, mid_dx1, l, mw_eff, cx0, cx1, sc, sa, ga);
-      else nine_emit(drow, mid_dx0, mid_dx1, mid_sx, 1, cx0, cx1, sc, sa, ga);
+      if (mw_eff > 0) nine_emit(drow, dy, mid_dx0, mid_dx1, l, mw_eff, cx0, cx1, sc, sa, ga);
+      else nine_emit(drow, dy, mid_dx0, mid_dx1, mid_sx, 1, cx0, cx1, sc, sa, ga);
     }
-    if (rt > 0) nine_emit(drow, right_dx0, x + w - 1, p.w - rt, 0, cx0, cx1, sc, sa, ga);
+    if (rt > 0) nine_emit(drow, dy, right_dx0, x + w - 1, p.w - rt, 0, cx0, cx1, sc, sa, ga);
   }
 }
 
@@ -654,7 +658,7 @@ static int draw_text_style_impl(Ui2TextStyle st, const char *s, int x, int basel
             if (!v) continue;
             const int dist = fx1 - xx + 1;  // px from right edge
             const int A = cut && dist < 18 ? lut[v] * dist / 18 : lut[v];
-            if (A > 0) put_pixel(drow + xx, c565, A);
+            if (A > 0) put_pixel(drow + xx, c565, A, xx, yy);
           }
         }
       }
@@ -964,6 +968,8 @@ const char *ui2_button_sprite(Ui2ButtonKind kind, bool pressed) {
     case UI2_BTN_NAVY: return pressed ? "btn_navy_down" : "btn_navy";
     case UI2_BTN_BLACK: return pressed ? "btn_black_down" : "btn_black";
     case UI2_BTN_SMALL: return pressed ? "btn_small_down" : "btn_small";
+    case UI2_BTN_PLAYLIST: return pressed ? "btn_playlist_down" : "btn_playlist";
+    case UI2_BTN_PLAYLIST_LIT: return pressed ? "btn_playlist_lit_down" : "btn_playlist_lit";
     default: return "btn_slate";
   }
 }
@@ -1022,6 +1028,27 @@ void ui2_key_draw(Ui2KeyKind kind, int x, int y, int w, int h, bool pressed) {
 void ui2_switch_draw(int x, int y, bool on, bool with_label) {
   if (!band_hits_y(y, y + UI2_SWITCH_H - 1) || x > band_x1() || x + UI2_SWITCH_W - 1 < band_x0()) return;
   ui2_pic_draw_name(on ? "switch_on" : "switch_off", x, y);
+  if (!with_label) return;
+  if (on) ui2_text_style(UI2_TS_SWITCH_ON, "ON", x + 20, y + 22, 1, 40);
+  else ui2_text_style(UI2_TS_SWITCH_OFF, "OFF", x + 41, y + 22, 1, 40);
+}
+
+void ui2_switch_draw_anim(int x, int y, bool on, float knob_t, bool with_label) {
+  if (!band_hits_y(y, y + UI2_SWITCH_H - 1) || x > band_x1() || x + UI2_SWITCH_W - 1 < band_x0()) return;
+  const float t = fclamp(knob_t, 0.0f, 1.0f);
+  // Resting target states keep the shipped switch_on/off pictures.
+  if ((on && t >= 0.999f) || (!on && t <= 0.001f)) {
+    ui2_switch_draw(x, y, on, with_label);
+    return;
+  }
+  if (!widget_pic("switch_track_on") || !widget_pic("switch_track_off") || !widget_pic("switch_knob")) {
+    ui2_switch_draw(x, y, on, with_label);
+    return;
+  }
+  ui2_pic_draw_name(on ? "switch_track_on" : "switch_track_off", x, y);
+  // Knob visible box 20 wide: off x = x+1, on x = x+41 (travel 40 px).
+  const int kx = (int)lroundf(1.0f + 40.0f * t);
+  ui2_pic_draw_name("switch_knob", x + kx - 2, y);
   if (!with_label) return;
   if (on) ui2_text_style(UI2_TS_SWITCH_ON, "ON", x + 20, y + 22, 1, 40);
   else ui2_text_style(UI2_TS_SWITCH_OFF, "OFF", x + 41, y + 22, 1, 40);
@@ -1319,7 +1346,7 @@ void ui2_toast_draw(const Ui2ToastSpec &t) {
   int face_x, face_y, face_w, start_x, text_x, max_w;
   toast_layout(t, face_x, face_y, face_w, start_x, text_x, max_w);
   ui2_nine_a("toast", face_x - 16, t.y, face_w + 32, 80, ga);
-  if (t.show_check) ui2_pic_draw_name_a("toast_check", start_x, face_y + 8, ga);
+  if (t.show_check) ui2_pic_draw_name_a(t.error ? "toast_error" : "toast_check", start_x, face_y + 8, ga);
   if (t.text && *t.text)
     ui2_text_style_a(UI2_TS_BUTTON, t.text, text_x, face_y + 30, 0, max_w, ga / 255.0f);
 }
@@ -1369,11 +1396,150 @@ int ui2_index_y_from_row(int row, int rows) {
   return UI2_BAR_H + (r * 448) / rows;
 }
 
+void ui2_index_tile_draw_a(const char *letter, bool visible, int alpha) {
+  if (!visible || alpha <= 0) return;
+  if (!band_hits_y(182, 182 + 115) || 16 > band_x1() || 16 + 115 < band_x0()) return;
+  if (alpha >= 255) ui2_pic_draw_name("index_tile", 16, 182);
+  else ui2_pic_draw_name_a("index_tile", 16, 182, alpha);
+  if (letter && *letter)
+    ui2_text_style_a(UI2_TS_TILE, letter, 74, 263, 1, 108, (float)alpha / 255.0f);
+}
+
 void ui2_index_tile_draw(const char *letter, bool visible) {
-  if (!visible) return;
-  if (!band_hits_y(182, 329) || 106 > band_x1() || 253 < band_x0()) return;
-  ui2_pic_draw_name("index_tile", 106, 182);
-  if (letter && *letter) ui2_text_style(UI2_TS_TILE, letter, 180, 279, 1, 348);
+  ui2_index_tile_draw_a(letter, visible, 255);
+}
+
+// ---------------------------------------------------------------------------
+// Inset card sheet (UI3 7.2)
+// ---------------------------------------------------------------------------
+int ui2_inset_card_y(int nrows) {
+  if (nrows < 1) nrows = 1;
+  if (nrows > 7) nrows = 7;
+  return UI2_INSET_BOTTOM - UI2_INSET_ROW_H * nrows;
+}
+
+static inline uint16_t inset_pack565(int r, int g, int b, int x, int y) {
+  static const uint8_t kBay[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  if (r < 0) r = 0; else if (r > 255) r = 255;
+  if (g < 0) g = 0; else if (g > 255) g = 255;
+  if (b < 0) b = 0; else if (b > 255) b = 255;
+  const int B = kBay[y & 3][x & 3];
+  const int t = ((2 * B + 1) * 255) / 32;
+  int r5 = (r * 31 + t) / 255;
+  int g6 = (g * 63 + t) / 255;
+  int b5 = (b * 31 + t) / 255;
+  if (r5 > 31) r5 = 31;
+  if (g6 > 63) g6 = 63;
+  if (b5 > 31) b5 = 31;
+  return HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+}
+
+static int inset_rrect_inset(int ly, int h, int r) {
+  if (r <= 0 || (ly >= r && ly < h - r)) return 0;
+  const float dy = (ly < r) ? (float)(r - ly) - 0.5f : (float)(ly - (h - r - 1)) + 0.5f;
+  const float sq = (float)(r * r) - dy * dy;
+  const float dx = sq > 0.0f ? sqrtf(sq) : 0.0f;
+  int ins = (int)ceilf((float)r - dx - 0.5f);
+  if (ins < 0) ins = 0;
+  if (ins > r) ins = r;
+  return ins;
+}
+
+void ui2_inset_sheet_draw(const Ui2InsetSheet &s) {
+  int n = s.nrows;
+  if (!s.rows || n < 1) return;
+  if (n > 7) n = 7;
+  const int x = UI2_INSET_X, w = UI2_INSET_W, rh = UI2_INSET_ROW_H;
+  const int top = ui2_inset_card_y(n);
+  const int h = rh * n;
+  // Card gradient FAFAFA -> B7B7B7 over all rows, radius 10, edge 8C8C8C.
+  if (band_hits_y(top, top + h - 1) && x <= band_x1() && x + w - 1 >= band_x0()) {
+    const int den = h > 1 ? h - 1 : 1;
+    for (int ly = 0; ly < h; ly++) {
+      const int sy = top + ly;
+      if (sy < band_y0() || sy > band_y1()) continue;
+      const int r = 250 + ((183 - 250) * ly + den / 2) / den;
+      const int g = 250 + ((183 - 250) * ly + den / 2) / den;
+      const int b = 250 + ((183 - 250) * ly + den / 2) / den;
+      const int ins = inset_rrect_inset(ly, h, 10);
+      const int sx0 = imax(x + ins, band_x0());
+      const int sx1 = imin(x + w - 1 - ins, band_x1());
+      if (sx0 > sx1) continue;
+      uint16_t *row = halo_row(sy);
+      for (int sx = sx0; sx <= sx1; sx++) {
+        const int lx = sx - x;
+        if (lx == ins || lx == w - 1 - ins) row[sx] = halo_565(0x8C8C8Cu);
+        else row[sx] = inset_pack565(r, g, b, sx, sy);
+      }
+    }
+    // Row separators ACACAC (bottom line) + E2E2E2 (next row top), x 22..337.
+    for (int i = 1; i < n; i++) {
+      const int y = top + i * rh;
+      if (band_hits_y(y - 1, y)) {
+        if (y - 1 >= band_y0() && y - 1 <= band_y1()) ui2_fill(22, y - 1, 337, y - 1, 0xACACACu);
+        if (y >= band_y0() && y <= band_y1()) ui2_fill(22, y, 337, y, 0xE2E2E2u);
+      }
+    }
+  }
+  // Row labels and ticks/spinners.
+  for (int i = 0; i < n; i++) {
+    const int y = top + i * rh;
+    if (!band_hits_y(y, y + rh - 1)) continue;
+    const Ui2SheetRow &r = s.rows[i];
+    if (r.label && r.label[0]) {
+      Ui2TextStyle ts = UI2_TS_ROW;
+      if (r.grey) ts = UI2_TS_ROW_OFF;
+      else if (r.blue || s.pressed_row == i) ts = UI2_TS_ROW_BLUE;
+      ui2_text_style(ts, r.label, 180, y + 33, 1, 230);
+    }
+    if (r.busy_frame >= 0) {
+      char bn[24];
+      snprintf(bn, sizeof(bn), "busy_%d", r.busy_frame % 12 < 0 ? 0 : r.busy_frame % 12);
+      ui2_pic_draw_name(bn, 300, y + 12);
+    } else if (r.tick) {
+      ui2_pic_draw_name("check_black", 300, y + 12);
+    }
+  }
+  // Cancel card: gradient 626262->2A2A2A (top half), step 000000->1A1A1A.
+  const int cy = UI2_INSET_CANCEL_Y;
+  if (band_hits_y(cy, cy + rh - 1) && x <= band_x1() && x + w - 1 >= band_x0()) {
+    for (int ly = 0; ly < rh; ly++) {
+      const int sy = cy + ly;
+      if (sy < band_y0() || sy > band_y1()) continue;
+      int rr, gg, bb;
+      if (ly < 26) {
+        const int t = ly;
+        rr = 0x62 + ((0x2A - 0x62) * t) / 26;
+        gg = rr; bb = rr;
+      } else {
+        const int t = ly - 26;
+        rr = (0x1A * t) / 26; gg = rr; bb = rr;
+      }
+      const int ins = inset_rrect_inset(ly, rh, 10);
+      const int sx0 = imax(x + ins, band_x0());
+      const int sx1 = imin(x + w - 1 - ins, band_x1());
+      if (sx0 > sx1) continue;
+      uint16_t *row = halo_row(sy);
+      for (int sx = sx0; sx <= sx1; sx++) {
+        const int lx = sx - x;
+        if (lx == ins || lx == w - 1 - ins) row[sx] = halo_565(0x000000u);
+        else row[sx] = inset_pack565(rr, gg, bb, sx, sy);
+      }
+    }
+    ui2_text_style(UI2_TS_BUTTON, "Cancel", 180, 448, 1, 230);
+  }
+  (void)s.cancel_pressed;
+}
+
+int ui2_inset_hit(const Ui2InsetSheet &s, int x, int y) {
+  int n = s.nrows;
+  if (n < 1) n = 1;
+  if (n > 7) n = 7;
+  if (x < UI2_INSET_X || x >= UI2_INSET_X + UI2_INSET_W) return UI2_INSET_HIT_OUTSIDE;
+  const int top = ui2_inset_card_y(n);
+  if (y >= top && y < UI2_INSET_BOTTOM) return (y - top) / UI2_INSET_ROW_H;
+  if (y >= UI2_INSET_CANCEL_Y && y < UI2_INSET_CANCEL_Y + UI2_INSET_ROW_H) return UI2_INSET_HIT_CANCEL;
+  return UI2_INSET_HIT_OUTSIDE;
 }
 
 void ui2_scroll_thumb_draw(int y, int h) {

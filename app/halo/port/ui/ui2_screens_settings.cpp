@@ -78,6 +78,10 @@ struct RowSpec {
   int title_dy = 0;
   const char *lock = nullptr;
   const char *wifi = nullptr;
+  // UI3 7.3 #8: inline switch knob slide (0..1 knob position, target state).
+  bool sw_anim = false;
+  bool sw_on = false;
+  float sw_t = 0.0f;
   char sub_buf[192] = {0};
   void set_sub(const char *v) {
     copy_str(sub_buf, sizeof(sub_buf), v);
@@ -175,6 +179,12 @@ struct SState {
   float fade_t = 0.0f;
   bool fade_active = false;
 
+  // Inline switch knob slide (UI3 7.3 #8): 8 frames (~130 ms) after a toggle.
+  // sw_frame is -1 at rest, 0..8 while sliding toward sw_on.
+  char sw_key[32] = {0};
+  bool sw_on = false;
+  int8_t sw_frame = -1;
+
   // Horizontal slider / brightness slider.
   Ui2SliderDrag sdrag{};
   bool slider_held = false;
@@ -250,6 +260,12 @@ int page_slot(Ui2Page &p) {
 
 SState &state_of(Ui2Page &p) { return g_states[page_slot(p)]; }
 ViewSnap &snap_of(Ui2Page &p) { return g_snaps[page_slot(p)]; }
+const SState &cstate_of(const Ui2Page &p) {
+  Ui2App &a = ui2_app();
+  int idx = (int)(&p - &a.pages[0]);
+  if (idx < 0 || idx > UI2_MAX_DEPTH) idx = 0;
+  return g_states[idx];
+}
 
 const float kReturnFadeSec = 0.300f;
 
@@ -369,9 +385,6 @@ char g_wifi_ssid[33] = {0};
 
 // Fixed list viewport (UI2-SPEC bluetooth / wifi): card_white 4,139 352x200,
 // rows y=143/207/271 (3 visible); bottom cards stay fixed at y=342.
-const int kListCardX = 4;
-const int kListCardY = 139;
-const int kListCardW = 352;
 const int kListCardH = 200;
 const int kListRowY = 143;
 const int kListRowH = 64;
@@ -430,14 +443,33 @@ void list_drag_update(Ui2App &app, SState &st, const HaloFinger &f, bool press_i
 int g_screen_off_choice = 2;
 bool g_local_prefs_loaded = false;
 
-const char *const kScreenOffOpts[5] = {"Off", "After 15 seconds", "After 30 seconds",
-                                       "After 1 minute", "After 5 minutes"};
+const char *const kScreenOffOpts[5] = {"Never", "15 s", "30 s", "1 min", "5 min"};
 const int kScreenOffMs[5] = {0, 15000, 30000, 60000, 300000};
 
 // Read by ui3_shade.cpp, which has the same numbers and defaults.
 const char *const kIdleScreenOpts[4] = {"Off", "Cover", "Clock", "Wall"};
 int g_idle_screen_choice = 1;
 int g_time_on_wake = 0, g_charge_clock = 0;
+
+// UI3 4.2: the Screen Off row shows halo_system_get_idle()'s off_ms in the
+// list words (known values exact; anything else readable in s / min).
+void screen_off_text(uint32_t off_ms, char *out, size_t n) {
+  switch (off_ms) {
+    case 0: copy_str(out, n, "Never"); return;
+    case 15000: copy_str(out, n, "15 s"); return;
+    case 30000: copy_str(out, n, "30 s"); return;
+    case 60000: copy_str(out, n, "1 min"); return;
+    case 300000: copy_str(out, n, "5 min"); return;
+    default: break;
+  }
+  if (off_ms < 60000)
+    snprintf(out, n, "%u s", (unsigned)((off_ms + 500u) / 1000u));
+  else if (off_ms % 60000u == 0)
+    snprintf(out, n, "%u min", (unsigned)(off_ms / 60000u));
+  else
+    snprintf(out, n, "%u min %u s", (unsigned)(off_ms / 60000u),
+             (unsigned)((off_ms % 60000u) / 1000u));
+}
 
 void load_local_prefs() {
   if (g_local_prefs_loaded) return;
@@ -487,12 +519,6 @@ bool scroll_move(SState &st, HaloFinger &f, float max_scroll) {
 int sscroll(const SState &st) { return sscroll_of(st.scroll); }
 
 // Row index of a card group at scrolled row y (groups use row_y - scroll + i*64).
-int group_hit(int x, int y, int first_row_y, int nrows, int scroll) {
-  if (x < 8 || x >= 352) return -1;
-  const int top = first_row_y - scroll;
-  if (y < top || y >= top + nrows * 64) return -1;
-  return (y - top) / 64;
-}
 
 inline int band_y0() { return hb.y < 0 ? 0 : hb.y; }
 inline int band_y1() {
@@ -541,7 +567,7 @@ int end_max_w(int end, int override_w) {
 void draw_row_content(int yy, const RowSpec &r) {
   const bool has_sub = r.sub && r.sub[0];
   const int max_w = end_max_w(r.end, r.max_w);
-  const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 40));
+  const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 39));
   const bool pressed = r.pressed && !r.disabled;
   const bool ret_fade = r.sel_fade >= 0.0f && !r.disabled;
   if (ret_fade && band_touches(yy, UI2_ROW_H)) ui2_row_selected(yy, r.sel_fade, false);
@@ -568,7 +594,12 @@ void draw_row_content(int yy, const RowSpec &r) {
       if (!r.disabled && band_touches(yy + 22, 20)) ui2_row_arrow(328, yy + 22, pressed);
       break;
     case END_SWITCH:
-      draw_switch_at(280, yy + 14, r.on, r.disabled);
+      if (r.disabled)
+        draw_switch_at(280, yy + 14, r.on, true);
+      else if (r.sw_anim)
+        ui2_switch_draw_anim(280, yy + 14, r.sw_on, r.sw_t, true);
+      else
+        draw_switch_at(280, yy + 14, r.on, false);
       break;
     case END_CHECK:
       if (r.selected && !r.disabled && band_touches(yy + 20, 24))
@@ -583,60 +614,6 @@ void draw_row_content(int yy, const RowSpec &r) {
       break;
     default:
       break;
-  }
-}
-
-template <typename F>
-void card_group(int y, int n, F fill) {
-  if (n <= 0) return;
-  const int top = y - 4;
-  const int bottom = top + n * 64 + 8;
-  if (bottom <= 0 || top >= HALO_H) return;
-  if (!band_touches(top, bottom - top)) return;
-  ui2_card_draw(y, n);
-  for (int i = 0; i < n - 1; i++) {
-    const int ly = y + i * 64;
-    if (band_touches(ly + 63, 1)) ui2_card_line(ly);
-  }
-  for (int i = 0; i < n; i++) {
-    const int yy = y + i * 64;
-    if (!band_touches(yy, 64)) continue;
-    RowSpec r;
-    fill(i, r);
-    if (r.pressed && !r.disabled) ui2_card_selected_rect(4, yy - 4, 352, 72);
-    draw_row_content(yy, r);
-  }
-}
-
-void draw_fixed_list_card(const ViewSnap &v, int n, int top, int pressed_row, const SState &st) {
-  if (band_touches(kListCardY, kListCardH))
-    ui2_nine("card_white", kListCardX, kListCardY, kListCardW, kListCardH);
-  int visible = n < kListRows ? n : kListRows;
-  if (visible < 1) visible = 1;
-  for (int i = 0; i + 1 < visible; i++) {
-    const int ly = kListRowY + i * kListRowH;
-    if (band_touches(ly + 63, 1)) ui2_card_line(ly);
-  }
-  for (int i = 0; i < visible; i++) {
-    const int yy = kListRowY + i * kListRowH;
-    if (!band_touches(yy, kListRowH)) continue;
-    const int actual = top + i;
-    if (actual < 0 || 1 + actual >= (int)v.rows_n) continue;
-    RowSpec r;
-    row_to_spec(v.rows[1 + actual], r, pressed_row == 10 + actual, &st, 10 + actual);
-    if (r.pressed && !r.disabled) ui2_card_selected_rect(4, yy - 4, 352, 72);
-    draw_row_content(yy, r);
-  }
-  if (n > kListRows) {
-    const int track_y = kListRowY;
-    const int track_h = kListRows * kListRowH;
-    int thumb_h = track_h * kListRows / n;
-    if (thumb_h < 24) thumb_h = 24;
-    const int max_top = n - kListRows;
-    int thumb_y = track_y;
-    if (max_top > 0) thumb_y += (track_h - thumb_h) * top / max_top;
-    if (band_touches(thumb_y, thumb_h))
-      ui2_fill_alpha(349, thumb_y, 351, thumb_y + thumb_h - 1, UI2_COL_TRACK_SCROLL, 153);
   }
 }
 
@@ -667,8 +644,8 @@ void draw_tool(Ui2ToolKind kind, int x, int y, int w, int h, const char *label, 
 }
 
 void draw_foot(const char *l1, const char *l2, int base) {
-  if (l1 && l1[0] && band_text(base)) ui2_text_style(UI2_TS_NOTE, l1, 180, base, 1, 336);
-  if (l2 && l2[0] && band_text(base + 19)) ui2_text_style(UI2_TS_NOTE, l2, 180, base + 19, 1, 336);
+  if (l1 && l1[0] && band_text(base)) ui2_text_style(UI2_TS_NOTE, l1, 180, base, 1, 328);
+  if (l2 && l2[0] && band_text(base + 19)) ui2_text_style(UI2_TS_NOTE, l2, 180, base + 19, 1, 328);
 }
 
 int wrap_note(const char *txt, char *l1, size_t n1, char *l2, size_t n2) {
@@ -679,8 +656,243 @@ int wrap_note(const char *txt, char *l1, size_t n1, char *l2, size_t n2) {
     copy_str(l1, n1, txt);
     return l2[0] ? 2 : 1;
   }
-  ui2_wrap_text(*f, txt, 336.0f, l1, n1, l2, n2);
+  ui2_wrap_text(*f, txt, 328.0f, l1, n1, l2, n2);
   return l2[0] ? 2 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// UI3 4.1: one group-list model and engine for settings pages.
+// A page declares its cards and row keys once in build_page_model(); drawing
+// (group_list_draw) and hit-testing (group_list_hit) both run from that same
+// model, so moving a row is one line of layout text.
+// ---------------------------------------------------------------------------
+enum { SET_MODEL_MAX_ROWS = 16, SET_MODEL_MAX_CARDS = 6, SET_KEY_MAX = 32 };
+
+struct ModelRow {
+  char key[SET_KEY_MAX];
+  int16_t snap;  // ViewSnap.rows index (-1 none)
+  int16_t id;    // page action id (-1 none)
+  int16_t y;     // unscrolled row top
+  int16_t card;
+  int16_t idx;
+};
+
+struct ModelCard {
+  const char *head = nullptr;
+  const char *foot1 = nullptr;
+  const char *foot2 = nullptr;
+  int16_t y = 0;
+  int16_t n = 0;
+  int16_t row0 = 0;
+  int16_t head_y = -1;
+  int16_t foot_y = -1;
+  int16_t foot_lines = 0;
+  int16_t fixed_h = 0;
+};
+
+struct PageModel {
+  ModelRow rows[SET_MODEL_MAX_ROWS];
+  ModelCard cards[SET_MODEL_MAX_CARDS];
+  int nrows = 0;
+  int ncards = 0;
+  int bottom = 0;
+  int trailing_y = 0;
+};
+
+void build_page_model(const Ui2Page &page, const ViewSnap &v, const SState &st, PageModel &m);
+
+int model_card(PageModel &m, int y, const char *head = nullptr, int head_y = -1, int fixed_h = 0) {
+  if (m.ncards >= SET_MODEL_MAX_CARDS) return SET_MODEL_MAX_CARDS - 1;
+  ModelCard &c = m.cards[m.ncards];
+  c = ModelCard{};
+  c.y = (int16_t)y;
+  c.head = head;
+  c.head_y = (int16_t)head_y;
+  c.fixed_h = (int16_t)fixed_h;
+  c.row0 = (int16_t)m.nrows;
+  return m.ncards++;
+}
+
+ModelRow *model_row(PageModel &m, int ci, const char *key, int snap, int id) {
+  if (ci < 0 || ci >= m.ncards || m.nrows >= SET_MODEL_MAX_ROWS) return nullptr;
+  ModelCard &c = m.cards[ci];
+  ModelRow &r = m.rows[m.nrows];
+  r = ModelRow{};
+  copy_str(r.key, sizeof(r.key), key ? key : "");
+  r.snap = (int16_t)snap;
+  r.id = (int16_t)id;
+  r.y = (int16_t)(c.y + c.n * 64);
+  r.card = (int16_t)ci;
+  r.idx = c.n;
+  c.n++;
+  return &m.rows[m.nrows++];
+}
+
+void model_card_foot(ModelCard &c, int lines, const char *f1, const char *f2) {
+  if (lines < 0) lines = 0;
+  if (lines > 2) lines = 2;
+  c.foot_lines = (int16_t)lines;
+  if (lines > 0) {
+    c.foot_y = (int16_t)(c.y + c.n * 64 + 4 + 28);
+    c.foot1 = f1;
+    c.foot2 = lines > 1 ? f2 : nullptr;
+  }
+}
+
+void setting_row_key(char *out, size_t n, const char *base, int idx) {
+  snprintf(out, n, "%s/%d", base, idx);
+}
+void setting_row_key_suffix(char *out, size_t n, const char *base, const char *suffix) {
+  snprintf(out, n, "%s/%s", base, suffix);
+}
+
+const char *setting_key_name(uint8_t id) {
+  switch (id) {
+    case HUI_SET_EQ_ON: return "eq_on";
+    case HUI_SET_EQ_PRESET: return "eq_preset";
+    case HUI_SET_DSD_MODE: return "dsd_mode";
+    case HUI_SET_GAIN: return "gain";
+    case HUI_SET_DAC_FILTER: return "dac_filter";
+    case HUI_SET_BALANCE: return "balance";
+    case HUI_SET_VOLUME_MAX: return "volume_max";
+    case HUI_SET_GAPLESS: return "gapless";
+    case HUI_SET_REPLAYGAIN: return "replaygain";
+    case HUI_SET_SHUFFLE: return "shuffle";
+    case HUI_SET_REPEAT: return "repeat";
+    case HUI_SET_USB_MODE: return "usb_mode";
+    case HUI_SET_BT_ON: return "bt_on";
+    case HUI_SET_BT_CODEC: return "bt_codec";
+    case HUI_SET_WIFI_ON: return "wifi_on";
+    case HUI_SET_SLEEP_TIMER: return "sleep_timer";
+    case HUI_SET_LANGUAGE: return "language";
+    case HUI_SET_SCAN_AUTO: return "scan_auto";
+    case HUI_SET_RESUME: return "resume";
+    case HUI_SET_UNPLUG_PAUSE: return "unplug_pause";
+    case HUI_SET_FOLDER_SKIP: return "folder_skip";
+    case HUI_SET_KEYS_SCREEN_OFF: return "keys_screen_off";
+    case HUI_SET_HEADSET_KEYS: return "headset_keys";
+    case HUI_SET_IDLE_OFF_MIN: return "idle_off_min";
+    case HUI_SET_LED: return "led";
+    case HUI_SET_CLOCK_24H: return "clock_24h";
+    case HUI_SET_TZ_MINUTES: return "tz_minutes";
+    case HUI_SET_AIRPLAY_ON: return "airplay_on";
+    case HUI_SET_DLNA_ON: return "dlna_on";
+    case HUI_SET_WIDTH: return "width";
+    case HUI_SET_SPEED: return "speed";
+    case HUI_SET_FADE_MS: return "fade_ms";
+    case HUI_SET_TONE_ON: return "tone_on";
+    case HUI_SET_TONE_0: return "tone_temperature";
+    case HUI_SET_TONE_1: return "tone_deep_bass";
+    case HUI_SET_TONE_2: return "tone_bass";
+    case HUI_SET_TONE_3: return "tone_thickness";
+    case HUI_SET_TONE_4: return "tone_vocal";
+    case HUI_SET_TONE_5: return "tone_female";
+    case HUI_SET_TONE_6: return "tone_sibilance_low";
+    case HUI_SET_TONE_7: return "tone_sibilance_high";
+    case HUI_SET_TONE_8: return "tone_impulse";
+    case HUI_SET_TONE_9: return "tone_air";
+    default: return "setting";
+  }
+}
+
+void slug_key(char *out, size_t n, const char *prefix, const char *label) {
+  if (!n) return;
+  size_t p = 0;
+  for (const char *q = prefix; q && *q && p + 1 < n; q++) out[p++] = *q;
+  if (p + 1 < n) out[p++] = '/';
+  for (const char *q = label; q && *q && p + 1 < n; q++) {
+    unsigned char c = (unsigned char)*q;
+    if (c >= 'A' && c <= 'Z') out[p++] = (char)(c - 'A' + 'a');
+    else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out[p++] = (char)c;
+    else if (p > 0 && out[p - 1] != '_' && out[p - 1] != '/') out[p++] = '_';
+  }
+  while (p > 0 && (out[p - 1] == '_' || out[p - 1] == '/')) p--;
+  out[p] = 0;
+}
+
+// ---- switch 8-frame slide (UI3 7.3 #8) ------------------------------------
+void switch_anim_start(SState &st, const char *key, bool target_on) {
+  copy_str(st.sw_key, sizeof(st.sw_key), key ? key : "");
+  st.sw_on = target_on;
+  st.sw_frame = 0;
+}
+void switch_anim_update(Ui2App &app, SState &st, float dt) {
+  if (st.sw_frame < 0) return;
+  if (dt <= 0.0f) return;
+  if (st.sw_frame >= 8) {
+    st.sw_frame = -1;  // frame 8 already drew the exact rest picture; no dirty
+    return;
+  }
+  st.sw_frame++;
+  ui2_app_dirty(app);
+}
+bool switch_anim_t(const SState &st, const char *key, bool *on, float *t) {
+  if (st.sw_frame < 0 || strcmp(st.sw_key, key) != 0) return false;
+  if (on) *on = st.sw_on;
+  if (t) *t = st.sw_on ? (float)st.sw_frame / 8.0f : 1.0f - (float)st.sw_frame / 8.0f;
+  return true;
+}
+void switch_anim_row(Ui2Page &page, int id, bool target_on) {
+  SState &st = state_of(page);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  for (int i = 0; i < m.nrows; i++) {
+    if (m.rows[i].id == id) {
+      switch_anim_start(st, m.rows[i].key, target_on);
+      return;
+    }
+  }
+}
+
+// Footnote shown per card (centre 180, note style, max 328, one per card).
+template <typename F>
+void group_list_draw(const PageModel &m, int scroll, const SState &st, const F &fill) {
+  for (int ci = 0; ci < m.ncards; ci++) {
+    const ModelCard &mc = m.cards[ci];
+    const int y = (int)mc.y - scroll;
+    const int h = mc.fixed_h > 0 ? mc.fixed_h : mc.n * 64 + 8;
+    const int top = y - 4;
+    if (band_touches(top, h)) {
+      if (mc.fixed_h > 0)
+        ui2_nine("card_white", 4, y - 4, 352, mc.fixed_h);
+      else
+        ui2_card_draw(y, mc.n);
+      for (int i = 0; i + 1 < mc.n; i++) {
+        const int ly = y + i * 64;
+        if (band_touches(ly + 63, 1)) ui2_card_line(ly);
+      }
+    }
+    if (mc.head && mc.head[0] && band_text(mc.head_y - scroll))
+      ui2_text_style(UI2_TS_HEAD, mc.head, 16, mc.head_y - scroll, 0, 300);
+    for (int i = 0; i < mc.n; i++) {
+      const int ri = mc.row0 + i;
+      if (ri >= m.nrows) break;
+      const ModelRow &mr = m.rows[ri];
+      const int yy = (int)mr.y - scroll;
+      if (!band_touches(yy, UI2_ROW_H)) continue;
+      RowSpec r;
+      fill(mr, r);
+      if (r.end == END_SWITCH && !r.disabled && st.sw_frame >= 0 &&
+          strcmp(st.sw_key, mr.key) == 0) {
+        r.sw_anim = true;
+        r.sw_on = st.sw_on;
+        r.sw_t = st.sw_on ? (float)st.sw_frame / 8.0f : 1.0f - (float)st.sw_frame / 8.0f;
+      }
+      if (r.pressed && !r.disabled) ui2_card_selected_rect(4, yy - 4, 352, 72);
+      draw_row_content(yy, r);
+    }
+    if (mc.foot_lines > 0 && mc.foot_y >= 0)
+      draw_foot(mc.foot1, mc.foot2, (int)mc.foot_y - scroll);
+  }
+}
+
+const ModelRow *group_list_hit(const PageModel &m, int x, int y, int scroll) {
+  if (x < 8 || x >= 352) return nullptr;
+  for (int i = 0; i < m.nrows; i++) {
+    const int yy = (int)m.rows[i].y - scroll;
+    if (y >= yy && y < yy + 64) return &m.rows[i];
+  }
+  return nullptr;
 }
 
 // Choice-page foot lines description.
@@ -967,11 +1179,6 @@ void cancel_scan_state(Ui2App &app) {
 // ---------------------------------------------------------------------------
 // Settings top grouped page
 // ---------------------------------------------------------------------------
-int settings_top_bottom() {
-  // Last card row at y=446, card bottom 514, plus bottom padding.
-  return 526;
-}
-
 void refresh_settings_top(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
   v.rows_n = 7;
@@ -1059,22 +1266,13 @@ void draw_settings_top(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-
-  // Card 1: Bluetooth, Wi-Fi.
-  card_group(40 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
-  });
-
-  // Card 2: Sound, Screen and Sleep, Library, General.
-  card_group(179 - s, 4, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i, &st, 2 + i);
-  });
-
-  // Card 3: Switch Off (single row; no second line centres at +40).
-  card_group(446 - s, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[6], r, st.pressed_row == 6, &st, 6);
-    if (app.power_err_rc != 0) {
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
+    if (mr.snap == 6 && app.power_err_rc != 0) {
       r.disabled = true;
       r.sub = "Unavailable";
     }
@@ -1085,7 +1283,9 @@ void update_settings_top(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  st.max_scroll = (float)(settings_top_bottom() - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   const bool moved = scroll_move(st, f, st.max_scroll);
@@ -1097,16 +1297,8 @@ void update_settings_top(Ui2App &app, Ui2Page &page, float dt) {
   const int s = sscroll(st);
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    int g = group_hit((int)f.x0, (int)f.y0, 40 - s, 2, 0);
-    if (g >= 0) hit = g;
-    if (hit < 0) {
-      g = group_hit((int)f.x0, (int)f.y0, 179 - s, 4, 0);
-      if (g >= 0) hit = 2 + g;
-    }
-    if (hit < 0) {
-      g = group_hit((int)f.x0, (int)f.y0, 446 - s, 1, 0);
-      if (g >= 0) hit = 6;
-    }
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -1174,11 +1366,6 @@ void fade_value_text(int v, char *out, size_t n) {
     copy_str(out, n, "Off");
   else
     snprintf(out, n, "%d ms", v);
-}
-
-int sound_bottom() {
-  // g3 at 521 with 5 rows: card top 517, height 328, bottom 845 + pad.
-  return 857;
 }
 
 void refresh_sound(Ui2App &app) {
@@ -1370,26 +1557,22 @@ void draw_sound_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  static const int gy[4] = {40, 243, 446, 521};
-  static const int gn[4] = {3, 3, 1, 5};
-  static const int gbase[4] = {0, 3, 6, 7};
-  for (int g = 0; g < 4; g++) {
-    const int y = gy[g] - s;
-    // The group guard avoids touching rows outside the current band entirely.
-    if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
-    card_group(y, gn[g], [&](int j, RowSpec &r) {
-      int i = gbase[g] + j;
-      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
-    });
-  }
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
+  });
 }
 
 void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  st.max_scroll = (float)(sound_bottom() - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -1397,19 +1580,10 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   const int s = sscroll(st);
-  static const int gy[4] = {40, 243, 446, 521};
-  static const int gn[4] = {3, 3, 1, 5};
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    int base = 0;
-    for (int g = 0; g < 4; g++) {
-      int h = group_hit((int)f.x0, (int)f.y0, gy[g] - s, gn[g], 0);
-      if (h >= 0) {
-        hit = base + h;
-        break;
-      }
-      base += gn[g];
-    }
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -1450,7 +1624,10 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
           nav_row_push(page, i, UI2_SCR_BALANCE, nullptr, true);
         } else if (action == ACT_GAPLESS) {
           int32_t cur = hui_setting_get(HUI_SET_GAPLESS);
-          ui2_apply_setting(app, HUI_SET_GAPLESS, cur ? 0 : 1);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, HUI_SET_GAPLESS, nv);
+          switch_anim_row(page, i, nv != 0);
         } else if (action == ACT_REPLAYGAIN) {
           nav_row_push(page, i, UI2_SCR_REPLAYGAIN, nullptr, true);
         } else if (action == ACT_DSD) {
@@ -1504,10 +1681,6 @@ void draw_brightness_card(const Ui2App &app, int s) {
   }
 }
 
-int screen_sleep_bottom() {
-  // Third card at row_y 495 with 5 rows: card bottom 819 + pad.
-  return 831;
-}
 
 void player_off_value_text(const Ui2App &app, char *out, size_t n) {
   if (!hui_get_setting_def(HUI_SET_IDLE_OFF_MIN) ||
@@ -1546,7 +1719,12 @@ void refresh_sleep(Ui2App &app) {
     RowSnap &r = v.rows[0];
     row_init(r, "Screen Off");
     r.end = END_ARROW;
-    row_sub(r, kScreenOffOpts[iclamp(g_screen_off_choice, 0, 4)]);
+    uint32_t dim_ms = 0, off_ms = 0, stby_ms = 0;
+    uint8_t dim_level = 0;
+    halo_system_get_idle(&dim_ms, &off_ms, &stby_ms, &dim_level);
+    char soff[24];
+    screen_off_text(off_ms, soff, sizeof(soff));
+    row_sub(r, soff);
   }
   {
     RowSnap &r = v.rows[1];
@@ -1610,16 +1788,11 @@ void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
   if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Brightness", 16, 62 - s, 0, 300);
   draw_brightness_card(app, s);
   if (band_text(166 - s)) ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166 - s, 0, 300);
-  card_group(177 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
-  });
-  card_group(316 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i, &st, 2 + i);
-  });
-  if (band_text(484 - s)) ui2_text_style(UI2_TS_HEAD, "Clock and idle page", 16, 484 - s, 0, 300);
-  card_group(495 - s, 5, [&](int i, RowSpec &r) {
-    const int id = i == 0 ? 8 : 3 + i;  // Wallpaper, Clock Face, Time On Wake, Idle Screen, Clock While Charging
-    row_to_spec(v.rows[id], r, st.pressed_row == id, &st, id);
+  PageModel m;
+  build_page_model(page, v, st, m);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
 }
 
@@ -1679,7 +1852,9 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
   load_local_prefs();
-  st.max_scroll = (float)(screen_sleep_bottom() - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
 
@@ -1701,13 +1876,8 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
   const int s = sscroll(st);
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    int h = group_hit((int)f.x0, (int)f.y0, 177 - s, 2, 0);
-    if (h >= 0) hit = h;
-    else {
-      h = group_hit((int)f.x0, (int)f.y0, 316 - s, 2, 0);
-      if (h >= 0) hit = 2 + h;
-      else if ((h = group_hit((int)f.x0, (int)f.y0, 495 - s, 5, 0)) >= 0) hit = h == 0 ? 8 : 3 + h;
-    }
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -1724,6 +1894,7 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
       } else if (row == 5) {
         g_time_on_wake = !g_time_on_wake;
         halo_prefs_put_i32("display/time_on_wake", g_time_on_wake);
+        switch_anim_row(page, row, g_time_on_wake != 0);
       } else if (row == 6) {
         Ui2Launch l;
         l.mode = SM_IDLE_SCREEN;
@@ -1732,6 +1903,7 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
       } else if (row == 7) {
         g_charge_clock = !g_charge_clock;
         halo_prefs_put_i32("display/charge_clock", g_charge_clock);
+        switch_anim_row(page, row, g_charge_clock != 0);
       } else if (row == 0) {
         Ui2Launch l;
         l.mode = SM_SCREEN_OFF;
@@ -1751,7 +1923,9 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
         if (!ui2_setting_force_disabled(app, HUI_SET_LED)) {
           int32_t cur = hui_setting_get(HUI_SET_LED);
           if (cur == HUI_VALUE_INVALID) cur = 0;
-          ui2_apply_setting(app, HUI_SET_LED, cur ? 0 : 1);
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, HUI_SET_LED, nv);
+          switch_anim_row(page, row, nv != 0);
         }
       }
       ui2_app_dirty(app);
@@ -1779,10 +1953,12 @@ void draw_local_choice(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  const int row_y = 40 - s;
-  card_group(row_y, v.rows_n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
 }
 
@@ -1790,8 +1966,9 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
   (void)opts;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  const float content_bottom = (float)(40 + n * 64 + 4 + 12);
-  st.max_scroll = content_bottom - 480.0f;
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -1800,8 +1977,10 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
   }
   const int s = sscroll(st);
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f)
-    hit = group_hit((int)f.x0, (int)f.y0, 40 - s, n, 0);
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
+  }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
     ui2_app_dirty(app);
@@ -1835,8 +2014,6 @@ void update_local_choice(Ui2App &app, Ui2Page &page, const char *const *opts, in
 // ---------------------------------------------------------------------------
 // Library (Settings subpage info_page)
 // ---------------------------------------------------------------------------
-int library_info_bottom() { return 448; }
-
 void refresh_library(Ui2App &app, bool storage_only) {
   ViewSnap &v = g_snap_tmp;
   if (storage_only) v.flags |= VF_STORAGE_ONLY;
@@ -1973,48 +2150,28 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
   const bool storage_page = (v.flags & VF_STORAGE_ONLY) != 0;
-  if (storage_page && (v.flags & VF_UNAVAIL)) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, -1);
-    });
-    return;
-  }
-
-  // Memory card section.
-  if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Memory card", 16, 62 - s, 0, 300);
-  const int cy = 73 - s;
-  if (band_touches(cy - 4, 200)) {
-    ui2_card_draw(cy, 3);
-    if (band_touches(cy + 63, 1)) ui2_card_line(cy);
-    if (band_touches(cy + 127, 1)) ui2_card_line(cy + 64);
-  }
-  const int meter_y = cy + 24;
-  if (band_touches(meter_y, 16)) {
-    ui2_nine("meter", 20, meter_y, 320, 16);
-    if (v.meter_fillw > 0) ui2_nine("meter_fill", 20, meter_y, v.meter_fillw, 16);
-  }
-  if (band_touches(cy + 64, 64)) {
-    RowSpec r1;
-    row_to_spec(v.rows[0], r1, false, &st, -1);
-    draw_row_content(cy + 64, r1);
-  }
-  if (band_touches(cy + 128, 64)) {
-    RowSpec r2;
-    row_to_spec(v.rows[1], r2, false, &st, -1);
-    draw_row_content(cy + 128, r2);
-  }
-  const int after_card = 73 + 3 * 64 + 4;
-
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) {
+      // Memory-card meter row (first 64 px of the card): draw the bar only.
+      const int yy = (int)mr.y - s;
+      if (band_touches(yy + 24, 16)) {
+        ui2_nine("meter", 20, yy + 24, 320, 16);
+        if (v.meter_fillw > 0) ui2_nine("meter_fill", 20, yy + 24, v.meter_fillw, 16);
+      }
+      r.title = nullptr;
+      r.sub = nullptr;
+      return;
+    }
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
+  });
+  if (storage_page && (v.flags & VF_UNAVAIL)) return;
   if (!storage_page) {
-    // Automatic Scan switch row.
-    const int ay = 276 - s;
-    card_group(ay, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[2], r, st.pressed_row == 0, &st, 0);
-    });
-    // Buttons Scan Now / Eject Card.
-    const int by = 352 - s;
+    // Buttons Scan Now / Eject Card below the cards model.
+    const int by = m.trailing_y - s;
     if (band_touches(by, 48)) {
       const bool scan_pressed = st.pressed_item == 0;
       const bool eject_pressed = st.pressed_item == 1;
@@ -2025,28 +2182,8 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
       else
         draw_disabled_btn(UI2_BTN_SLATE, 184, by, 168, 48, "Eject Card");
     }
-    if (v.l1[0] && band_text(426 - s))
-      ui2_text_style(UI2_TS_NOTE, v.l1, 180, 426 - s, 1, 336);
-  } else {
-    // Storage catalogue screen: below the memory card show USB disk / internal.
-    int cursor = after_card;
-    // USB disk section.
-    if (band_text(cursor + 28 - s)) ui2_text_style(UI2_TS_HEAD, "USB disk", 16, cursor + 28 - s, 0, 300);
-    const int uy = cursor + 38 - s;
-    card_group(uy, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[3], r, false, &st, -1);
-    });
-    cursor = cursor + 38 + 64 + 4;
-    // Internal storage section.
-    if (band_text(cursor + 28 - s))
-      ui2_text_style(UI2_TS_HEAD, "Internal storage", 16, cursor + 28 - s, 0, 300);
-    const int iy = cursor + 38 - s;
-    card_group(iy, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[4], r, false, &st, -1);
-    });
-    cursor = cursor + 38 + 64 + 4;
-    if (v.l2[0] && band_text(cursor + 24 - s))
-      ui2_text_style(UI2_TS_NOTE, v.l2, 180, cursor + 24 - s, 1, 336);
+    if (v.l1[0] && band_text(m.trailing_y + 48 + 26 - s))
+      ui2_text_style(UI2_TS_NOTE, v.l1, 180, m.trailing_y + 48 + 26 - s, 1, 328);
   }
 }
 
@@ -2054,7 +2191,9 @@ void update_library_info(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  const int bottom = (page.screen == UI2_SCR_STORAGE) ? 536 : library_info_bottom();
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  const int bottom = m.bottom;
   st.max_scroll = (float)(bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
@@ -2071,15 +2210,15 @@ void update_library_info(Ui2App &app, Ui2Page &page, float dt) {
     return;
   }
   const int s = sscroll(st);
-  const int ax = 276 - s;
-  const int by = 352 - s;
+  const int by = m.trailing_y - s;
   hui_storage_info si;
   memset(&si, 0, sizeof(si));
   if (app.caps.storage_info) hui_get_storage(&si);
   const bool eject_ok = app.caps.storage_info && app.caps.card_sd && si.sd_present;
   int hit_row = -1, hit_item = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, ax, 1, 0) == 0) hit_row = 0;
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit_row = mr->id;
     if (f.y0 >= by && f.y0 < by + 60) {
       if (f.x0 >= 4 && f.x0 < 180) hit_item = 0;
       else if (f.x0 >= 180 && f.x0 < 356 && eject_ok) hit_item = 1;
@@ -2115,10 +2254,6 @@ void update_library_info(Ui2App &app, Ui2Page &page, float dt) {
 // ---------------------------------------------------------------------------
 // General subpage
 // ---------------------------------------------------------------------------
-int general_bottom() {
-  // Second card at row_y 691 with 2 rows: card bottom 691+128+4=823 + pad.
-  return 835;
-}
 
 void refresh_general(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
@@ -2224,42 +2359,40 @@ void draw_general_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  static const int gy[2] = {40, 691};
-  static const int gn[2] = {10, 2};
-  static const int gb[2] = {0, 10};
-  for (int g = 0; g < 2; g++) {
-    const int y = gy[g] - s;
-    if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
-    card_group(y, gn[g], [&](int j, RowSpec &r) {
-      int i = gb[g] + j;
-      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
-      if (i == 10) {
-        if (app.reset_err_rc != 0) {
-          r.disabled = true;
-          r.sub = "Unavailable";
-        } else {
-          r.disabled = false;
-          r.sub = nullptr;
-        }
-      } else if (i == 11) {
-        if (app.reboot_err_rc != 0) {
-          r.disabled = true;
-          r.sub = "Unavailable";
-        } else {
-          r.disabled = false;
-          r.sub = nullptr;
-        }
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    const int i = mr.snap;
+    row_to_spec(v.rows[i], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
+    if (i == 10) {
+      if (app.reset_err_rc != 0) {
+        r.disabled = true;
+        r.sub = "Unavailable";
+      } else {
+        r.disabled = false;
+        r.sub = nullptr;
       }
-    });
-  }
+    } else if (i == 11) {
+      if (app.reboot_err_rc != 0) {
+        r.disabled = true;
+        r.sub = "Unavailable";
+      } else {
+        r.disabled = false;
+        r.sub = nullptr;
+      }
+    }
+  });
 }
 
 void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  st.max_scroll = (float)(general_bottom() - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -2267,18 +2400,10 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
     ui2_app_dirty(app);
   }
   const int s = sscroll(st);
-  static const int gy[2] = {40, 691};
-  static const int gn[2] = {10, 2};
-  static const int gb[2] = {0, 10};
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    for (int g = 0; g < 2; g++) {
-      int h = group_hit((int)f.x0, (int)f.y0, gy[g] - s, gn[g], 0);
-      if (h >= 0) {
-        hit = gb[g] + h;
-        break;
-      }
-    }
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -2301,7 +2426,9 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
           uint8_t id = toggle_ids[i - 2];
           int32_t cur = hui_setting_get(id);
           if (cur == HUI_VALUE_INVALID) cur = 0;
-          ui2_apply_setting(app, id, cur ? 0 : 1);
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, id, nv);
+          switch_anim_row(page, i, nv != 0);
         } else if (i == 6) {
           if (!ui2_setting_force_disabled(app, HUI_SET_RESUME)) {
             Ui2Launch l;
@@ -2347,16 +2474,6 @@ bool choice_info(const Ui2App &app, uint8_t setting, ChoiceInfo &ci) {
   return ci.def != nullptr;
 }
 
-int choice_bottom(const Ui2App &app, uint8_t setting) {
-  ChoiceInfo ci;
-  if (!choice_info(app, setting, ci)) return 200;
-  int rows = ci.disabled ? 1 : (ci.n > 0 ? ci.n : 1);
-  int bottom = 40 + rows * 64 + 4;
-  char l1[96], l2[96];
-  int nl = choice_foot_lines(setting, app, l1, sizeof(l1), l2, sizeof(l2));
-  if (nl > 0) bottom += 24 + (nl - 1) * 19 + 12;
-  return bottom + 12;
-}
 
 void refresh_choice(Ui2App &app, uint8_t setting) {
   ViewSnap &v = g_snap_tmp;
@@ -2415,29 +2532,15 @@ void draw_choice_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  if (v.flags & VF_UNAVAIL) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    return;
-  }
-  if (v.flags & VF_DIS) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    if (v.foot_lines > 0) draw_foot(v.l1, v.l2, (40 + 64 + 4) + 24 - s);
-    return;
-  }
-  const int rows = v.rows_n > 0 ? v.rows_n : 1;
-  card_group(40 - s, rows, [&](int i, RowSpec &r) {
-    if (i >= rows) return;
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, !(v.flags & (VF_UNAVAIL | VF_DIS)) && mr.id >= 0 &&
+                                      st.pressed_row == mr.id,
+                &st, mr.id);
   });
-  if (v.foot_lines > 0) {
-    const int foot_base = (40 + rows * 64 + 4) + 24 - s;
-    draw_foot(v.l1, v.l2, foot_base);
-  }
 }
 
 void update_choice_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
@@ -2452,7 +2555,9 @@ void update_choice_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
     }
     return;
   }
-  st.max_scroll = (float)(choice_bottom(app, setting) - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -2461,8 +2566,10 @@ void update_choice_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
   }
   const int s = sscroll(st);
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f)
-    hit = group_hit((int)f.x0, (int)f.y0, 40 - s, ci.n, 0);
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
+  }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
     ui2_app_dirty(app);
@@ -2513,20 +2620,26 @@ void draw_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
-  card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
+  PageModel m;
+  build_page_model(page, v, st, m);
+  group_list_draw(m, 0, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
-  if (v.foot_lines > 0) draw_foot(v.l1, v.l2, 40 + 64 + 4 + 24);
 }
 
 void update_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
   scroll_press(st, f);
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && f.y0 >= 44.0f)
-    hit = group_hit((int)f.x0, (int)f.y0, 40, 1, 0);
+  if (f.down && !f.dragging && !f.owner && f.y0 >= 44.0f) {
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+    if (mr && mr->id >= 0) hit = mr->id;
+  }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
     ui2_app_dirty(app);
@@ -2538,7 +2651,9 @@ void update_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting, float dt) {
       if (was && !ui2_setting_force_disabled(app, setting)) {
         int32_t cur = hui_setting_get(setting);
         if (cur == HUI_VALUE_INVALID) cur = 0;
-        ui2_apply_setting(app, setting, cur ? 0 : 1);
+        const int32_t nv = cur ? 0 : 1;
+        ui2_apply_setting(app, setting, nv);
+        switch_anim_start(st, setting_key_name(setting), nv != 0);
         ui2_refresh_playback(app);
       }
       ui2_app_dirty(app);
@@ -2891,10 +3006,6 @@ void draw_slider_screen(Ui2App &app, Ui2Page &page) {
 // ---------------------------------------------------------------------------
 // Listening Sliders (tone_on + 10 tone sliders; round 12 SM_TONE page)
 // ---------------------------------------------------------------------------
-int tone_bottom() {
-  // 11 rows in one card at y=40: card bottom + foot padding.
-  return 40 + 11 * 64 + 4 + 12;
-}
 
 void refresh_tone(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
@@ -2932,10 +3043,12 @@ void draw_tone_page(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  const int n = v.rows_n > 0 ? v.rows_n : 1;
-  card_group(40 - s, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
 }
 
@@ -2943,7 +3056,9 @@ void update_tone_page(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  st.max_scroll = (float)(tone_bottom() - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -2954,8 +3069,10 @@ void update_tone_page(Ui2App &app, Ui2Page &page, float dt) {
   const ViewSnap &v = snap_of(page);
   const int n = v.rows_n > 0 ? v.rows_n : 1;
   int hit = -1;
-  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f)
-    hit = group_hit((int)f.x0, (int)f.y0, 40 - s, n, 0);
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
+  }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
     ui2_app_dirty(app);
@@ -2968,7 +3085,9 @@ void update_tone_page(Ui2App &app, Ui2Page &page, float dt) {
         if (i == 0) {
           int32_t cur = hui_setting_get(HUI_SET_TONE_ON);
           if (cur == HUI_VALUE_INVALID) cur = 0;
-          ui2_apply_setting(app, HUI_SET_TONE_ON, cur ? 0 : 1);
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, HUI_SET_TONE_ON, nv);
+          switch_anim_start(st, "tone_on", nv != 0);
         } else if (i >= 1 && i <= 10) {
           const uint8_t id = (uint8_t)(HUI_SET_TONE_0 + (i - 1));
           if (!ui2_setting_force_disabled(app, id)) {
@@ -3045,7 +3164,13 @@ void draw_eq_normal(Ui2App &app, Ui2Page &page) {
       // Fit "Pre -12.0 dB" (the old 90 px limit clipped at -10 dB and below).
       if (show_pre) ui2_text_style(UI2_TS_SUB_DARK, v.pre, 264, 92, 2, 140);
     }
-    draw_switch_at(278, 56, (v.flags & VF_EQ_ON) != 0, (v.flags & VF_EQ_DIS) != 0);
+    const bool sw_dis = (v.flags & VF_EQ_DIS) != 0;
+    bool anim_on = false;
+    float anim_t = 0.0f;
+    if (!sw_dis && switch_anim_t(st, "eq_on", &anim_on, &anim_t))
+      ui2_switch_draw_anim(278, 56, anim_on, anim_t, true);
+    else
+      draw_switch_at(278, 56, (v.flags & VF_EQ_ON) != 0, sw_dis);
   }
 
   // Grid (same calls/order as ui2_eq_grid_draw(), band-guarded).
@@ -3065,14 +3190,20 @@ void draw_eq_normal(Ui2App &app, Ui2Page &page) {
   static const char *const kBandLabels[HUI_EQ_BANDS] = {"31", "62", "125", "250", "500",
                                                         "1k", "2k", "4k",  "8k",  "16k"};
   if (band_touches(134, 274)) {
+    const bool eq_on = (v.flags & VF_EQ_ON) != 0;
     for (int i = 0; i < HUI_EQ_BANDS; i++) {
       float db = (float)v.eq_vals[i] / 10.0f;
       Ui2EqBandGeom g = ui2_eq_band_geom(i, db);
       if (band_touches(g.track_y, g.track_h))
         ui2_nine("vtrack_dark", g.track_x, g.track_y, g.track_w, g.track_h);
       if (g.has_fill && band_touches(g.fill_y, g.fill_h))
-        ui2_nine("vtrack_fill", g.fill_x, g.fill_y, g.fill_w, g.fill_h);
-      if (band_touches(g.knob_y, g.knob_h)) ui2_pic_draw_name("knob_small", g.knob_x, g.knob_y);
+        ui2_nine(eq_on ? "vtrack_fill" : "vtrack_fill_off", g.fill_x, g.fill_y, g.fill_w, g.fill_h);
+      if (band_touches(g.knob_y, g.knob_h)) {
+        if (eq_on)
+          ui2_pic_draw_name("knob_small", g.knob_x, g.knob_y);
+        else
+          ui2_pic_draw_name_a("knob_small", g.knob_x, g.knob_y, 153);
+      }
       if (band_text(398)) ui2_text_style(UI2_TS_SCALE, kBandLabels[i], 56 + 31 * i, 398, 1, 32);
     }
   }
@@ -3159,7 +3290,10 @@ void update_eq_normal(Ui2App &app, Ui2Page &page, float dt) {
       if (st.pressed_extra == 1) {
         if (!eq_dis) {
           int32_t cur = hui_setting_get(HUI_SET_EQ_ON);
-          ui2_apply_setting(app, HUI_SET_EQ_ON, cur ? 0 : 1);
+          if (cur == HUI_VALUE_INVALID) cur = 0;
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, HUI_SET_EQ_ON, nv);
+          switch_anim_start(st, "eq_on", nv != 0);
           ui2_app_dirty(app);
         }
       } else if (st.pressed_item == 0) {
@@ -3300,16 +3434,16 @@ void draw_confirm_choice(Ui2App &app, Ui2Page &page) {
   if (band_text(110))
     ui2_text_style(UI2_TS_HEAD, is_usb ? "When plugged into a computer" : "Gain", 16, 110, 0, 300);
 
-  const int row_y = 121;
-  const int n = v.rows_n;
-  card_group(row_y, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, false, &st, i);
+  PageModel m;
+  build_page_model(page, v, st, m);
+  group_list_draw(m, 0, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, false, &st, mr.id);
     if (!(v.flags & VF_CF_WHOLE_DIS)) {
-      r.selected = st.sel == i && !r.disabled;
+      r.selected = st.sel == mr.id && !r.disabled;
       r.blue = r.selected;
     }
   });
-  if (v.foot_lines > 0) draw_foot(v.l1, v.l2, 340);
 }
 
 void update_confirm_choice(Ui2App &app, Ui2Page &page, float dt) {
@@ -3365,8 +3499,12 @@ void update_confirm_choice(Ui2App &app, Ui2Page &page, float dt) {
       }
       // Option row tap (y >= 117).
       if (!whole_dis && d && st.sel >= 0) {
-        int click = group_hit((int)f.x0, (int)f.y0, 121, (int)d->option_count, 0);
-        if (click >= 0 && confirm_choice_available(app, setting, click)) {
+        PageModel m;
+        build_page_model(page, snap_of(page), st, m);
+        const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+        int click = mr ? (int)mr->id : -1;
+        if (click >= 0 && click < (int)d->option_count &&
+            confirm_choice_available(app, setting, click)) {
           st.sel = click;
         }
       }
@@ -3517,34 +3655,30 @@ void draw_bt_screen(Ui2App &app, Ui2Page &page) {
     return;
   }
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const bool is_detail = (v.flags & VF_BT_DETAIL) != 0;
-  if (!is_detail && !(v.flags & VF_BT_AVAIL)) {
-    card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    return;
-  }
-  if (is_detail) {
-    card_group(40, 3, [&](int i, RowSpec &r) {
-      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
-    });
-    return;
-  }
-
-  card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
+  const bool avail = (v.flags & VF_BT_AVAIL) != 0;
+  group_list_draw(m, 0, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
-  if (!(v.flags & VF_BT_ON)) return;  // radio off: header/switch only
-  if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132, 0, 200);
-  if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 84, 115);
-  const int dev_n = v.list_n > 0 ? v.list_n : 1;
-  const int top = list_top_for(st, dev_n);
-  draw_fixed_list_card(v, dev_n, top, st.pressed_row, st);
-  // Fixed Sound Quality card 4,342 352x72 (row y 346) and footer baseline 434.
-  card_group(kBottomCardRowY, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[1 + dev_n], r, st.pressed_row == 5, &st, 5);
-  });
-  if (band_text(434)) ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, 434, 1, 336);
+  if (!is_detail && avail && (v.flags & VF_BT_ON)) {
+    if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 84, 115);
+    const int dev_n = v.list_n > 0 ? v.list_n : 1;
+    if (dev_n > kListRows) {
+      const int top = list_top_for(st, dev_n);
+      const int track_y = kListRowY;
+      const int track_h = kListRows * kListRowH;
+      int thumb_h = track_h * kListRows / dev_n;
+      if (thumb_h < 24) thumb_h = 24;
+      const int max_top = dev_n - kListRows;
+      int thumb_y = track_y;
+      if (max_top > 0) thumb_y += (track_h - thumb_h) * top / max_top;
+      if (band_touches(thumb_y, thumb_h))
+        ui2_fill_alpha(349, thumb_y, 351, thumb_y + thumb_h - 1, UI2_COL_TRACK_SCROLL, 153);
+    }
+  }
 }
 
 void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
@@ -3568,10 +3702,10 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   if (mode == 1) {
     // Device detail page.
     if (f.pressed && !f.owner && f.y0 >= 44.0f) {
-      if (f.y0 >= 40 && f.y0 < 40 + 3 * 64) {
-        int h = group_hit((int)f.x0, (int)f.y0, 40, 3, 0);
-        if (h >= 0) st.pressed_row = h;
-      }
+      PageModel m;
+      build_page_model(page, snap_of(page), st, m);
+      const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+      if (mr && mr->id >= 0) st.pressed_row = mr->id;
     }
     if (f.released) {
       if (f.tap && !f.owner && st.pressed_row >= 0) {
@@ -3637,17 +3771,11 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.list_drag_active &&
       f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40, 1, 0) == 0)
-      hit = 0;
-    else if (bt_on) {
-      const int top = list_top_for(st, dev_n);
-      int dh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
-      if (dh >= 0 && g_bt_n > 0) {
-        const int actual = top + dh;
-        if (actual >= 0 && actual < g_bt_n) hit = 10 + actual;
-      }
-      if (hit < 0 && group_hit((int)f.x0, (int)f.y0, kBottomCardRowY, 1, 0) == 0) hit = 5;
-    }
+    PageModel m;
+    build_page_model(page, snap_of(page), st, m);
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+    if (mr && mr->id >= 0) hit = mr->id;
+    if (hit >= 10 && !(bt_on && g_bt_n > 0)) hit = -1;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -3661,6 +3789,7 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
         bool next = !cur_on;
         hui_bt_enable(next ? 1 : 0);
         if (!ui2_setting_force_disabled(app, HUI_SET_BT_ON)) hui_setting_set(HUI_SET_BT_ON, next ? 1 : 0);
+        switch_anim_start(st, "bt/header", next);
         if (next) {
           int rc = hui_bt_scan(1);
           bt_result_toast(app, rc);
@@ -3833,26 +3962,30 @@ void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
-  if (!(v.flags & VF_WIFI_AVAIL)) {
-    card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    return;
+  PageModel m;
+  build_page_model(page, v, st, m);
+  group_list_draw(m, 0, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r,
+                !(v.flags & VF_WIFI_AVAIL) ? false : (mr.id >= 0 && st.pressed_row == mr.id),
+                &st, mr.id);
+  });
+  if ((v.flags & VF_WIFI_AVAIL) && (v.flags & VF_WIFI_ON)) {
+    if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 92, 115);
+    const int net_n = v.list_n > 0 ? v.list_n : 1;
+    if (net_n > kListRows) {
+      const int top = list_top_for(st, net_n);
+      const int track_y = kListRowY;
+      const int track_h = kListRows * kListRowH;
+      int thumb_h = track_h * kListRows / net_n;
+      if (thumb_h < 24) thumb_h = 24;
+      const int max_top = net_n - kListRows;
+      int thumb_y = track_y;
+      if (max_top > 0) thumb_y += (track_h - thumb_h) * top / max_top;
+      if (band_touches(thumb_y, thumb_h))
+        ui2_fill_alpha(349, thumb_y, 351, thumb_y + thumb_h - 1, UI2_COL_TRACK_SCROLL, 153);
+    }
   }
-  card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
-  });
-  if (!(v.flags & VF_WIFI_ON)) return;  // radio off: header/switch only
-  if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132, 0, 220);
-  if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 92, 115);
-  const int net_n = v.list_n > 0 ? v.list_n : 1;
-  const int top = list_top_for(st, net_n);
-  draw_fixed_list_card(v, net_n, top, st.pressed_row, st);
-  // Fixed AirPlay / DLNA card 4,342 352x136 (rows y=346 and y=410).
-  const int sw_base = 1 + net_n;
-  card_group(kBottomCardRowY, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[sw_base + i], r, st.pressed_row == 5 + i, &st, 5 + i);
-  });
 }
 
 void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
@@ -3889,20 +4022,11 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.list_drag_active &&
       f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, 40, 1, 0) == 0)
-      hit = 0;
-    else if (wifi_on) {
-      const int top = list_top_for(st, net_n);
-      int nh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
-      if (nh >= 0 && g_wifi_n > 0) {
-        const int actual = top + nh;
-        if (actual >= 0 && actual < g_wifi_n) hit = 10 + actual;
-      }
-      if (hit < 0) {
-        int sh = group_hit((int)f.x0, (int)f.y0, kBottomCardRowY, 2, 0);
-        if (sh >= 0) hit = 5 + sh;
-      }
-    }
+    PageModel m;
+    build_page_model(page, snap_of(page), st, m);
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+    if (mr && mr->id >= 0) hit = mr->id;
+    if (hit >= 10 && !(wifi_on && g_wifi_n > 0)) hit = -1;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -3916,6 +4040,7 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
         bool next = !on;
         hui_wifi_enable(next ? 1 : 0);
         if (!ui2_setting_force_disabled(app, HUI_SET_WIFI_ON)) hui_setting_set(HUI_SET_WIFI_ON, next ? 1 : 0);
+        switch_anim_start(st, "wifi/header", next);
         if (next) {
           int rc = hui_wifi_scan();
           if (rc < 0) ui2_toast_push(app, ui2_err_label(rc));
@@ -3931,7 +4056,9 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
         if (app.caps.wifi && !ui2_setting_force_disabled(app, id)) {
           int32_t cur = hui_setting_get(id);
           if (cur == HUI_VALUE_INVALID) cur = 0;
-          ui2_apply_setting(app, id, cur ? 0 : 1);
+          const int32_t nv = cur ? 0 : 1;
+          ui2_apply_setting(app, id, nv);
+          switch_anim_row(page, row, nv != 0);
           ui2_refresh_services(app);
         }
       } else if (row >= 10 && wifi_on && g_wifi_n > 0) {
@@ -3969,11 +4096,12 @@ void update_wifi_screen(Ui2App &app, Ui2Page &page, float dt) {
   // Long press a network row (600 ms): forget a saved/connected network.
   if (wifi_on && f.down && !f.dragging && !f.owner && !st.drag_scroll && !st.long_fired &&
       f.y0 >= 143.0f) {
-    const int top = list_top_for(st, net_n);
-    int nh = group_hit((int)f.x0, (int)f.y0, kListRowY, kListRows, 0);
-    if (nh >= 0 && g_wifi_n > 0) {
-      const int actual = top + nh;
-      if (actual >= 0 && actual < g_wifi_n && (int)(halo_ms() - f.t0) >= 600) {
+    PageModel m;
+    build_page_model(page, snap_of(page), st, m);
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+    const int actual = (mr && mr->id >= 10) ? mr->id - 10 : -1;
+    if (actual >= 0 && g_wifi_n > 0) {
+      if (actual < g_wifi_n && (int)(halo_ms() - f.t0) >= 600) {
         if (halo_finger_claim(&st)) {
           st.long_fired = true;
           const hui_wifi_net &wn = g_wifi[actual];
@@ -4047,24 +4175,21 @@ void draw_rescan(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Library", 16, 62 - s, 0, 300);
-  const int g1y = 73 - s;
-  card_group(g1y, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
-  const int g2y = g1y + 2 * 64 + 11;
-  card_group(g2y, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, false, &st, 2 + i);
-  });
-  const int by = g2y + 2 * 64 + 8;
+  const int by = m.trailing_y - s;
   const bool eject_ok = (v.flags & VF_EJECT_OK) != 0;
   const bool running = (v.flags & VF_SCAN_RUNNING) != 0;
   draw_btn(UI2_BTN_SLATE, 8, by, 168, 48, running ? "Cancel Scan" : "Scan Now",
            st.pressed_item == 0, true);
   draw_btn(UI2_BTN_SLATE, 184, by, 168, 48, "Eject Card", st.pressed_item == 1, eject_ok);
   if (v.l1[0] && band_text(by + 48 + 26))
-    ui2_text_style(UI2_TS_NOTE, v.l1, 180, by + 48 + 26, 1, 336);
+    ui2_text_style(UI2_TS_NOTE, v.l1, 180, by + 48 + 26, 1, 328);
 }
 
 void update_rescan(Ui2App &app, Ui2Page &page, float dt) {
@@ -4072,9 +4197,9 @@ void update_rescan(Ui2App &app, Ui2Page &page, float dt) {
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
   hui_get_scan_status(&app.scan);
-  const int g1y = 73;
-  const int g2y = 73 + 2 * 64 + 11;
-  const int by = g2y + 2 * 64 + 8;
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  const int by = m.trailing_y;
   const bool eject_ok = app.caps.storage_info && app.caps.card_sd;
   int hit_row = -1, hit_item = -1;
   if (f.pressed && !f.owner && f.y0 >= 44.0f) {
@@ -4083,7 +4208,8 @@ void update_rescan(Ui2App &app, Ui2Page &page, float dt) {
     st.drag_scroll = false;
   }
   if (f.down && !f.dragging && !f.owner && f.y0 >= 44.0f) {
-    if (group_hit((int)f.x0, (int)f.y0, g1y, 2, 0) >= 0) hit_row = group_hit((int)f.x0, (int)f.y0, g1y, 2, 0);
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, 0);
+    if (mr && mr->id >= 0) hit_row = mr->id;
     if (f.y0 >= by && f.y0 < by + 60) {
       if (f.x0 >= 4 && f.x0 < 180) hit_item = 0;
       else if (f.x0 >= 180 && f.x0 < 356 && eject_ok) hit_item = 1;
@@ -4163,12 +4289,6 @@ void build_about(Ui2App &app, AboutData &ad) {
   add(labels[7], "Heros (GUST), Arimo (OFL)");
 }
 
-int about_bottom(const AboutData &ad) {
-  if (!ad.avail) return 120;
-  int bottom = 40 + ad.n * 64 + 4 + 12;
-  if (ad.synthetic) bottom += 24 + 19;
-  return bottom;
-}
 
 void refresh_about(Ui2App &app) {
   ViewSnap &v = g_snap_tmp;
@@ -4197,29 +4317,22 @@ void draw_about(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  if (!(v.flags & VF_ABOUT_AVAIL)) {
-    card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    return;
-  }
-  const int n = v.rows_n;
-  card_group(40 - s, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, false, &st, i);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, false, &st, mr.id);
   });
-  if ((v.flags & VF_ABOUT_SYN) && band_text(40 + n * 64 + 4 + 28 - s))
-    ui2_text_style(UI2_TS_NOTE, "Preview data (fake provider)", 180,
-                   40 + n * 64 + 4 + 28 - s, 1, 336);
 }
 
 void update_about(Ui2App &app, Ui2Page &page, float dt) {
   (void)dt;
   SState &st = state_of(page);
   HaloFinger &f = halo_finger;
-  AboutData ad;
-  build_about(app, ad);
-  st.max_scroll = (float)(about_bottom(ad) - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) ui2_app_dirty(app);
@@ -4503,26 +4616,15 @@ void draw_diagnostics(Ui2App &app, Ui2Page &page) {
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
-  if (!(v.flags & VF_DIAG_AVAIL)) {
-    card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false, &st, 0);
-    });
-    return;
-  }
+  PageModel m;
+  build_page_model(page, v, st, m);
   const int s = sscroll(st);
-  static const char *const heads[3] = {"Power", "System", "Screen"};
-  DiagLayout dl = diag_layout();
-  for (int sec = 0; sec < 3; sec++) {
-    if (band_text(dl.head_y[sec] - s))
-      ui2_text_style(UI2_TS_HEAD, heads[sec], 16, dl.head_y[sec] - s, 0, 300);
-    const int cy = dl.card_y[sec] - s;
-    card_group(cy, dl.rows[sec], [&](int j, RowSpec &r) {
-      int gi = dl.first[sec] + j;
-      row_to_spec(v.rows[gi], r, st.pressed_row == gi, &st, gi);
-      r.pressed = r.pressed && !r.disabled;
-      if (r.disabled) r.end = END_NONE;
-    });
-  }
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
+    r.pressed = r.pressed && !r.disabled;
+    if (r.disabled) r.end = END_NONE;
+  });
 }
 
 void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
@@ -4542,8 +4644,9 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
       ui2_app_dirty(app);
     }
   }
-  DiagLayout dl = diag_layout();
-  st.max_scroll = (float)(dl.bottom - 480);
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - 480);
   if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
   scroll_press(st, f);
   if (scroll_move(st, f, st.max_scroll)) {
@@ -4553,13 +4656,8 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
   const int s = sscroll(st);
   int hit = -1;
   if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
-    for (int sec = 0; sec < 3; sec++) {
-      int h = group_hit((int)f.x0, (int)f.y0, dl.card_y[sec] - s, dl.rows[sec], 0);
-      if (h >= 0) {
-        hit = dl.first[sec] + h;
-        break;
-      }
-    }
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) hit = mr->id;
   }
   if (f.down && hit != st.pressed_row) {
     st.pressed_row = hit;
@@ -4595,18 +4693,18 @@ void update_diagnostics(Ui2App &app, Ui2Page &page, float dt) {
 // nano 7 style picker wheels: hour/min/(AM/PM or 24h), day/month/year, plus a
 // 24-Hour Time switch and a Time Zone row, Cancel and Save. All external data
 // reads and formatting happen in init/refresh; draw only reads the snapshot.
-const int kTimeRowH = 28;
-const int kTimePanelY = 36;
-const int kTimePanelH = 110;
-const int kTimeDateY = 152;
-// NANO7-SPEC section 8 picker selection band: 53 px high (top..bottom lines
-// inclusive), measured stops AFAFAF / 7A7B7C..68696A / hard 4F5051..4A4B4D /
-// 565758, then two 272727 shadow rows below.
-const int kTimeBandHalf = 26;
-const int kTimeBandShadow = 2;
-const int kTimeCardY = 272;
-const int kTimeBtnY = 416;
+// UI3 7.3 #10 / r-gaps 7: one tall wheel box 320 x 190, 5 rows of 38 px.
+const int kTimeRowH = 38;
+const int kTimeBoxW = 320;
+const int kTimeBoxH = 190;
+const int kTimeBoxX = 20;
+const int kTimePanelY = 40;   // time wheel box top (unscrolled)
+const int kTimeDateY = 239;   // date wheel box top (unscrolled)
+const int kTimeCardY = 438;   // 24-Hour Time / Time Zone card row (unscrolled)
+const int kTimeBtnY = 416;    // fixed Cancel / Save buttons
 const int kTimeBtnH = 48;
+const int kTimeViewportBottom = 408;  // fixed bottom strip / buttons top
+const int kTimeContentBottom = 582;   // card bottom 570 + 12
 const int kTimeYearMin = 2000;
 const int kTimeYearMax = 2099;
 
@@ -4832,54 +4930,56 @@ void refresh_time(Ui2App &app, Ui2Page &page) {
   }
 }
 
+int time_wheel_center_x(int ncols, int ci) {
+  return kTimeBoxX +
+         (int)lroundf((float)(2 * ci + 1) * (float)kTimeBoxW / (float)(2 * ncols));
+}
+
 void time_wheel_geom(bool h24, int &ncols, int cols[3], int centers[3]) {
-  if (h24) {
-    ncols = 2;
-    cols[0] = 0;
-    cols[1] = 1;
-    centers[0] = 96;
-    centers[1] = 264;
-  } else {
-    ncols = 3;
-    cols[0] = 0;
-    cols[1] = 1;
-    cols[2] = 2;
-    centers[0] = 68;
-    centers[1] = 180;
-    centers[2] = 292;
+  ncols = h24 ? 2 : 3;
+  for (int i = 0; i < 3; i++) {
+    cols[i] = i < ncols ? i : 0;
+    centers[i] = i < ncols ? time_wheel_center_x(ncols, i) : 0;
   }
 }
 
-uint32_t lerp_rgb(uint32_t a, uint32_t b, int i, int last) {
-  if (last <= 0) return i <= 0 ? a : b;
-  const int ar = (int)((a >> 16) & 0xFF), ag = (int)((a >> 8) & 0xFF), ab = (int)(a & 0xFF);
-  const int br = (int)((b >> 16) & 0xFF), bg = (int)((b >> 8) & 0xFF), bb = (int)(b & 0xFF);
-  const int r = (ar * (last - i) + br * i + last / 2) / last;
-  const int g = (ag * (last - i) + bg * i + last / 2) / last;
-  const int bl = (ab * (last - i) + bb * i + last / 2) / last;
-  return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+// Dark page: 6B6B6B falling to 282828 over the wheel area (dithered by
+// ui2_gradient_v), fixed bottom strip / below 141414.
+void draw_time_background() {
+  ui2_gradient_v(0, UI2_BAR_H, 359, kTimeViewportBottom - 1, 0x6B6B6B, 0x282828);
+  if (band_touches(kTimeViewportBottom, HALO_H - kTimeViewportBottom))
+    ui2_fill_alpha(0, kTimeViewportBottom, 359, HALO_H - 1, 0x141414, 255);
 }
 
-void draw_time_wheel_panel(const ViewSnap &v, int panel_y, const int cols[3], const int centers[3],
-                           int ncols, int logical_offset) {
-  (void)logical_offset;
-  if (!band_touches(panel_y, kTimePanelH)) return;
-  ui2_nine("card_dark", 12, panel_y, 336, kTimePanelH);
-  const int center = panel_y + kTimePanelH / 2;
-  const int band_top = center - kTimeBandHalf;
-  const int band_bot = center + kTimeBandHalf;
-  const int band_rows = (band_bot - band_top + 1) + kTimeBandShadow;
-  if (band_touches(band_top, band_rows)) {
-    // 1 px light line, upper gradient (26 rows), hard step to the lower
-    // gradient (25 rows), 1 px dark line, 2 shadow rows. Clipped to card
-    // interior x18..341 like the card art.
-    ui2_fill_alpha(18, band_top, 341, band_top, 0xAFAFAF, 255);
-    // Dithered, or the dark half shows as green and blue stripes.
-    ui2_gradient_v(18, band_top + 1, 341, center, 0x7A7B7C, 0x68696A);
-    ui2_gradient_v(18, center + 1, 341, band_bot - 1, 0x4F5051, 0x4A4B4D);
-    ui2_fill_alpha(18, band_bot, 341, band_bot, 0x565758, 255);
-    for (int i = 1; i <= kTimeBandShadow; i++)
-      ui2_fill_alpha(18, band_bot + i, 341, band_bot + i, 0x272727, 255);
+// One 320 x 190 wheel box: 5 rows of 38 px, dark 0E0E0E ends (text fades to
+// 0E0E0E at the edges), 4 px 101010 column grooves, 38 px selection band
+// 8B8B8B -> 6A696E hard step to 504F54 -> 4A494E.
+void draw_time_wheel_box(const ViewSnap &v, int box_y, const int cols[3], const int centers[3],
+                         int ncols, bool time_box) {
+  if (!band_touches(box_y, kTimeBoxH)) return;
+  const int x0 = kTimeBoxX, x1 = kTimeBoxX + kTimeBoxW - 1;
+  ui2_fill_alpha(x0, box_y, x1, box_y + kTimeBoxH - 1, 0x0E0E0E, 255);
+  const int band_top = box_y + 2 * kTimeRowH;
+  if (band_touches(band_top, 38)) {
+    ui2_gradient_v(x0, band_top, x1, band_top + 18, 0x8B8B8B, 0x6A696E);
+    ui2_gradient_v(x0, band_top + 19, x1, band_top + 37, 0x504F54, 0x4A494E);
+  }
+  if (band_touches(box_y, kTimeBoxH)) {
+    for (int ci = 1; ci < ncols; ci++) {
+      const int xb = kTimeBoxX + (kTimeBoxW * ci) / ncols;
+      const int gx0 = iclamp(xb - 2, x0, x1 - 3);
+      ui2_fill_alpha(gx0, box_y, gx0 + 3, box_y + kTimeBoxH - 1, 0x101010, 255);
+    }
+  }
+  const int center = box_y + kTimeBoxH / 2;
+  if (time_box) {
+    const int base = center + 5;
+    if (ncols >= 2) {
+      if (band_text(base)) {
+        ui2_text_style(UI2_TS_DIALOG_S, "hr", centers[0] + 16, base, 0, 40);
+        ui2_text_style(UI2_TS_DIALOG_S, "min", centers[1] + 16, base, 0, 48);
+      }
+    }
   }
   for (int ci = 0; ci < ncols; ci++) {
     const int c = cols[ci];
@@ -4889,12 +4989,15 @@ void draw_time_wheel_panel(const ViewSnap &v, int panel_y, const int cols[3], co
       const char *txt = v.tw_labels[c][j + 2];
       if (!txt[0]) continue;
       const float yc = (float)center + ((float)(base + j) - p) * (float)kTimeRowH;
-      if (yc < panel_y + 10.0f || yc > panel_y + kTimePanelH - 10.0f) continue;
-      const float dist = fminf(1.0f, fabsf((float)(base + j) - p));
-      const float alpha = 1.0f - 0.55f * dist;
-      if (!band_text((int)lroundf(yc) + 7, 22, 12)) continue;
-      ui2_text_style_a(UI2_TS_ROW_DARK, txt, centers[ci], (int)lroundf(yc) + 7, 1, ci == 1 ? 120 : 100,
-                       alpha);
+      if (yc < (float)box_y || yc > (float)(box_y + kTimeBoxH)) continue;
+      const float dist = fabsf((float)(base + j) - p);
+      const float alpha = 1.0f - dist / 2.5f;
+      if (alpha <= 0.0f) continue;
+      const int base_y = (int)lroundf(yc) + 6;
+      if (!band_text(base_y, 22, 12)) continue;
+      const int max_w = kTimeBoxW / ncols - 8;
+      ui2_text_style_a(UI2_TS_SUB_DARK, txt, centers[ci], base_y, 1, max_w,
+                       alpha > 1.0f ? 1.0f : alpha);
     }
   }
 }
@@ -4903,20 +5006,25 @@ void draw_time_page(Ui2App &app, Ui2Page &page) {
   (void)app;
   SState &st = state_of(page);
   const ViewSnap &v = snap_of(page);
-  page_stripes_bg();
+  draw_time_background();
+  const int s = sscroll(st);
   const bool h24 = v.tw_24h != 0;
   int ncols = 2, cols[3] = {0, 1, 0}, centers[3] = {0, 0, 0};
   time_wheel_geom(h24, ncols, cols, centers);
-  draw_time_wheel_panel(v, kTimePanelY, cols, centers, ncols, 0);
-  const int dcols[3] = {3, 4, 5};
-  const int dcenters[3] = {68, 180, 292};
-  draw_time_wheel_panel(v, kTimeDateY, dcols, dcenters, 3, 3);
-  // 24-Hour Time switch and Time Zone rows.
-  const int s = 0;
-  card_group(kTimeCardY - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
+  draw_time_wheel_box(v, kTimePanelY - s, cols, centers, ncols, true);
+  int dcols[3] = {3, 4, 5};
+  int dcenters[3] = {0, 0, 0};
+  for (int i = 0; i < 3; i++) dcenters[i] = time_wheel_center_x(3, i);
+  draw_time_wheel_box(v, kTimeDateY - s, dcols, dcenters, 3, false);
+  PageModel m;
+  build_page_model(page, v, st, m);
+  group_list_draw(m, s, st, [&](const ModelRow &mr, RowSpec &r) {
+    if (mr.snap < 0) return;
+    row_to_spec(v.rows[mr.snap], r, mr.id >= 0 && st.pressed_row == mr.id, &st, mr.id);
   });
-  // Cancel / Save.
+  // Fixed bottom strip masks scrolled content and holds Cancel / Save.
+  if (band_touches(kTimeViewportBottom, HALO_H - kTimeViewportBottom))
+    ui2_fill_alpha(0, kTimeViewportBottom, 359, HALO_H - 1, 0x141414, 255);
   draw_btn(UI2_BTN_SLATE, 8, kTimeBtnY, 168, kTimeBtnH, "Cancel", st.pressed_btn == 0, true);
   draw_btn(UI2_BTN_NAVY, 184, kTimeBtnY, 168, kTimeBtnH, "Save", st.pressed_btn == 1, true);
 }
@@ -4938,16 +5046,19 @@ void save_time_page(Ui2App &app, Ui2Page &page, SState &st) {
   ui2_nav_pop(true);
 }
 
-int time_col_hit(bool h24, int x, int y) {
-  if (y >= kTimePanelY && y < kTimePanelY + kTimePanelH) {
+int time_col_hit(bool h24, int x, int y, int scroll) {
+  if (x < kTimeBoxX || x >= kTimeBoxX + kTimeBoxW) return -1;
+  const int ty0 = kTimePanelY - scroll;
+  if (y >= ty0 && y < ty0 + kTimeBoxH) {
     const int n = h24 ? 2 : 3;
-    int cell = (int)(((int64_t)(x - 12) * n) / 336);
+    int cell = (int)(((int64_t)(x - kTimeBoxX) * n) / kTimeBoxW);
     if (cell < 0) cell = 0;
     if (cell >= n) cell = n - 1;
     return cell;
   }
-  if (y >= kTimeDateY && y < kTimeDateY + kTimePanelH) {
-    int cell = (int)(((int64_t)(x - 12) * 3) / 336);
+  const int dy0 = kTimeDateY - scroll;
+  if (y >= dy0 && y < dy0 + kTimeBoxH) {
+    int cell = (int)(((int64_t)(x - kTimeBoxX) * 3) / kTimeBoxW);
     if (cell < 0) cell = 0;
     if (cell >= 3) cell = 2;
     return 3 + cell;
@@ -4955,8 +5066,9 @@ int time_col_hit(bool h24, int x, int y) {
   return -1;
 }
 
-int time_col_center_y(int col) {
-  return col <= 2 ? (kTimePanelY + kTimePanelH / 2) : (kTimeDateY + kTimePanelH / 2);
+int time_col_center_y(int col, int scroll) {
+  return col <= 2 ? (kTimePanelY - scroll + kTimeBoxH / 2)
+                  : (kTimeDateY - scroll + kTimeBoxH / 2);
 }
 
 void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
@@ -4964,6 +5076,7 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
   SState &st = state_of(page);
   if (!st.time_init) init_time_state(app, page);
   HaloFinger &f = halo_finger;
+  const int sc = sscroll(st);
 
   // A changed Time Zone setting (from its subpage) keeps the shown instant.
   {
@@ -4998,7 +5111,7 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
       const int col = st.time_col;
       if (f.owner == &st) {
         if (f.tap) {
-          const int center = time_col_center_y(col);
+          const int center = time_col_center_y(col, sc);
           const int steps = (int)lroundf((f.y0 - (float)center) / (float)kTimeRowH);
           if (steps != 0) time_set_col(st, col, time_col_value(st, col) + steps);
         } else {
@@ -5011,10 +5124,11 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
     return;
   }
 
-  // Buttons.
+  // Fixed Cancel / Save buttons (y 408..472; visuals y 416..464).
+  const bool in_btn = f.y0 >= (float)(kTimeBtnY - 8) &&
+                      f.y0 < (float)(kTimeBtnY + kTimeBtnH + 8);
   int btn = -1;
-  if (f.down && !f.owner && f.y0 >= (float)(kTimeBtnY - 8) &&
-      f.y0 < (float)(kTimeBtnY + kTimeBtnH + 8)) {
+  if (f.down && !f.owner && in_btn) {
     if (f.x0 >= 0.0f && f.x0 < 180.0f) btn = 0;
     else if (f.x0 >= 180.0f && f.x0 <= 360.0f) btn = 1;
   }
@@ -5038,22 +5152,52 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
     }
     st.pressed_btn = -1;
   }
+  if (f.down && !f.released && in_btn && !f.owner) return;
 
-  // Card rows.
-  const int s = 0;
+  // Wheel press claims the finger before page scrolling.
+  if (f.pressed && !f.owner && f.y0 >= 44.0f) {
+    const int col = time_col_hit(st.time_24h != 0, (int)f.x0, (int)f.y0, sc);
+    if (col >= 0 && halo_finger_claim(&st)) {
+      st.time_col = col;
+      st.time_p0 = (float)time_col_value(st, col);
+      st.time_p = st.time_p0;
+      st.pressed_row = -1;
+      st.pressed_btn = -1;
+      ui2_app_dirty(app);
+      return;
+    }
+  }
+
+  // Page scroll (wheels claim touches inside their boxes; side margins, gap
+  // and card area scroll between the time box, date box and card).
+  PageModel m;
+  build_page_model(page, snap_of(page), st, m);
+  st.max_scroll = (float)(m.bottom - kTimeViewportBottom);
+  if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
+  scroll_press(st, f);
+  if (scroll_move(st, f, st.max_scroll)) {
+    st.pressed_row = -1;
+    ui2_app_dirty(app);
+  }
+  const int s = sscroll(st);
+
+  // Card rows (24-Hour Time switch, Time Zone).
   int row_hit = -1;
-  if (f.down && !f.dragging && !f.owner && f.y0 >= 44.0f)
-    row_hit = group_hit((int)f.x0, (int)f.y0, kTimeCardY - s, 2, 0);
+  if (f.down && !f.dragging && !f.owner && !st.drag_scroll && f.y0 >= 44.0f) {
+    const ModelRow *mr = group_list_hit(m, (int)f.x0, (int)f.y0, s);
+    if (mr && mr->id >= 0) row_hit = mr->id;
+  }
   if (f.down && row_hit != st.pressed_row && st.pressed_btn < 0) {
     st.pressed_row = row_hit;
     ui2_app_dirty(app);
   }
   if (f.released) {
-    if (f.tap && !f.owner && st.pressed_row >= 0) {
+    if (f.tap && !f.owner && !st.drag_scroll && st.pressed_row >= 0) {
       const int r = st.pressed_row;
       st.pressed_row = -1;
       if (r == 0) {
         st.time_24h = st.time_24h ? 0 : 1;
+        switch_anim_start(st, "clock_24h", st.time_24h != 0);
         ui2_app_dirty(app);
       } else if (r == 1) {
         Ui2Launch l;
@@ -5064,20 +5208,422 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
     }
     st.pressed_row = -1;
   }
+}
 
-  // Wheel press claims the finger.
-  if (f.pressed && !f.owner && f.y0 >= (float)kTimePanelY &&
-      f.y0 < (float)(kTimeDateY + kTimePanelH)) {
-    const int col = time_col_hit(st.time_24h != 0, (int)f.x0, (int)f.y0);
-    if (col >= 0 && halo_finger_claim(&st)) {
-      st.time_col = col;
-      st.time_p0 = (float)time_col_value(st, col);
-      st.time_p = st.time_p0;
-      st.pressed_row = -1;
-      st.pressed_btn = -1;
-      ui2_app_dirty(app);
+// ---------------------------------------------------------------------------
+// Settings page models: each page's cards, row keys and geometry declared once.
+// ---------------------------------------------------------------------------
+int choice_setting_of_page(const Ui2Page &page) {
+  if (page.screen == UI2_SCR_SETTINGS) {
+    if (page.launch.mode == SM_RESUME) return HUI_SET_RESUME;
+    return -1;
+  }
+  switch (page.screen) {
+    case UI2_SCR_EQ: return page.launch.mode == 1 ? HUI_SET_EQ_PRESET : -1;
+    case UI2_SCR_DSD: return HUI_SET_DSD_MODE;
+    case UI2_SCR_FILTER: return HUI_SET_DAC_FILTER;
+    case UI2_SCR_REPLAYGAIN: return HUI_SET_REPLAYGAIN;
+    case UI2_SCR_REPEAT: return HUI_SET_REPEAT;
+    case UI2_SCR_SLEEP: return HUI_SET_SLEEP_TIMER;
+    case UI2_SCR_LANGUAGE: return HUI_SET_LANGUAGE;
+    case UI2_SCR_BT: return page.launch.mode == 2 ? HUI_SET_BT_CODEC : -1;
+    default: return -1;
+  }
+}
+
+void build_choice_model(PageModel &m, const ViewSnap &v, uint8_t setting) {
+  const char *sk = setting_key_name(setting);
+  int ci = model_card(m, 40);
+  if (v.flags & (VF_UNAVAIL | VF_DIS)) {
+    char kb[SET_KEY_MAX];
+    setting_row_key_suffix(kb, sizeof(kb), sk, (v.flags & VF_UNAVAIL) ? "unavailable" : "disabled");
+    model_row(m, ci, kb, 0, 0);
+  } else {
+    int n = v.rows_n > 0 ? v.rows_n : 1;
+    if (n > SET_MODEL_MAX_ROWS) n = SET_MODEL_MAX_ROWS;
+    for (int i = 0; i < n; i++) {
+      char kb[SET_KEY_MAX];
+      if (setting == HUI_SET_SLEEP_TIMER && i < 6) {
+        static const char *const sn[6] = {"off", "15min", "30min", "45min", "60min", "90min"};
+        setting_row_key_suffix(kb, sizeof(kb), sk, i < 6 ? sn[i] : "opt");
+      } else {
+        setting_row_key(kb, sizeof(kb), sk, i);
+      }
+      model_row(m, ci, kb, i, i);
     }
   }
+  ModelCard &mc = m.cards[ci];
+  int nl = iclamp((int)v.foot_lines, 0, 2);
+  if (nl > 0) model_card_foot(mc, nl, v.l1, v.l2);
+  const int cb = mc.y + mc.n * 64 + 4;
+  m.bottom = cb + (nl > 0 ? 48 + (nl - 1) * 19 : 12);
+  m.trailing_y = cb;
+}
+
+void build_toggle_model(PageModel &m, const ViewSnap &v, uint8_t setting) {
+  int ci = model_card(m, 40);
+  model_row(m, ci, setting_key_name(setting), 0, 0);
+  ModelCard &mc = m.cards[ci];
+  int nl = iclamp((int)v.foot_lines, 0, 2);
+  if (nl > 0) model_card_foot(mc, nl, v.l1, v.l2);
+  const int cb = mc.y + mc.n * 64 + 4;
+  m.bottom = cb + (nl > 0 ? 28 + (nl - 1) * 19 : 0) + 12;
+  m.trailing_y = cb;
+}
+
+void build_confirm_model(PageModel &m, const ViewSnap &v, uint8_t setting) {
+  const char *sk = setting_key_name(setting);
+  int n = v.rows_n > 0 ? v.rows_n : 1;
+  if (n > SET_MODEL_MAX_ROWS) n = SET_MODEL_MAX_ROWS;
+  int ci = model_card(m, 121);
+  for (int i = 0; i < n; i++) {
+    char kb[SET_KEY_MAX];
+    setting_row_key(kb, sizeof(kb), sk, i);
+    model_row(m, ci, kb, i, i);
+  }
+  ModelCard &mc = m.cards[ci];
+  int nl = iclamp((int)v.foot_lines, 0, 2);
+  if (nl > 0) model_card_foot(mc, nl, v.l1, v.l2);
+  m.bottom = mc.y + mc.n * 64 + 4;
+  m.trailing_y = m.bottom;
+}
+
+void build_page_model(const Ui2Page &page, const ViewSnap &v, const SState &st, PageModel &m) {
+  m = PageModel{};
+  if (page.screen == UI2_SCR_SETTINGS) {
+    const int mode = page.launch.mode;
+    if (mode == SM_TOP || mode == SM_TOP_END) {
+      static const char *const keys[7] = {"bluetooth", "wifi", "sound", "display", "library",
+                                          "general", "switch_off"};
+      static const int16_t snaps[7] = {0, 1, 2, 3, 4, 5, 6};
+      static const int first[3] = {0, 2, 6};
+      static const int count[3] = {2, 4, 1};
+      int y = 40;
+      for (int g = 0; g < 3; g++) {
+        int ci = model_card(m, y);
+        for (int i = 0; i < count[g]; i++) {
+          int ri = first[g] + i;
+          model_row(m, ci, keys[ri], snaps[ri], snaps[ri]);
+        }
+        y += count[g] * 64 + 11;
+      }
+      m.bottom = m.cards[m.ncards - 1].y + m.cards[m.ncards - 1].n * 64 + 4 + 12;
+      m.trailing_y = m.cards[m.ncards - 1].y + m.cards[m.ncards - 1].n * 64 + 4;
+      return;
+    }
+    if (mode == SM_SOUND) {
+      static const char *const keys[12] = {
+          "sound/equalizer", "sound/digital_filter", "sound/gain", "sound/volume_limit",
+          "sound/balance", "sound/gapless", "sound/replay_gain", "sound/dsd_mode",
+          "sound/stereo_width", "sound/listening_sliders", "sound/speed", "sound/fade_on_skip"};
+      static const int first[4] = {0, 3, 6, 7};
+      static const int count[4] = {3, 3, 1, 5};
+      int y = 40;
+      for (int g = 0; g < 4; g++) {
+        int ci = model_card(m, y);
+        for (int i = 0; i < count[g]; i++) {
+          int ri = first[g] + i;
+          model_row(m, ci, keys[ri], ri, ri);
+        }
+        y += count[g] * 64 + 11;
+      }
+      m.bottom = m.cards[m.ncards - 1].y + m.cards[m.ncards - 1].n * 64 + 4 + 12;
+      m.trailing_y = m.cards[m.ncards - 1].y + m.cards[m.ncards - 1].n * 64 + 4;
+      return;
+    }
+    if (mode == SM_SCREEN_SLEEP) {
+      int ci = model_card(m, 177);
+      model_row(m, ci, "screen_off", 0, 0);
+      model_row(m, ci, "player_off", 1, 1);
+      int ci2 = model_card(m, 316);
+      model_row(m, ci2, "sleep_timer", 2, 2);
+      model_row(m, ci2, "charging_light", 3, 3);
+      int ci3 = model_card(m, 495, "Clock and idle page", 484);
+      model_row(m, ci3, "wallpaper", 8, 8);
+      model_row(m, ci3, "clock_face", 4, 4);
+      model_row(m, ci3, "time_on_wake", 5, 5);
+      model_row(m, ci3, "idle_screen", 6, 6);
+      model_row(m, ci3, "clock_while_charging", 7, 7);
+      m.bottom = 831;
+      m.trailing_y = 819;
+      return;
+    }
+    if (mode == SM_LIBRARY) {
+      if (v.flags & VF_UNAVAIL) {
+        int ci = model_card(m, 40);
+        model_row(m, ci, "library/unavailable", 0, -1);
+        m.bottom = 448;
+        m.trailing_y = 108;
+        return;
+      }
+      int ci = model_card(m, 73, "Memory card", 62);
+      model_row(m, ci, "library/meter", -1, -2);
+      model_row(m, ci, "library/free", 0, -1);
+      model_row(m, ci, "library/music", 1, -1);
+      int ci2 = model_card(m, 276);
+      model_row(m, ci2, "library/auto_scan", 2, 0);
+      m.bottom = 448;
+      m.trailing_y = 352;
+      return;
+    }
+    if (mode == SM_GENERAL) {
+      static const char *const keys[12] = {
+          "general/usb_mode", "general/language", "general/keys_screen_off",
+          "general/headset_keys", "general/pause_on_unplug", "general/next_folder",
+          "general/resume", "general/time", "general/about", "general/diagnostics",
+          "general/reset_settings", "general/restart"};
+      int ci = model_card(m, 40);
+      for (int i = 0; i < 10; i++) model_row(m, ci, keys[i], i, i);
+      int ci2 = model_card(m, 691);
+      model_row(m, ci2, keys[10], 10, 10);
+      model_row(m, ci2, keys[11], 11, 11);
+      m.bottom = 835;
+      m.trailing_y = 823;
+      return;
+    }
+    if (mode == SM_SCREEN_OFF) {
+      static const char *const keys[5] = {"screen_off/never", "screen_off/15s",
+                                          "screen_off/30s", "screen_off/1min", "screen_off/5min"};
+      int ci = model_card(m, 40);
+      for (int i = 0; i < 5; i++) model_row(m, ci, keys[i], i, i);
+      m.bottom = 40 + 5 * 64 + 4 + 12;
+      m.trailing_y = 40 + 5 * 64 + 4;
+      return;
+    }
+    if (mode == SM_IDLE_SCREEN) {
+      static const char *const keys[4] = {"idle_screen/off", "idle_screen/cover",
+                                          "idle_screen/clock", "idle_screen/wall"};
+      int ci = model_card(m, 40);
+      for (int i = 0; i < 4; i++) model_row(m, ci, keys[i], i, i);
+      m.bottom = 40 + 4 * 64 + 4 + 12;
+      m.trailing_y = 40 + 4 * 64 + 4;
+      return;
+    }
+    if (mode == SM_TONE) {
+      static const char *const keys[11] = {
+          "tone_on", "tone_temperature", "tone_deep_bass", "tone_bass", "tone_thickness",
+          "tone_vocal", "tone_female", "tone_sibilance_low", "tone_sibilance_high",
+          "tone_impulse", "tone_air"};
+      int n = v.rows_n > 0 ? v.rows_n : 11;
+      if (n > SET_MODEL_MAX_ROWS) n = SET_MODEL_MAX_ROWS;
+      int ci = model_card(m, 40);
+      for (int i = 0; i < n; i++) model_row(m, ci, keys[i], i, i);
+      m.bottom = 40 + 11 * 64 + 4 + 12;
+      m.trailing_y = 40 + 11 * 64 + 4;
+      return;
+    }
+    if (mode == SM_RESUME) {
+      build_choice_model(m, v, HUI_SET_RESUME);
+      return;
+    }
+    return;  // sliders are not card-group pages
+  }
+  if (page.screen == UI2_SCR_STORAGE) {
+    if (v.flags & VF_UNAVAIL) {
+      int ci = model_card(m, 40);
+      model_row(m, ci, "storage/unavailable", 0, -1);
+      m.bottom = 536;
+      m.trailing_y = 108;
+      return;
+    }
+    int ci = model_card(m, 73, "Memory card", 62);
+    model_row(m, ci, "library/meter", -1, -2);
+    model_row(m, ci, "library/free", 0, -1);
+    model_row(m, ci, "library/music", 1, -1);
+    int ci2 = model_card(m, 307, "USB disk", 297);
+    model_row(m, ci2, "storage/usb_disk", 3, -1);
+    int ci3 = model_card(m, 413, "Internal storage", 403);
+    model_row(m, ci3, "storage/internal", 4, -1);
+    if (v.l2[0]) {
+      ModelCard &mc = m.cards[ci3];
+      mc.foot_lines = 1;
+      mc.foot_y = 505;
+      mc.foot1 = v.l2;
+    }
+    m.bottom = 536;
+    m.trailing_y = 481;
+    return;
+  }
+  if (page.screen == UI2_SCR_RESCAN) {
+    int ci = model_card(m, 73, "Library", 62);
+    model_row(m, ci, "rescan/auto_scan", 0, 0);
+    model_row(m, ci, "rescan/start_stop", 1, 1);
+    int ci2 = model_card(m, 212);
+    model_row(m, ci2, "rescan/progress", 2, -1);
+    model_row(m, ci2, "rescan/folder", 3, -1);
+    m.trailing_y = 348;
+    m.bottom = 448;
+    return;
+  }
+  if (page.screen == UI2_SCR_ABOUT) {
+    if (!(v.flags & VF_ABOUT_AVAIL)) {
+      int ci = model_card(m, 40);
+      model_row(m, ci, "about/unavailable", 0, -1);
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    int n = v.rows_n > 0 ? v.rows_n : 1;
+    if (n > SET_MODEL_MAX_ROWS) n = SET_MODEL_MAX_ROWS;
+    int ci = model_card(m, 40);
+    for (int i = 0; i < n; i++) {
+      char kb[SET_KEY_MAX];
+      slug_key(kb, sizeof(kb), "about", v.rows[i].title);
+      model_row(m, ci, kb, i, i);
+    }
+    ModelCard &mc = m.cards[ci];
+    const int cb = mc.y + mc.n * 64 + 4;
+    if (v.flags & VF_ABOUT_SYN) {
+      mc.foot_lines = 1;
+      mc.foot_y = (int16_t)(cb + 28);
+      mc.foot1 = "Preview data (fake provider)";
+    }
+    m.bottom = cb + 12 + ((v.flags & VF_ABOUT_SYN) ? 24 + 19 : 0);
+    m.trailing_y = cb;
+    return;
+  }
+  if (page.screen == UI2_SCR_DIAG) {
+    if (!(v.flags & VF_DIAG_AVAIL)) {
+      int ci = model_card(m, 40);
+      model_row(m, ci, "diag/unavailable", 0, -1);
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    static const char *const keys[12] = {
+        "diag/battery", "diag/voltage", "diag/memory", "diag/cpu", "diag/fps", "diag/frames",
+        "diag/present", "diag/uptime", "diag/time", "diag/buttons", "diag/led_test",
+        "diag/sd_card"};
+    static const char *const heads[3] = {"Power", "System", "Screen"};
+    DiagLayout dl = diag_layout();
+    for (int sec = 0; sec < 3; sec++) {
+      int ci = model_card(m, dl.card_y[sec], heads[sec], dl.head_y[sec]);
+      for (int j = 0; j < dl.rows[sec]; j++) {
+        int gi = dl.first[sec] + j;
+        model_row(m, ci, keys[gi], gi, gi);
+      }
+    }
+    m.bottom = dl.bottom;
+    m.trailing_y = dl.card_y[2] + dl.rows[2] * 64 + 4;
+    return;
+  }
+  if (page.screen == UI2_SCR_TIME) {
+    int ci = model_card(m, kTimeCardY);
+    model_row(m, ci, "clock_24h", 0, 0);
+    model_row(m, ci, "tz_minutes", 1, 1);
+    m.bottom = kTimeContentBottom;
+    m.trailing_y = kTimeCardY + 128 + 4;
+    return;
+  }
+  if (page.screen == UI2_SCR_BT) {
+    const int mode = page.launch.mode;
+    if (mode == 2) {
+      build_choice_model(m, v, HUI_SET_BT_CODEC);
+      return;
+    }
+    if (mode == 1) {
+      static const char *const keys[3] = {"bt/detail/connect", "bt/detail/forget",
+                                          "bt/detail/sound_quality"};
+      int n = v.rows_n > 0 ? v.rows_n : 1;
+      if (n > 3) n = 3;
+      int ci = model_card(m, 40);
+      for (int i = 0; i < n; i++) {
+        if (n == 1)
+          model_row(m, ci, "bt/detail/unavailable", 0, 0);
+        else
+          model_row(m, ci, keys[i], i, i);
+      }
+      m.bottom = 40 + n * 64 + 4 + 12;
+      m.trailing_y = 40 + n * 64 + 4;
+      return;
+    }
+    if (!(v.flags & VF_BT_AVAIL)) {
+      int ci = model_card(m, 40);
+      model_row(m, ci, "bt/header", 0, 0);
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    int ci = model_card(m, 40);
+    model_row(m, ci, "bt/header", 0, 0);
+    if (!(v.flags & VF_BT_ON)) {
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    const int dev_n = v.list_n > 0 ? v.list_n : 1;
+    const int top = list_top_for(st, dev_n);
+    int visible = dev_n < kListRows ? dev_n : kListRows;
+    if (visible < 1) visible = 1;
+    int cl = model_card(m, kListRowY, "Devices", 132, kListCardH);
+    for (int i = 0; i < visible; i++) {
+      const int actual = top + i;
+      char kb[SET_KEY_MAX];
+      setting_row_key(kb, sizeof(kb), "bt/device", actual);
+      if (actual < dev_n) model_row(m, cl, kb, 1 + actual, 10 + actual);
+    }
+    int cb = model_card(m, kBottomCardRowY);
+    model_row(m, cb, "bt/sound_quality", 1 + dev_n, 5);
+    ModelCard &mc = m.cards[cb];
+    mc.foot_lines = 1;
+    mc.foot_y = 434;
+    mc.foot1 = "Visible as HiBy R3 Pro";
+    m.bottom = 346 + 64 + 4 + 12;
+    m.trailing_y = 414;
+    return;
+  }
+  if (page.screen == UI2_SCR_WIFI) {
+    if (!(v.flags & VF_WIFI_AVAIL)) {
+      int ci = model_card(m, 40);
+      model_row(m, ci, "wifi/header", 0, 0);
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    int ci = model_card(m, 40);
+    model_row(m, ci, "wifi/header", 0, 0);
+    if (!(v.flags & VF_WIFI_ON)) {
+      m.bottom = 120;
+      m.trailing_y = 108;
+      return;
+    }
+    const int net_n = v.list_n > 0 ? v.list_n : 1;
+    const int top = list_top_for(st, net_n);
+    int visible = net_n < kListRows ? net_n : kListRows;
+    if (visible < 1) visible = 1;
+    int cl = model_card(m, kListRowY, "Networks", 132, kListCardH);
+    for (int i = 0; i < visible; i++) {
+      const int actual = top + i;
+      char kb[SET_KEY_MAX];
+      setting_row_key(kb, sizeof(kb), "wifi/net", actual);
+      if (actual < net_n) model_row(m, cl, kb, 1 + actual, 10 + actual);
+    }
+    int cb = model_card(m, kBottomCardRowY);
+    const int sw_base = 1 + net_n;
+    model_row(m, cb, "wifi/airplay", sw_base, 5);
+    model_row(m, cb, "wifi/dlna", sw_base + 1, 6);
+    m.bottom = 346 + 128 + 4 + 12;
+    m.trailing_y = 478;
+    return;
+  }
+  if (page.screen == UI2_SCR_GAIN) {
+    build_confirm_model(m, v, HUI_SET_GAIN);
+    return;
+  }
+  if (page.screen == UI2_SCR_USB) {
+    build_confirm_model(m, v, HUI_SET_USB_MODE);
+    return;
+  }
+  if (page.screen == UI2_SCR_GAPLESS) {
+    build_toggle_model(m, v, HUI_SET_GAPLESS);
+    return;
+  }
+  if (page.screen == UI2_SCR_SHUFFLE) {
+    build_toggle_model(m, v, HUI_SET_SHUFFLE);
+    return;
+  }
+  const int cs = choice_setting_of_page(page);
+  if (cs >= 0) build_choice_model(m, v, (uint8_t)cs);
 }
 
 // ---------------------------------------------------------------------------
@@ -5164,11 +5710,12 @@ void state_enter(Ui2App &app, Ui2Page &page) {
   if (screen == UI2_SCR_SETTINGS) {
     const int mode = page.launch.mode;
     if (mode == SM_TOP_END) {
-      st.max_scroll = (float)(settings_top_bottom() - 480);
+      page.launch.mode = SM_TOP;
+      PageModel tm;
+      build_page_model(page, snap_of(page), st, tm);
+      st.max_scroll = (float)(tm.bottom - 480);
       if (st.max_scroll < 0.0f) st.max_scroll = 0.0f;
       st.scroll = st.max_scroll;
-      // Keep launch.mode as TOP for later draws after the initial scroll.
-      page.launch.mode = SM_TOP;
     } else if (mode == SM_PLAYER_OFF) {
       page.launch.arg = HUI_SET_IDLE_OFF_MIN;
     } else if (mode == SM_TIMEZONE) {
@@ -5230,6 +5777,7 @@ void ops_update(Ui2App &app, Ui2Page &page, float dt) {
   const int screen = page.screen;
   g_dt = dt;
   return_fade_update(app, state_of(page), halo_finger, dt);
+  switch_anim_update(app, state_of(page), dt);
   if (screen == UI2_SCR_SETTINGS) {
     load_local_prefs();
     const int mode = page.launch.mode;
@@ -5515,6 +6063,47 @@ extern "C" int ui2_settings_test_fade(int *row, float *fade) {
   return 1;
 }
 
+// UI3 7.3 #7: the app asks whether the top page's bar must be dimmed with a
+// dialog (the volume-limit confirmation dims y32..479 only today). Weak call
+// to add in ui2_app.cpp page_bar_dimmed():
+//   if (ui2_group_settings_bar_dimmed) dim |= ui2_group_settings_bar_dimmed(app, page);
+extern "C" int ui2_group_settings_bar_dimmed(const Ui2App &app, const Ui2Page &page) {
+  (void)app;
+  const bool slider = page.screen == UI2_SCR_VOLUME_MAX ||
+                      (page.screen == UI2_SCR_SETTINGS && page.launch.mode == SM_SLIDER &&
+                       (uint8_t)page.launch.arg == HUI_SET_VOLUME_MAX);
+  if (!slider) return 0;
+  const Ui2Page *top = ui2_nav_top();
+  if (top && top != &page) return 0;
+  return cstate_of(page).pending_val >= 0 ? 1 : 0;
+}
+
+// Read-only row lookup for host tests: finds a row by stable key on the
+// current top settings page and writes its screen rectangle (scroll applied;
+// x 8..351, 64 high; y can be offscreen when scrolled away). Returns 1 when
+// the key exists on this page, 0 otherwise.
+extern "C" int ui2_settings_test_row_rect(const char *key, int *x, int *y, int *w, int *h) {
+  if (!key) return 0;
+  Ui2Page *top = ui2_nav_top();
+  if (!top) return 0;
+  const int screen = top->screen;
+  if (!((screen >= UI2_SCR_SETTINGS && screen <= UI2_SCR_DIAG) || screen == UI2_SCR_TIME))
+    return 0;
+  SState &st = state_of(*top);
+  PageModel m;
+  build_page_model(*top, snap_of(*top), st, m);
+  for (int i = 0; i < m.nrows; i++) {
+    if (strcmp(m.rows[i].key, key) == 0) {
+      if (x) *x = 8;
+      if (y) *y = (int)m.rows[i].y - sscroll(st);
+      if (w) *w = 344;
+      if (h) *h = 64;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int ui2_group_settings_test_state(Ui2App &app, const char *name) {
   if (!name) return -1;
 
@@ -5533,7 +6122,9 @@ int ui2_group_settings_test_state(Ui2App &app, const char *name) {
       Ui2Page *top = ui2_nav_top();
       if (top && top->screen == UI2_SCR_SETTINGS && top->launch.mode == SM_SOUND) {
         SState &st = state_of(*top);
-        float ms = (float)(sound_bottom() - 480);
+        PageModel sm;
+        build_page_model(*top, snap_of(*top), st, sm);
+        float ms = (float)(sm.bottom - 480);
         if (ms < 0.0f) ms = 0.0f;
         st.max_scroll = ms;
         st.scroll = ms;

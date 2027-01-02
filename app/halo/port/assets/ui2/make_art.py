@@ -59,6 +59,14 @@ DITHER_ORIGINS = {
     "metal_knob": (15, 122), "metal_knob_big": (15, 444),
     "tile_off": (9, 38), "tile_on": (9, 38),
     "q_lock_0": (12, 278),
+    # UI3 round 2: letter tile at 16,182; playlist buttons at 8,39 and 188,39 (188-8=180 is a
+    # multiple of 4, so both slots share the same Bayer phase (8 mod 4, 39 mod 4) = (0,3)).
+    "index_tile": (16, 182),
+    "btn_playlist": (8, 39), "btn_playlist_down": (8, 39),
+    "btn_playlist_lit": (8, 39), "btn_playlist_lit_down": (8, 39),
+    # UI3 round 2 battery pages (15.1): glass battery at 66,170 and its mirror at 66,281.
+    "batt_glass": (66, 170), "batt_charge": (66, 170), "batt_empty": (66, 170),
+    "batt_mirror_charge": (66, 281), "batt_mirror_empty": (66, 281),
 }
 for _n in ("bt", "wifi", "out", "gain", "eq", "sleep", "usb", "home"):
     for _k in (0, 1):
@@ -609,6 +617,9 @@ BTN = {  # top line, light, before the step, after the step, bottom, line, press
     "black": ("7C7F84", "55585D", "2C2E31", "0E0F10", "1E2022", "000000"),
     "slate": ("DCE1E8", "A4AEBB", "5A6675", "384251", "52606F", "141A22"),     # white words read better than on grey
     "light": ("FFFFFF", "F4F5F6", "E2E4E7", "D6D9DD", "C9CCD0", "7E848B"),     # dark words; quiet next to a cover
+    # UI3 7.3 #9 playlist toolbar: 40 x 40 picture (38 body + 2 lip). Normal and lit (Done/edit).
+    "playlist": ("C9D4E6", "95A7CB", "678CB6", "597FAC", "5681AE", "526271"),
+    "playlist_lit": ("BBD4FF", "85ADEA", "3B8FEF", "1F7BDE", "0F78E1", "1B5FBF"),
 }
 
 
@@ -651,9 +662,64 @@ def dialog():
     return panel(w, h, pad, r, fill, None, .58, 4, 5)
 
 
+def index_tile():
+    """UI3 7.3 #4 letter tile 116 x 116: radius 19, base 6B6B6B, gloss 868686 above a slanted
+    gloss line, 1 px inner line CACACA. Opaque inside, transparent outside; no letter, no shadow."""
+    w = h = 116
+    x, y = grid(w, h)
+    d = sdbox(x, y, 0, 0, w, h, 19)
+    c = np.ones(x.shape + (3,), F) * hexrgb("6B6B6B")
+    # slanted gloss line: left y=48, right y=32, gloss (868686) above it
+    yl = 48.0 - 16.0 * x / w
+    c = lerp(c, hexrgb("868686"), cov(y - yl))
+    c = lerp(c, hexrgb("CACACA"), 1 - cov(sdbox(x, y, 1, 1, w - 1, h - 1, 18)))
+    return down(c, cov(d))
+
+
 def slab(w, h, r=14, pad=16):
     """Solid dark glass for things that float over a page. Nothing shows through, so words on it stay clean."""
     return panel(w, h, pad, r, grad([(0, "44454A"), (h * .42, "2B2C30"), (h, "1A1A1D")]), "060607", .50, 4, 5, top_light=.34)
+
+
+def ui3_warning():
+    """White warning triangle with the exclamation mark cut out (transparent), 32 x 32."""
+    m = glyph("warning", 24, 32, 32, 16, 16, table=glyphs.CONTROLS)
+    return down(np.ones((32 * SS, 32 * SS, 3), F), m.astype(F))
+
+
+def ui3_vtrack_fill_off():
+    """Equalizer-off vertical slider fill, 12 x 24: same shape as vtrack_fill, grey A8ACB2, grey edge."""
+    x, y = grid(12, 24)
+    c = vgrad(x, [(1, "A8ACB2"), (4, "B6BABF"), (6, "A8ACB2"), (11, "9B9FA5")])
+    c = lerp(c, hexrgb("74787E"), 1 - cov(sdbox(x, y, 2, 2, 10, 22, 4)))
+    return down(c, cov(sdbox(x, y, 1, 1, 11, 23, 5)))
+
+
+def ui3_battery(level):
+    """Glass battery 228 x 109 (UI3 2.7, reference glassbat): level None = empty dark glass,
+    False = full green level, True = full red level (x 9..207 for cropping)."""
+    w, h = 228, 109
+    x, y = grid(w, h)
+    d = sdbox(x, y, 2, 6, 214, 103, 14)
+    c = vgrad(y, [(6, "4A4C50"), (30, "1A1B1D"), (54, "0C0C0D"), (103, "2A2B2E")])
+    if level is not None:
+        q = sdbox(x, y, 9, 13, 207, 96, 7)
+        st = [(13, "FF8A80"), (50, "C1161C"), (51, "8E0A10"), (96, "E0453A")] if level else \
+             [(13, "B9F08A"), (50, "5BB82A"), (51, "3E9A12"), (96, "8ADB4E")]
+        c = np.where(cov(q)[..., None] > 0, vgrad(y, st), c)
+    c = lerp(c, (1, 1, 1), .28 * cov(sdbox(x, y, 9, 10, 207, 46, 9)))
+    e = sdbox(x, y, 214, 36, 226, 73, 4)
+    a = np.maximum(cov(d), cov(e))
+    c = np.where(cov(d)[..., None] > 0, c, hexrgb("6A6C70"))
+    c = lerp(c, hexrgb("9A9CA0"), (1 - cov(d + 1.6)) * cov(d))
+    return down(c, a)
+
+
+def ui3_battery_mirror(p):
+    """Vertical flip of a battery picture with alpha 0.28 at the top fading to 0 at the bottom."""
+    m = p[::-1].copy()
+    m[..., 3] *= np.linspace(.28, 0, p.shape[0]).astype(F)[:, None]
+    return m
 
 
 def cover_shadow():
@@ -677,12 +743,16 @@ def panels():
     o["field"] = panel(40, 38, 2, 19, flat("FFFFFF"), "6F7C8C", .0, 0, .1, inset=.30)
     o["dialog"] = dialog()
     o["volume_panel"] = slab(164, 164)
-    o["index_tile"] = slab(116, 116)
+    o["index_tile"] = index_tile()
     o["toast"] = slab(48, 48, 12)
     o["cover_shadow"] = cover_shadow()
     for k in BTN:
-        o["btn_" + k] = button(k)
-        o["btn_%s_down" % k] = button(k, True)
+        if k in ("playlist", "playlist_lit"):
+            o["btn_" + k] = button(k, False, 40, 38, 7)
+            o["btn_%s_down" % k] = button(k, True, 40, 38, 7)
+        else:
+            o["btn_" + k] = button(k)
+            o["btn_%s_down" % k] = button(k, True)
     return o
 
 
@@ -736,6 +806,36 @@ def switch(on):
     return down(*over(c, cov(d), np.ones_like(c), lip.astype(F)))
 
 
+def switch_track(on):
+    """UI3 7.3 #8 switch track without the knob, 62 x 36 (the same track, border and lip as switch())."""
+    w, h = 62, 34
+    x, y = grid(w, h + 2)
+    d = sdbox(x, y, 0, 0, w, h, 7)
+    di = sdbox(x, y, 1, 1, w - 1, h - 1, 6)
+    if on:
+        c = vgrad(y, [(0, "2558BE"), (17, "3676E0"), (17, "3F80E8"), (34, "68A2F6")])
+    else:
+        c = vgrad(y, [(0, "CDD0D4"), (17, "E6E8EA"), (17, "EFF0F1"), (34, "FAFAFB")])
+    c = lerp(c, (0, 0, 0), .42 * np.exp(-np.maximum(y - 1, 0) / 2.6) + .22 * np.exp(-np.maximum(x - 1, 0) / 2.))
+    c = lerp(c, hexrgb("274B8C" if on else "8B9096"), 1 - cov(di))
+    lip = cov(sdbox(x, y - 1.2, 0, 0, w, h, 7)) * .28
+    return down(*over(c, cov(d), np.ones_like(c), lip.astype(F)))
+
+
+def switch_knob():
+    """Switch knob 24 x 36: 20 x 32 white knob at offset (2, 1) (the switch() knob box y 1..33),
+    1 px rim 7E8388, same gradient, with a soft shadow clipped to 2 px side margins."""
+    x, y = grid(24, 36)
+    kd = sdbox(x, y, 2, 1, 22, 33, 6)
+    kc = vgrad(y, [(1, "FFFFFF"), (2, "D2D4D6"), (17, "E4E6E8"), (33, "FBFBFB")])
+    kc = lerp(kc, hexrgb("7E8388"), 1 - cov(kd + 1))
+    a = cov(kd)
+    ks = blur(cov(sdbox(x, y, 2, 1, 22, 33, 6)), 1.8 * SS) * .5
+    # keep x0/x23 clear: sprite edges map outside track in one state; rows 0/33+ are track border/lip
+    ks = ks * ((x > 0.5) & (x < 23.5) & (y > 0.5) & (y < 33.5))
+    return down(*over(kc, a, np.zeros_like(kc), ks.astype(F)))
+
+
 def svg_alpha(svg, w, h):
     """Render an SVG at SS resolution into its coverage mask (w x h final pixels at SS)."""
     png = bytes(resvg_py.svg_to_bytes(svg_string=svg, width=w * SS, height=h * SS))
@@ -786,6 +886,8 @@ def controls_art():
     o["track_fill"] = track(24, 10, 1, [(0, "1B4FB4"), (3, "4C94F4"), (5, "2F78E8"), (10, "7CC0FF")], "143A80", 0)
     o["track_fill_white"] = track(24, 10, 1, [(0, "FFFFFF"), (5, "F1F3F5"), (5, "D6DADE"), (10, "EEF0F2")], "9CA2A9", 0)
     o["switch_on"], o["switch_off"] = switch(True), switch(False)
+    o["switch_track_on"], o["switch_track_off"] = switch_track(True), switch_track(False)
+    o["switch_knob"] = switch_knob()
     for lv in (0, 10, 20, 40, 60, 80, 100):
         o["battery_light_%d" % lv] = battery(lv, "light")
         o["battery_dark_%d" % lv] = battery(lv, "dark")
@@ -1108,6 +1210,12 @@ def ui3_art():
         for k in (0, 1):
             o["q_%s_%d" % (n, k)] = ui3_tile(g, k)
     o["q_lock_0"] = ui3_tile("lock", 0, 56, 4, 30)
+    o["toast_error"] = ui3_warning()
+    o["vtrack_fill_off"] = ui3_vtrack_fill_off()
+    o["batt_glass"] = ui3_battery(None)
+    bg, br = ui3_battery(False), ui3_battery(True)
+    o["batt_charge"], o["batt_empty"] = bg, br
+    o["batt_mirror_charge"], o["batt_mirror_empty"] = ui3_battery_mirror(bg), ui3_battery_mirror(br)
     return o
 
 
@@ -1198,6 +1306,7 @@ def build(only=None):
             add({k: v}, kind="part", **m)
     if want("ui3"):
         add(ui3_art(), kind="part")
+        meta["vtrack_fill_off"].update(slice_l=12, slice_r=0, slice_t=10, slice_b=10)
     return o, meta
 
 
@@ -1206,6 +1315,15 @@ def save(o, meta, out):
         os.makedirs(os.path.join(out, d), exist_ok=True)
     for k, v in o.items():
         a = np.round(np.clip(v[..., 3], 0, 1) * 255).astype(np.uint8)
+        # Soft shadows: the player keeps only 32 alpha steps, which shows as rings on a flat page.
+        # Dither the step here, so drawing costs nothing extra. Alpha below 8 (the sub-step tails,
+        # which the 8-bit display already rounds to level 0/1) stays unchanged: dithering it to 0
+        # would punch clear holes in every shadow row and push the packed module over the 2 MiB budget.
+        h, w = a.shape
+        t = (BAYER[np.arange(h)[:, None] % 4, np.arange(w)[None] % 4] + .5) / 16
+        soft = (a >= 8) & (a < 255) & (v[..., :3].max(-1) < .1)
+        step = np.floor(np.clip(v[..., 3], 0, 1) * 32 + t)
+        a = np.where(soft, np.minimum(step * 8, 255), a).astype(np.uint8)
         clear = (a == 0)[..., None]
         c8 = np.where(clear, 0, np.round(np.clip(v[..., :3], 0, 1) * 255)).astype(np.uint8)
         c5 = np.where(clear, 0, e565(q565(v[..., :3], origin=DITHER_ORIGINS.get(k))))

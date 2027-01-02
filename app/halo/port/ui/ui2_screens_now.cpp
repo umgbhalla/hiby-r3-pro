@@ -192,7 +192,7 @@ struct NowState {
   int q_arm_tool = 0;          // 1 Clear, 2 Edit/Done
   int pressed_row = -1;
   int menu_row = -1;
-  int menu_arm = 0;            // 0 none, 1..6 row, 20 cancel, 21 outside
+  int menu_arm = 0;            // 0 none, 1..6 row, 20 cancel, 21 outside, 22 song head
   char menu_title[128] = {0};
   bool menu_pl_open = false;   // playlist chooser inside the queue menu
   uint32_t menu_pl_handle = 0;
@@ -1194,11 +1194,6 @@ int out_current_index(const Ui2App &app, const OutOption *opts, int n) {
   return 0;
 }
 
-// Output sheet layout shared by draw and touch: round 13 sheets rows (44 px
-// header, 56 px per row, 64 px footer with Cancel), dynamic row count.
-int out_sheet_height(int n) { return 44 + 56 * n + 64; }
-int out_sheet_y0(int n) { return 480 - out_sheet_height(n); }
-
 // ---------------------------------------------------------------------------
 // Queue summary and list sync
 // ---------------------------------------------------------------------------
@@ -1398,23 +1393,25 @@ int queue_menu_rows(const NowState &st) {
 }
 
 void draw_queue_menu(const Ui2App &app, const NowState &st) {
-  // Darken the page once (static while the menu is open).
+  // Darken the page once (static while the menu is open); the app bar is
+  // dimmed by ui2_group_nowplaying_bar_dimmed.
   ui2_fill_alpha(0, 0, 359, 479, 0x000000, 153);
-  if (band_hits(36, 79)) {
-    ui2_gradient_v(0, 36, 359, 79, 0x4A4D52u, 0x26282Bu);
-    if (band_hits(36, 36)) ui2_fill_alpha(0, 36, 359, 36, 0xFFFFFF, 77);
-    if (band_hits(43, 77))
-      ui2_text_style(UI2_TS_BUTTON, st.menu_title[0] ? st.menu_title : "Song", 180, 64, 1, 320);
-  }
+  (void)app;
   const char *labels[6];
   queue_menu_geometry(labels);
-  const int n = queue_menu_rows(st);
+  const int actions = queue_menu_rows(st);
   const bool placeholder = st.menu_pl_open && (!st.menu_pl_ready || st.menu_pl_count <= 0);
-  for (int i = 0; i < n; i++) {
-    const int y = 80 + 56 * i;
-    if (band_hits(y, y + 55)) ui2_tile_pic("sheet_row", 0, y, 360, 56);
-    if (!band_hits(y + 11, y + 48)) continue;
-    const bool pressed = st.menu_arm == i + 1;
+  // UI3 7.2 row menu: one inset card, grey song-name head row first, then up
+  // to six action rows (playlist chooser uses its rows/placeholder there).
+  Ui2SheetRow rows[7];
+  int nr = 0;
+  rows[nr].label = st.menu_title[0] ? st.menu_title : "Song";
+  rows[nr].grey = true;
+  rows[nr].tick = false;
+  rows[nr].blue = false;
+  rows[nr].busy_frame = -1;
+  nr++;
+  for (int i = 0; i < actions && nr < 7; i++) {
     const char *label = labels[i];
     if (st.menu_pl_open) {
       if (!st.menu_pl_ready) label = "Loading...";
@@ -1422,17 +1419,21 @@ void draw_queue_menu(const Ui2App &app, const NowState &st) {
       else if (i < st.menu_pl_names_n) label = st.menu_pl_names[i];
       else label = "Playlist";
     }
-    Ui2TextStyle ts = UI2_TS_ROW;
-    if (placeholder) ts = UI2_TS_ROW_OFF;
-    else if (pressed) ts = UI2_TS_ROW_BLUE;
-    ui2_text_style(ts, label, 20, y + 35, 0, 270);
+    Ui2SheetRow &r = rows[nr];
+    r.label = label;
+    r.grey = placeholder;
+    r.tick = false;
+    r.blue = false;
+    r.busy_frame = -1;
+    nr++;
   }
-  if (band_hits(416, 479)) {
-    ui2_gradient_v(0, 416, 359, 479, 0x2C2E31u, 0x0E0F10u);
-    if (band_hits(424, 471))
-      ui2_button_draw(UI2_BTN_BLACK, 16, 424, 328, "Cancel", st.menu_arm == 20, 48);
-  }
-  (void)app;
+  Ui2InsetSheet sheet;
+  sheet.rows = rows;
+  sheet.nrows = nr;
+  // Action i lives at sheet row i+1; menu_arm is i+1 too.
+  sheet.pressed_row = (st.menu_arm >= 1 && st.menu_arm <= actions) ? st.menu_arm : -1;
+  sheet.cancel_pressed = st.menu_arm == 20;
+  ui2_inset_sheet_draw(sheet);
 }
 
 void draw_queue_content(Ui2App &app, Ui2Page &page, NowState &st) {
@@ -1746,6 +1747,116 @@ void draw_np_titles(const Ui2App &app, const NowState &st) {
   draw_np_line(st.sub_m, l3, UI2_TS_NP_SUB, kNpAlbumBase, 64, 100);
 }
 
+// UI3 7.3 #12: long lyric lines wrap to at most two lines, 24 px apart.
+// Word wrap is tried first (space split with both lines <= max_w, balanced);
+// if no word split fits, cut at the widest byte prefix that fits and put the
+// rest on line 2, ellipsizing line 2 ("...") when it is still too wide.
+int lyric_wrap_two(Ui2TextStyle ts, const char *text, char *l1, size_t n1, char *l2,
+                   size_t n2, int max_w) {
+  if (l1 && n1) l1[0] = 0;
+  if (l2 && n2) l2[0] = 0;
+  if (!text || !text[0] || !l1 || !n1 || !l2 || !n2) return 0;
+  if (ui2_text_style_width(ts, text) <= max_w) {
+    copy_str_local(l1, n1, text);
+    return 1;
+  }
+  const size_t len = strlen(text);
+  int best_space = -1;
+  int best_score = 0;
+  for (size_t i = 1; i < len; i++) {
+    if (text[i] != ' ') continue;
+    char pre[96];
+    if (i >= sizeof(pre)) break;
+    memcpy(pre, text, i);
+    pre[i] = 0;
+    const int pw = ui2_text_style_width(ts, pre);
+    if (pw > max_w) break;
+    size_t j = i + 1;
+    while (j < len && text[j] == ' ') j++;
+    if (j >= len) continue;
+    const int rw = ui2_text_style_width(ts, text + j);
+    if (rw > max_w) continue;
+    const int score = pw > rw ? pw - rw : rw - pw;
+    if (best_space < 0 || score < best_score) {
+      best_space = (int)i;
+      best_score = score;
+    }
+  }
+  if (best_space > 0) {
+    size_t i = (size_t)best_space;
+    while (i > 0 && text[i - 1] == ' ') i--;
+    size_t a = i < n1 - 1 ? i : n1 - 1;
+    memcpy(l1, text, a);
+    l1[a] = 0;
+    size_t j = (size_t)best_space + 1;
+    while (j < len && text[j] == ' ') j++;
+    copy_str_local(l2, n2, text + j);
+    return 2;
+  }
+  // Fallback: character cut (UTF-8 codepoint boundary) for line 1.
+  size_t cut = 0;
+  for (size_t i = 1; i <= len; i++) {
+    if (i < len && (((unsigned char)text[i] & 0xC0) == 0x80)) continue;
+    char pre[96];
+    if (i >= sizeof(pre)) break;
+    memcpy(pre, text, i);
+    pre[i] = 0;
+    if (ui2_text_style_width(ts, pre) > max_w) break;
+    cut = i;
+  }
+  if (cut == 0) {
+    cut = 1;
+    while (cut < len && (((unsigned char)text[cut] & 0xC0) == 0x80)) cut++;
+  }
+  if (cut >= n1) cut = n1 - 1;
+  memcpy(l1, text, cut);
+  l1[cut] = 0;
+  const char *rest = text + cut;
+  while (*rest == ' ') rest++;
+  if (!*rest) return 1;
+  if (ui2_text_style_width(ts, rest) <= max_w) {
+    copy_str_local(l2, n2, rest);
+    return 2;
+  }
+  const int ell_w = ui2_text_style_width(ts, "...");
+  size_t rlen = strlen(rest);
+  size_t fit = 0;
+  if (ell_w <= max_w) {
+    for (size_t i = 1; i <= rlen; i++) {
+      if (i < rlen && (((unsigned char)rest[i] & 0xC0) == 0x80)) continue;
+      char ell[96];
+      if (i + 4 > sizeof(ell)) break;
+      memcpy(ell, rest, i);
+      memcpy(ell + i, "...", 3);
+      ell[i + 3] = 0;
+      if (ui2_text_style_width(ts, ell) > max_w) break;
+      fit = i;
+    }
+  }
+  if (fit > 0 && n2 > 4) {
+    size_t a = fit < n2 - 4 ? fit : n2 - 4;
+    memcpy(l2, rest, a);
+    memcpy(l2 + a, "...", 3);
+    l2[a + 3] = 0;
+  } else {
+    copy_str_local(l2, n2, "...");
+  }
+  return 2;
+}
+
+// Draw one lyric line clipped to the 360 x 290 lyrics area (y 98..387).
+void lyric_draw_clipped(Ui2TextStyle ts, const char *s, int baseline) {
+  if (!s || !s[0]) return;
+  const HaloBand saved = hb;
+  const int y0 = imax(hb.y, kCoverY);
+  const int y1 = imin(hb.y + hb.rows - 1, kCoverY + kCoverH - 1);
+  if (y0 > y1) return;
+  hb.y = y0;
+  hb.rows = y1 - y0 + 1;
+  ui2_text_fade(ts, s, 180, baseline, 1, 328);
+  hb = saved;
+}
+
 void draw_lyrics_text(Ui2App &app, NowState &st) {
   if (st.lyrics_force_loading) {
     if (band_hits(219, 253))
@@ -1761,8 +1872,9 @@ void draw_lyrics_text(Ui2App &app, NowState &st) {
   if (lstate == 2 && app.lyrics_count > 0) {
     const float base0 = (float)kLyricsTopBase + st.lyrics_scroll + st.lyrics_anim_px;
     const float base_last = base0 + (float)((kLyricsVisible - 1) * kLyricsLinePitch);
-    // Quick early-out before the timed-line lookup when no lyric row is in the band.
-    if (!band_hits((int)lroundf(base0) - 24, (int)lroundf(base_last) + 13)) return;
+    // Quick early-out before the timed-line lookup when no lyric row (including
+    // a wrapped second line at +24) is in the band.
+    if (!band_hits((int)lroundf(base0) - 24, (int)lroundf(base_last) + 24 + 13)) return;
     const int64_t pos = (int64_t)app.pb.position_ms;
     int cur = ui2_lyrics_current_line(app, pos);
     int count = app.lyrics_count;
@@ -1778,8 +1890,15 @@ void draw_lyrics_text(Ui2App &app, NowState &st) {
       const bool is_cur = idx == cur;
       const int baseline = (int)lroundf((float)(kLyricsTopBase + i * kLyricsLinePitch) +
                                         st.lyrics_scroll + st.lyrics_anim_px);
-      if (!band_hits(baseline - 24, baseline + 13)) continue;
-      ui2_text_fade(is_cur ? UI2_TS_LYRIC_ON : UI2_TS_LYRIC, app.lyrics_text[idx], 180, baseline, 1, 328);
+      if (!band_hits(baseline - 24, baseline + 24 + 13)) continue;
+      const Ui2TextStyle ts = is_cur ? UI2_TS_LYRIC_ON : UI2_TS_LYRIC;
+      char l1[96], l2[96];
+      const int lines = lyric_wrap_two(ts, app.lyrics_text[idx], l1, sizeof l1, l2,
+                                       sizeof l2, 328);
+      if (lines >= 1 && band_hits(baseline - 24, baseline + 13))
+        lyric_draw_clipped(ts, l1, baseline);
+      if (lines >= 2 && band_hits(baseline + 24 - 24, baseline + 24 + 13))
+        lyric_draw_clipped(ts, l2, baseline + 24);
     }
   } else if (lstate == 1 || lstate == 5) {
     if (band_hits(219, 253))
@@ -1957,51 +2076,28 @@ void draw_output_sheet(Ui2App &app, NowState &st) {
   }
   OutOption opts[6];
   const int n = out_build_options(app, opts);
-  const int total = out_sheet_height(n);
-  const int y0_open = out_sheet_y0(n);
-  const int off = (int)lroundf((1.0f - quad_out(a)) * (float)total);
-  const int y0 = y0_open + off;
   int pending_idx = -1;
   if (st.out_working) {
     for (int i = 0; i < n; i++)
       if (!opts[i].nav_bt && (int)opts[i].port == st.out_port_pending) pending_idx = i;
   }
-  if (band_hits(y0, y0 + 43)) {
-    ui2_gradient_v(0, y0, 359, y0 + 43, 0x4A4D52u, 0x26282Bu);
-    if (band_hits(y0, y0)) ui2_fill_alpha(0, y0, 359, y0, 0xFFFFFF, 77);
-    if (band_hits(y0 + 7, y0 + 41)) {
-      const char *head = st.out_working ? "Switching..." : (st.out_msg[0] ? st.out_msg : "Output");
-      ui2_text_style(UI2_TS_BUTTON, head, 180, y0 + 28, 1, 320);
-    }
+  // UI3 7.2: one inset card (no header bar), rows 52 px, bottom 404, Cancel
+  // card at 416. Chosen output keeps black words + black tick; the switching
+  // row shows busy_<frame> instead of a tick.
+  Ui2SheetRow rows[6];
+  for (int i = 0; i < n; i++) {
+    rows[i].label = opts[i].label;
+    rows[i].grey = false;
+    rows[i].tick = opts[i].current;
+    rows[i].blue = false;
+    rows[i].busy_frame = (st.out_working && i == pending_idx) ? st.out_spin_idx : -1;
   }
-  const int rows_y0 = y0 + 44;
-  const int fy = rows_y0 + 56 * n;
-  if (band_hits(rows_y0, fy - 1)) {
-    for (int i = 0; i < n; i++) {
-      const int y = rows_y0 + 56 * i;
-      if (y > 479 || !band_hits(y, y + 55)) continue;
-      ui2_tile_pic("sheet_row", 0, y, 360, 56);
-      if (band_hits(y + 11, y + 48)) {
-        const Ui2TextStyle ts = opts[i].current ? UI2_TS_ROW_BLUE : UI2_TS_ROW;
-        ui2_text_style(ts, opts[i].label, 20, y + 35, 0, 270);
-      }
-      if (band_hits(y + 12, y + 47)) {
-        if (st.out_working && i == pending_idx) {
-          char bname[24];
-          snprintf(bname, sizeof(bname), "busy_%d", iclamp(st.out_spin_idx, 0, 11));
-          ui2_pic_draw_name(bname, 300, y + 12);
-        } else if (opts[i].current) {
-          if (!ui2_pic_draw_name("check_black", 300, y + 12))
-            ui2_pic_draw_name("check_blue", 300, y + 12);
-        }
-      }
-    }
-  }
-  if (band_hits(fy, fy + 63)) {
-    ui2_gradient_v(0, fy, 359, fy + 63, 0x2C2E31u, 0x0E0F10u);
-    if (band_hits(fy + 8, fy + 55))
-      ui2_button_draw(UI2_BTN_BLACK, 16, fy + 8, 328, "Cancel", st.out_arm == 20, 48);
-  }
+  Ui2InsetSheet sheet;
+  sheet.rows = rows;
+  sheet.nrows = n;
+  sheet.pressed_row = (st.out_arm >= 1 && st.out_arm <= n) ? st.out_arm - 1 : -1;
+  sheet.cancel_pressed = st.out_arm == 20;
+  ui2_inset_sheet_draw(sheet);
 }
 
 void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
@@ -2271,16 +2367,15 @@ void np_output_touch(Ui2App &app, NowState &st, const HaloFinger &f) {
       st.out_arm = 0;
       OutOption opts[6];
       const int n = out_build_options(app, opts);
-      const int rows_y0 = out_sheet_y0(n) + 44;
-      const int fy = rows_y0 + 56 * n;
-      if (fm.y0 < (float)rows_y0) {
-        st.out_arm = 21;  // above the card / header
-      } else if (fm.y0 < (float)fy) {
-        const int idx = (int)((fm.y0 - (float)rows_y0) / 56.0f);
-        st.out_arm = (idx >= 0 && idx < n) ? idx + 1 : 21;
-      } else {
-        st.out_arm = 20;  // footer / Cancel
-      }
+      Ui2InsetSheet sheet;
+      sheet.nrows = n;
+      const int hit = ui2_inset_hit(sheet, (int)lroundf(fm.x0), (int)lroundf(fm.y0));
+      if (hit >= 0 && hit < n)
+        st.out_arm = hit + 1;
+      else if (hit == UI2_INSET_HIT_CANCEL)
+        st.out_arm = 20;
+      else
+        st.out_arm = 21;  // outside / above card
     }
   }
   if (fm.released && fm.owner == &st) {
@@ -2391,7 +2486,9 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
   if (st.vol_drag) np_volume_update(app, st, f);
   np_transport_hold_update(app, st, f);
 
-  // Lyrics vertical scroll drag (tap returns controls).
+  // Lyrics vertical scroll drag (tap returns controls). UI3 3.3/7.1: the
+  // quick-panel pull zone is y0..97, so the lyrics scroll drag starts only at
+  // y >= kCoverY (98); this is the only lyric drag path.
   if (st.lyrics_open) {
     if (f.drag_start && !f.horiz && !f.owner && f.y0 >= (float)kCoverY && f.y0 < 374.0f) {
       if (halo_finger_claim(&st)) {
@@ -2788,21 +2885,24 @@ void queue_menu_touch(Ui2App &app, Ui2Page &page, NowState &st, const HaloFinger
   if (fm.pressed && !fm.owner) {
     if (halo_finger_claim(&st)) {
       st.menu_arm = 0;
-      const int rows = queue_menu_rows(st);
-      if (fm.y0 >= 416.0f) {
+      const int actions = queue_menu_rows(st);
+      Ui2InsetSheet sheet;
+      sheet.nrows = actions + 1;  // grey song head + action rows
+      const int hit = ui2_inset_hit(sheet, (int)lroundf(fm.x0), (int)lroundf(fm.y0));
+      if (hit == UI2_INSET_HIT_CANCEL)
         st.menu_arm = 20;
-      } else if (fm.y0 >= 80.0f && fm.y0 < 80.0f + 56.0f * (float)rows) {
-        int idx = (int)((fm.y0 - 80.0f) / 56.0f);
-        st.menu_arm = (idx >= 0 && idx < rows) ? idx + 1 : 21;
-      } else {
+      else if (hit == UI2_INSET_HIT_OUTSIDE)
         st.menu_arm = 21;
-      }
+      else if (hit == 0)
+        st.menu_arm = 22;  // grey song head row closes the menu
+      else
+        st.menu_arm = hit;  // sheet row i>=1 -> action i-1 (arm i)
     }
   }
   if (fm.released && fm.owner == &st) {
     if (fm.tap && st.menu_arm != 0) {
       int arm = st.menu_arm;
-      if (arm == 20 || arm == 21) {
+      if (arm == 20 || arm == 21 || arm == 22) {
         queue_pl_close(st);
         st.menu_row = -1;
         st.menu_arm = 0;

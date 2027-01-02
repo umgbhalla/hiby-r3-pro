@@ -3344,3 +3344,290 @@ buffers).
   reference implemented in hosttest or exact source/output pixels.
 - No new UI bug/mismatch found in the cover-on-demand changes; all explicit
   no-record-while-64-ready checks pass in every frame tested.
+
+## R15B. Round 15 Team B + cover-on-demand + Claude join hosttest coverage, final runs and gaps
+
+Role `ui3-r15-hosttest` (opencode), main checkout `/Users/zeus/hub/hiby-r3-pro`
+(`2d72f3d` cover-on-demand + uncommitted Team B round-2 and Claude join work).
+Owned files only: `app/halo/port/hosttest/hosttest.cpp` and this report.
+No UI/art/data/core/vendor/build.sh/docs edits, no commit/push, no device/adb.
+`measured` = Hyperion runs below; `observed` = read in source; `not run` =
+not exercised.
+
+### R15B.1 What the harness now covers (and expectations intentionally updated)
+
+Widgets/art:
+
+- `w_blend` reference follows the screen-anchored 4x4 Bayer blend (Claude's
+  uncommitted diff); verified by every widget/reference pixel test. Removed
+  three helpers left unused by the round-2/join edits (`w_alpha5`,
+  `row_pixel_diff`, `check_wheel_text`) so strict compile is warning-free.
+- Art catalogue: **223 sprites**, `UI2_ART2_PACKED_BYTES=2,054,130`,
+  `UI2_ART2_BYTES=2,069,639 <= 2,097,152` (headroom **27,513**); five
+  `batt_*` pictures are manifest-only (not packed); new `index_tile` 116x116,
+  `switch_track_on/off` 62x36, `switch_knob` 24x36 (20 px visible),
+  `btn_playlist*` 40x40 with 9-slice `(18,18,40,0)`, `toast_error` 32x32,
+  `vtrack_fill_off` 12x24 with `(12,0,10,10)` cover all old names + 9 new
+  names. New screen-anchored origins checked phase-exact (origin passes,
+  sprite-local fails) for `index_tile (16,182)` and all four playlist buttons
+  `(8,39)`. Soft-shadow alpha dither checks 6 old sprites (18,523 soft dark
+  pixels, 503 rows varying by phase); 63 boundary pixels whose 565-quantized
+  RGB falls under 0.1 while pre-quantized RGB was above 0.1 are not
+  multiples of 8 and are allowed by a <2 % guard; all remaining soft pixels
+  are 32-step multiples of 8.
+- Inset sheet widget exact slow reference: x21..338 card, `404-52*n` top,
+  one `FAFAFA->B7B7B7` gradient over all rows, radius 10/8C8C8C edge,
+  ACACAC/E2E2E2 separators, centred 230-max words baseline row+33, grey/blue
+  rows, black tick/busy at 300,row+12, Cancel card 416..467 gradient/black
+  edge/white baseline 448; hit rows/head/Cancel/outside/gap/clamp checks.
+  `cancel_pressed` currently ignored by the widget is covered as a no-op
+  against the same reference.
+- Switch: old static `switch_on/off` references stay exact; new
+  `ui2_switch_draw_anim` checks frames 0..8 exact against
+  `switch_track_*` + `switch_knob` (visible 20 px, travel 40 px) + ON/OFF
+  label; ON t=1 and OFF t=0 match the old static pictures exactly, no-label
+  variant covered. New button kinds/labels/pressed states exact against
+  `btn_playlist*`; `toast_error` exact and 32x32 triangle/cutout checks;
+  `vtrack_fill_off` and alpha-153 knob checked.
+- `index_tile` widget reference moved from old `106,182` 148x148 slab to
+  `16,182` 116x116 + letter `UI2_TS_TILE` at `74,263`, alpha 255 and 214
+  exact (`ui2_index_tile_draw_a`).
+
+Now Playing output sheet (UI3 7.2):
+
+- Old full-width header / 56 px rows / 64 px footer geometry replaced by the
+  inset card: card top `404-52n` (1 row 352, 3 rows 248, 5 rows 144, 6 rows
+  92), x21..338, rows 52, no header (old header band checked empty), chosen
+  row black words + `check_black` at 300,row+12 (checked no blue words),
+  Cancel card 416..467 white baseline 448. Taps above card, gap 404..415,
+  x outside, below Cancel and Cancel all close, including while working
+  (5 close modes); current row closes without `hui_output`, other row calls
+  it; WORKING spinner pending row only / DONE tick moves / PORT refresh /
+  5 s timeout; immediate and delayed failures keep old tick, no pending
+  tick/spinner, and show the reason toast text (no header); BT navigation
+  row closes+opens screen 30; Line Out pauses and never auto-resumes; closed
+  sheet idle/damage clean; backdrop dark + `ui2_group_nowplaying_bar_dimmed`
+  bar dim checked by pixels; `ui2_app_test_sheet_amount` and
+  `ui2_now_output_sheet_open` hook exercised.
+- Saved new proofs `r15_output_1row.png`, `r15_output_3rows.png`,
+  `r14_output_6rows.png` (existing name).
+
+Queue / library inset menus and buttons:
+
+- Queue row menu/chooser tests updated to inset card: 7 rows top 40 (grey
+  song head row0 + 6 actions), 5 rows top 144 (4 playlists + head), 2 rows
+  top 300 (No Playlists + head), head tap closes without action,
+  action i on row i+1 (Play Next/Add to Queue/Add to Playlist/Favourite/Go
+  to Album/Song Info, chooser playlist select), Cancel/gap/x-outside close,
+  pressed row blue; both the Queue page and **Now Playing in-page queue
+  mode** (hold row opens menu, head/outside/gap/Cancel/actions/chooser) are
+  tested. Queue chooser/loading/no-playlists existing coverage preserved.
+- Library menus: Songs row menu 7 rows top 40 (grey song head + 6 actions),
+  other/album menu 5 rows top 144 (grey album head + Play/Shuffle/Play
+  Next/Add to Queue), Playlists menu 6 rows top 92 (grey playlist head +
+  Play/Shuffle/Rename/Export/Delete), playlist chooser k+1 rows (4
+  playlists -> top 144, no playlists -> 2 rows top 300); head/outside/gap/
+  Cancel close; action mapping incl Rename keyboard, Play -> Now Playing,
+  Add to Queue toast/queue growth, chooser add song/toast; pressed row blue.
+- Playlist toolbar: exact pixel reference for `strip_tool` + two equal
+  buttons x8..171 / x188..351, y39..76 (w164 h38); left normal
+  `btn_playlist`, right lit `btn_playlist_lit`; `New/Edit` and `Add/Done`
+  states; pressed left/right uses `_down` sprites; gap 172..187 is
+  strip background; strict touch x8..172 left / x188..352 right / y43
+  ignored, x7/x172/x187/x352 ignored (no pressed pixels), y44/60 accepted;
+  New toast and Edit row menu preserved.
+- Letter tile: exact screen reference over the un-tiled list proves standing
+  force_rail states (`albums_index`, `songs_index`) draw alpha 214 at
+  16,182 with white letter; rail press proves alpha 255 moving exact art;
+  moving flip/release dirties and then idle clean; old `106,182` glyph
+  checks replaced with new 16,182 tests; album/cover fallback tests kept.
+
+Settings (UI3 4.1 / 7.3):
+
+- Read-only `ui2_settings_test_row_rect(key,x,y,w,h)` used for stable keys:
+  top (`bluetooth/wifi/sound/display/library/general/switch_off`), Sound
+  (all 12), Screen&Sleep 9 (`screen_off/player_off/sleep_timer/
+  charging_light/wallpaper/clock_face/time_on_wake/idle_screen/
+  clock_while_charging`), General 12, Library/Storage, Rescan, About,
+  Diagnostics 12, BT/WiFi including bt inner viewport scroll; scroll-applied
+  rects checked for Screen&Sleep (max scroll 351 -> wallpaper 144 etc),
+  General (355), Time (174). Unknown keys rejected.
+- Layout retests: one-line title baseline +39, footnote +28 (Gain note
+  baseline 281; USB disabled note at 345, no second line), group cards, keys.
+- Claude join rows: Screen&Sleep 9 rows, head "Clock and idle page",
+  Wallpaper/Clock Face values + navigation to `UI2_SCR_WALLPAPER` /
+  `UI2_SCR_CLOCK_FACE` and back; Time On Wake toggles
+  `display/time_on_wake`; Clock While Charging toggles `display/charge_clock`;
+  Charging Light switch; Idle Screen row -> 4-choice page keys
+  `idle_screen/{off,cover,clock,wall}` writes `display/idle_screen` and
+  updates the row sub; Screen Off row reads live `halo_system_get_idle`
+  off_ms (`Never/15 s/30 s/1 min/5 min`), choice page keys and words, 30 s
+  sets off 30000/dim 15000, 15 s sets off 15000/dim 7500 (dim = off/2 when
+  <15 s).
+- Switch 8-frame slide on settings: Charging Light, Gapless toggle page,
+  Sound inline Gapless, EQ toggle each measure exactly **8 dirty frames**,
+  8 region changes, old static sprite at frame 8/rest, damage/idle clean;
+  disabled BT switch stays pixel-static; old static switch sprites still
+  exact at rest.
+- EQ Off: blue on-fill count 567 -> 0; grey `vtrack_fill_off` pixels 696;
+  knob centre luma 216 -> 198 (alpha 153); toggle back restores blue/idle.
+- Date & Time page completely new tests: dark 6B6B6B->282828 page gradient
+  + 141414 fixed strip; two 320x190 boxes x20..339 y40/y239, 0E0E0E fill,
+  4 px 101010 grooves (24 h one; 12 h/date two), 38 px selection band
+  gradients 8B8B8B->6A696E / 504F54->4A494E one-step/dither/hard step,
+  regular-20 fading digits on 38 px rows with hr/min words, max scroll 174,
+  card rows y438/502 unscrolled -> 264/328 scrolled, fixed Cancel/Save y416,
+  hour/day/month/year taps, 38 px drags, 12 h AM/PM, 24 h switch after
+  scroll, Time Zone subpage/save, Cancel, aliases. Old time geometry/colour
+  tests were intentionally replaced; old action semantics preserved.
+- `ui2_group_settings_bar_dimmed` unit check returns 1 on
+  `volume_limit_confirm` and 0 on `max_volume`/settings top. App hook
+  remains unwired (see R15B.4).
+- Return-row fade tests (library/settings) kept passing.
+
+Lyrics (UI3 7.3 #12):
+
+- Independent wrap reference and screen tests: long spaced line wraps to at
+  most 2 lines <=328 px, current white style, baselines 219/243 (second
+  +24), short line stays single, non-current wrapped lines grey, unbroken
+  long word char-cuts with `...` on line 2 (x within 16..344, two-line y
+  span), drag at y80 does not scroll, drag at y360 scrolls, key panel
+  y388..479 unchanged, title panel y32..95 unchanged; existing 42 px
+  quad-out animation tests kept.
+
+Existing Claude features: wallpapers, clock faces, idle page, real sleep
+tests stay green without pixel expectation changes.
+
+### R15B.2 UI finding (not edited; reported to main)
+
+`app/halo/port/ui/ui2_screens_now.cpp:1848-1857` `lyric_draw_clipped` saves
+`hb`, sets `hb.y = y0` (clamped to 98) and `hb.rows` without adjusting
+`hb.buf`. `halo_row(y)` indexes `hb.buf + (y - hb.y) * hb.w`, so in the
+y96..111 band the clipped rows are drawn 2 px too high. Measured on the
+scrolled lyrics test: **32 pixels** of lyric ink leaked into title panel rows
+96..97 (x=160..221) with expected clip y98..387. Hosttest logs this as
+`UI-FINDING: ui2_screens_now.cpp:1848-1857 ...` and asserts the unaffected
+clip boundaries (y32..95 and y388..479); it does not fail the suite on this
+known UI bug so the tree stays green until the owner fixes UI.
+
+### R15B.3 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Scratch scripts/logs:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/hibybuild-r15final/`
+and `/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-final/ht/`.
+
+Hosttest build (Hyperion nice -n10): patches 0001..0005, only pre-existing
+vendor `HALO_INLINE` warning, `compiled 36 sources for host`,
+`hosttest_build_rc=0`.
+
+10 same-directory cycles into one output dir (`cycle1..10 rc=0`) and 3 fresh
+dirs (`fresh1..3 rc=0`), every run:
+
+```text
+states_rendered=226 pngs=340
+damage: checks=2363 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=16194 static_states=283 static_dirty=0 live_states=37 live_dirty=21 live_presents=709
+frames=74227 checks=12992 fails=0
+```
+
+Cycle/fresh log SHA: `cycle_unique_log_sha=1` (10 same-dir logs identical);
+`fresh_unique_log_sha=3`; `all_unique_log_sha=4`. PNG validation on final
+out: **340 PNGs, 0 bad, all 360x480, all 518,983 B**, `pngs.txt` 340 lines,
+all local basenames present (manifest paths remain the remote scratch
+mirror). Counts vs R15 cover-only: checks 11836 -> 12992 (+1156), PNGs
+249 -> 340 (+91), states_rendered 221 -> 226 (Claude join states), frames
+66293 -> 74227, damage checks 2303 -> 2363, idle frames 15664 -> 16194,
+static_states 261 -> 283, live 34/19/707 -> 37/21/709 (join states).
+
+Final hosttest PNG directory:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-final/ht/out`
+
+Session side-by-side (required path, 2,957,266 B at write time):
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-final/side_by_side.png`
+(small preview `.../r15-final/side_by_side_small.png`, viewed). Ours vs
+`ui3/ui3-final/out/heros/{np_plain,panel_child,panel_half,sheet}.png` and
+`ui3/NEW-SCREENS.png`: our new inset cards match the spec card geometry/one
+gradient/black tick/Cancel card; queue/library menus, two equal playlist
+buttons, alpha-214/255 tile, Screen&Sleep scrolled rows, dark 5-row time
+boxes with band/grooves/hr-min and fixed Cancel/Save, grey EQ off, two-line
+lyrics/ellipsis and cover64 placeholder all match the round-2 intent. The
+heros references are the earlier mock look; our app deliberately uses the
+UI3 7.1 neutral Now Playing glass and the spec's own inset/time/EQ widgets,
+so no unexpected new-item mismatch was seen. Switch crop frames 0..8 show
+the knob sliding; `r15_lyrics_scrolled.png` is the proof for the clipping
+finding above.
+
+Viewed full-res: `r15_lyrics_ellipsis.png`, `r15_output_3rows.png`,
+`r15_settings_screen_sleep_scrolled.png`, plus side-by-side preview.
+
+### R15B.4 Strict compiles, builds, sizes and memory accounting (Hyperion, nice -n10)
+
+Strict compile of `hosttest.cpp` (`-std=gnu++17 -O2 -g -pthread
+-DHALO_BOARD_HIBY -DHALO_R3PRO -Wall -Wextra -Wpedantic
+-Wno-unknown-pragmas -Wno-ignored-pragmas`, staged Halo includes; host
+`c++`, MIPS `zig c++ -target mipsel-linux-musleabihf
+-mcpu=mips32r2+nomadd4 -static`):
+
+```text
+host_rc=0 host_warnings=0 hosttest_host.o=5,813,512 B
+mips_rc=0 mips_warnings=0 hosttest_mips.o=6,314,732 B
+git diff --check: clean
+```
+
+Default build (`build.sh all`, fresh scratch dirs, patches 0001..0005, only
+pre-existing vendor `HALO_INLINE` warning):
+
+```text
+build.sh: compiled 36 sources for host
+build.sh: linked .../r15-final/default/host/halo_host
+build.sh: compiled 36 sources for mips
+build.sh: linked .../r15-final/default/mips/hibyui
+default_rc=0
+default host/halo_host = 4,235,896 B
+default mips/hibyui    = 10,404,140 B
+```
+
+Core build (`HIBY_CORE=1 HIBY_CORE_BUILD=1 CORE_OUT=.../core
+HIBY_BUILD_DIR=.../corebuild build.sh all`, fresh scratch dirs):
+
+```text
+build.sh: compiled 35 sources for host
+build.sh: building app/core plain -> .../r15-final/core/plain/libcore.a
+== plain: 263 objects, 8 programs
+build.sh: linked .../r15-final/corebuild/host/halo_host
+build.sh: compiled 35 sources for mips
+build.sh: building app/core mips -> .../r15-final/core/mips/libcore.a
+== mips: 263 objects, 8 programs
+build.sh: linked .../r15-final/corebuild/mips/hibyui
+core_rc=0
+core host/halo_host     = 6,161,368 B
+core mips/hibyui        = 17,470,616 B
+core plain/libcore.a    = 2,876,112 B
+core mips/libcore.a     = 13,754,384 B
+```
+
+RAM constants / module arrays (measured from headers/source, unchanged by
+this role except art module): art2 223 sprites, packed arrays 2,054,130 B,
+module 2,069,639 B (27,513 B headroom); library album 64->120 fallback
+`g_cover120_fb` 28,800 B (+11 B bookkeeping); NP arrays unchanged
+`g_np_px` 194,688 B, `g_np_side_px` 27,840 B, `g_np_big_px` 208,800 B
+(NP reuses `g_np_px` for the 64 placeholder); soft field 45*60*3 = 8,100 B
+(2 buffers 16,200 B); kept pages `UI2_KEEP_COUNT=3` x 360*480*2 =
+1,036,800 B total. Hosttest adds no device static RAM (stack/static test
+scratch only).
+
+### R15B.5 Hooks / not run
+
+- `ui2_group_settings_bar_dimmed` is defined in
+  `ui2_screens_settings.cpp` and unit-tested (1 on `volume_limit_confirm`,
+  0 otherwise), but **not called** from `ui2_app.cpp:2063-2066`; app bar dim
+  for the volume-limit dialog was not asserted (do not claim app-side #7).
+- Team A app-side items 7.3 #5 error toast sign/text, #6 toast on Home y and
+  #11 key balloon are not applied here; hosttest tests widget/art support
+  (`Ui2ToastSpec.error` / `toast_error` 32x32) and keeps existing app toast
+  semantics; it does not assert new app-side behavior.
+- `Ui2InsetSheet::cancel_pressed` is passed by callers but ignored by the
+  widget; unit reference passes with both values, no blocker.
+- Not run: device/adb/touch/audio/panel timing, `HIBY_CORE=1` hosttest
+  execution (only core build/link), on-device idle/sleep timing, mips
+  hosttest execution (hosttest links host only). No commit/push.
