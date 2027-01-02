@@ -94,7 +94,7 @@ static void t_bad_calls(void)
     CHECK(pl_enqueue(LIB_SONGS, 1, (pl_where)7) == CORE_ERR_ARG);
     CHECK(pl_seek(-5) == CORE_ERR_ARG && pl_queue_jump(99999) == CORE_ERR_ARG);
     CHECK(pl_screen(0) == CORE_OK && pl_screen(1) == CORE_OK);
-    CHECK(pl_art(0, 64) == NULL && pl_art(1, 63) == NULL);
+    CHECK(pl_art(0, 64) == NULL && pl_art(1, 63) == NULL && pl_art(1, 313) == NULL);
     CHECK(pl_set_setting((cfg_id)9999, 1) == CORE_ERR_STATE && pl_setting((cfg_id)-1) == 0);
     CHECK(pl_eq_preset_name(10) == NULL && pl_eq_preset_name(-1) == NULL && pl_eq_preset_name(9) != NULL);
     CHECK(pl_power_off() == CORE_ERR_STATE);   /* nothing that touches a machine in this mode */
@@ -164,7 +164,12 @@ int main(int argc, char **argv)
     CHECK(n > 2);
     CHECK(pl_list_rows(h, 0, 200, rows) == (n < 200 ? n : 200));
     for (i = 0; i < n && i < 200; i++) {   /* every cover, while the lists work */
-        if (rows[i].art) { k = seen[PL_EV_ART]; if (!pl_art(rows[i].art, 120)) wait_ev(PL_EV_ART, k, 5); if (pl_art(rows[i].art, 120)) got++; }
+        if (rows[i].art) {
+            k = seen[PL_EV_ART]; if (!pl_art(rows[i].art, 120)) wait_ev(PL_EV_ART, k, 5);
+            k = seen[PL_EV_ART]; if (!pl_art(rows[i].art, 312)) wait_ev(PL_EV_ART, k, 5);
+            CHECK(!pl_art(rows[i].art, 120) == !pl_art(rows[i].art, 312));
+            if (pl_art(rows[i].art, 120)) got++;
+        }
         CHECK(pl_get_track(rows[i].id, &t) == CORE_OK && t.path[0] == '/');
     }
     printf("  %d of them with a cover that decodes\n", got);

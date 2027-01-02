@@ -50,7 +50,7 @@ uint32_t g_lyrics_track;
 uint8_t g_lyrics_loading;
 
 bool art_px_valid(int px) {
-  return px == 64 || px == 120 || px == 240 || px == 360;
+  return px == 64 || px == 120 || px == 240 || px == 312 || px == 360;
 }
 
 int pending_art_find(uint32_t art, int px) {

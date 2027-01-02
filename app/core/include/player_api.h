@@ -113,7 +113,7 @@ int      pl_list_rows(uint32_t list, int first, int n, lib_row *out);  /* rows c
 int      pl_list_letter(uint32_t list, uint8_t letter);                /* row, or -1 */
 void     pl_list_close(uint32_t list);
 
-/* ---- art ---- px is one of 64, 120, 240, 360. */
+/* ---- art ---- px is one of 64, 120, 240, 312 (Now Playing), 360. */
 /* Pointer to px * px RGB565 pixels, or NULL: it is then being loaded and PL_EV_ART
  * follows. The pointer is good until the next pl_poll. */
 const uint16_t *pl_art(core_id art, int px);

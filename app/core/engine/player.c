@@ -1017,7 +1017,7 @@ const uint16_t *pl_art(core_id art, int px)
     const uint16_t *p = NULL;
     pl_art_slot *a = NULL;
     int i, ask = 0;
-    if (!G.up || !art || (px != 64 && px != 120 && px != 240 && px != 360)) return NULL;
+    if (!G.up || !art || (px != 64 && px != 120 && px != 240 && px != 312 && px != 360)) return NULL;
     lock();
     for (i = 0; i < PL_ARTS && !a; i++) if (G.art[i].state != ART_FREE && G.art[i].art == art && G.art[i].px == px) a = &G.art[i];
     if (!a && (a = art_slot())) {
