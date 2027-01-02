@@ -57,7 +57,7 @@ void lib_col_key(lib_col *c, const char *key, size_t klen, const void *val, size
 void lib_col_art(lib_col *c, lib_art_kind kind, int64_t off, int64_t len, int pic_type)
 {
     int rank = pic_type == 3 ? 2 : 1;   /* a front cover beats the first picture */
-    if (len <= 0 || len > (int64_t)LIB_ART_MAX_BYTES * 2 || off < 0 || off > UINT32_MAX || rank <= c->art_rank) return;
+    if (len <= 0 || len > (int64_t)LIB_ART_MAX_FILE || off < 0 || off > UINT32_MAX || rank <= c->art_rank) return;
     c->art_rank = rank;
     c->m->art_kind = kind;
     c->m->art_off = (uint32_t)off;

@@ -681,6 +681,7 @@ static int art_from_file(const char *path, int px, uint16_t *out)
     lib_file f;
     int err = lib_fopen(&f, path);
     if (err != CORE_OK) return err;
+    if (m.art_kind == ART_RAW && lib_image_file(&f, m.art_off, m.art_len, px, out) == CORE_OK) { lib_fclose(&f); return CORE_OK; }
     uint8_t *data = NULL;
     size_t n = 0;
     if (m.art_kind == ART_OGG_B64) {
@@ -768,9 +769,15 @@ int lib_art(library *l, core_id art, int px, uint16_t *out)
     int err = embedded ? art_from_file(path, px, out) : CORE_ERR_NOENT;
     if (err != CORE_OK && folder[0]) {          /* a bad or huge embedded picture: try the folder */
         size_t n = 0;
-        uint8_t *data = lib_slurp(folder, LIB_ART_MAX_BYTES, &n);
-        err = data ? lib_image(data, n, px, out) : CORE_ERR_UNSUPP;
-        free(data);
+        lib_file f;
+        if (lib_fopen(&f, folder) != CORE_OK) return err;
+        err = f.size > 0 && f.size <= LIB_ART_MAX_FILE ? lib_image_file(&f, 0, (size_t)f.size, px, out) : CORE_ERR_UNSUPP;
+        lib_fclose(&f);
+        if (err != CORE_OK) {
+            uint8_t *data = lib_slurp(folder, LIB_ART_MAX_BYTES, &n);
+            err = data ? lib_image(data, n, px, out) : CORE_ERR_UNSUPP;
+            free(data);
+        }
     }
     return err;
 }

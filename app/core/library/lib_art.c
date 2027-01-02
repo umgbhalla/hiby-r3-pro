@@ -111,15 +111,39 @@ static void sink_finish(sink *s, uint16_t *out)
 }
 
 static bool dims_ok(uint32_t w, uint32_t h) { return w && h && w <= LIB_ART_MAX_SIDE && h <= LIB_ART_MAX_SIDE; }
+#define STREAM_MAX_SIDE 8192           /* read piece by piece, a picture costs the same whatever its size */
 
 /* ---- baseline JPEG ---- */
-typedef struct tj { const uint8_t *p; size_t n, pos; sink s; } tj;
+#define TJ_BUF 16384
+typedef struct tj {
+    const uint8_t *p;            /* the picture, or a buffer of TJ_BUF bytes when it comes from f */
+    size_t n, pos;
+    sink s;
+    const lib_file *f;
+    uint8_t *buf;
+    int64_t  off;
+    size_t   at, have;           /* what of the picture buf holds */
+} tj;
 
 static size_t tj_in(JDEC *jd, uint8_t *buf, size_t len)
 {
     tj *t = jd->device;
     if (len > t->n - t->pos) len = t->n - t->pos;
-    if (buf) memcpy(buf, t->p + t->pos, len);
+    if (!t->f) { if (buf) memcpy(buf, t->p + t->pos, len); t->pos += len; return len; }
+    for (size_t done = 0; buf && done < len;) {
+        size_t pos = t->pos + done;
+        if (pos < t->at || pos >= t->at + t->have) {
+            size_t k = t->n - pos < TJ_BUF ? t->n - pos : TJ_BUF;
+            t->have = 0;
+            if (!lib_pread_all(t->f, t->off + (int64_t)pos, t->buf, k)) return done;
+            t->at = pos;
+            t->have = k;
+        }
+        size_t k = t->at + t->have - pos;
+        if (k > len - done) k = len - done;
+        memcpy(buf + done, t->buf + (pos - t->at), k);
+        done += k;
+    }
     t->pos += len;
     return len;
 }
@@ -134,15 +158,15 @@ static int tj_out(JDEC *jd, void *bitmap, JRECT *r)
     return 1;
 }
 
-static int jpeg_baseline(const uint8_t *p, size_t n, int px, uint16_t *out)
+static int jpeg_tj(tj *src, int max_side, int px, uint16_t *out)
 {
     JDEC jd;
-    tj t = { p, n, 0, {0} };
+    tj t = *src;
     size_t psz = 16384;
     void *pool = malloc(psz);
     if (!pool) return CORE_ERR_NOMEM;
     int err = CORE_ERR_CORRUPT;
-    if (jd_prepare(&jd, tj_in, pool, psz, &t) == JDR_OK && dims_ok(jd.width, jd.height)) {
+    if (jd_prepare(&jd, tj_in, pool, psz, &t) == JDR_OK && jd.width && jd.height && jd.width <= max_side && jd.height <= max_side) {
         int side = jd.width < jd.height ? jd.width : jd.height;
         uint8_t scale = 0;
         while (scale < 3 && (side >> (scale + 1)) >= px) scale++;
@@ -151,6 +175,27 @@ static int jpeg_baseline(const uint8_t *p, size_t n, int px, uint16_t *out)
         free(t.s.sum);
     }
     free(pool);
+    return err;
+}
+
+static int jpeg_baseline(const uint8_t *p, size_t n, int px, uint16_t *out)
+{
+    tj t = { .p = p, .n = n };
+    return jpeg_tj(&t, LIB_ART_MAX_SIDE, px, out);
+}
+
+/* A baseline JPEG straight from the file: shops put pictures of 15 MB into songs. Any error: not for this way. */
+int lib_image_file(const lib_file *f, int64_t off, size_t n, int px, uint16_t *out)
+{
+    tj t = { .n = n, .f = f, .off = off };
+    uint8_t h[2];
+    if (!f || !out || px < 1 || px > 480 || n < 4 || n > LIB_ART_MAX_FILE) return CORE_ERR_ARG;
+    if (!lib_pread_all(f, off, h, 2)) return CORE_ERR_IO;
+    if (h[0] != 0xFF || h[1] != 0xD8) return CORE_ERR_UNSUPP;
+    t.buf = malloc(TJ_BUF);
+    if (!t.buf) return CORE_ERR_NOMEM;
+    int err = jpeg_tj(&t, STREAM_MAX_SIDE, px, out);
+    free(t.buf);
     return err;
 }
 

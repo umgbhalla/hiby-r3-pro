@@ -237,6 +237,42 @@ static void test_images(void)
     free(out);
 }
 
+/* A picture too big for the memory way, read piece by piece: the same picture comes out. */
+static void t_big_picture(const char *dir)
+{
+    char path[CORE_PATH], big[CORE_PATH];
+    size_t n = 0;
+    snprintf(path, sizeof path, "%s/base.jpg", dir);
+    snprintf(big, sizeof big, "%s/big9.tmp", dir);
+    uint8_t *d = lib_slurp(path, LIB_ART_MAX_BYTES, &n);
+    if (!d) { printf("  skipped: no base.jpg\n"); return; }
+    uint16_t *a = malloc(240 * 240 * 2), *b = malloc(240 * 240 * 2);
+    static uint8_t pad[4 + 60000] = {0xFF, 0xEF, 60002 >> 8, 60002 & 255};
+    FILE *o = fopen(big, "wb");
+    CHECK(a && b && o);
+    if (a && b && o) {
+        long total = 7 + (long)n + 160 * (long)sizeof pad;
+        fwrite("before!", 1, 7, o);
+        fwrite(d, 1, 2, o);
+        for (int i = 0; i < 160; i++) fwrite(pad, 1, sizeof pad, o);
+        fwrite(d + 2, 1, n - 2, o);
+        fclose(o);
+        CHECK(total > (long)LIB_ART_MAX_BYTES);
+        lib_file f;
+        CHECK(lib_image(d, n, 240, a) == CORE_OK);
+        CHECK(lib_fopen(&f, big) == CORE_OK);
+        CHECK(lib_image_file(&f, 7, (size_t)total - 7, 240, b) == CORE_OK);
+        CHECK(!memcmp(a, b, 240 * 240 * 2));
+        CHECK(lib_image_file(&f, 0, (size_t)total, 240, b) != CORE_OK);          /* no picture there */
+        CHECK(lib_image_file(&f, 7, 9000000, 240, b) != CORE_OK);                /* cut off */
+        lib_fclose(&f);
+    }
+    unlink(big);
+    free(a);
+    free(b);
+    free(d);
+}
+
 /* the UI thread reads rows while a scan runs */
 typedef struct scan_job { library *l; const char *root; int err; } scan_job;
 static void *scan_thread(void *arg)
@@ -718,6 +754,7 @@ int main(int argc, char **argv)
     test_trouble();
     test_tags();
     test_images();
+    t_big_picture(data);
     test_library();
     test_threads();
     printf("test_library: %d checks, %d failures\n", checks, failures);

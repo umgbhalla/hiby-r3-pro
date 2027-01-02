@@ -101,7 +101,9 @@ size_t lib_b64(uint8_t *dst, const uint8_t *src, size_t n);
 /* ---- art ---- */
 /* Decodes a JPEG, PNG or BMP held in memory into px*px RGB565. */
 int lib_image(const uint8_t *data, size_t n, int px, uint16_t *out);
-#define LIB_ART_MAX_BYTES (8u << 20)
+int lib_image_file(const lib_file *f, int64_t off, size_t n, int px, uint16_t *out);   /* baseline JPEG only, few KB of memory */
+#define LIB_ART_MAX_BYTES (8u << 20)      /* in memory */
+#define LIB_ART_MAX_FILE  (64u << 20)     /* read piece by piece */
 #define LIB_ART_MAX_SIDE  4096
 
 /* ---- CUE and M3U ---- */
