@@ -283,7 +283,24 @@ static void t_airplay(void)
     say(s[1], b, 7);                                     /* a frame and three quarters */
     run_for(0);
     CHECK_INT(ev_last(SVC_EV_LIVE)->value, LIVE_AIRPLAY);
+    svc_live_info li;
+    svc_on_air_text(&svc_G, "AIRPLAY:ALBUM:3:Alb");
+    svc_on_air_text(&svc_G, "AIRPLAY:ARTIST:4:A: b");
+    svc_on_air_text(&svc_G, "AIRPLAY:TITLE:5:T\nx\xff" "e");
     CHECK_INT(svc_live_open(LIVE_AIRPLAY, &d), CORE_OK);
+    svc_live_get(LIVE_AIRPLAY, &li);
+    CHECK_STR(li.title, "T x?e");
+    CHECK_STR(li.artist, "A: b");
+    CHECK_STR(li.format, "16 bit, 44.1 kHz");
+    CHECK(li.position_ms == -1 && li.duration_ms == -1 && !li.paused && !li.can_seek);
+    svc_on_air_text(&svc_G, "AIRPLAY:TITLE:");
+    svc_on_air_text(&svc_G, "AIRPLAY:TITLE:5");
+    run_for(3000);
+    svc_on_air_text(&svc_G, "AIRPLAY:TITLE:3:New");      /* the next song names no artist */
+    svc_live_get(LIVE_AIRPLAY, &li);
+    CHECK_STR(li.title, "New");
+    CHECK_STR(li.artist, "");
+    CHECK_INT(svc_live_pause(LIVE_AIRPLAY, 1), CORE_ERR_UNSUPP);
     CHECK_INT(d.info.fmt.rate, 44100);
     CHECK_INT(dec_seek(&d, 0), CORE_ERR_UNSUPP);
     CHECK_INT(dec_read(&d, pcm, 1024), 1);
@@ -297,6 +314,13 @@ static void t_airplay(void)
     int n = dec_read(&d, pcm, 1024);
     t = ms() - t;
     CHECK(n == 1024 && pcm[0] == 0 && t >= 20 && t <= 230);
+    for (t = ms(); ms() - t < 800;) dec_read(&d, pcm, 1024);
+    svc_live_get(LIVE_AIRPLAY, &li);
+    CHECK_INT(li.paused, 1);
+    say(s[1], b, 8);
+    CHECK_INT(dec_read(&d, pcm, 1024), 2);
+    svc_live_get(LIVE_AIRPLAY, &li);
+    CHECK_INT(li.paused, 0);
     close(s[1]);
     CHECK_INT(dec_read(&d, pcm, 1024), 0);
     dec_close(&d);
@@ -317,9 +341,19 @@ static void t_dlna(void)
     snprintf(m, sizeof m, "set_uri:%s", url("/song.RAW?x=1.mp3"));
     svc_on_dmr(&svc_G, m, r, sizeof r);
     CHECK_STR(r, "");
+    svc_live_info li;
+    svc_on_dmr(&svc_G, "set_meta:title:One: two", r, sizeof r);
+    svc_on_dmr(&svc_G, "set_meta:artist:Some", r, sizeof r);
+    svc_on_dmr(&svc_G, "set_meta:album:Other", r, sizeof r);
     svc_on_dmr(&svc_G, "play@0", r, sizeof r);
     CHECK_INT(ev_last(SVC_EV_LIVE)->value, LIVE_DLNA);
+    CHECK_INT(svc_live_pause(LIVE_DLNA, 1), CORE_ERR_STATE);
     CHECK_INT(svc_live_open(LIVE_DLNA, &d), CORE_OK);
+    svc_live_get(LIVE_DLNA, &li);
+    CHECK_STR(li.title, "One: two");
+    CHECK_STR(li.artist, "Some");
+    CHECK_STR(li.format, "PCM 16 bit, 44.1 kHz");
+    CHECK(li.position_ms == 0 && li.duration_ms == 1000 && li.can_seek && !li.paused);
     CHECK_INT(d.info.frames, (BODY - 4) / 4);
     int64_t total = 0;
     int n = 0, wrong = 0;
@@ -345,6 +379,28 @@ static void t_dlna(void)
     }
     svc_on_dmr(&svc_G, "get_position_info", r, sizeof r);
     CHECK_STR(r, "1@1");
+    svc_live_get(LIVE_DLNA, &li);
+    CHECK_INT(li.position_ms, 1000);
+    /* our own keys */
+    CHECK_INT(svc_live_pause(LIVE_DLNA, 1), CORE_OK);
+    svc_live_get(LIVE_DLNA, &li);
+    CHECK_INT(li.paused, 1);
+    n = dec_read(&d, pcm, 1024);
+    CHECK(n > 0 && pcm[0] == 0 && pcm[5] == 0);
+    run_for(0);
+    int before = said("dmr_control play\n");
+    CHECK_INT(svc_live_pause(LIVE_DLNA, 0), CORE_OK);
+    run_for(0);
+    CHECK_INT(said("dmr_control play\n"), before);       /* the remote never saw a pause */
+    svc_on_dmr(&svc_G, "pause", r, sizeof r);
+    CHECK_INT(svc_live_pause(LIVE_DLNA, 0), CORE_OK);
+    run_for(0);
+    CHECK_INT(said("dmr_control play\n"), before + 1);   /* and here it did */
+    CHECK_INT(svc_live_seek(LIVE_DLNA, -1), CORE_ERR_ARG);
+    CHECK_INT(svc_live_seek(LIVE_DLNA, 99000), CORE_OK);
+    CHECK_INT(svc_live_seek(LIVE_USB, 0), CORE_ERR_UNSUPP);
+    svc_live_get(LIVE_DLNA, &li);
+    CHECK_INT(li.position_ms, 0);                        /* the last second */
     svc_on_dmr(&svc_G, "get_volume", r, sizeof r);
     CHECK_INT(atoi(r), cfg_get(CFG_VOLUME));
     int32_t v = cfg_get(CFG_VOLUME);
@@ -360,7 +416,7 @@ static void t_dlna(void)
     run_for(1000);
     CHECK_INT(said("dmr_control stop\n"), 1);
     CHECK_INT(said("set_duration@1"), 1);
-    CHECK_INT(said("dmr_control play\n"), 1);            /* dmrd waits for this */
+    CHECK_INT(said("dmr_control play\n"), 2);            /* dmrd waits for this; the other one is ours above */
 
     /* the next track, while the old one is still open */
     svc_on_dmr(&svc_G, m, r, sizeof r);

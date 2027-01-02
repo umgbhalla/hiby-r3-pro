@@ -225,6 +225,10 @@ void svc_core_init(svc_core *S, const svc_os *os, const svc_hooks *hooks, int ha
     S->live_open = S->live_pending = S->live_closed = 0;
     memset(&S->dl, 0, sizeof S->dl);
     S->dl.seek = -1;
+    memset(S->tag, 0, sizeof S->tag);
+    S->air_tag_at = 0;
+    S->live_fmt[0] = 0;
+    S->live_quiet = 0;
     memset(&S->pub, 0, sizeof S->pub);
     S->pub_sleep = 0;
     atomic_store(&S->activity, 0);

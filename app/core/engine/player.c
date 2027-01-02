@@ -791,6 +791,29 @@ void pl_get_status(pl_status *o)
     if (o->port == PORT_BLUETOOTH) o->play.bit_perfect = 0;
 }
 
+void pl_get_live_info(pl_live_info *o)
+{
+    eng_status s;
+    svc_live_info l;
+    if (!o) return;
+    memset(o, 0, sizeof *o);
+    o->position_ms = o->duration_ms = -1;
+    if (!G.up) return;
+    eng_get_status(G.eng, &s);
+    if (s.live == LIVE_NONE) return;
+    svc_live_get((svc_live)s.live, &l);
+    o->kind = (svc_live)s.live;
+    o->playing = s.state == ENG_PLAYING && !l.paused;
+    /* a phone that paused AirPlay sends nothing: then our key could not bring the sound back */
+    o->can_pause = s.live == LIVE_DLNA || s.state == ENG_PAUSED || !l.paused;
+    o->can_seek = l.can_seek;
+    memcpy(o->title, l.title, sizeof o->title);
+    memcpy(o->artist, l.artist, sizeof o->artist);
+    memcpy(o->format, l.format, sizeof o->format);
+    o->position_ms = l.position_ms;
+    o->duration_ms = l.duration_ms;
+}
+
 int pl_get_track(core_id id, lib_track *out) { return G.up && out ? lib_get_track(G.lib, id, out) : CORE_ERR_STATE; }
 
 /* For everything that may open the output or a file: not while the services have them. */
@@ -810,23 +833,41 @@ static int go(int (*fn)(engine *))
     return fn == eng_pause || fn == eng_stop ? fn(G.eng) : pl_start(fn);
 }
 
+/* A DLNA track pauses inside its decoder, so that the remote can go on with it. */
 int pl_play(void)
 {
     eng_status s;
     if (!G.up) return CORE_ERR_STATE;
     eng_get_status(G.eng, &s);
-    return s.count ? go(eng_play) : CORE_ERR_NOENT;
+    if (s.live == LIVE_DLNA && svc_live_pause(LIVE_DLNA, 0) >= 0 && s.state == ENG_PLAYING) { pl_activity(); return CORE_OK; }
+    return s.count || s.live ? go(eng_play) : CORE_ERR_NOENT;
 }
-int pl_pause(void) { return go(eng_pause); }
-int pl_toggle(void) { return G.up && is_playing() ? pl_pause() : pl_play(); }
+int pl_pause(void)
+{
+    eng_status s;
+    if (!G.up) return CORE_ERR_STATE;
+    eng_get_status(G.eng, &s);
+    if (s.live == LIVE_DLNA && s.state == ENG_PLAYING && svc_live_pause(LIVE_DLNA, 1) >= 0) { pl_activity(); return CORE_OK; }
+    return go(eng_pause);
+}
+int pl_toggle(void)
+{
+    pl_live_info l;
+    if (!G.up) return CORE_ERR_STATE;
+    pl_get_live_info(&l);
+    return (l.kind == LIVE_DLNA ? l.playing : is_playing()) ? pl_pause() : pl_play();
+}
 int pl_stop(void) { return go(eng_stop); }
 int pl_next(void) { return go(eng_next); }
 int pl_prev(void) { return go(eng_prev); }
 int pl_seek(int64_t ms)
 {
+    eng_status s;
     int r;
     if (!G.up) return CORE_ERR_STATE;
     if (ms < 0) return CORE_ERR_ARG;
+    eng_get_status(G.eng, &s);
+    if (s.live == LIVE_DLNA) return svc_live_seek(LIVE_DLNA, ms);
     lock();
     r = G.lent ? CORE_ERR_BUSY : eng_seek(G.eng, ms);
     unlock();

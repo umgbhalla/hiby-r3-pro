@@ -16,6 +16,8 @@
 
 #define QUIET_END   1000     /* USB: the computer stopped for this long */
 #define AIR_END     10000    /* AirPlay: paused for this long */
+#define HUSH        700      /* shown as paused after this long without sound */
+#define TAG_GAP     700      /* AirPlay: a text after such a gap belongs to a new song */
 #define TOLD_MS     10000    /* nobody opened it: tell again */
 #define DL_CHUNK    1024
 #define DL_NEXT_MS  700      /* dmrd names the next track well within this, if there is one */
@@ -41,7 +43,7 @@ typedef struct live {
     uint32_t rate;
     int      h;              /* gadget handle or socket */
     int64_t  quiet;          /* since when nothing came, 0 when sound flows */
-    int      ended;
+    int      ended, hushed;
     unsigned gen;            /* DLNA: which track */
     uint8_t  rest[4];        /* AirPlay: part of a frame */
     size_t   rest_n;
@@ -62,6 +64,16 @@ static int silence(const live *l, void *dst, int max, size_t frame)
     if (n > max) n = max;
     memset(dst, 0, (size_t)n * frame);
     return n;
+}
+
+static void hush(live *l, int on)
+{
+    svc_core *S = &svc_G;
+    if (l->hushed == on) return;
+    l->hushed = on;
+    pthread_mutex_lock(&S->mu);
+    S->live_quiet = on;
+    pthread_mutex_unlock(&S->mu);
 }
 
 static void tell_live(svc_core *S, svc_live kind)
@@ -87,12 +99,13 @@ static int usb_read(live *l, void *dst, int max)
         if (stop) return 0;
         int r = os->uac_read(os->ctx, l->h, dst, (size_t)n * 8);
         int64_t now = os->now(os->ctx);
-        if (r == n * 8) { l->quiet = 0; return n; }
+        if (r == n * 8) { l->quiet = 0; hush(l, 0); return n; }
         if (r < 0) {
             /* stopped, or a new rate: then this stream is over and a new one begins */
             if (os->uac_format(os->ctx, l->h, &fmt, &rate) == CORE_OK && (fmt != 1 || rate != l->rate)) return 0;
         }
         if (!l->quiet) l->quiet = now;
+        if (now - l->quiet >= HUSH) hush(l, 1);
         if (now - l->quiet >= QUIET_END) return 0;
         if (now >= until) return silence(l, dst, max, 8);
         os->pause(os->ctx, 4);
@@ -122,6 +135,7 @@ static int air_read(live *l, void *dst, int max)
         if (r > 0) {
             size_t have = l->rest_n + (size_t)r, n = have / 4;
             l->quiet = 0;
+            hush(l, 0);
             l->rest_n = have - n * 4;
             memcpy(l->rest, in + n * 4, l->rest_n);
             for (size_t i = 0; i < n * 2; i++)
@@ -130,6 +144,7 @@ static int air_read(live *l, void *dst, int max)
             continue;
         }
         if (!l->quiet) l->quiet = now;
+        if (now - l->quiet >= HUSH) hush(l, 1);
         if (now - l->quiet >= AIR_END) { l->ended = 1; return 0; }   /* paused: the socket goes back */
         if (now >= until) return silence(l, dst, max, 8);
         struct pollfd p = { .fd = l->h, .events = POLLIN };
@@ -372,6 +387,22 @@ static void live_close(void *state)
 
 static const dec_ops live_ops = { "live", NULL, NULL, live_read, live_seek, live_close };
 
+static void format_text(char *dst, size_t cap, svc_live kind, const dec_info *in)
+{
+    static const char *const names[CODEC_COUNT] = { "", "PCM", "FLAC", "ALAC", "APE", "WavPack", "MP1", "MP2", "MP3",
+                                                    "AAC", "Vorbis", "Opus", "WMA", "DSD", "DSD" };
+    const core_format *f = &in->fmt;
+    unsigned c = (unsigned)in->codec;
+    int lossless = c >= CODEC_PCM && c <= CODEC_WAVPACK;
+    dst[0] = 0;
+    if (c >= CODEC_COUNT) c = 0;
+    if (f->sample == SAMPLE_DSD8) { svc_copy(dst, cap, "DSD"); return; }
+    if (kind == LIVE_USB) snprintf(dst, cap, "%g kHz", f->rate / 1000.0);       /* how many bits are real is not known */
+    else if (kind == LIVE_AIRPLAY) snprintf(dst, cap, "%d bit, %g kHz", f->bits, f->rate / 1000.0);
+    else if (lossless && f->bits) snprintf(dst, cap, "%s %d bit, %g kHz", names[c], f->bits, f->rate / 1000.0);
+    else snprintf(dst, cap, "%s%s%g kHz", names[c], names[c][0] ? ", " : "", f->rate / 1000.0);
+}
+
 int svc_live_open(svc_live kind, decoder *out)
 {
     svc_core *S = &svc_G;
@@ -394,14 +425,17 @@ int svc_live_open(svc_live kind, decoder *out)
     } else if (!rc && kind == LIVE_AIRPLAY) {
         if (S->air_fd < 0) rc = CORE_ERR_STATE;
         else { l->h = S->air_fd; S->air_fd = -1; S->air_told = 0; }
+        /* the texts come with the sound; much older ones are of an earlier visit */
+        if (!rc && l->os->now(l->os->ctx) - S->air_tag_at > AIR_END) memset(&S->tag[LIVE_AIRPLAY], 0, sizeof S->tag[0]);
     } else if (!rc) {
         /* a track that still plays sees that it is not the active one any more, and ends */
         if (!++S->dl.gen) S->dl.gen = 1;
         l->gen = S->dl.active = S->dl.gen;
         S->dl.finished = S->dl.asked = 0;
         S->dl.seek = -1;
-        S->dl.pos = S->dl.dur = 0;
+        S->dl.pos = S->dl.dur = S->dl.can_seek = 0;
     }
+    if (!rc) { S->live_quiet = 0; S->live_fmt[0] = 0; }
     if (S->running) S->live_pending = 0;
     if (!rc) S->live_open++;
     pthread_mutex_unlock(&S->mu);
@@ -426,11 +460,79 @@ int svc_live_open(svc_live kind, decoder *out)
         svc_kick();
         if (rc) { free(l); return rc; }
     }
+    char text[sizeof S->live_fmt];
+    format_text(text, sizeof text, kind, &in);
+    pthread_mutex_lock(&S->mu);
+    if (kind != LIVE_DLNA || S->dl.active == l->gen) {
+        memcpy(S->live_fmt, text, sizeof text);
+        S->dl.can_seek = kind == LIVE_DLNA && l->r.io.seek && S->dl.dur > 0;
+    }
+    pthread_mutex_unlock(&S->mu);
     out->ops = &live_ops;
     out->state = l;
     out->info = in;
     out->info.exact_seek = 0;
     return CORE_OK;
+}
+
+/* ---- for the screen and the keys ---- any thread */
+void svc_live_get(svc_live kind, svc_live_info *o)
+{
+    svc_core *S = &svc_G;
+    if (!o) return;
+    memset(o, 0, sizeof *o);
+    o->position_ms = o->duration_ms = -1;
+    if (kind != LIVE_USB && kind != LIVE_AIRPLAY && kind != LIVE_DLNA) return;
+    pthread_mutex_lock(&S->mu);
+    if (S->running) {
+        memcpy(o->title, S->tag[kind].title, sizeof o->title);
+        memcpy(o->artist, S->tag[kind].artist, sizeof o->artist);
+        memcpy(o->format, S->live_fmt, sizeof o->format);
+        o->paused = kind == LIVE_DLNA ? S->dl.paused != 0 : S->live_quiet != 0;
+        if (kind == LIVE_DLNA) {
+            o->position_ms = (int64_t)S->dl.pos * 1000;
+            if (S->dl.dur > 0) o->duration_ms = (int64_t)S->dl.dur * 1000;
+            o->can_seek = S->dl.can_seek != 0;
+        }
+    }
+    pthread_mutex_unlock(&S->mu);
+}
+
+/* dmrd knows no "pause" from us: the remote goes on saying PLAYING, with a time that stands still.
+ * So "on" stays, and a new track from the remote begins at once. */
+int svc_live_pause(svc_live kind, int on)
+{
+    svc_core *S = &svc_G;
+    if (kind != LIVE_DLNA) return CORE_ERR_UNSUPP;
+    pthread_mutex_lock(&S->mu);
+    int rc = S->running && S->dl.active ? CORE_OK : CORE_ERR_STATE;
+    if (!rc && on) S->dl.paused = 1;
+    else if (!rc && S->dl.paused) {
+        S->dl.paused = 0;
+        if (!S->dl.on) S->dl.say = 1;              /* the remote had paused: it shows that we go on */
+        S->dl.on = 1;
+    }
+    pthread_mutex_unlock(&S->mu);
+    svc_kick();
+    return rc;
+}
+
+int svc_live_seek(svc_live kind, int64_t ms)
+{
+    svc_core *S = &svc_G;
+    if (kind != LIVE_DLNA) return CORE_ERR_UNSUPP;
+    if (ms < 0) return CORE_ERR_ARG;
+    pthread_mutex_lock(&S->mu);
+    int rc = !S->running || !S->dl.active ? CORE_ERR_STATE : !S->dl.can_seek ? CORE_ERR_UNSUPP : CORE_OK;
+    if (!rc) {
+        int64_t s = ms / 1000;
+        if (s >= S->dl.dur) s = S->dl.dur - 1;
+        S->dl.seek = s;
+        S->dl.pos = (int32_t)s;
+    }
+    pthread_mutex_unlock(&S->mu);
+    svc_kick();
+    return rc;
 }
 
 /* ---- services thread ---------------------------------------------------- */
@@ -488,6 +590,23 @@ void svc_on_airplay(svc_core *S, int fd)
     if (old >= 0) close(old);
 }
 
+/* shairport sends "AIRPLAY:TITLE:<bytes>:<text>", each text over a connection of its own, in the order the phone has. */
+void svc_on_air_text(svc_core *S, const char *t)
+{
+    static const char *const key[2] = { "AIRPLAY:TITLE:", "AIRPLAY:ARTIST:" };
+    int which = svc_starts(t, key[0]) ? 0 : svc_starts(t, key[1]) ? 1 : -1;
+    if (which < 0) return;
+    const char *v = strchr(t + strlen(key[which]), ':');
+    if (!v) return;
+    S->now = S->os->now(S->os->ctx);
+    pthread_mutex_lock(&S->mu);
+    if (S->now - S->air_tag_at > TAG_GAP) memset(&S->tag[LIVE_AIRPLAY], 0, sizeof S->tag[0]);
+    S->air_tag_at = S->now;
+    if (which) svc_clean(S->tag[LIVE_AIRPLAY].artist, sizeof S->tag[0].artist, v + 1);
+    else svc_clean(S->tag[LIVE_AIRPLAY].title, sizeof S->tag[0].title, v + 1);
+    pthread_mutex_unlock(&S->mu);
+}
+
 static void air_tick(svc_core *S)
 {
     int tell = 0, dead = -1;
@@ -516,7 +635,7 @@ static void dlna_tick(svc_core *S)
     if (fin) S->dl.stop_at = S->now + DL_NEXT_MS;
     else if (S->dl.stop_at && S->now >= S->dl.stop_at) { S->dl.stop_at = 0; say = 2; }
     if (say == 2) S->dl.on = 0;
-    int go = S->dl.active && S->dl.on && !fin && !say, pos = -1;
+    int go = S->dl.active && S->dl.on && !S->dl.paused && !fin && !say, pos = -1;
     if (go && S->now >= S->dl.pos_at) { pos = S->dl.pos; S->dl.pos_at = S->now + 1000; }
     int64_t next = go ? S->dl.pos_at : 0;
     if (S->dl.stop_at && (!next || S->dl.stop_at < next)) next = S->dl.stop_at;
@@ -555,7 +674,12 @@ void svc_on_dmr(svc_core *S, const char *t, char *reply, size_t cap)
         svc_live_drop(S);                          /* the old track ends here */
         S->dl.pos = S->dl.dur = S->dl.paused = S->dl.told = S->dl.say = 0;
         S->dl.seek = -1;
+        memset(&S->tag[LIVE_DLNA], 0, sizeof S->tag[0]);           /* its "set_meta" come after it */
         start = S->dl.url[0] && S->dl.on && !S->dl.asked;       /* while one plays, dmrd sends no "play" for the new one */
+    } else if (svc_starts(t, "set_meta:title:")) {
+        svc_clean(S->tag[LIVE_DLNA].title, sizeof S->tag[0].title, t + 15);
+    } else if (svc_starts(t, "set_meta:artist:")) {
+        svc_clean(S->tag[LIVE_DLNA].artist, sizeof S->tag[0].artist, t + 16);
     } else if (svc_starts(t, "play")) {
         start = S->dl.url[0] && !S->dl.active && !S->dl.asked;
         S->dl.paused = 0;

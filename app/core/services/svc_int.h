@@ -162,7 +162,12 @@ struct svc_core {
         int64_t stop_at, pos_at;      /* when to say that nothing follows, and the next "set_position" */
         int64_t seek;                 /* seconds, -1 none */
         int32_t pos, dur;             /* seconds */
+        int     can_seek;
     } dl;
+    struct { char title[128], artist[128]; } tag[LIVE_DLNA + 1];   /* by svc_live */
+    int64_t    air_tag_at;            /* when the last text came: those of one song come together */
+    char       live_fmt[64];          /* of the source opened last */
+    int        live_quiet;            /* USB, AirPlay: nothing comes just now */
     atomic_int activity;
 };
 
@@ -193,6 +198,7 @@ void svc_on_wpa(svc_core *S, const char *text);
 void svc_on_key(svc_core *S, int from, int code, int value);
 void svc_on_dmr(svc_core *S, const char *text, char *reply, size_t cap);
 void svc_on_airplay(svc_core *S, int fd);        /* takes the socket */
+void svc_on_air_text(svc_core *S, const char *text);
 
 /* ---- modules ---- init, tick, command */
 void svc_power_init(svc_core *S);

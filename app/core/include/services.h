@@ -73,6 +73,18 @@ int svc_dlna(int on);
  * then gives silence; it returns 0 when the source stops or changes its rate (a new
  * SVC_EV_LIVE follows). The engine closes it. */
 int svc_live_open(svc_live kind, decoder *out);
+/* What the source says about itself. Texts are "" and times -1 when it does not. */
+typedef struct svc_live_info {
+    char    title[128], artist[128];
+    char    format[64];                    /* "FLAC 24 bit, 48 kHz" */
+    int64_t position_ms, duration_ms;
+    uint8_t paused;                        /* the remote paused, or sends nothing just now */
+    uint8_t can_seek;
+} svc_live_info;
+void svc_live_get(svc_live kind, svc_live_info *out);
+/* DLNA only, others give CORE_ERR_UNSUPP: our own play, pause and seek. The remote can go on after our pause. */
+int  svc_live_pause(svc_live kind, int on);
+int  svc_live_seek(svc_live kind, int64_t ms);
 /* Byte stream for an http:// address (radio, DLNA). https gives CORE_ERR_UNSUPP. Blocks up to 5 s. */
 int  svc_http_open(const char *url, dec_io *out);
 void svc_http_close(dec_io *io);

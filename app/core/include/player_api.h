@@ -79,6 +79,16 @@ typedef struct pl_status {
 void pl_get_status(pl_status *out);           /* cheap: once per frame is fine */
 int  pl_get_track(core_id id, lib_track *out);/* from RAM. Id from any row, event or the status */
 
+/* An outside source: USB, AirPlay, DLNA. kind is LIVE_NONE when none plays. */
+typedef struct pl_live_info {
+    svc_live kind;
+    uint8_t  playing;
+    uint8_t  can_pause, can_prev, can_next, can_seek;   /* pl_toggle, pl_prev, pl_next, pl_seek work on it */
+    char     title[128], artist[128], format[64];       /* "" when unknown */
+    int64_t  position_ms, duration_ms;                  /* -1 when unknown */
+} pl_live_info;
+void pl_get_live_info(pl_live_info *out);               /* cheap: once per frame is fine */
+
 /* ---- transport ---- */
 int pl_play(void);
 int pl_pause(void);

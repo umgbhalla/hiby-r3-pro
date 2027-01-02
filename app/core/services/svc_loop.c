@@ -118,7 +118,7 @@ static void serve(svc_core *S, client *c)
     char b[1024], reply[64] = "OK";
     ssize_t r = recv(c->fd, b, sizeof b - 1, MSG_DONTWAIT);
     if (r < 0 && (errno == EAGAIN || errno == EINTR)) return;
-    if (r > 0 && c->kind == L_META) return;        /* titles in a format nobody has worked out: dropped */
+    if (r > 0 && c->kind == L_META) { b[r] = 0; svc_on_air_text(S, b); return; }    /* shairport closes it */
     if (r > 0) {
         b[r] = 0;
         if (c->kind == L_SYS) svc_on_sys(S, b);
