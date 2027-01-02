@@ -2,7 +2,8 @@
 // (docs/design/ui3/UI3-SPEC.md sections 1.3 and 2).
 //
 // While the state is not NONE the app draws ui3_shade_draw() and not the page, touches and keys come here first, and
-// the page below does not repaint. Round 1 has the whole LOCK page; the other states show a plain page that can be left.
+// the page below does not repaint. LOCK, CLOCK and IDLE have their real pages; PANEL, CHARGING and EMPTY still show a
+// plain one that can be left. The clock faces themselves are in ui3_clock.
 #pragma once
 
 #include <stdint.h>
@@ -34,6 +35,7 @@ enum Ui3ShadeEvent {
   UI3_SHADE_EV_PULL,      // the quick panel is asked for
   UI3_SHADE_EV_REST,      // nobody touched the player for a while
   UI3_SHADE_EV_EMPTY,     // the battery is empty
+  UI3_SHADE_EV_STAY,      // the 5 s of the charging page are over: may the clock follow? If not, the caller darkens
   UI3_SHADE_EV_COUNT
 };
 
@@ -46,12 +48,15 @@ struct Ui3ShadeFacts {
   bool grace;         // the idle timer made it dark less than 5 s ago
   bool cable;         // plugging in the cable lit the screen, not Power: only CHARGING may follow
   bool flat;          // battery at 0 % and no cable
+  bool charge = false;  // Clock While Charging may come: its switch is on, clock set, cable in, no music playing
 };
 
 struct Ui3ShadeSm {
   uint8_t state;     // Ui3ShadeState
   bool dark;
   bool was_locked;   // CHARGING, CLOCK, LOCK or EMPTY went dark last: then the 5 s grace must not open the player
+  bool locked = false;  // dark since, and nobody pressed Power: a touch on the charging clock must not open the player
+  bool charge = false;  // IDLE only: it is Clock While Charging, not the idle page of Now Playing
 };
 
 Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f);

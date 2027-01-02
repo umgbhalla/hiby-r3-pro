@@ -234,7 +234,7 @@ static void work(void)
 
 static void start(void)
 {
-    svc_hooks h = { NULL, on_ev };
+    svc_hooks h = { NULL, on_ev, NULL };
     svc_G.running = 0;
     svc_core_init(&svc_G, &os, &h, 1);
 }

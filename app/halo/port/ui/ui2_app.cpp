@@ -13,7 +13,10 @@
 #include "ui2_screens.h"
 #include "ui2_draw.h"
 #include "ui2_widgets.h"
+#include "ui3_clock.h"
 #include "ui3_shade.h"
+#include "ui3_wall.h"
+#include "ui3_wallpage.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -24,6 +27,7 @@
 // whether the current bar should be dimmed after it is drawn.
 extern "C" int ui2_group_library_bar_dimmed(const Ui2App &app, const Ui2Page &page) __attribute__((weak));
 extern "C" int ui2_group_nowplaying_bar_dimmed(const Ui2App &app, const Ui2Page &page) __attribute__((weak));
+const Ui2ScreenOps *ui3_clock_ops(int screen);  // ui3_clock.cpp; a weak one below until it is there
 
 namespace {
 
@@ -70,6 +74,8 @@ const int kLowOkTouchX = 38, kLowOkTouchY = 256, kLowOkTouchW = 284, kLowOkTouch
 // Round 11 blank first page: a push toward a library list waits at most this
 // long (from the tapping push) for its first rows before sliding with loading rows.
 const uint32_t kPushWaitMaxMs = 80u;
+// A wallpaper page comes with its pictures made: five slices, and some room if the player is busy.
+const uint32_t kWallWaitMaxMs = 200u;
 
 // 4x4 Bayer pattern (same as Halo / ui2_draw.cpp).
 const uint8_t kBayer4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
@@ -118,7 +124,7 @@ const char *const kCatTitles[UI2_SCR_COUNT] = {
 
 const char *const kInternalNames[UI2_SCR_MAX - UI2_SCR_COUNT] = {
     "Album", "Charging", "Battery Empty", "Empty Library", "Empty Scanning",
-    "Empty No Card", "Lock", "Time"};
+    "Empty No Card", "Lock", "Time", "Wallpaper", "Wallpaper Preview", "Clock Face"};
 
 int screen_group_impl(int id) {
   if (id == UI2_SCR_HOME) return UI2_GROUP_HOME;
@@ -126,7 +132,7 @@ int screen_group_impl(int id) {
   if (id == UI2_SCR_ALBUM_PAGE) return UI2_GROUP_LIBRARY;
   if (id == UI2_SCR_QUEUE || id == UI2_SCR_NOW_PLAYING) return UI2_GROUP_NOWPLAYING;
   if (id >= UI2_SCR_SETTINGS && id <= UI2_SCR_REPEAT) return UI2_GROUP_SETTINGS;
-  if (id == UI2_SCR_TIME) return UI2_GROUP_SETTINGS;
+  if (id >= UI2_SCR_TIME && id <= UI2_SCR_CLOCK_FACE) return UI2_GROUP_SETTINGS;
   if (id >= UI2_SCR_USB && id <= UI2_SCR_DIAG) return UI2_GROUP_MISC;
   if (id >= UI2_SCR_CHARGING && id <= UI2_SCR_LOCK) return UI2_GROUP_MISC;
   return UI2_GROUP_NONE;
@@ -135,6 +141,11 @@ int screen_group_impl(int id) {
 const Ui2ScreenOps kFallbackOps;
 
 const Ui2ScreenOps *ops_for_screen(int id) {
+  if (id == UI2_SCR_WALLPAPER || id == UI2_SCR_WALL_PREVIEW) return ui3_wallpage_ops(id);
+  if (id == UI2_SCR_CLOCK_FACE) {
+    const Ui2ScreenOps *c = ui3_clock_ops(id);
+    return c ? c : &kFallbackOps;
+  }
   int g = screen_group_impl(id);
   const Ui2ScreenOps *o = nullptr;
   if (g == UI2_GROUP_HOME) {
@@ -174,6 +185,7 @@ uint32_t bar_flags_impl(int id) {
     case UI2_SCR_EQ:
       return UI2_BARF_DARK;
     case UI2_SCR_CHARGING:
+    case UI2_SCR_WALL_PREVIEW:
       return UI2_BARF_DARK | UI2_BARF_NO_FILL | UI2_BARF_NO_BACK | UI2_BARF_TIME_CENTER;
     case UI2_SCR_EMPTY_LIBRARY:
     case UI2_SCR_EMPTY_SCANNING:
@@ -181,6 +193,7 @@ uint32_t bar_flags_impl(int id) {
       return UI2_BARF_NO_PLAY | UI2_BARF_NO_BT;
     case UI2_SCR_BATTERY_EMPTY:
     case UI2_SCR_LOCK:
+    case UI2_SCR_CLOCK_FACE:
       return UI2_BARF_DARK | UI2_BARF_NO_FILL | UI2_BARF_NO_BACK | UI2_BARF_NONE;
     default:
       return 0;
@@ -239,6 +252,7 @@ UI2_WEAK const Ui2ScreenOps *ui2_group_library_ops(int) { return nullptr; }
 UI2_WEAK const Ui2ScreenOps *ui2_group_settings_ops(int) { return nullptr; }
 UI2_WEAK const Ui2ScreenOps *ui2_group_nowplaying_ops(int) { return nullptr; }
 UI2_WEAK const Ui2ScreenOps *ui2_group_misc_ops(int) { return nullptr; }
+UI2_WEAK const Ui2ScreenOps *ui3_clock_ops(int) { return nullptr; }
 UI2_WEAK void ui2_group_home_tick(Ui2App &, float) {}
 UI2_WEAK void ui2_group_library_tick(Ui2App &, float) {}
 UI2_WEAK void ui2_group_settings_tick(Ui2App &, float) {}
@@ -1165,6 +1179,7 @@ static void fallback_draw(Ui2App &app, Ui2Page &page) {
 // ---------------------------------------------------------------------------
 // A library page whose query list is still unanswered must not be slid in blank.
 static bool page_rows_pending(const Ui2Page &page) {
+  if (ui3_wallpage_pending(page)) return true;  // the same for a page whose wallpapers are still being made
   return page.group == UI2_GROUP_LIBRARY && page.list.open && page.list.handle != 0 &&
          !page.list.answered;
 }
@@ -2642,6 +2657,15 @@ static void bar_input(Ui2App &app) {
   if (!f.down) app.bar_arm = 0;
 }
 
+// Reset Settings: wallpaper, clock face, lock and idle page live in halo.prefs, which the player's own reset does not touch.
+static void forget_looks() {
+  for (const char *key : {"display/wallpaper", "display/clock_face", "display/lock_screen", "display/time_on_wake",
+                          "display/idle_screen", "display/charge_clock"})
+    if (int32_t v; halo_prefs_get_i32(key, &v)) halo_prefs_remove(key);  // every remove writes the file
+  ui3_wall_load();
+  ui3_clock_load();
+}
+
 static void update_confirm_dialog(Ui2App &app, float dt) {
   HaloFinger &f = halo_finger;
   if (app.confirm_action != UI2_CONFIRM_NONE) {
@@ -2671,6 +2695,7 @@ static void update_confirm_dialog(Ui2App &app, float dt) {
           rc = hui_settings_reset();
         if (rc == HUI_OK) {
           if (app.confirm_action == UI2_CONFIRM_RESET_SETTINGS) {
+            forget_looks();
             ui2_toast_push(app, "Settings reset");
             ui2_refresh_playback(app);
             ui2_refresh_services(app);
@@ -2869,11 +2894,19 @@ static void transitions_tick(Ui2App &app, float dt) {
   }
 }
 
+// The wallpaper is made in slices while Home is out of sight. If Home comes before the last slice, the rest is made now:
+// Home never shows a half-made picture or the wrong one.
+static void wall_finish(void) {
+  if (ui3_wall_busy()) ui3_wall_step(HALO_H);
+}
+
 // Render kept pages needed by current transition / modal dialog (called in tick,
 // single-threaded, before draw so draw only shifts pixels).
 static void ensure_kept_for_transition(Ui2App &app) {
   if (app.trans_mode == UI2_TRANS_NONE) return;
   if (app.trans_kept_ready) return;
+  if (app.depth <= 1) wall_finish();
+  ui3_wallpage_finish();
   if (app.depth <= 0) {
     app.trans_kept_ready = true;
     return;
@@ -2905,6 +2938,7 @@ static void ensure_kept_dark(Ui2App &app) {
   Ui2Page *top = ui2_nav_top();
   if (!g_dark_valid || g_dark_serial != marker || g_dark_depth != app.depth) {
     if (top) {
+      ui3_wallpage_finish();
       // Render the whole page (content + bar) straight into the dark slot, then
       // darken that filled buffer. Dimming an untouched slot would show black.
       render_kept_chrome(app, UI2_KEEP_DARK, *top, true);
@@ -3086,6 +3120,8 @@ extern "C" void ui2_app_init(void) {
   app.inited = true;
   app.setup_done = false;
   ui3_shade_init(app);
+  ui3_wall_load();
+  wall_finish();  // nothing is on the glass yet
   app.dirty = true;
   halo_damage_all();
 }
@@ -3151,7 +3187,7 @@ static void handle_event(Ui2App &app, const hui_event &ev) {
       }
       break;
     case HUI_EV_ART:
-      if (ev.value > 0 && !ui3_shade_active()) halo_damage_all();
+      if (ev.value > 0 && !ui3_shade_active()) app.dirty = true;  // not damage at once: the preview may be half made
       break;
     case HUI_EV_LYRICS:
       if (ev.id == app.lyrics_track) {
@@ -3361,6 +3397,8 @@ extern "C" void ui2_app_tick(float dt) {
 
   if (app.has_track && halo_display_is_on()) app.np_time += dt;
 
+  ui3_wallpage_tick(app);
+
   // Lock page and the like: they keep their own picture, the page below gets no touch and does not repaint.
   ui3_shade_tick(app, dt);
   if (ui3_shade_touch(app)) return;
@@ -3471,7 +3509,8 @@ extern "C" void ui2_app_tick(float dt) {
     const Ui2Page *child = ui2_nav_top();
     const bool rows_pending = child && page_rows_pending(*child);
     const uint32_t elapsed = (uint32_t)(halo_ms() - app.push_wait_t0_ms);
-    if (!rows_pending || elapsed >= kPushWaitMaxMs) {
+    const uint32_t longest = child && ui3_wallpage_pending(*child) ? kWallWaitMaxMs : kPushWaitMaxMs;
+    if (!rows_pending || elapsed >= longest) {
       app.push_wait = false;
       app.push_wait_t0_ms = 0;
       if (app.depth > 0) {
@@ -3502,11 +3541,18 @@ extern "C" void ui2_app_tick(float dt) {
   ensure_kept_dark(app);
 
   // Finger activity changes pressed visuals; damage each active touch frame.
-  // (f.dragging stays set after release until the next press in Halo.) Home says itself what a finger changed.
-  const bool home_only = ui2_app_covers() && ui2_nav_top()->screen == UI2_SCR_HOME && !app.kb_open && !ui2_confirm_is_open(app) && !ui2_battery_low_is_open(app);
-  if ((f.down || f.pressed || f.released) && !home_only) changed = true;
+  // (f.dragging stays set after release until the next press in Halo.) Home, the wallpaper pages and the clock faces say
+  // themselves what a finger changed.
+  const int on_top = ui2_nav_top()->screen;
+  const bool own_damage = ui2_app_covers() && (on_top == UI2_SCR_HOME || on_top == UI2_SCR_WALLPAPER || on_top == UI2_SCR_WALL_PREVIEW ||
+                                                  on_top == UI2_SCR_CLOCK_FACE) &&
+                          !app.kb_open && !ui2_confirm_is_open(app) && !ui2_battery_low_is_open(app);
+  if ((f.down || f.pressed || f.released) && !own_damage) changed = true;
   if (app.dirty) changed = true;
-  if (changed) {
+  if (changed && ui3_wallpage_hold(app)) {
+    app.dirty = true;  // a new colour is being made: the old one stays on the glass for these few frames
+  } else if (changed) {
+    if (app.depth == 0 || (app.push_wait && app.depth == 1)) wall_finish();
     halo_damage_all();
     app.dirty = false;
   }
@@ -3569,14 +3615,16 @@ void ui2_list_catch(HaloList &l) {
   l.g_ref = f.y;
 }
 
-// Home (at rest or while swiped) and the library pages paint every pixel themselves: the black clear before it would be wasted.
+// Home (at rest or while swiped), the wallpaper pages, the clock faces and the library pages paint every pixel themselves: the
+// black clear before it would be wasted.
 extern "C" int ui2_app_covers(void) {
   if (ui3_shade_active()) return 1;
   const Ui2Page *top = ui2_nav_top();
   if (g_app.push_wait && g_app.trans_mode == UI2_TRANS_NONE && g_app.depth > 0)
     top = &g_app.pages[g_app.depth - 1];
   return g_app.inited && top && g_app.trans_mode == UI2_TRANS_NONE &&
-         (top->screen == UI2_SCR_HOME || ui2_group_library_ops(top->screen));
+         (top->screen == UI2_SCR_HOME || top->screen == UI2_SCR_WALLPAPER || top->screen == UI2_SCR_WALL_PREVIEW ||
+          top->screen == UI2_SCR_CLOCK_FACE || ui2_group_library_ops(top->screen));
 }
 
 extern "C" void ui2_app_loop(void) {}
@@ -3604,7 +3652,7 @@ extern "C" void ui2_app_key(uint8_t mask) {
     const Ui2ScreenOps *ops = ops_for_screen(top->screen);
     if (ops && ops->key) ops->key(app, *top, mask);
   }
-  halo_damage_all();
+  app.dirty = true;
 }
 
 // ---------------------------------------------------------------------------

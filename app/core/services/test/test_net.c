@@ -541,7 +541,7 @@ static void tell(const char *t, const char *want)
 
 static void t_loop(void)
 {
-    svc_hooks h = { NULL, hook };
+    svc_hooks h = { NULL, hook, NULL };
     put("/var/run/x", "");
     put(SYS_BATTERY "capacity", "55\n");
     put(SYS_BATTERY "voltage_now", "3800000\n");

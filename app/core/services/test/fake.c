@@ -69,6 +69,12 @@ static int f_node(void *c, const char *p, const char *t)
     note("node %s=%s", p, t);
     if (!fake_get(p)) return CORE_ERR_NOENT;
     if (F.node_fail && strstr(p, F.node_fail)) return CORE_ERR_IO;
+    if (!strcmp(p, "/sys/power/state")) {
+        F.slept++;
+        if (!F.sleep_rc) F.now += F.sleep_ms;
+        if (F.in_sleep) F.in_sleep();
+        return F.sleep_rc;
+    }
     if (!strcmp(p, SYS_GADGET "functions")) {
         char keep[128] = "", in[128];
         if (!strcmp(fake_get(SYS_GADGET "enable"), "1")) return CORE_ERR_BUSY;    /* as the driver does */
@@ -188,7 +194,8 @@ static int f_umount(void *c, const char *d, int lazy)
 }
 
 static int f_space(void *c, const char *d, uint64_t *a, uint64_t *b) { (void)c; (void)d; *a = 1000; *b = 5000; return CORE_OK; }
-static void f_sync(void *c) { (void)c; note("sync"); }
+static void f_sync(void *c) { (void)c; note("sync"); if (F.in_sync) F.in_sync(); }
+static int f_busy(void *c) { (void)c; return F.busy; }
 static void f_halt(void *c, int again, int s) { (void)c; F.halted++; F.halt_mode = again; F.halt_sync = s; note("halt %d%s", again, s ? "" : " no sync"); }
 static int f_clock(void *c, int64_t t) { (void)c; note("clock %lld", (long long)t); return CORE_OK; }
 static int f_flush(void *c) { (void)c; note("flush"); return CORE_OK; }
@@ -225,6 +232,7 @@ void fake_reset(void)
     F.wpa_cur = -1;
     F.scan = "bssid / frequency / signal level / flags / ssid\n";
     F.auto_release = 1;
+    F.busy = 1;
     F.uac_fmt = 1;
     F.uac_rate = 48000;
     F.wpa_ip = 1;
@@ -258,7 +266,7 @@ void fake_reset(void)
 
 void fake_start(void)
 {
-    svc_hooks h = { NULL, on_event };
+    svc_hooks h = { NULL, on_event, f_busy };
     svc_G.running = 0;
     svc_core_init(&svc_G, &fake_os, &h, 1);
 }

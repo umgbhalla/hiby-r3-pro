@@ -162,6 +162,11 @@ static pthread_t g_thread;
 static bool g_thread_running;
 static volatile int g_thread_stop;
 
+/* Ends halo_input_wait() of the frame loop. Made once and kept: the input thread may write at any time.
+ * g_told: a byte is in the pipe already, more would only cost system calls. */
+static int g_tell[2] = {-1, -1};
+static bool g_told;
+
 /* Host-test clock override. */
 static volatile int g_fake_clock;
 static uint64_t g_fake_now;
@@ -396,6 +401,12 @@ static int key_index(uint16_t code) {
   }
 }
 
+/* g_mu held. Something is ready for the frame loop. */
+static void tell_locked(void) {
+  const char c = 1;
+  if (g_tell[1] >= 0 && !g_told) g_told = write(g_tell[1], &c, 1) == 1;
+}
+
 static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
   KeySlot &k = g_keys[idx];
   if (pressed == k.stable_down) return;
@@ -447,6 +458,7 @@ static void key_commit_locked(int idx, bool pressed, uint64_t t_us) {
     }
     k.suppress = false; /* release ends the waking-press suppression */
   }
+  tell_locked();
 }
 
 static void key_raw_locked(uint16_t code, int value, uint64_t t_us) {
@@ -484,6 +496,7 @@ static void key_timers_locked(uint64_t now) {
         now - pw.press_us >= (uint64_t)kPwrLongUs) {
       pw.long_sent = true;
       g_pwr_pending |= HALO_PWR_LONG;
+      tell_locked();
     }
   }
   /* Previous / Halo BOOT long press at HALO_BOOT_LONG_MS (1000 ms). */
@@ -493,6 +506,7 @@ static void key_timers_locked(uint64_t now) {
         now >= bt.press_us && now - bt.press_us >= (uint64_t)HALO_BOOT_LONG_MS * 1000ull) {
       bt.long_sent = true;
       g_boot_long_pending = true;
+      tell_locked();
     }
   }
 }
@@ -776,7 +790,14 @@ static void reset_state_locked(void) {
 #if defined(__linux__)
 static void *input_thread_main(void *arg) {
   (void)arg;
-  while (!g_thread_stop) halo_input_poll(50);
+  while (!g_thread_stop) {
+    /* Input and the key timers end the wait by themselves. The limit is only for g_thread_stop, and in the
+     * dark each needless wakeup costs battery. */
+    pthread_mutex_lock(&g_mu);
+    const int limit_ms = g_asleep ? 1000 : 50;
+    pthread_mutex_unlock(&g_mu);
+    halo_input_poll(limit_ms);
+  }
   return nullptr;
 }
 
@@ -808,6 +829,12 @@ int halo_input_init(int enable_touch) {
   g_info.touch_name[0] = 0;
   g_info.touch_uniq[0] = 0;
   g_state.inited = true;
+  if (g_tell[0] < 0 && pipe(g_tell) == 0) {
+    for (const int fd : g_tell) {
+      fcntl(fd, F_SETFL, O_NONBLOCK);
+      fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+  }
   pthread_mutex_unlock(&g_mu);
 
 #if defined(__linux__)
@@ -909,6 +936,21 @@ int halo_input_poll(int timeout_ms) {
   run_timers_locked(halo_input_now_us());
   pthread_mutex_unlock(&g_mu);
   return processed;
+}
+
+bool halo_input_wait(int ms) {
+  struct pollfd p = {g_tell[0], POLLIN, 0};
+  if (p.fd < 0) {  /* no pipe: look often instead */
+    poll(nullptr, 0, ms > 50 ? 50 : ms);
+    return false;
+  }
+  if (poll(&p, 1, ms) <= 0) return false;
+  char c[8];
+  pthread_mutex_lock(&g_mu);
+  while (read(p.fd, c, sizeof c) > 0) {}
+  g_told = false;
+  pthread_mutex_unlock(&g_mu);
+  return true;
 }
 
 void halo_input_frame_tick(uint64_t now_us) {
@@ -1085,6 +1127,7 @@ void halo_input_inject_pwr(int long_press) {
   pthread_mutex_lock(&g_mu);
   if (g_asleep && !long_press) g_wake_pending = HALO_WAKE_PWR;
   else g_pwr_pending |= long_press ? HALO_PWR_LONG : HALO_PWR_CLICK;
+  tell_locked();
   pthread_mutex_unlock(&g_mu);
 }
 

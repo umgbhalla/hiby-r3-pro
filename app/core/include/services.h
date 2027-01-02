@@ -39,6 +39,9 @@ typedef struct svc_event {
 typedef struct svc_hooks {
     void *ctx;
     void (*event)(void *ctx, const svc_event *ev);
+    /* 1 while the player needs the device awake: a lit screen, music, a scan. Asked from both threads of the
+     * services, so it must not wait. NULL: the device never goes to sleep by itself. */
+    int (*busy)(void *ctx);
 } svc_hooks;
 
 int  svc_start(const svc_hooks *hooks);
@@ -103,7 +106,7 @@ int svc_card_eject(int card);              /* sync and unmount; CORE_ERR_BUSY ev
 /* ---- power ---- */
 int svc_sleep_timer(int minutes);          /* 0 cancels */
 int svc_activity(void);                    /* a key or touch, or audio playing: restarts the idle timer */
-int svc_suspend(void);                     /* only when audio is released; off until check P1 passes */
+int svc_suspend(void);                     /* sleep now; off until check P1 passes. By itself: docs/design/SLEEP.md */
 int svc_power_off(void);
 int svc_reboot(void);
 int svc_start_updater(void);               /* reboots into recovery; the UI must have asked twice */

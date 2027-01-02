@@ -646,6 +646,8 @@ static uint32_t g_dark_count = 0;
 static bool g_cable_in = false;       // cable state while dark, for "plugged in now"
 static uint32_t g_cable_ms = 0;       // when it was last read
 static bool g_cable_wakes = true;     // halo_system_cable_wake
+static bool g_cable_came = false;     // plugged in since it went dark, or since the last real sleep
+static uint32_t g_cable_soon = 0;     // just slept: until then look at every tick; 0 = no
 
 static uint32_t anim_us_now(void) { return (uint32_t)halo_us(); }
 
@@ -706,14 +708,24 @@ static bool cable_read(bool before) {
   return read_int_file(p, &v) ? v == 1 : before;
 }
 
-// True once when a cable was plugged in while the screen is dark. Looks once a second.
+// True once when a cable was plugged in while the screen is dark. Looks once a second, more often just after a sleep.
 static bool cable_plugged(uint32_t now) {
-  if (g_state < HALO_SYSTEM_OFF || (uint32_t)(now - g_cable_ms) < 1000) return false;
+  if (g_cable_soon && (int32_t)(now - g_cable_soon) >= 0) g_cable_soon = 0;
+  if (g_state < HALO_SYSTEM_OFF || (!g_cable_soon && (uint32_t)(now - g_cable_ms) < 1000)) return false;
   g_cable_ms = now;
   const bool was = g_cable_in;
   g_cable_in = cable_read(was);
-  return g_cable_wakes && g_cable_in && !was;
+  if (!g_cable_in || was) return false;
+  g_cable_came = true;
+  return g_cable_wakes;
 }
+
+void halo_system_after_sleep(void) {
+  g_cable_came = false;
+  g_cable_soon = ((uint32_t)halo_system_monotonic_ms() + 400) | 1;
+}
+
+bool halo_system_cable_came(void) { return g_cable_came; }
 
 void halo_system_cable_wake(bool on) { g_cable_wakes = on; }
 
@@ -729,6 +741,7 @@ static void enter_off(uint32_t now, int reason) {
   g_dark_count++;
   g_cable_in = cable_read(true);  // unreadable: wait for a clear "not plugged in" first
   g_cable_ms = now;
+  g_cable_came = false;
   set_input_asleep(true);  // before the light goes off: a press from here on counts as a wake and is not lost
   g_state = HALO_SYSTEM_OFF;
   g_off_since_ms = now;
@@ -952,6 +965,8 @@ int halo_system_init(void) {
   g_override = false;
   g_keys_keep_dim = false;
   g_cable_wakes = true;
+  g_cable_came = false;
+  g_cable_soon = 0;
   g_dark_reason = HALO_DARK_NONE;
   g_dark_since_ms = 0;
   g_dark_len_ms = 0;

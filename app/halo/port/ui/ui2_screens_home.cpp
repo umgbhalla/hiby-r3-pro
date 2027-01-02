@@ -6,6 +6,8 @@
 #include "ui2_art2.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
+#include "ui3_wall.h"
+#include "ui3_wallpage.h"
 
 #include <math.h>
 #include <string.h>
@@ -337,11 +339,12 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
 void home_draw(Ui2App &app, Ui2Page &page) {
   const bool fly = app.home_flyin_active;
   // Fixed wallpaper (never moves while pages slide), left out where a solid part of an icon will cover it.
-  static const Ui2Pic *wall, *pics[kIconN];
-  if (!wall) {
-    wall = ui2_pic("wall_graphite");
+  // Graphite or one of ui3_wall.h: a finished picture either way, so all of them cost the same copy.
+  static const Ui2Pic *pics[kIconN];
+  if (!pics[0]) {
     for (int i = 0; i < kIconN; i++) pics[i] = ui2_pic(kIcons[i].pic);
   }
+  const Ui2Pic *wall = ui3_wall_pic();
   if (!wall) {
     ui2_gradient_v(0, 0, HALO_W - 1, HALO_H - 1, 0x525252, 0x1E1E1E);
   } else {
@@ -400,8 +403,4 @@ const Ui2ScreenOps *ui2_group_home_ops(int screen) {
 
 void ui2_group_home_tick(Ui2App &app, float dt) { (void)app; (void)dt; }
 
-int ui2_group_home_test_state(Ui2App &app, const char *name) {
-  (void)app;
-  (void)name;
-  return -1;
-}
+int ui2_group_home_test_state(Ui2App &app, const char *name) { return ui3_wallpage_test_state(app, name); }

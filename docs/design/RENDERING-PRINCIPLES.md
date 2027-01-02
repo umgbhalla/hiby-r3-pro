@@ -324,7 +324,7 @@ What follows from this:
 2. **Off**: backlight 0, stop presenting, disarm timers. Music continues.
 3. **Wake**: swallow the waking touch (`hu_swallow_touch`), owe both buffers everything, draw, START, wait for end of frame, **then** turn the backlight on.
 
-Never call SET_SLEEP or `FBIOBLANK`. Leave real suspend out of version 1: reverse engineering suggests the audio clock chip may not come back after resume, and that is untested. There is no CPU frequency control, so saving power means fewer wake-ups and less backlight.
+Never call SET_SLEEP or `FBIOBLANK`. Leave real suspend out of version 1: reverse engineering suggests the audio clock chip may not come back after resume, and that is untested. It is now built but off: [SLEEP.md](SLEEP.md). There is no CPU frequency control, so saving power means fewer wake-ups and less backlight.
 
 Supervisor: `/ui_data/player` should be a small parent that restarts the UI and returns to the stock player after 5 quick crashes [KOR, ideas only]. It must not kill the UI between GET and START. A UI stuck in GET cannot be killed; only a reboot helps.
 

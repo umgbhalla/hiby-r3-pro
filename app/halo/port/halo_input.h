@@ -188,6 +188,10 @@ void halo_input_shutdown(void);          /* stop thread, close fds, reset state 
  * timeout_ms=0. Do not call concurrently with the background thread. Returns raw events read. */
 int  halo_input_poll(int timeout_ms);
 
+/* For the frame loop in the dark: waits at most ms, and ends early once a key counts as pressed, released or held long, that
+ * is after the debounce. True then. Keys from before the call end it at once. Not for touches. */
+bool halo_input_wait(int ms);
+
 /* Per-frame tick, call from the frame loop before hf_finger_t/update(dt) with wall monotonic
  * now_us: stationary touch repeats + key hold timers (Power long 1.5 s, BOOT long 1000 ms,
  * gpio-keys debounce commits) + stale-touch watchdog. Cheap, thread-safe, idempotent. */

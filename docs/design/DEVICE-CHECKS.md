@@ -172,7 +172,7 @@ E
 
 Expected: the Mac shows a read-only disk within 10 s, `CONFIGURED` in the log, and adb back after about 70 s. If the card has no partition table use `/dev/mmcblk0`. If adb does not return, restart the player; our boot script turns it on.
 
-**P1. Sleep** (k06, p43, k22). adb drops. Unplug USB right after starting it.
+**P1. Sleep** (k06, p43, k22). With our player running, use the steps in [SLEEP.md](SLEEP.md) instead. This one is the bare kernel. adb drops. Unplug USB right after starting it.
 
 ~~~sh
 cat > /tmp/sleep.sh <<'E'
@@ -188,9 +188,9 @@ E
 q 'cat /tmp/sleep.log'
 ~~~
 
-Expected: clock moves on, uptime may not, and `hw_ptr` grows by about 220500 in 5 s. If `hw_ptr` stands still, the FPGA was not turned on again after sleep: route through port 5 first, or keep sleep off. The screen may stay dark, because this does not use the display module.
+Expected: clock and uptime both move on by the time asleep (this kernel counts sleep in `/proc/uptime`, read in code), so only `dmesg` shows that it slept, and `hw_ptr` grows by about 220500 in 5 s. If `hw_ptr` stands still, the FPGA was not turned on again after sleep: route through port 5 first, or keep sleep off. The screen may stay dark, because this does not use the display module.
 
-**P2. What wakes it, and power on by USB** (p43, k11, k13). During a P1 sleep try: touch, play, volume, plugging in USB, plugging in headphones. Expected: only Power. Also write down what happens when USB power arrives with the player off.
+**P2. What wakes it, and power on by USB** (p43, k11, k13). During a P1 sleep try: touch, play, volume, plugging in USB, plugging in headphones, a card, the clock alarm. Expected (kernel code): Power, USB, card and alarm do; touch, play, volume and headphones do not. Also write down what happens when USB power arrives with the player off.
 
 **P3. Charge settings** (p43, k11). Writing these changes the power chip, so this row only reads.
 

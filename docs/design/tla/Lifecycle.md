@@ -51,7 +51,7 @@ Each has a cfg with all repairs except that one, so TLC shows it alone.
 | 3b | low, **open** | A mount found at start is trusted. Crash, and the card swapped before the restart: the dead mount counts as good until the card goes out again. `svc_card.c:svc_card_init`. The real code on the fake system shows it too | `trust`: at start, mark a mounted slot as pulled, so it is mounted again |
 | 4 | medium | A cancel just before `lib_scan` clears the flag is lost; `scan_again` also starts the scan again after a cancel | `ticket`: do not clear at the start |
 | 5 | medium | `start_adb` returns when adbd lives. A crash between "enable 0" and "enable 1" leaves adb off until reboot | `gadget`: look at the gadget, not at adbd |
-| 6 | medium, later | Play after the audio was released: the device sleeps with the stream open. Nothing calls `svc_suspend` yet | `hold`: refuse play until RESUMED |
+| 6 | medium, later | Play after the audio was released: the device sleeps with the stream open. Only with the file `/ui_data/real_sleep` does the device sleep by itself: RealSleep.tla | `hold`: refuse play until RESUMED |
 | 7 | medium | `ctl_let_go` waits for neither the scan nor the result of `eng_sync`. For the card this only gives "card in use"; for sleep it breaks the rule | `join` |
 | 8 | low | Jobs thrown away at power off leave `mounting` or `usb_busy` set when the updater then fails to start | `drop` |
 | 9 | low, later | Release answers have no number, a second request may start before the first is done, and a USB switch never says it is over | `seq`, `cycle`, `resume` |

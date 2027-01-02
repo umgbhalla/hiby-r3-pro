@@ -466,9 +466,43 @@ int main(int argc, char **argv)
         tell(SVC_EV_RESUMED, 0);
     }
     CHECK(bad_release == 0);
+    WAIT(pl_G.lent == 0);                                 /* the order for the port is out: a play comes after it */
+
+    /* "resumed" that found the message queue full: nothing plays before it is done, and it is done all the same */
+    tell(SVC_EV_RELEASE_AUDIO, 777);
+    WAIT(released == 777);
+    k = seen[PL_EV_LIBRARY];
+    CHECK(pl_scan(1) == CORE_OK);                         /* has to wait */
+    pthread_mutex_lock(&pl_G.lk);
+    pl_G.lent = 2;
+    pthread_mutex_unlock(&pl_G.lk);
+    pl_todo(DO_RESUMED);
+    WAIT(pl_G.lent == 0 && seen[PL_EV_LIBRARY] > k);
     WAIT(!busy() || playing());
     CHECK(pl_play() == CORE_OK);
     WAIT(playing());
+
+    /* may the device sleep? Only in the dark, in silence, without a scan, also one that waits for its turn */
+    CHECK(hk.busy(hk.ctx) == 1);
+    CHECK(pl_screen(0) == CORE_OK);
+    CHECK(hk.busy(hk.ctx) == 1);                          /* music in the dark */
+    CHECK(pl_pause() == CORE_OK);
+    WAIT(!hk.busy(hk.ctx));
+    CHECK(pl_screen(1) == CORE_OK && hk.busy(hk.ctx) == 1);
+    CHECK(pl_screen(0) == CORE_OK && hk.busy(hk.ctx) == 0);
+    tell(SVC_EV_RELEASE_AUDIO, 200);
+    WAIT(released == 200);
+    CHECK(hk.busy(hk.ctx) == 0);                          /* the last look comes now */
+    CHECK(pl_scan(1) == CORE_OK && hk.busy(hk.ctx) == 1);
+    n = switches;
+    tell(SVC_EV_RESUMED, 0);
+    WAIT(switches > n);                                   /* the port is written again: that starts the audio clock */
+    CHECK(reg_att == OUT_ATT_QUIET && !playing());
+    WAIT(!hk.busy(hk.ctx));                               /* the scan that waited has run */
+    CHECK(pl_screen(1) == CORE_OK);
+    CHECK(pl_play() == CORE_OK);
+    WAIT(playing());
+    CHECK(bad_switch == 0 && bad_start == 0);
 
     /* the plug is pulled */
     stat_now.jacks = 0;

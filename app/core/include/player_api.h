@@ -164,7 +164,8 @@ int     pl_eq_preset_bands(int preset, int16_t out[CFG_EQ_BANDS]);
 void pl_get_services(svc_status *out);
 int pl_activity(void);                                   /* call on touch or key: restarts the idle timer */
 int pl_screen(int on);                                   /* call when the screen goes on or off. On after pl_init.
-                                                          * Off lets music be decoded in long bursts: saves battery */
+                                                          * Off lets music be decoded in long bursts: saves battery.
+                                                          * In the dark the device may sleep (docs/design/SLEEP.md) */
 
 /* PORT_OFF: choose by what is plugged in. The order is always: stop, switch, set the volume, play. Music that
  * played goes on by itself, except into the line out: that is full level, so somebody has to press play. That is also

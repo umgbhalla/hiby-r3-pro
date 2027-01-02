@@ -43,6 +43,10 @@
 #include "ui2_widgets.h"
 #include "ui2_art2.h"
 #include "ui2_fonts.h"
+#include "ui3_clock.h"
+#include "ui3_shade.h"
+#include "ui3_wall.h"
+#include "ui3_wallpage.h"
 #include "ui2_soft.h"
 
 // Round 14 screen-anchored Bayer 565 quantisation (same rule as ui2_screens_now.cpp
@@ -981,20 +985,22 @@ static int u2_diff_buf(const char *label, const uint16_t *got, const uint16_t *w
 }
 
 // ---- slow reference primitives (from ui2_draw.h) ---------------------------
-static inline void u2ref_blend(uint16_t &d, uint16_t src, int A) {
+static inline void u2ref_blend(int x, int y, uint16_t src, int A) {
   // ui2_draw.h v2 contract: A == 255 replaces; else 5-bit alpha a = (A+4)>>3,
-  // per 5/6/5 channel dst += ((src - dst) * a + 16) >> 5 (same as mix5).
+  // per 5/6/5 channel dst += ((src - dst) * a + th) >> 5, th from the 4x4 pattern of the screen.
   if (A <= 0) return;
+  uint16_t &d = g_u2_ref[y * W + x];
   if (A >= 255) {
     d = src;
     return;
   }
-  const int a = (A + 4) >> 3;
+  static const int B4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const int a = (A + 4) >> 3, th = (15 - B4[y & 3][x & 3]) * 2 + 1;
   const int dr = d >> 11, dg = (d >> 5) & 63, db = d & 31;
   const int sr = src >> 11, sg = (src >> 5) & 63, sb = src & 31;
-  const int r = dr + (((sr - dr) * a + 16) >> 5);
-  const int g = dg + (((sg - dg) * a + 16) >> 5);
-  const int b = db + (((sb - db) * a + 16) >> 5);
+  const int r = dr + (((sr - dr) * a + th) >> 5);
+  const int g = dg + (((sg - dg) * a + th) >> 5);
+  const int b = db + (((sb - db) * a + th) >> 5);
   d = (uint16_t)(((r & 31) << 11) | ((g & 63) << 5) | (b & 31));
 }
 static inline int u2ref_eff(int pa, int ga) {
@@ -1035,7 +1041,7 @@ static void u2ref_pic(const Ui2Pic &p, int x, int y, int ga = 255, uint32_t tint
       uint16_t c = p.px[ru.px + k];
       if (amt) c = u2ref_tintc(c, tint, amt);
       const int pa = ru.a == UI2_A_OPAQUE ? 255 : p.alpha[ru.a + k];
-      u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(pa, ga));
+      u2ref_blend(dx, dy, c, u2ref_eff(pa, ga));
     }
   }
 }
@@ -1133,7 +1139,7 @@ static void u2ref_nine(const Ui2Pic &pic, int x, int y, int w, int h, int l, int
       uint16_t c;
       int a;
       if (!u2ref_lookup(pic, sr, sx, &c, &a)) continue;
-      u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(a, ga));
+      u2ref_blend(dx, dy, c, u2ref_eff(a, ga));
     }
   }
 }
@@ -1202,7 +1208,7 @@ static void u2ref_art_pic(const Ui2Sprite &s, int x, int y, int ga = 255) {
       if (!a[o]) continue;
       const int dx = x + sx, dy = y + sy;
       if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
-      u2ref_blend(g_u2_ref[dy * W + dx], rgb[o], u2ref_eff(a[o], ga));
+      u2ref_blend(dx, dy, rgb[o], u2ref_eff(a[o], ga));
     }
   }
 }
@@ -2075,13 +2081,15 @@ static int u2_demo_content_mismatch(const uint16_t *fb, const std::vector<uint16
       const int cx = colx[i & 1] + page * 360 - shift;
       const int cy = rowy[i >> 1];
       if (cx - 20 < 0 || cx + 20 >= W || cy - 20 < 0 || cy + 20 >= H) continue;
-      // Interior box (+-20 px) of the glass disc is fully opaque; pixels must match
-      // the rest snapshot of that page/icon exactly (independent of fixed wallpaper).
+      // Interior box (+-20 px) of the glass disc is fully opaque; pixels must match the rest snapshot of that page/icon
+      // (independent of fixed wallpaper), up to the one step that the pattern of the screen adds to soft edges.
       const int bx = colx[i & 1], by = rowy[i >> 1];
       checked++;
       for (int dy = -20; dy <= 20; dy++)
-        for (int dx = -20; dx <= 20; dx++)
-          if (fb[(cy + dy) * W + cx + dx] != rest[(by + dy) * W + bx + dx]) bad++;
+        for (int dx = -20; dx <= 20; dx++) {
+          const int a = fb[(cy + dy) * W + cx + dx], b = rest[(by + dy) * W + bx + dx];
+          bad += abs((a >> 11) - (b >> 11)) > 1 || abs((a >> 5 & 63) - (b >> 5 & 63)) > 1 || abs((a & 31) - (b & 31)) > 1;
+        }
     }
   }
   if (wall_bad) {
@@ -2532,7 +2540,7 @@ static void wref_pic(const Ui2Pic &p, int x, int y, int ga = 255, uint32_t tint 
       const int dx = x + sx, dy = y + sy;
       if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
       if (amt) c = u2ref_tintc(c, tint565, amt);
-      u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(pa, ga));
+      u2ref_blend(dx, dy, c, u2ref_eff(pa, ga));
     }
   }
 }
@@ -2601,7 +2609,7 @@ static void wref_nine_name(const char *name, int x, int y, int w, int h, int alp
         if (!u2ref_lookup(*p, sy, sx, &c, &pa)) continue;
         const int dx = x + sx, dy = y + sy;
         if (dx < 0 || dx >= W || dy < 0 || dy >= H) continue;
-        u2ref_blend(g_u2_ref[dy * W + dx], c, u2ref_eff(pa, alpha));
+        u2ref_blend(dx, dy, c, u2ref_eff(pa, alpha));
       }
   }
 }
@@ -16252,6 +16260,522 @@ static void check_round13(void) {
 // ---------------------------------------------------------------------------
 // Catalogue state tables and main
 // ---------------------------------------------------------------------------
+// ===========================================================================
+// UI3 wallpapers: the grid, the preview, Home on all choices (UI3-SPEC 4.4, 6.3)
+// ===========================================================================
+static void wall_use(int kind, int colour) {
+  ui3_wall_show(kind, colour);
+  ui3_wall_step(H);
+  halo_damage_all();
+}
+static double wall_lum(uint16_t c) {
+  const double v[3] = {(c >> 11) / 31.0, (c >> 5 & 63) / 63.0, (c & 31) / 31.0};
+  double l[3];
+  for (int i = 0; i < 3; i++) l[i] = v[i] <= 0.04045 ? v[i] / 12.92 : pow((v[i] + 0.055) / 1.055, 2.4);
+  return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2];
+}
+static double wall_contrast(double a, double b) { return a > b ? (a + 0.05) / (b + 0.05) : (b + 0.05) / (a + 0.05); }
+// What Home paints at one place of the pager, counted by the draw helpers over the whole screen.
+static Ui2Stats wall_home_cost(float off) {
+  Ui2Page *h = ui2_nav_at(0);
+  halo_spring_set(h->pager.off, off);
+  static uint16_t img[W * H];
+  ui2_stats_reset();
+  const HaloBand saved = hb;
+  for (int y = 0; y < H; y += 16) {
+    hb = {img + y * W, y, 16, 0, W - 1, 0, W};
+    ui2_group_home_ops(UI2_SCR_HOME)->draw(ui2_app(), *h);
+  }
+  hb = saved;
+  Ui2Stats st;
+  ui2_stats_get(&st);
+  ui2_stats_enable(false);
+  halo_spring_set(h->pager.off, 0.0f);
+  return st;
+}
+static int wall_preview_bad(const Snap &s, int kind, int colour) {  // the free part, y 32 to 397
+  static uint16_t px[W * H];
+  ui3_wall_rows(kind, colour, 0, H, px);
+  int bad = 0;
+  for (int y = 32; y < 398; y++)
+    for (int x = 0; x < W; x++) bad += s.fb[y * W + x] != px[y * W + x];
+  return bad;
+}
+static int wall_thumb_bad(const Snap &s, int cell, int colour) {
+  static uint16_t px[144 * 192];
+  const int x0 = cell & 1 ? 192 : 24, y0 = 50 + cell / 2 * 216;
+  ui3_wall_thumb_rows(cell, colour, 0, 192, px, x0, y0);
+  int bad = 0;
+  for (int y = 0; y < 192 && y0 + y < H; y++)
+    for (int x = 0; x < 144; x++) bad += s.fb[(y0 + y) * W + x0 + x] != px[y * 144 + x];
+  return bad;
+}
+static uint16_t wall_frame_px(const Snap &s, int cell) {
+  return s.fb[(48 + cell / 2 * 216) * W + (cell & 1 ? 192 : 24) + 70];
+}
+
+static void check_wallpapers(void) {
+  logf("\n// UI3 wallpapers: grid, preview, Home\n");
+  settings_reset_clean();
+  fake_restore_defaults();
+  int kind, colour;
+  int32_t pref = -1;
+  ui3_wall_get_saved(&kind, &colour);
+  check(kind == UI3_WALL_GRAPHITE && colour == 0, "a new player has wallpaper %d/%d, not Graphite", kind, colour);
+
+  // ---- grid: the six pictures, the white frame, scrolling ----
+  state_ok("wallpaper");
+  settle();
+  Snap g0 = take_snap();
+  save_png(g_out + "/wall_grid.png", g0.fb);
+  const uint16_t white = halo_565(0xFFFFFF), dark = halo_565(0x0E0F11);
+  const int teal = 2, blue = 11, green = 3;
+  check(ui3_wall_colour_nano(teal) == 0x008A96 && ui3_wall_colour_nano(blue) == 0x4886D6 && ui3_wall_colour_nano(green) == 0x5BAD53,
+        "wallpaper colour numbers moved");
+  check(wall_thumb_bad(g0, 0, 0) == 0 && wall_thumb_bad(g0, 1, green) == 0 && wall_thumb_bad(g0, 2, teal) == 0 &&
+            wall_thumb_bad(g0, 3, blue) == 0, "a small picture of the grid is not the wallpaper it stands for");
+  check(wall_frame_px(g0, 0) == white && wall_frame_px(g0, 1) == dark && wall_frame_px(g0, 2) == dark, "frame of the one in use is not white");
+  drag(180, 400, 180, 120, 10, true);
+  Snap g1 = take_snap();
+  check(ui2_app_page_current() == UI2_SCR_WALLPAPER && snap_diff(g0, g1) > 50000, "the grid does not scroll");
+  check_damage_clean("wallpaper grid scrolled");
+  save_png(g_out + "/wall_grid_end.png", g1.fb);
+
+  // ---- tap, and how long until the preview moves ----
+  state_ok("wallpaper");
+  settle();
+  const Snap home0 = (state_ok("home"), settle(), take_snap());
+  state_ok("wallpaper");
+  settle();
+  tap_release_only(100, 360, 1);
+  int wait = 0;
+  while (ui2_app_test_push_wait() && wait < 60) { frame_once(); wait++; }
+  check(wait >= 3 && wait <= 7, "preview waited %d frames for its slices", wait);
+  settle();
+  check(ui2_app_page_current() == UI2_SCR_WALL_PREVIEW, "tap on Rays opened page %d", ui2_app_page_current());
+  Snap p0 = take_snap();
+  check(wall_preview_bad(p0, UI3_WALL_RAYS, teal) == 0, "preview is not Rays, Teal");
+  check_damage_clean("wallpaper preview");
+
+  // ---- swipe: the old picture stays whole, then one frame changes it ----
+  int colour_now = teal;
+  for (int dir = 1; dir >= -1; dir -= 2) {
+    const Snap before = take_snap();
+    touch_down_xy(180, 240);
+    frame_once();
+    int changes = 0;
+    Snap last = before;
+    for (int i = 1; i <= 30; i++) {
+      touch_move_xy(180 - dir * 9 * (i > 12 ? 12 : i), 240);
+      if (i == 8) ui2_app().dirty = true;  // something wants a repaint while the picture is half made
+      frame_once();
+      Snap now = take_snap();
+      if (snap_diff(last, now)) changes++;
+      last = now;
+    }
+    touch_up_xy(180 - dir * 108, 240);
+    settle();
+    colour_now += dir;
+    check(changes == 1, "swipe %+d changed the glass %d times, expected once", dir, changes);
+    check(wall_preview_bad(take_snap(), UI3_WALL_RAYS, colour_now) == 0 && ui2_app_page_current() == UI2_SCR_WALL_PREVIEW,
+          "swipe %+d did not show colour %d", dir, colour_now);
+    check_damage_clean("wallpaper swipe");
+  }
+  for (int i = 0; i < 4; i++) drag(100, 240, 260, 240, 6);  // past the first colour: stays there and never goes back a page
+  check(wall_preview_bad(take_snap(), UI3_WALL_RAYS, 0) == 0 && ui2_app_page_current() == UI2_SCR_WALL_PREVIEW,
+        "swipes past the first colour left the page or the colour");
+  for (int i = 0; i < 13; i++) drag(260, 240, 100, 240, 4);
+  check(wall_preview_bad(take_snap(), UI3_WALL_RAYS, 11) == 0, "swipes past the last colour did not stop there");
+  ui3_wall_get(&kind, &colour);
+  check(kind == UI3_WALL_GRAPHITE, "a swipe changed the picture behind Home");
+
+  // ---- Cancel: nothing was touched ----
+  tap(100, 428);
+  check(ui2_app_page_current() == UI2_SCR_WALLPAPER, "Cancel went to page %d", ui2_app_page_current());
+  {
+    const Snap now = take_snap();
+    check(snap_diff_region(g0, now, 0, 32, W, H) == 0, "the grid is another one after Cancel (%llu px, %llu of them in the bar)",
+          (unsigned long long)snap_diff(g0, now), (unsigned long long)snap_diff_region(g0, now, 0, 0, W, 32));
+  }
+  ui3_wall_get_saved(&kind, &colour);
+  check(kind == UI3_WALL_GRAPHITE && !halo_prefs_get_i32("display/wallpaper", &pref), "Cancel wrote a wallpaper");
+  state_ok("home");
+  settle();
+  check(snap_diff(home0, take_snap()) == 0, "Home changed after Cancel");
+
+  // ---- a finger that leaves the button, and a sideways swipe in the bar ----
+  state_ok("wall_preview_3_11");
+  settle();
+  drag(240, 428, 240, 200, 6);
+  check(ui2_app_page_current() == UI2_SCR_WALL_PREVIEW, "a finger that left Set pressed it");
+  drag(60, 20, 300, 20, 8);
+  check(ui2_app_page_current() == UI2_SCR_WALLPAPER, "a swipe in the bar did not go back");
+  ui3_wall_get_saved(&kind, &colour);
+  check(kind == UI3_WALL_GRAPHITE, "going back saved a wallpaper");
+
+  // ---- Set ----
+  state_ok("wallpaper");
+  settle();
+  tap(260, 360);  // Dots, Blue
+  drag(200, 240, 320, 240, 6);  // one back: Pink
+  save_png(g_out + "/wall_preview_dots_pink.png", take_snap().fb);
+  tap(240, 428);
+  settle();
+  check(ui2_app_page_current() == UI2_SCR_WALLPAPER, "Set went to page %d", ui2_app_page_current());
+  Snap g2 = take_snap();
+  check(wall_frame_px(g2, 3) == white && wall_frame_px(g2, 0) == dark && wall_thumb_bad(g2, 3, 10) == 0, "the grid does not show the new choice");
+  check(halo_prefs_get_i32("display/wallpaper", &pref) && pref == UI3_WALL_DOTS * 16 + 10, "display/wallpaper is %d", (int)pref);
+  check_damage_clean("wallpaper grid after Set");
+  char value[40];
+  ui3_wallpage_value(value, sizeof value);
+  check(strcmp(value, "Dots, Pink") == 0, "value line is '%s'", value);
+  state_ok("home");
+  settle();
+  Snap hs = take_snap();
+  check(hs.fb[240 * W + 5] == ui3_wall_pic()->px[240 * W + 5] && snap_diff(home0, hs) > 40000, "Home does not show the new wallpaper");
+  // Set and straight home: no frame may show Graphite or half a picture.
+  state_ok("wall_preview_2_7");
+  settle();
+  tap_release_only(240, 428, 1);
+  ui2_nav_home(false);
+  frame_once();
+  check(take_snap().fb[300 * W + 4] == ui3_wall_pic()->px[300 * W + 4] && !ui3_wall_busy() && ui3_wall_pic() != ui2_pic("wall_graphite"),
+        "Home came before its wallpaper");
+  // A restart: forget everything but the file.
+  ui3_wall_show(UI3_WALL_GRAPHITE, 0);
+  ui3_wall_step(H);
+  ui3_wall_load();
+  ui3_wall_step(H);
+  ui3_wall_get(&kind, &colour);
+  check(kind == UI3_WALL_RAYS && colour == 7, "after a restart the wallpaper is %d/%d", kind, colour);
+  state_ok("home");
+  settle();
+  check_damage_clean("Home with Rays, Red");
+
+  // ---- Home on every choice: words, page dots, cost ----
+  const Ui2Pic *graphite = ui2_pic("wall_graphite");
+  Ui2Stats rest0, slide0;
+  double worst_word = 99, worst_on = 99, worst_step = 99, worst_off = 99;
+  for (int k = 0; k < UI3_WALL_KINDS; k++)
+    for (int c = 0; c < (ui3_wall_has_colours(k) ? UI3_WALL_COLOURS : 1); c++) {
+      state_ok("home");
+      wall_use(k, c);
+      settle();
+      const Snap s = take_snap();
+      char name[64];
+      snprintf(name, sizeof name, "/wall_home_%d_%02d.png", k, c);
+      save_png(g_out + name, s.fb);
+      const Ui2Pic *w = ui3_wall_pic();
+      check((w == graphite) == (k == UI3_WALL_GRAPHITE), "wallpaper %d/%d is not in use", k, c);
+      // Icon names: white letters with a black line below. The lightest ground pixel in their rows counts.
+      double ground = 0;
+      for (int b = 0; b < 3; b++)
+        for (int y = 148 + b * 142; y < 170 + b * 142; y++)
+          for (int x = 0; x < W; x++) ground = std::max(ground, wall_lum(w->px[w->runs[y].px + x]));
+      const double word = wall_contrast(1.0, ground);
+      if (word < worst_word) worst_word = word;
+      if (k != UI3_WALL_GRAPHITE) check(word >= 4.5, "icon names on %d/%d have a contrast of %.2f", k, c, word);
+      // Page dots: middle of the lit one and of the other one, and the ground close to them.
+      double around = 0;
+      for (int y = 459; y < 475; y++)
+        for (int x = 158; x < 202; x++)
+          if (x < 164 || x > 196) around = std::max(around, wall_lum(s.fb[y * W + x]));
+      const double on = wall_lum(s.fb[467 * W + 172]), off = wall_lum(s.fb[467 * W + 188]);
+      if (wall_contrast(on, around) < worst_on) worst_on = wall_contrast(on, around);
+      if (wall_contrast(on, off) < worst_step) worst_step = wall_contrast(on, off);
+      if (wall_contrast(off, around) < worst_off) worst_off = wall_contrast(off, around);
+      // The same work whatever the wallpaper is.
+      const Ui2Stats rest = wall_home_cost(0.0f), slide = wall_home_cost(0.4f);
+      if (k == UI3_WALL_GRAPHITE) rest0 = rest, slide0 = slide;
+      check(slide.px_written == slide0.px_written && slide.calls == slide0.calls && rest.px_written == rest0.px_written,
+            "Home on %d/%d paints %u/%u px, Graphite %u/%u", k, c, rest.px_written, slide.px_written, rest0.px_written, slide0.px_written);
+    }
+  logf("// wallpapers: words %.2f, lit dot %.2f, lit to unlit dot %.2f, unlit dot %.2f to 1 at worst; Home %u px at rest, %u px in a slide\n",
+       worst_word, worst_on, worst_step, worst_off, rest0.px_written, slide0.px_written);
+
+  // ---- From Cover: follows the song, but never while Home shows ----
+  state_ok("now_playing");
+  settle();
+  advance_frames(40);
+  const uint32_t art1 = ui2_app().tr.art;
+  ui3_wall_save(UI3_WALL_COVER, 0);
+  ui3_wall_show(UI3_WALL_COVER, 0);
+  advance_frames(60);
+  check(art1 && ui3_wall_cover_art() == art1 && !ui3_wall_busy(), "wallpaper has cover %u, the song %u", ui3_wall_cover_art(), art1);
+  state_ok("wallpaper_end");
+  settle();
+  save_png(g_out + "/wall_grid_cover.png", take_snap().fb);
+  state_ok("wall_preview_5_0");
+  settle();
+  check(wall_preview_bad(take_snap(), UI3_WALL_COVER, 0) == 0, "preview is not From Cover");
+  save_png(g_out + "/wall_preview_cover.png", take_snap().fb);
+  state_ok("home");
+  settle();
+  const Snap hc = take_snap();
+  save_png(g_out + "/wall_home_cover.png", hc.fb);
+  for (int i = 0; i < 12 && (ui2_app().tr.art == art1 || !ui2_app().tr.art); i++) {
+    hui_next();
+    advance_frames(10);
+  }
+  const uint32_t art2 = ui2_app().tr.art;
+  advance_frames(60);
+  check(art2 != art1 && ui3_wall_cover_art() == art1 && snap_diff_region(hc, take_snap(), 0, 32, W, H) == 0,
+        "Home changed its ground while it showed (%u, %u)", art1, art2);
+  halo_music_ui_screen_show(UI2_SCR_SONGS);
+  advance_frames(60);
+  check(ui3_wall_cover_art() == art2 && !ui3_wall_busy(), "the next cover did not come (%u, %u)", ui3_wall_cover_art(), art2);
+  state_ok("home");
+  settle();
+  check(snap_diff(hc, take_snap()) > 40000, "Home kept the old cover");
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(ui2_app());
+
+  ui3_wall_save(UI3_WALL_GRAPHITE, 0);
+  wall_use(UI3_WALL_GRAPHITE, 0);
+  state_ok("home");
+  settle();
+  check(snap_diff(home0, take_snap()) == 0, "Graphite is not the old Home any more");
+}
+
+// Soft edges over one colour: mixed with the 4x4 pattern of the screen, the mean of every block stays close to the exact
+// mix in all three colours. Rounded at one half it was up to 4 of 255 off, a different way in each: coloured rings.
+static void check_soft_shadow_tint(void) {
+  logf("\n// UI3 soft shadows: tint of the mix\n");
+  static uint16_t buf[16 * W];
+  double worst = 0, worst_gap = 0;
+  for (const uint32_t grey : {0x3C3F45u, 0x808080u, 0x4B4B4Bu, 0xC8C8C8u, 0x008A96u}) {
+    const uint16_t ground = halo_565(grey);
+    for (int a = 1; a < 32; a++) {
+      static uint16_t px[16 * 16];
+      static uint8_t al[16 * 16];
+      for (int i = 0; i < 256; i++) px[i] = 0, al[i] = (uint8_t)(a * 8 - 1);
+      static uint16_t ar_px[256];
+      static uint8_t ar_a[256];
+      static uint32_t ar_row[17];
+      static Ui2Run ar_run[16];
+      Ui2Arena ar{};
+      ar.px = ar_px, ar.px_cap = 256, ar.alpha = ar_a, ar.a_cap = 256, ar.row_off = ar_row, ar.row_cap = 17, ar.runs = ar_run, ar.run_cap = 16;
+      Ui2Pic p{};
+      if (!ui2_pic_build(p, 16, 16, px, al, ar)) { check(false, "shadow picture not built"); return; }
+      for (uint16_t &c : buf) c = ground;
+      const HaloBand saved = hb;
+      hb = {buf, 32, 16, 0, W - 1, 0, W};
+      ui2_pic_draw(p, 41, 32);
+      hb = saved;
+      double err[3], sum[3] = {0, 0, 0};
+      for (int y = 4; y < 8; y++)
+        for (int x = 48; x < 52; x++) {
+          const uint16_t c = buf[y * W + x];
+          sum[0] += (c >> 11) * 255.0 / 31, sum[1] += (c >> 5 & 63) * 255.0 / 63, sum[2] += (c & 31) * 255.0 / 31;
+        }
+      const double g[3] = {(ground >> 11) * 255.0 / 31, (ground >> 5 & 63) * 255.0 / 63, (ground & 31) * 255.0 / 31};
+      for (int i = 0; i < 3; i++) err[i] = sum[i] / 16 - g[i] * (32 - a) / 32, worst = std::max(worst, fabs(err[i]));
+      worst_gap = std::max(worst_gap, fabs(err[1] - (err[0] + err[2]) / 2));
+    }
+  }
+  logf("// mix of black over five colours: at most %.2f of 255 from the exact colour, %.2f towards green or purple\n", worst, worst_gap);
+  check(worst < 1.0 && worst_gap < 1.0, "a soft shadow is tinted: %.2f from the exact colour, %.2f green against red and blue", worst, worst_gap);
+}
+
+// The finger goes from y0 to y1 and lifts there. In small steps: the input layer takes a jump for an error.
+static void slow_lift(int x, int y0, int y1) {
+  for (int y = y0; y > y1; y -= 16) {
+    touch_move_xy(x, y);
+    frame_once();
+  }
+  touch_up_xy(x, y1);
+  settle();
+}
+
+// A new colour of the preview takes a few frames to make. Until it is whole the glass keeps the old one, whatever happens.
+static int wall_half_frames(void (*during)(int frame)) {
+  state_ok("wall_preview_2_2");
+  settle();
+  const Snap before = take_snap();
+  int bad = 0;
+  touch_down_xy(180, 240);
+  frame_once();
+  for (int i = 1; i <= 14; i++) {
+    if (i <= 3) touch_move_xy(180 - 20 * i, 240);
+    if (i == 4) touch_up_xy(120, 240);
+    during(i);
+    frame_once();
+    if (ui3_wallpage_hold(ui2_app())) bad += snap_diff(before, take_snap()) != 0;
+  }
+  settle();
+  return bad;
+}
+
+static void check_preview_whole(void) {
+  logf("\n// UI3 preview: never two colours on the glass\n");
+  check(wall_half_frames([](int i) { if (i >= 3 && i <= 7) ui2_app_key(HALO_HIBY_KEY_VOLUP); }) == 0, "a volume key showed half a wallpaper");
+  check(wall_half_frames([](int i) { if (i == 4) ui2_app_key(HALO_HIBY_KEY_NEXT); }) == 0, "Next showed half a wallpaper");
+  check(wall_preview_bad(take_snap(), UI3_WALL_RAYS, 3) == 0, "the preview did not come to Rays, colour 3");
+  // A button pressed while the new colour is made: its box must not bring the new ground early.
+  const int boxes = wall_half_frames([](int i) {
+    if (i == 5) touch_down_xy(100, 428);
+  });
+  check(boxes == 0, "a pressed button showed the new ground early");
+  slow_lift(100, 428, 300);
+  // A dialog over it: the dark copy is made of one colour.
+  for (int at = 2; at <= 5; at++) {
+    state_ok("wall_preview_2_2");
+    settle();
+    touch_down_xy(180, 240);
+    frame_once();
+    for (int i = 1; i <= at; i++) {
+      touch_move_xy(180 - 20 * (i > 3 ? 3 : i), 240);
+      frame_once();
+    }
+    ui2_battery_low_show(ui2_app(), 10);
+    touch_up_xy(120, 240);
+    advance_frames(30);
+    const Snap s = take_snap();
+    int best = 1 << 30;
+    for (int c = 2; c <= 3; c++) {
+      static uint16_t want[W * H];
+      ui3_wall_rows(UI3_WALL_RAYS, c, 0, H, want);
+      ui2_dim_page_buf(want, W, 0, 0, W, H, 0.395f);
+      int bad = 0;
+      for (int y = 32; y < H; y++)
+        for (int x = 0; x < 8; x++) bad += s.fb[y * W + x] != want[y * W + x];
+      best = std::min(best, bad);
+    }
+    check(ui2_app().battery_low_open && best == 0, "the dialog came %d frames after a swipe and stands on two colours (%d px)", at, best);
+    ui2_battery_low_close(ui2_app());
+    settle();
+  }
+  state_ok("home");
+}
+
+// From Cover: no song change may move the ground of Home while it shows, also after a song without cover; behind the lock
+// page it may, and the first picture after unlocking is the finished one.
+static void check_cover_ground(void) {
+  logf("\n// UI3 From Cover: no cover, and behind the lock page\n");
+  state_ok("now_playing");
+  ui3_wall_save(UI3_WALL_COVER, 0);
+  ui3_wall_show(UI3_WALL_COVER, 0);
+  // The test library has no song without cover: the same tick gets a copy of the app that plays one.
+  static Ui2App other;
+  const uint32_t real = ui2_app().tr.art;
+  hui_stop();
+  hui_queue_clear();
+  const auto play = [](uint32_t art) {
+    for (int i = 0; i < 60; i++) {
+      frame_once();
+      other = ui2_app();
+      other.has_track = true;
+      other.tr.art = art;
+      ui3_wallpage_tick(other);
+    }
+  };
+  state_ok("songs");
+  play(0);
+  check(!ui2_app().has_track && ui3_wall_cover_art() == 0, "a song without cover left cover %u", ui3_wall_cover_art());
+  state_ok("home");
+  settle();
+  const Snap none = take_snap();
+  play(real);
+  check(real && ui3_wall_cover_art() == 0 && snap_diff(none, take_snap()) == 0, "after a song without cover Next changed the ground of Home");
+  state_ok("now_playing");
+  for (int i = 0; i < 40 && (!ui2_app().tr.art || ui2_app().tr.art == ui3_wall_cover_art()); i++) {
+    hui_next();
+    advance_frames(5);
+  }
+  halo_music_ui_screen_show(UI2_SCR_SONGS);
+  advance_frames(60);
+  state_ok("home");
+  settle();
+  hui_play();
+  advance_frames(5);
+  const uint32_t old = ui3_wall_cover_art();
+  ui3_shade_event(UI3_SHADE_EV_DARK);
+  ui3_shade_event(UI3_SHADE_EV_WAKE);
+  tap(180, 60);  // the page goes dark 10 s after the last touch
+  check(ui3_shade_state() == UI3_SHADE_LOCK, "no lock page with music (state %d)", ui3_shade_state());
+  for (int i = 0; i < 40 && (!ui2_app().tr.art || ui2_app().tr.art == old); i++) {
+    ui2_app_key(HALO_HIBY_KEY_NEXT);
+    advance_frames(5);
+  }
+  advance_frames(60);
+  check(ui3_wall_cover_art() == ui2_app().tr.art && ui3_wall_cover_art() != old, "the new cover did not come behind the lock page");
+  // Unlock in the middle of making another one.
+  ui3_wall_show(UI3_WALL_RAYS, 2);
+  ui3_wall_show(UI3_WALL_COVER, 0);
+  ui3_shade_event(UI3_SHADE_EV_UNLOCK);
+  frame_once();
+  const Snap u = take_snap();
+  int bad = 0;
+  for (int y = 180; y < H; y += 7) bad += u.fb[y * W + 3] != ui3_wall_pic()->px[y * W + 3];
+  check(!ui3_shade_active() && !ui3_wall_busy() && ui3_wall_pic() != ui2_pic("wall_graphite") && bad == 0,
+        "the first picture after unlocking is not the finished one (%d)", bad);
+  hui_stop();
+  hui_queue_clear();
+  ui2_refresh_playback(ui2_app());
+  ui3_wall_save(UI3_WALL_GRAPHITE, 0);
+  wall_use(UI3_WALL_GRAPHITE, 0);
+  state_ok("home");
+}
+
+static void check_clock_face_page(void) {
+  logf("\n// UI3 clock faces: the page that picks one\n");
+  for (const int choice : {UI3_FACE_BLACK << 4, UI3_FACE_WHITE << 4 | 1, UI3_FACE_DIGITAL << 4 | 2}) {
+    ui3_clock_save(choice);
+    state_ok("home");
+    check(ui2_nav_push(UI2_SCR_CLOCK_FACE, nullptr, false) == 0, "Clock Face did not open");
+    settle();
+    char name[40];
+    snprintf(name, sizeof name, "/clock_pick_%02d.png", choice);
+    save_png(g_out + name, take_snap().fb);
+    check_damage_clean("clock face page");
+    // A finger that lies still paints nothing, on the face and on a button.
+    for (const int y : {220, 428}) {
+      touch_down_xy(100, y);
+      const int first = frame_once() + frame_once();
+      int bands = 0;
+      for (int i = 0; i < 20; i++) bands += frame_once();
+      check(bands == 0 && (y == 220 ? first == 0 : first > 0 && first <= 4), "finger at y %d: %d bands at first, %d while it lies still", y, first, bands);
+      check_damage_clean("clock face, finger down");
+      if (y == 220) {
+        touch_up_xy(100, y);  // a tap on the face: the next colour
+        settle();
+      } else {
+        slow_lift(100, y, 300);  // leaves the button: nothing happens
+      }
+    }
+    check(ui2_app_page_current() == UI2_SCR_CLOCK_FACE, "the finger left the page");
+    // Ring and buttons do not touch.
+    if (choice >> 4 != UI3_FACE_DIGITAL) {
+      const Snap s = take_snap();
+      bool clear = true;
+      for (int y = 399; y < 403; y++)
+        for (int x = 0; x < W; x++) clear = clear && s.fb[y * W + x] == s.fb[y * W];
+      check(clear, "the ring of face %d reaches the buttons", choice);
+    }
+  }
+  ui3_clock_save(0);
+  state_ok("home");
+}
+
+static void check_reset_looks(void) {
+  ui3_wall_save(UI3_WALL_RAYS, 2);
+  ui3_clock_save(UI3_FACE_WHITE << 4);
+  halo_prefs_put_i32("display/idle_screen", 3);
+  state_ok("settings_confirm_reset");
+  settle();
+  Ui2App &app = ui2_app();
+  app.confirm_err_rc = app.reset_err_rc = 0;
+  tap(246, 300);
+  int kind, colour;
+  int32_t v;
+  ui3_wall_get_saved(&kind, &colour);
+  if (ui2_confirm_is_open(app)) check(false, "Reset was not pressed");
+  else check(kind == UI3_WALL_GRAPHITE && ui3_clock_choice() == 0 && !halo_prefs_get_i32("display/idle_screen", &v), "Reset Settings kept the wallpaper or the clock");
+  ui2_confirm_close(app);
+  state_ok("home");
+}
+
 static const char *const kScreenNamesExpected[38] = {
     "Home",         "Music Menu",  "Artists",       "Albums",       "Album Artists",  "Songs",
     "Genres",       "Folders",     "Folder",        "Folder Songs", "Playlists",      "Playlist Songs",
@@ -16403,6 +16927,11 @@ static const StateDef kStates[] = {
     {"empty_scanning", -1, 42, false, CFG_SCANEMPTY},
     {"empty_no_card", -1, 43, false, 0},
     {"lock", -1, 44, false, 0},
+    {"wallpaper", -1, 46, false, 0},
+    {"wallpaper_end", -1, 46, false, 0},
+    {"wall_preview_2_5", -1, 47, false, 0},
+    {"wall_preview_0_0", -1, 47, false, 0},
+    {"wall_preview_5_0", -1, 47, false, 0},
     {"empty_artists", 2, 2, false, CFG_EMPTY},
     {"empty_albums", 3, 3, false, CFG_EMPTY},
     {"empty_genres", 6, 6, false, CFG_EMPTY},
@@ -16613,6 +17142,12 @@ int main(int argc, char **argv) {
   check_round12_marquee();
   check_round12_queue_info();
   check_round13();
+  check_soft_shadow_tint();
+  check_wallpapers();
+  check_preview_whole();
+  check_cover_ground();
+  check_clock_face_page();
+  check_reset_looks();
   check_round14_art();
   check_round14_soft();
   check_round14_np();

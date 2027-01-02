@@ -16,6 +16,10 @@
 #define LOW_EMPTY_MV  3500    /* at 0 percent */
 #define LOW_READS     3
 #define UPDATE_BATTERY 50
+/* Sleep by itself (docs/design/SLEEP.md). 60 s is what the stock player waits in the dark. */
+#define REST_MS       60000
+#define REST_TRIES    3       /* in a row without success: then not before somebody uses the player */
+#define REST_BATTERY  10      /* percent. Nobody watches the battery in sleep: below this the idle timer switches off */
 
 /* LED patterns of the stock light driver. */
 enum { LED_OFF = 0, LED_CHARGING = 6, LED_FULL = 8 };
@@ -24,6 +28,14 @@ static long node_num(svc_core *S, const char *path, long def)
 {
     char b[32];
     return S->os->read(S->os->ctx, path, b, sizeof b) > 0 ? svc_num(b, def) : def;
+}
+
+/* 1 a cable is in, 0 none, -1 unknown. The USB socket is the only one; its charger may show up as "ac". */
+static int cable_in(svc_core *S)
+{
+    long usb = node_num(S, SYS_USB_ON, -1);
+    if (usb == 1 || node_num(S, SYS_AC_ON, 0) == 1) return 1;
+    return usb == 0 ? 0 : -1;
 }
 
 static void led_apply(svc_core *S)
@@ -57,7 +69,9 @@ static void battery_read(svc_core *S)
     } else if (++S->bad_reads >= 3) {
         S->st.battery = -1;
     }
-    S->st.usb_power = node_num(S, SYS_USB_ON, 0) == 1 || node_num(S, SYS_AC_ON, 0) == 1;
+    int cable = cable_in(S);
+    S->st.usb_power = cable == 1;
+    S->cable_unsure = cable < 0;
     if (S->os->read(S->os->ctx, SYS_BATTERY "status", b, sizeof b) <= 0) b[0] = 0;
     S->st.charging = svc_starts(b, "Charging") && S->st.usb_power;
     S->full = svc_starts(b, "Full") && S->st.usb_power;
@@ -75,7 +89,7 @@ static void battery_read(svc_core *S)
 void svc_power_init(svc_core *S)
 {
     S->led_now = -1;
-    S->idle_from = S->now;
+    S->idle_from = S->rest_from = S->now;
     battery_read(S);
 }
 
@@ -160,21 +174,69 @@ static void update_done(svc_core *S, svc_job *j)
 }
 
 /* ---- suspend and clock -------------------------------------------------- */
+
+/* What the kernel does not put to sleep for us, or what would wake it at once. A running sleep timer keeps
+ * the device awake: nothing could switch it off in time. */
+static int must_stay(const svc_core *S)
+{
+    return S->st.bt != LINK_OFF || S->st.wifi != LINK_OFF || S->bt_scan_want || S->wifi_scan_want ||
+           S->st.usb_mode != USB_CHARGE || S->usb_busy || S->st.usb_power || S->cable_unsure || (S->st.jacks & JACK_USB_DAC) ||
+           S->checking || S->sleep_due || S->sleep_at;
+}
+
 static void suspend_work(svc_core *S, svc_job *j)
 {
     S->os->flush_settings(S->os->ctx);
     S->os->sync(S->os->ctx);
-    j->rc = S->os->node(S->os->ctx, "/sys/power/state", "mem");    /* returns after the power key */
+    /* The last look. Letting go and the sync took up to some seconds: a cable or a key may have come. */
+    if (cable_in(S) != 0 || (j->a && (atomic_load(&S->activity) || S->hooks.busy(S->hooks.ctx)))) { j->rc = CORE_ERR_CANCEL; return; }
+    j->rc = S->os->node(S->os->ctx, "/sys/power/state", "mem");    /* returns after the wake */
+}
+
+/* The kernel says EBUSY when something woke it on the way down, and also when it could not freeze a program: after up to
+ * 20 s, and every time again. So EBUSY is only fine when we see what came. */
+static int somebody_came(svc_core *S)
+{
+    return atomic_load(&S->activity) || cable_in(S) != 0 || (S->hooks.busy && S->hooks.busy(S->hooks.ctx));
 }
 
 static void suspend_done(svc_core *S, svc_job *j)
 {
     S->now = S->os->now(S->os->ctx);
-    if (j->rc) svc_error(S, j->rc, "could not suspend");
-    S->idle_from = S->now;
-    S->batt_next = S->jack_next = S->now;
+    /* Our own try that failed is no use of the player: the idle timer goes on and can still switch off. */
+    if (!j->rc || !j->a) S->idle_from = S->now;
+    if (!j->rc) {
+        S->rest_fails = 0;
+        /* A plug that was changed in sleep gives no event. The next one may be headphones on somebody's ears. */
+        cfg_set(CFG_LINEOUT, 0);
+    } else if (j->rc != CORE_ERR_CANCEL && !(j->a && somebody_came(S))) {
+        if (j->a) S->rest_fails++;
+        if (!j->a || S->rest_fails == REST_TRIES) svc_error(S, j->rc, "could not sleep");
+    }
+    S->rest_from = S->now;
+    S->batt_next = S->now;
+    svc_jack_read(S);                              /* before the player chooses its output again */
+    svc_publish(S);
     svc_card_check(S, 0);
-    svc_release_over(S, WAIT_SUSPEND);             /* also after a failure: the audio device is free again */
+    /* Also after a failure. It makes the player write the output port again, and that is what starts the
+     * audio clock: the kernel leaves it off after a sleep. */
+    svc_release_over(S, WAIT_SUSPEND);
+}
+
+/* Goes to sleep when nothing has needed the device for REST_MS. */
+static void rest_tick(svc_core *S, int active)
+{
+    if (active) S->rest_fails = 0;
+    if (active || S->waiting || S->job_count || must_stay(S) || S->st.battery < REST_BATTERY ||
+        S->rest_fails >= REST_TRIES || !S->hooks.busy || S->hooks.busy(S->hooks.ctx)) {
+        S->rest_from = S->now;
+        return;
+    }
+    if (S->now < S->rest_from + REST_MS) { svc_wake_at(S, S->rest_from + REST_MS); return; }
+    S->rest_from = S->now;                         /* without the file: look again in a minute */
+    if (S->os->exists(S->os->ctx, GATE_SLEEP) != 1 || svc_want_release(S, WAIT_SUSPEND)) return;
+    S->rest_self = 1;
+    svc_wake_at(S, S->wait_until);
 }
 
 static void clock_work(svc_core *S, svc_job *j)
@@ -206,9 +268,9 @@ void svc_power_cmd(svc_core *S, const svc_cmd *c)
         if (c->a) cfg_set(CFG_SLEEP_MIN, c->a);
         break;
     case CMD_SUSPEND:
-        if (S->st.bt != LINK_OFF || S->st.wifi != LINK_OFF || S->st.usb_mode != USB_CHARGE || S->usb_busy ||
-            svc_want_release(S, WAIT_SUSPEND))
-            svc_error(S, CORE_ERR_BUSY, "turn off Bluetooth, Wi-Fi and USB first");
+        if (must_stay(S) || svc_want_release(S, WAIT_SUSPEND))
+            svc_error(S, CORE_ERR_BUSY, "first turn off Bluetooth, Wi-Fi, USB and timer");
+        else S->rest_self = 0;
         break;
     case CMD_OFF:
         if (c->a != OFF_RECOVERY) { begin_off(S, c->a, 0); break; }
@@ -260,9 +322,12 @@ void svc_power_tick(svc_core *S)
             int ok = S->released;
             S->wait_until = 0;
             if (S->waiting == WAIT_USB) svc_usb_released(S, ok);
-            else if (!ok) { svc_error(S, CORE_ERR_BUSY, "the audio device is in use"); svc_release_over(S, WAIT_SUSPEND); }
-            else {
-                svc_job j = { .work = suspend_work, .done = suspend_done };
+            else if (!ok) {
+                if (S->rest_self) S->rest_fails++;
+                else svc_error(S, CORE_ERR_BUSY, "the audio device is in use");
+                svc_release_over(S, WAIT_SUSPEND);
+            } else {
+                svc_job j = { .work = suspend_work, .done = suspend_done, .a = S->rest_self };
                 if (svc_job_add(S, &j)) { j.rc = CORE_ERR_BUSY; suspend_done(S, &j); }
             }
         } else {
@@ -272,10 +337,14 @@ void svc_power_tick(svc_core *S)
     if (S->now >= S->batt_next) battery_read(S);
     led_apply(S);                                  /* the setting may have changed */
 
-    int active = atomic_exchange(&S->activity, 0);
-    if (active || S->st.usb_power || S->st.usb_mode != USB_CHARGE || S->checking) S->idle_from = S->now;
+    /* On the way to sleep it stays set, for the last look in suspend_work. */
+    int active = S->waiting == WAIT_SUSPEND ? atomic_load(&S->activity) : atomic_exchange(&S->activity, 0);
+    rest_tick(S, active);
+    /* While a sleep is on its way the idle timer is not asked: after the sleep the clock has jumped, and this thread may run
+     * before the worker has said so. It is not set back either, or tries that fail would put it off for ever. */
+    if (active || S->waiting == WAIT_USB || S->st.usb_power || S->st.usb_mode != USB_CHARGE || S->checking) S->idle_from = S->now;
     int idle_min = (int)cfg_get(CFG_IDLE_OFF_MIN);
-    if (idle_min > 0) {
+    if (idle_min > 0 && S->waiting != WAIT_SUSPEND) {
         int64_t due = S->idle_from + (int64_t)idle_min * 60000;
         if (S->now >= due) { begin_off(S, OFF_POWER, 0); svc_wake_at(S, S->off_at); return; }
         svc_wake_at(S, due);

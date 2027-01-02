@@ -82,6 +82,9 @@ enum Ui2ScreenId {
   UI2_SCR_EMPTY_NO_CARD,
   UI2_SCR_LOCK,
   UI2_SCR_TIME,          // date/time wheel page, owned by the settings group
+  UI2_SCR_WALLPAPER,     // the six wallpapers, ui3_wallpage.cpp
+  UI2_SCR_WALL_PREVIEW,  // one of them on the whole screen with Cancel and Set; Ui2Launch: mode = kind, arg = colour
+  UI2_SCR_CLOCK_FACE,    // clock face chooser, ui3_clock.cpp
   UI2_SCR_MAX
 };
 

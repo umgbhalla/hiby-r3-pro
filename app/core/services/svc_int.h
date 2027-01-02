@@ -31,6 +31,7 @@
 #define GATE_USB      DIR_DATA "allow_usb"        /* development build: lets us switch the gadget */
 #define GATE_SUSPEND  DIR_DATA "allow_suspend"    /* until device check P1 */
 #define GATE_RECOVERY DIR_DATA "allow_recovery"   /* until device check R1 */
+#define GATE_SLEEP    "/ui_data/real_sleep"       /* lets the device go to sleep by itself: docs/design/SLEEP.md */
 
 #define SOCK_SYS      "/var/run/sys_server"
 #define SOCK_MEDIA    "/var/run/bt_media_server"
@@ -106,6 +107,9 @@ struct svc_core {
     int64_t  wait_until;              /* 0: answered, the work goes on */
     int64_t  off_last;                /* then the services thread ends it, whatever the worker does */
     int      dropping;                /* jobs are being thrown away: their done() must stay quiet */
+    int64_t  rest_from;               /* since when nothing stands against sleep */
+    int      rest_self, rest_fails;   /* this sleep is our own idea; how often that went wrong in a row */
+    int      cable_unsure;            /* the node could not be read: no sleep, the charger may be in */
     /* jacks and cards */
     int64_t  snd_check, jack_next, card_check, card_next;
     uint8_t  ejected[2], mount_tries[2], mounting[2], present[2];

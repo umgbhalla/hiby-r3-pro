@@ -204,6 +204,195 @@ static void t_off(void)
     CHECK(strstr(F.log, "clock 1800000000\nrun /sbin/hwclock -w --utc") != NULL);
 }
 
+/* ---- sleep by itself: docs/design/SLEEP.md, docs/design/tla/RealSleep.tla ---- */
+static void plug(void) { fake_put(SYS_USB_ON, "1\n"); }
+static void touch(void) { svc_activity(); }
+static void cable_lost(void) { fake_put(SYS_USB_ON, NULL); }
+static void wakes(void) { F.busy = 1; }
+static void rest_begin(void)            /* dark, quiet, allowed, on battery */
+{
+    begin();
+    fake_start();
+    fake_put(GATE_SLEEP, "");
+    fake_put("/sys/class/switch/lineout/state", "0");
+    run_for(2000);
+    ev_clear();
+    log_clear();
+    F.busy = 0;
+    F.sleep_ms = 8 * 3600 * 1000;
+    F.in_sleep = wakes;
+}
+
+static void t_rest(void)
+{
+    /* without the file: never, and the idle timer does its work */
+    rest_begin();
+    fake_put(GATE_SLEEP, NULL);
+    run_for(290000);
+    CHECK_INT(F.slept + evs(SVC_EV_RELEASE_AUDIO), 0);
+    run_for(20000);
+    CHECK_INT(evs(SVC_EV_POWER_OFF), 1);
+
+    /* a minute of rest, one sleep of 8 hours. The idle timer, 5 minutes, does not count them */
+    rest_begin();
+    cfg_set(CFG_LINEOUT, 1);
+    run_for(55000);
+    CHECK_INT(F.slept, 0);
+    run_for(20000);
+    CHECK_INT(F.slept, 1);
+    CHECK(strstr(F.log, "flush\nsync\nnode /sys/power/state=mem") != NULL);
+    CHECK_INT(evs(SVC_EV_RELEASE_AUDIO), 1);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);
+    CHECK_INT(cfg_get(CFG_LINEOUT), 0);                  /* the plug may be another one now */
+    CHECK_INT(evs(SVC_EV_POWER_OFF) + evs(SVC_EV_ERROR), 0);
+    run_for(200000);                                     /* lit: awake */
+    CHECK_INT(F.slept, 1);
+    F.busy = 0;                                          /* dark again: a minute later it sleeps again */
+    run_for(80000);
+    CHECK_INT(F.slept, 2);
+
+    /* the services thread runs before the worker has said that the sleep is over */
+    rest_begin();
+    for (int i = 0; i < 1000 && !(svc_G.waiting && svc_G.job_count); i++) { svc_step(&svc_G); if (!svc_G.job_count) F.now += 100; }
+    svc_job *j = svc_job_next(&svc_G);
+    CHECK(j != NULL);
+    if (j) {
+        j->work(&svc_G, j);
+        CHECK_INT(F.slept, 1);
+        svc_step(&svc_G);
+        CHECK_INT(evs(SVC_EV_POWER_OFF), 0);
+        svc_job_finish(&svc_G);
+        run_for(1000);
+        CHECK_INT(evs(SVC_EV_POWER_OFF), 0);
+        CHECK_INT(evs(SVC_EV_RESUMED), 1);
+    }
+
+    /* each of these alone keeps it awake */
+    for (int i = 0; i < 11; i++) {
+        rest_begin();
+        cfg_set(CFG_IDLE_OFF_MIN, 0);
+        switch (i) {
+        case 0: F.busy = 1; break;
+        case 1: plug(); uevent("c@/x|ACTION=change|SUBSYSTEM=power_supply"); break;
+        case 2: fake_put(SYS_AC_ON, "1\n"); uevent("c@/x|ACTION=change|SUBSYSTEM=power_supply"); break;
+        case 3: svc_G.st.bt = LINK_IDLE; break;
+        case 4: svc_G.st.wifi = LINK_CONNECTED; break;
+        case 5: svc_sleep_timer(100); break;
+        case 6: fake_put("/proc/asound/cards", " 0 [halley2]: x\n 1 [DAC]: USB-Audio - DAC\n"); break;
+        case 7: fake_put(SYS_BATTERY "capacity", "9\n"); break;
+        case 8: fake_put(SYS_USB_ON, NULL); break;       /* unknown is not "no cable" */
+        case 9: fake_put(SYS_USB_ON, "x\n"); break;
+        default: fake_put(SYS_BATTERY "capacity", "x"); fake_put(SYS_BATTERY "voltage_now", "x"); svc_G.st.battery = -1; break;
+        }
+        run_for(i >= 6 && i <= 9 ? 32000 : 0);           /* those are seen by the next look */
+        run_for(300000);
+        CHECK_INT(F.slept, 0);
+        CHECK_INT(evs(SVC_EV_RELEASE_AUDIO), 0);
+    }
+    rest_begin();                                        /* a volume key in the dark, every 50 s */
+    for (int i = 0; i < 6; i++) { run_for(50000); svc_activity(); }
+    CHECK_INT(F.slept, 0);
+
+    /* the last moment: cable, key, or music, with the audio already released */
+    static void (*const late[])(void) = { plug, touch, wakes, cable_lost };
+    for (int i = 0; i < 4; i++) {
+        rest_begin();
+        F.in_sync = late[i];
+        run_for(75000);
+        CHECK_INT(evs(SVC_EV_RELEASE_AUDIO), 1);
+        CHECK_INT(F.slept, 0);
+        CHECK_INT(evs(SVC_EV_RESUMED), 1);
+        CHECK_INT(evs(SVC_EV_ERROR), 0);
+    }
+
+    /* something the kernel saw and we did not: EBUSY, no error, and a new try a minute later */
+    rest_begin();
+    F.sleep_rc = CORE_ERR_BUSY;
+    F.in_sleep = NULL;
+    run_for(75000);
+    CHECK_INT(F.slept, 1);
+    CHECK_INT(evs(SVC_EV_RESUMED), 1);
+    F.sleep_rc = 0;
+    F.in_sleep = wakes;
+    run_for(75000);
+    CHECK_INT(F.slept, 2);
+    CHECK_INT(evs(SVC_EV_ERROR), 0);
+
+    /* a kernel that cannot: three tries, one message, then quiet until somebody uses the player */
+    rest_begin();
+    cfg_set(CFG_IDLE_OFF_MIN, 0);
+    F.sleep_rc = CORE_ERR_IO;
+    F.in_sleep = NULL;
+    run_for(1000000);
+    CHECK_INT(F.slept, 3);
+    CHECK_INT(evs(SVC_EV_ERROR), 1);
+    CHECK_INT(evs(SVC_EV_RESUMED), 3);
+    svc_activity();
+    run_for(80000);
+    CHECK_INT(F.slept, 4);
+
+    /* a program that cannot be frozen: EBUSY every time. Three tries in an hour, not sixty */
+    rest_begin();
+    cfg_set(CFG_IDLE_OFF_MIN, 0);
+    F.sleep_rc = CORE_ERR_BUSY;
+    F.in_sleep = NULL;
+    run_for(3600000);
+    CHECK_INT(F.slept, 3);
+    CHECK_INT(evs(SVC_EV_ERROR), 1);
+    CHECK_INT(evs(SVC_EV_RESUMED), 3);
+
+    /* EBUSY because a key came does not count, however often */
+    rest_begin();
+    F.sleep_rc = CORE_ERR_BUSY;
+    F.in_sleep = touch;
+    run_for(600000);
+    CHECK(F.slept >= 8);
+    CHECK_INT(evs(SVC_EV_ERROR), 0);
+    CHECK_INT(evs(SVC_EV_POWER_OFF), 0);
+
+    /* sleep that never works, and a player that does not let go: Player Off still comes, at its time */
+    for (int i = 0; i < 3; i++) {
+        rest_begin();
+        F.sleep_rc = i == 1 ? CORE_ERR_IO : CORE_ERR_BUSY;
+        F.in_sleep = NULL;
+        F.auto_release = i != 2;
+        run_for(270000);
+        CHECK_INT(evs(SVC_EV_POWER_OFF), 0);
+        CHECK_INT(F.slept, i == 2 ? 0 : 3);
+        run_for(40000);
+        CHECK_INT(evs(SVC_EV_POWER_OFF), 1);
+    }
+
+    /* a player that does not let go */
+    rest_begin();
+    cfg_set(CFG_IDLE_OFF_MIN, 0);
+    F.auto_release = 0;
+    run_for(1000000);
+    CHECK_INT(evs(SVC_EV_RELEASE_AUDIO), 3);
+    CHECK_INT(evs(SVC_EV_RESUMED), 3);
+    CHECK_INT(F.slept + evs(SVC_EV_ERROR), 0);
+
+    /* asked for, and the kernel refuses: says so at once */
+    rest_begin();
+    fake_put(GATE_SUSPEND, "");
+    F.sleep_rc = CORE_ERR_BUSY;
+    F.in_sleep = NULL;
+    CHECK_INT(svc_suspend(), CORE_OK);
+    run_for(100);
+    CHECK_INT(F.slept, 1);
+    CHECK_INT(evs(SVC_EV_ERROR), 1);
+
+    /* asked for, with a cable in: no */
+    rest_begin();
+    fake_put(GATE_SUSPEND, "");
+    plug();
+    uevent("c@/x|ACTION=change|SUBSYSTEM=power_supply");
+    CHECK_INT(svc_suspend(), CORE_OK);
+    run_for(100);
+    CHECK_INT(F.slept, 0);
+    CHECK_INT(evs(SVC_EV_ERROR), 1);
+}
+
 /* The worker hangs in a sync on a broken card: power off must still come. */
 static void t_off_hangs(void)
 {
@@ -895,7 +1084,7 @@ static void t_limits(void)
 
     /* the stock player is alive: we leave its sockets alone and say no */
     begin();
-    svc_hooks h = { NULL, NULL };
+    svc_hooks h = { NULL, NULL, NULL };
     svc_core_init(&svc_G, &fake_os, &h, 0);
     svc_bt_enable(1);
     run_for(0);
@@ -975,6 +1164,7 @@ int main(int argc, char **argv)
     t_low();
     t_idle_sleep();
     t_off();
+    t_rest();
     t_off_hangs();
     t_jack();
     t_card();

@@ -39,16 +39,26 @@ static inline int eff_a(int pa, int ga) {
   return (pa * ga + 127) / 255;
 }
 
+// Fixed 4x4 pattern, tied to screen x and y: it hides the steps of a 5/6/5 colour.
+static const uint8_t BAYER4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+
 // Blend one colour over a destination pixel, A = 0..255. One multiply for all three channels: green sits in the upper half,
 // red and blue in the lower one, with gaps wide enough for 32 steps of alpha (DRAW-BUDGET.md 6.1).
+// The rounding follows the pattern. With a fixed one half the three channels step at different places of a soft shadow,
+// and the shadow shows coloured rings. The pattern is turned over, so it does not add up with that of the ground below.
 #define MIX_M 0x07E0F81Fu
 static inline uint32_t spread(uint32_t c) { return (c | c << 16) & MIX_M; }
-static inline uint16_t mix5(uint32_t d, uint32_t s, uint32_t a) {  // a 0..32; 0 gives d, 32 gives s, exactly
+static inline uint32_t mix_round(int x, int y) {  // 1..31, in each of the three channels
+  return (uint32_t)((15 - BAYER4[y & 3][x & 3]) * 2 + 1) * 0x00200801u;
+}
+static inline uint16_t mix5(uint32_t d, uint32_t s, uint32_t a, uint32_t rnd) {  // a 0..32; 0 gives d, 32 gives s, exactly
   d = spread(d);
-  const uint32_t t = (((d << 5) + (spread(s) - d) * a + 0x02008010u) >> 5) & MIX_M;
+  const uint32_t t = (((d << 5) + (spread(s) - d) * a + rnd) >> 5) & MIX_M;
   return (uint16_t)(t | t >> 16);
 }
-static inline void blend_pixel(uint16_t *p, uint16_t src, int A) { *p = mix5(*p, src, (uint32_t)(A + 4) >> 3); }
+static inline void blend_pixel(uint16_t *p, uint16_t src, int A, uint32_t rnd) {
+  *p = mix5(*p, src, (uint32_t)(A + 4) >> 3, rnd);
+}
 
 // Tint per 5/6/5 channel: amount 0..256.
 static inline uint16_t tint565(uint16_t c, uint16_t tint, int amt) {
@@ -160,10 +170,11 @@ void ui2_fill(int x0, int y0, int x1, int y1, uint32_t rgb) { ui2_fill_565(x0, y
 // ---------------------------------------------------------------------------
 // Picture: premade 565 + A8 runs
 // ---------------------------------------------------------------------------
-// Blit one clipped piece of a run (run_off..run_off+len-1 inside the run).
-static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int len, uint16_t *dst, int ga,
-                            uint16_t tint, int amt) {
+// Blit one clipped piece of a run (run_off..run_off+len-1 inside the run) to screen x, y; drow is that band row.
+static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int len, uint16_t *drow, int x, int y,
+                            int ga, uint16_t tint, int amt) {
   if (len <= 0) return;
+  uint16_t *dst = drow + x;
   const uint16_t *sp = p.px + ru.px + run_off;
   if (ru.a == UI2_A_OPAQUE && ga >= 255 && amt == 0) {
     g_st.runs_opaque++;
@@ -177,6 +188,7 @@ static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int 
     g_st.px_written += (uint32_t)len;
     return;
   }
+  const uint32_t rnd[4] = {mix_round(x, y), mix_round(x + 1, y), mix_round(x + 2, y), mix_round(x + 3, y)};
   if (ru.a == UI2_A_OPAQUE) {
     // Global alpha or tint on an opaque run: still one span, blend per pixel.
     g_st.runs_opaque++;
@@ -186,7 +198,7 @@ static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int 
       if (A <= 0) continue;
       const uint16_t c = amt ? tint565(sp[i], tint, amt) : sp[i];
       if (A >= 255) dst[i] = c;
-      else blend_pixel(dst + i, c, A);
+      else blend_pixel(dst + i, c, A, rnd[i & 3]);
       written++;
     }
     g_st.px_written += (uint32_t)written;
@@ -195,7 +207,14 @@ static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int 
   g_st.runs_alpha++;
   const uint8_t *ap = p.alpha + ru.a + run_off;
   if (ga >= 255 && amt == 0) {
-    for (int i = 0; i < len; i++) dst[i] = mix5(dst[i], sp[i], (uint32_t)(ap[i] + 4) >> 3);
+    int i = 0;
+    for (const uint32_t r0 = rnd[0], r1 = rnd[1], r2 = rnd[2], r3 = rnd[3]; i + 4 <= len; i += 4) {
+      dst[i] = mix5(dst[i], sp[i], (uint32_t)(ap[i] + 4) >> 3, r0);
+      dst[i + 1] = mix5(dst[i + 1], sp[i + 1], (uint32_t)(ap[i + 1] + 4) >> 3, r1);
+      dst[i + 2] = mix5(dst[i + 2], sp[i + 2], (uint32_t)(ap[i + 2] + 4) >> 3, r2);
+      dst[i + 3] = mix5(dst[i + 3], sp[i + 3], (uint32_t)(ap[i + 3] + 4) >> 3, r3);
+    }
+    for (; i < len; i++) dst[i] = mix5(dst[i], sp[i], (uint32_t)(ap[i] + 4) >> 3, rnd[i & 3]);
     g_st.px_written += (uint32_t)len;
     return;
   }
@@ -205,7 +224,7 @@ static void blit_run_pixels(const Ui2Pic &p, const Ui2Run &ru, int run_off, int 
     if (A <= 0) continue;
     const uint16_t c = amt ? tint565(sp[i], tint, amt) : sp[i];
     if (A >= 255) dst[i] = c;
-    else blend_pixel(dst + i, c, A);
+    else blend_pixel(dst + i, c, A, rnd[i & 3]);
     written++;
   }
   g_st.px_written += (uint32_t)written;
@@ -242,7 +261,7 @@ static void pic_draw_opt(const Ui2Pic &p, int x, int y, int ga, uint16_t tint, i
       }
       const int dx0 = imax(rx0, cx0), dx1 = imin(rx1, cx1);
       if (dx0 <= dx1)
-        blit_run_pixels(p, ru, dx0 - rx0, dx1 - dx0 + 1, drow + dx0, ga, tint, amt);
+        blit_run_pixels(p, ru, dx0 - rx0, dx1 - dx0 + 1, drow, dx0, dy, ga, tint, amt);
       if (dx1 + 1 > prev) prev = dx1 + 1;
     }
   }
@@ -276,8 +295,6 @@ void ui2_pic_draw_state(const Ui2Pic &p, int x, int y, int state, int ga) {
 // ---------------------------------------------------------------------------
 // (d) Vertical gradient with fixed 4x4 Bayer dither (screen-anchored)
 // ---------------------------------------------------------------------------
-static const uint8_t BAYER4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-
 static inline int lv5(int v) { return v * 2 > 496 ? 496 : v * 2; }
 static inline int lv6(int v) { return v * 4 > 1008 ? 1008 : v * 4; }
 
@@ -410,8 +427,8 @@ static bool pic_pixel(const Ui2Pic &p, int sr, int sx, uint16_t *c, uint8_t *a) 
 }
 
 // Blit source row sr, source columns [sx0, sx1] (inclusive) to dst_x0 + (sx-sx0),
-// clipped to destination columns [clip0, clip1].
-static void blit_row_segment(const Ui2Pic &p, int sr, int sx0, int sx1, uint16_t *drow, int dst_x0, int clip0,
+// clipped to destination columns [clip0, clip1]. dy is the screen row of drow.
+static void blit_row_segment(const Ui2Pic &p, int sr, int sx0, int sx1, uint16_t *drow, int dst_x0, int dy, int clip0,
                              int clip1, int ga, uint16_t tint, int amt) {
   if (sx1 < sx0) return;
   const int dspan0 = dst_x0, dspan1 = dst_x0 + (sx1 - sx0);
@@ -426,8 +443,7 @@ static void blit_row_segment(const Ui2Pic &p, int sr, int sx0, int sx1, uint16_t
     if (rx0 > ssx1) break;
     const int a = imax(rx0, ssx0), b = imin(rx1, ssx1);
     if (a > b) continue;
-    uint16_t *dst = drow + (dst_x0 + (a - sx0));
-    blit_run_pixels(p, ru, a - rx0, b - a + 1, dst, ga, tint, amt);
+    blit_run_pixels(p, ru, a - rx0, b - a + 1, drow, dst_x0 + (a - sx0), dy, ga, tint, amt);
   }
 }
 
@@ -458,7 +474,7 @@ static void nine_draw_opt(const Ui2Pic &pic, int x, int y, int w, int h, int l, 
     if (sr < 0) sr = 0;
     if (sr >= pic.h) sr = pic.h - 1;
     uint16_t *drow = halo_row(dy);
-    if (lt > 0) blit_row_segment(pic, sr, 0, lt - 1, drow, x, cx0, cx1, ga, tint, amt);
+    if (lt > 0) blit_row_segment(pic, sr, 0, lt - 1, drow, x, dy, cx0, cx1, ga, tint, amt);
     const int mid_x0 = x + lt, mid_x1 = x + w - rt - 1;
     if (mid_x0 <= mid_x1) {
       const int a = imax(mid_x0, cx0), b2 = imin(mid_x1, cx1);
@@ -474,7 +490,7 @@ static void nine_draw_opt(const Ui2Pic &pic, int x, int y, int w, int h, int l, 
               fill_words(drow + a, n, cc);
               g_st.runs_opaque++;
             } else {
-              for (int xx = a; xx <= b2; xx++) blend_pixel(drow + xx, cc, A);
+              for (int xx = a; xx <= b2; xx++) blend_pixel(drow + xx, cc, A, mix_round(xx, dy));
               g_st.runs_alpha++;
             }
             g_st.px_written += (uint32_t)n;
@@ -482,7 +498,7 @@ static void nine_draw_opt(const Ui2Pic &pic, int x, int y, int w, int h, int l, 
         }
       }
     }
-    if (rt > 0) blit_row_segment(pic, sr, pic.w - rt, pic.w - 1, drow, x + w - rt, cx0, cx1, ga, tint, amt);
+    if (rt > 0) blit_row_segment(pic, sr, pic.w - rt, pic.w - 1, drow, x + w - rt, dy, cx0, cx1, ga, tint, amt);
   }
 }
 

@@ -96,6 +96,15 @@ static bool (*g_power_hook)(void);
 static bool g_wake_frame;          // a dark screen was lit in this frame
 static uint32_t g_idle_ms = 16;
 
+// In the dark the loop waits for a key or for the clock, not for the next frame: docs/design/SLEEP.md.
+#define DARK_MS        500      // longest wait. The cable is looked at once a second
+#define DARK_BUSY_MS   50       // after a key and while one is held, as the input timers need it
+#define DARK_BUSY_US   3000000
+static int64_t dark_stir_us;    // last key in the dark, or when it got dark
+static int64_t away_us;         // time the device has slept so far
+static int64_t away_fake_us;    // halo_hiby_pretend_slept
+static int64_t away_light_us, away_redraw_us;  // what is left to do after a sleep: 0, or when
+
 static struct HaloHibyStats g_stats;
 static int g_last_render_pixels;
 
@@ -334,6 +343,7 @@ static void sync_display_state(void) {
   darks_seen = darks;
   if (on == disp_on_seen && !blinked) return;
   disp_on_seen = on;
+  dark_stir_us = halo_hiby_wall_us();
   if (blinked && g_dark_hook) g_dark_hook(halo_system_dark_reason());
   hui_screen(on);
   if (on) {
@@ -401,8 +411,10 @@ static int64_t tick_quantize(int64_t now_us) {
     ticks = (int)((elapsed + HALO_HIBY_TICK_US / 2) / HALO_HIBY_TICK_US);
     if (ticks < 1) ticks = 1;
     if (ticks > 4) {
+      // The dark loop is slow on purpose. Pages move in small steps, but halo_ms() keeps the real time.
+      if (halo_display_is_on()) g_stats.long_frames++;
+      else if (!vt_paused) m_clock += (uint64_t)(ticks - 4) * HALO_HIBY_TICK_US;
       ticks = 4;
-      g_stats.long_frames++;
     }
   }
   last_tick_us = now_us;
@@ -644,6 +656,48 @@ static void sleep_us(int64_t us) {
   }
 }
 
+// Waits in the dark. The input thread ends the wait when a key has passed the debounce, so the next frame sees it.
+static void dark_wait(int64_t us) {
+  if (halo_input_wait((int)((us + 999) / 1000))) dark_stir_us = halo_hiby_wall_us();
+}
+
+// How long the device has slept since it started: one clock goes on in sleep, the other stands still.
+static int64_t away_now(void) {
+#ifdef CLOCK_BOOTTIME
+  struct timespec b, m;
+  if (clock_gettime(CLOCK_MONOTONIC, &m) == 0 && clock_gettime(CLOCK_BOOTTIME, &b) == 0)
+    return (int64_t)(b.tv_sec - m.tv_sec) * 1000000 + (b.tv_nsec - m.tv_nsec) / 1000 + away_fake_us;
+#endif
+  return away_fake_us;
+}
+void halo_hiby_pretend_slept(uint32_t ms) { away_fake_us += (int64_t)ms * 1000; }
+
+// After a real sleep. A cable that woke it is asked for at once, so it is not taken for a press of Power.
+// A short press of Power may wake the device and leave no key event, so the screen is lit here if nothing
+// has lit it after 300 ms. Earlier a late event of that press would count as a click
+// and switch the screen off again.
+// The kernel drives the panel's reset pin low in sleep, and its watchdog starts the panel anew within
+// about a second (both read in the kernel, not seen): what was sent before that is lost, so send it twice.
+static void after_sleep(int64_t now) {
+  const int64_t away = away_now();
+  if (away - away_us > 500000) {
+    LOG("halo: slept %d s\n", (int)((away - away_us) / 1000000));
+    away_light_us = now + 300000;
+    away_redraw_us = now + 1500000;
+    dark_stir_us = now;
+    halo_system_after_sleep();
+  }
+  away_us = away;
+  if (away_light_us && now >= away_light_us) {
+    away_light_us = 0;
+    if (!halo_display_is_on() && !halo_system_cable_came()) halo_input_inject_pwr(0);
+  }
+  if (away_redraw_us && now >= away_redraw_us) {
+    away_redraw_us = 0;
+    if (halo_display_is_on()) hiby_display_invalidate();  // the next present sends it all
+  }
+}
+
 int halo_hiby_run(void) {
   if (!m_started) return 1;
   struct sigaction sa = {};
@@ -654,9 +708,12 @@ int halo_hiby_run(void) {
   sigaction(SIGINT, &sa, &old_int);
   sigaction(SIGTERM, &sa, &old_term);
 
+  away_us = away_now();
+  away_light_us = away_redraw_us = 0;
   int grace = 2; // keep the panel-paced loop for a couple of frames after motion stops
   while (!m_quit && !g_signal_quit && m_started) {
     const int64_t t0 = halo_hiby_wall_us();
+    after_sleep(t0);
     const int bands = halo_hiby_frame_at(t0);
     const int64_t t1 = halo_hiby_wall_us();
 
@@ -679,8 +736,11 @@ int halo_hiby_run(void) {
     } else {
       // Idle / screen off / pretend sleep: wake at most every idle interval. No GET, no START.
       uint32_t ms = g_idle_ms;
-      if (!halo_display_is_on() || halo_asleep()) {
-        if (ms < 50) ms = 50;
+      const bool dark = !halo_display_is_on() || halo_asleep();
+      if (dark) {
+        if (halo_hiby_keys_down()) dark_stir_us = t1;
+        const uint32_t least = t1 - dark_stir_us < DARK_BUSY_US ? DARK_BUSY_MS : DARK_MS;
+        if (ms < least) ms = least;
       }
       if (ms == 0) {
         if (!m_quit && !g_signal_quit) sleep_us(1000);
@@ -694,7 +754,7 @@ int halo_hiby_run(void) {
         int64_t anim_wall = now + (int64_t)(due_us > (uint64_t)ms * 1000 ? (uint64_t)ms * 1000 : due_us);
         if (anim_wall < until) until = anim_wall;
       }
-      if (until > now) sleep_us(until - now);
+      if (until > now) dark ? dark_wait(until - now) : sleep_us(until - now);
     }
   }
 

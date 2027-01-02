@@ -14,7 +14,8 @@
 // Colour: display-order RGB565 (HALO_PX(c) == c on this board). Alpha: 0..255.
 // Blend (same code-space blend as Halo's halo_blend; A = effective alpha 0..255):
 //   A == 255: dst = src
-//   else:     a = (A + 4) >> 3, dst_ch += ((src_ch - dst_ch) * a + 16) >> 5   (per 5/6/5 channel, one multiply for all)
+//   else:     a = (A + 4) >> 3, dst_ch += ((src_ch - dst_ch) * a + th) >> 5   (per 5/6/5 channel, one multiply for all)
+//             th = (15 - BAYER4[y & 3][x & 3]) * 2 + 1, screen x and y: soft shadows get no coloured rings
 // With global alpha ga (0..255) and picture alpha pa: A = (pa * ga + 127) / 255.
 //
 // Speed rules (item 2): fully clear runs are not stored and are skipped; opaque

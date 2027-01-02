@@ -84,8 +84,12 @@ void halo_hiby_get_stats(struct HaloHibyStats *out);
 void halo_hiby_reset_stats(void);
 
 // Idle pacing cap in milliseconds (0 disables sleep). Default: 16 ms while active/awake;
-// when the display is off or the sketch is pretend-asleep, idle sleep uses max(idle_ms, 50).
+// when the display is off or the sketch is pretend-asleep the loop waits for a key, 500 ms at most
+// (50 ms for 3 s after a key). Not an exact clock for pages: dt stays at 4/60 s or less, halo_ms() is right.
 void halo_hiby_set_idle_ms(uint32_t ms);
+
+// For tests: the run loop believes that the device has just slept this long (docs/design/SLEEP.md).
+void halo_hiby_pretend_slept(uint32_t ms);
 
 // Asked once per drawn frame: non-zero = the sketch paints every pixel, so bands are not cleared to black first.
 void halo_hiby_set_cover_check(int (*fn)(void));

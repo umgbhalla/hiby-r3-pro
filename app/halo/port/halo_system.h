@@ -121,6 +121,10 @@ int      halo_system_dark_reason(void);
 uint32_t halo_system_dark_for_ms(void);
 /* May a cable plugged in light a dark screen? Default yes. One that came during a no does not count later. */
 void     halo_system_cable_wake(bool on);
+/* The device has just slept for real: look for a cable now, and at every tick for a moment, not once a second. */
+void     halo_system_after_sleep(void);
+/* Was a cable plugged in since that sleep, or since the screen went dark? True also if it may not light the screen. */
+bool     halo_system_cable_came(void);
 /* How many times it went dark since the start. */
 uint32_t halo_system_dark_count(void);
 /* One more halo_woke() value, next to HALO_WAKE_* in Halo.h (1..5): the cable was plugged in. */

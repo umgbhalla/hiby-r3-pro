@@ -24,6 +24,7 @@ void svc_jack_set(svc_core *S, int bit, int on)
      * chosen for the one before, and the next may be headphones on somebody's ears. */
     if (bit & (JACK_HEADSET | JACK_LINEOUT)) cfg_set(CFG_LINEOUT, 0);
     S->st.jacks = (uint8_t)now;
+    atomic_store(&S->activity, 1);                 /* somebody is there: not the moment to go to sleep */
     svc_event_out(S, SVC_EV_JACK, now, NULL);
 }
 

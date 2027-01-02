@@ -8,6 +8,9 @@
 #include "halo_system.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
+#include "ui3_clock.h"
+#include "ui3_idle.h"
+#include "ui3_wallpage.h"
 #include "ui3_lockctl.h"
 
 #include <math.h>
@@ -29,12 +32,13 @@ Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f) {
   switch (event) {
     case UI3_SHADE_EV_DARK:
       if (s.dark) break;
-      s.was_locked = s.state >= UI3_SHADE_CHARGING;
-      s.dark = true;
+      s.was_locked = s.state >= UI3_SHADE_CHARGING || (s.state == UI3_SHADE_IDLE && s.locked);
+      s.dark = s.locked = true;
       s.state = UI3_SHADE_NONE;  // the wake decides anew
       break;
     case UI3_SHADE_EV_WAKE:
       s.dark = false;
+      s.locked = f.cable;  // the cable lights the screen, but opens nothing
       if (s.state != UI3_SHADE_EMPTY) s.state = (uint8_t)wake_state(s, f);
       break;
     case UI3_SHADE_EV_POWER:
@@ -42,6 +46,7 @@ Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f) {
         Ui3ShadeFacts power = f;
         power.cable = power.grace = false;
         s.state = (uint8_t)wake_state(s, power);
+        s.locked = false;
       }
       break;
     case UI3_SHADE_EV_UNLOCK:
@@ -51,13 +56,20 @@ Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f) {
       if (s.state == UI3_SHADE_CLOCK) s.state = UI3_SHADE_NONE;
       break;
     case UI3_SHADE_EV_CLOSE:
-      if (s.state == UI3_SHADE_PANEL || s.state == UI3_SHADE_IDLE) s.state = UI3_SHADE_NONE;
+      if (s.state == UI3_SHADE_PANEL || (s.state == UI3_SHADE_IDLE && !s.locked)) s.state = UI3_SHADE_NONE;
       break;
     case UI3_SHADE_EV_PULL:
       if (!s.dark && !f.modal && s.state == UI3_SHADE_NONE) s.state = UI3_SHADE_PANEL;
       break;
     case UI3_SHADE_EV_REST:
-      if (!s.dark && !f.modal && s.state == UI3_SHADE_NONE) s.state = UI3_SHADE_IDLE;
+      if (s.dark || f.modal || s.state != UI3_SHADE_NONE) break;
+      s.state = UI3_SHADE_IDLE;
+      s.charge = f.charge;
+      break;
+    case UI3_SHADE_EV_STAY:
+      if (s.dark || f.modal || !f.charge || s.state != UI3_SHADE_CHARGING) break;
+      s.state = UI3_SHADE_IDLE;
+      s.charge = true;
       break;
     case UI3_SHADE_EV_EMPTY:
       s.state = UI3_SHADE_EMPTY;
@@ -65,6 +77,7 @@ Ui3ShadeSm ui3_shade_step(Ui3ShadeSm s, int event, const Ui3ShadeFacts &f) {
     default:
       break;
   }
+  if (s.state != UI3_SHADE_IDLE) s.charge = false;
   return s;
 }
 
@@ -79,6 +92,9 @@ const int kTimeBase = 84, kDateBase = 105;
 const int kCoverX = 60, kCoverY = 114, kCoverSize = 240;
 const int kTitleBase = 377, kSubBase = 397, kWordsW = 336;
 const int kLineX = 60, kLineY = 405, kLineW = 240, kLineH = 2;
+// Idle page "Cover" (spec 6.2)
+const int kIdleTimeBase = 26, kIdleSignY = 10, kIdleCoverY = 40, kIdleSmall = 312;
+const int kIdleTitleBase = 428, kIdleSubBase = 452, kIdleLineY = 476;
 const int kWellX = 24, kWellY = 418, kWellW = 312, kWellH = 56;
 const int kSlideX = 206, kSlideBase = 452;
 const int kKnobY = 422, kKnobW = 64, kKnobH = 48;
@@ -89,6 +105,8 @@ const uint32_t kSwapWaitMs = 500;   // another album: wait this long for its cov
 const uint32_t kLineEveryMs = 1000; // the position line moves at most this often
 const uint32_t kGraceMs = 5000;
 const int kClockDrag = 120;
+const uint32_t kIdleNeverOffMs = 300000;  // idle page with Screen Off on Never, on battery
+const uint32_t kWallStopsMs = 300000;     // the wall of covers stands still when nobody is there
 
 inline int imin(int a, int b) { return a < b ? a : b; }
 inline int imax(int a, int b) { return a > b ? a : b; }
@@ -101,12 +119,18 @@ inline bool band_hits_y(int y0, int y1) { return !(y1 < hb.y || y0 > hb.y + hb.r
 // ---------------------------------------------------------------------------
 enum KnobMotion { KNOB_REST = 0, KNOB_HELD, KNOB_BACK, KNOB_RUN };
 
+// Which picture the state has. Chosen once, when the state comes.
+enum Picture { PIC_PLAIN = 0, PIC_LOCK, PIC_COVER, PIC_FACE, PIC_WALL };  // WALL follows COVER when it is loaded
+
 struct Shown {
+  int picture;
+  Ui3Clock clock;  // PIC_FACE
   // song
   char title[HUI_TEXT];
   char sub[2 * HUI_TEXT + 8];
   uint32_t art;
-  const uint16_t *cover;  // 240 x 240 from the shared cache, nullptr = record
+  const uint16_t *cover;  // from the shared cache, nullptr = record
+  int cover_size;         // 240 on the lock page; 360 on the idle page, 312 until that one is there
   bool waiting;           // the next song is known, its cover is not there yet
   uint32_t wait_ms;
   // position line, whole pixels; -1 = no line
@@ -115,7 +139,7 @@ struct Shown {
   uint32_t line_ms;
   // clock; minute -1 = not set, nothing is drawn
   int64_t minute;
-  char time[8], date[40];
+  char time[8], date[40], half[4];
   // battery
   int bucket, percent;
   bool bolt;
@@ -132,14 +156,21 @@ struct Shown {
 Ui3ShadeSm g_sm;
 Shown g_shown;
 bool g_lock_on = true, g_time_on_wake = false;  // read from flash when it goes dark, not on waking
+enum { IDLE_OFF = 0, IDLE_COVER, IDLE_CLOCK, IDLE_WALL };  // stored: never renumber
+int g_idle_screen = IDLE_COVER;  // these two are read when the screen dims, the moment before they are needed
+bool g_charge_clock = false;
+bool g_dimmed;                   // the light was low at the last tick
+uint32_t g_idle_off_ms;          // the Screen Off time the idle page asked for
+uint32_t g_hand_ms;              // idle page: when it came or the last key was pressed
 uint32_t g_since_ms;                            // when the state of now began, or the screen was lit with it
 
-// The 240 cover of the song that plays, asked for ahead so that waking finds it.
+// The cover of the song that plays. 240 is asked for ahead so that waking finds it.
 struct CoverAsk {
   uint32_t art;
+  int px;
   int asks;
   bool done;
-} g_ask;
+} g_ask, g_ask_small;
 
 uint8_t g_arrow[kArrow * kArrow], g_sign[kSign * kSign];  // coverage 0..255, made once
 
@@ -166,6 +197,18 @@ uint32_t stops_at(const Stop *st, int n, float y) {
   return st[n - 1].rgb;
 }
 
+// The panel has 32 or 64 steps a colour. The 4 x 4 pattern of ui2_draw.cpp, fixed to the screen, hides them.
+uint16_t dithered(uint32_t rgb, int x, int y) {
+  static const uint8_t kBayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  const int t = kBayer[y & 3][x & 3];
+  const int r = (int)(rgb >> 16) & 255, g = (int)(rgb >> 8) & 255, b = (int)rgb & 255;
+  return (uint16_t)(imin((r * 2 + t) >> 4, 31) << 11 | imin((g * 4 + t) >> 4, 63) << 5 | imin((b * 2 + t) >> 4, 31));
+}
+
+void put565(uint16_t *p, uint16_t c, float a) {
+  halo_blend(p, c >> 11, (c >> 5) & 63, c & 31, (int)(clamp01(a) * 256.0f + 0.5f));
+}
+
 void put(uint16_t *p, uint32_t rgb, float a) {
   halo_blend(p, (int)(rgb >> 19) & 31, (int)(rgb >> 10) & 63, (int)(rgb >> 3) & 31, (int)(clamp01(a) * 256.0f + 0.5f));
 }
@@ -182,7 +225,10 @@ void box(int x, int y, int w, int h, float r, uint32_t edge, const Stop *st, int
     const uint32_t fill = stops_at(st, n, t);
     uint16_t *row = halo_row(yy);
     const int m0 = imax(x0, x + corner), m1 = imin(x1, x + w - 1 - corner);
-    if (m0 <= m1) ui2_fill(m0, yy, m1, yy, mix_rgb(edge, fill, clamp01(r - 0.5f - dy)));
+    const uint32_t middle = mix_rgb(edge, fill, clamp01(r - 0.5f - dy));
+    uint16_t four[4];
+    for (int k = 0; k < 4; k++) four[k] = dithered(middle, k, yy);
+    for (int xx = m0; xx <= m1; xx++) row[xx] = four[xx & 3];
     for (int xx = x0; xx <= x1; xx++) {
       if (xx == m0 && m0 <= m1) xx = m1 + 1;
       if (xx > x1) break;
@@ -190,7 +236,7 @@ void box(int x, int y, int w, int h, float r, uint32_t edge, const Stop *st, int
       const float dx = s < r ? r - s : s > (float)w - r ? s - ((float)w - r) : 0.0f;
       const float d = sqrtf(dx * dx + dy * dy);
       put(row + xx, edge, r + 0.5f - d);
-      put(row + xx, fill, r - 0.5f - d);
+      put565(row + xx, dithered(fill, xx, yy), r - 0.5f - d);
     }
   }
 }
@@ -230,10 +276,9 @@ void draw_stamp(const uint8_t *s, int size, int x, int y, uint32_t rgb) {
     }
 }
 
-// Words in the face of a style, but in a colour that has no style yet (date, slide, the hint on the clock).
-void plain_words(const char *s, int cx, int base, uint32_t rgb, int shadow_dy, float shadow,
-                 Ui2TextStyle face = UI2_TS_SUB) {
-  const HaloFont *f = ui2_font(ui2_text_spec(face)->font);
+// Words in a colour that has no style yet (date, slide).
+void plain_words(const char *s, int cx, int base, uint32_t rgb, int shadow_dy, float shadow) {
+  const HaloFont *f = ui2_font(ui2_text_spec(UI2_TS_SUB)->font);
   if (!f || !s[0]) return;
   const int top = base - f->ascent;
   if (!band_hits_y(top - 2, top + f->line + 2)) return;
@@ -248,6 +293,10 @@ bool is_live(const Ui2App &app) { return app.pb.live != HUI_LIVE_NONE; }
 
 bool has_music(const Ui2App &app) { return is_live(app) || app.pb.state != HUI_ENG_STOPPED; }
 
+bool is_playing(const Ui2App &app) {
+  return is_live(app) ? app.live.playing != 0 : app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING;
+}
+
 const char *live_name(const Ui2App &app) {
   switch (app.pb.live) {
     case HUI_LIVE_AIRPLAY: return "AirPlay";
@@ -256,14 +305,19 @@ const char *live_name(const Ui2App &app) {
   }
 }
 
-int32_t pref(const char *key, int32_t def) {
+int32_t pref(const char *key, int32_t def, int32_t most = 1) {
   int32_t v = def;
-  return halo_prefs_get_i32(key, &v) && (v == 0 || v == 1) ? v : def;
+  return halo_prefs_get_i32(key, &v) && v >= 0 && v <= most ? v : def;
 }
 
 void read_prefs() {
   g_lock_on = pref("display/lock_screen", 1) != 0;
   g_time_on_wake = pref("display/time_on_wake", 0) != 0;
+}
+
+void read_idle_prefs() {
+  g_idle_screen = pref("display/idle_screen", IDLE_COVER, IDLE_WALL);
+  g_charge_clock = pref("display/charge_clock", 0) != 0;
 }
 
 Ui3ShadeFacts facts() {
@@ -276,19 +330,36 @@ Ui3ShadeFacts facts() {
   f.modal = ui2_overlay_modal(app);
   f.grace = halo_system_dark_reason() == HALO_DARK_IDLE && halo_system_dark_for_ms() < kGraceMs;
   f.cable = halo_woke() == HALO_HIBY_WAKE_CABLE;
+  f.charge = g_charge_clock && f.clock_ok && halo_system_usb_online() && !is_playing(app);
   f.flat = false;  // round 3, with the real page: a gauge that reads 0 by mistake must not shut the owner out
   return f;
 }
 
-// The 240 picture of this art or nullptr. A cover that cannot be read is asked for three times, not every tick.
-const uint16_t *cover_of(Ui2App &app, uint32_t art) {
+// The picture of this art, size x size, or nullptr. A cover that cannot be read is asked for three times, not every tick.
+const uint16_t *cover_of(Ui2App &app, CoverAsk &ask, uint32_t art, int size) {
   if (!art) return nullptr;
-  if (art != g_ask.art) g_ask = {art, 0, false};
-  if (!g_ask.done && (g_ask.asks >= 3 || (g_ask.asks && hui_art_pending(art, kCoverSize)))) return nullptr;
-  const uint16_t *px = ui2_cover_get(app, art, kCoverSize);
-  if (px) g_ask.done = true;
-  else g_ask.asks++;
+  if (art != ask.art || size != ask.px) ask = {art, size, 0, false};
+  if (!ask.done && (ask.asks >= 3 || (ask.asks && hui_art_pending(art, size)))) return nullptr;
+  const uint16_t *px = ui2_cover_get(app, art, size);
+  if (px) ask.done = true;
+  else ask.asks++;
   return px;
+}
+
+bool idle_cover() { return g_shown.picture == PIC_COVER; }
+int cover_want() { return idle_cover() ? kW : kCoverSize; }
+
+// The idle page shows the 312 cover that Now Playing has, until the large one is there.
+void set_cover(Ui2App &app, uint32_t art, const uint16_t *px) {
+  Shown &s = g_shown;
+  int size = cover_want();
+  if (!px && idle_cover()) px = cover_of(app, g_ask_small, art, size = kIdleSmall);
+  if (art == s.art && px == s.cover && size == s.cover_size) return;
+  s.art = art;
+  s.cover = px;
+  s.cover_size = size;
+  if (idle_cover()) halo_damage(0, kIdleCoverY, kW - 1, kIdleCoverY + kW - 1);
+  else halo_damage(0, 0, kW - 1, kGroundH - 1);  // the colours behind come from the cover
 }
 
 uint32_t song_art(const Ui2App &app) { return !is_live(app) && app.has_track ? app.tr.art : 0; }
@@ -307,35 +378,9 @@ void song_words(const Ui2App &app, char (&title)[HUI_TEXT], char (&sub)[2 * HUI_
 
 int line_px(const Ui2App &app) {
   if (app.pb.duration_ms <= 0) return -1;
-  const int64_t px = app.pb.position_ms * kLineW / app.pb.duration_ms;
-  return px < 0 ? 0 : px > kLineW ? kLineW : (int)px;
-}
-
-int64_t clock_minute(int64_t *local_s) {
-  if (!halo_system_clock_valid()) return -1;
-  const int32_t tz = hui_setting_get(HUI_SET_TZ_MINUTES);
-  *local_s = halo_system_realtime_sec() + (tz == HUI_VALUE_INVALID ? 0 : (int64_t)tz * 60);
-  return *local_s / 60;
-}
-
-// Digits only, also in 12-hour mode: with AM or PM the line would not fit.
-void clock_words(Shown &s, int64_t minute) {
-  static const char *const kDay[7] = {"Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"};
-  static const char *const kMonth[12] = {"January", "February", "March",     "April",   "May",      "June",
-                                         "July",    "August",   "September", "October", "November", "December"};
-  s.time[0] = s.date[0] = 0;
-  if (minute < 0) return;
-  int hour = (int)(minute / 60 % 24);
-  const int64_t days = minute / 1440;
-  const bool h24 = hui_setting_get(HUI_SET_CLOCK_24H) != 0;
-  if (!h24) hour = hour % 12 ? hour % 12 : 12;
-  snprintf(s.time, sizeof s.time, h24 ? "%02d:%02d" : "%d:%02d", hour, (int)(minute % 60));
-  // Day count to date, years counted from March so that the leap day comes last.
-  const int64_t doe = (days + 719468) % 146097;
-  const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  const int doy = (int)(doe - (365 * yoe + yoe / 4 - yoe / 100)), mp = (5 * doy + 2) / 153;
-  snprintf(s.date, sizeof s.date, "%s, %d %s", kDay[days % 7], doy - (153 * mp + 2) / 5 + 1,
-           kMonth[mp < 10 ? mp + 2 : mp - 10]);
+  const int w = idle_cover() ? kW : kLineW;
+  const int64_t px = app.pb.position_ms * w / app.pb.duration_ms;
+  return px < 0 ? 0 : px > w ? w : (int)px;
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +393,7 @@ void sync_song(Ui2App &app) {
   char title[sizeof s.title], sub[sizeof s.sub];
   song_words(app, title, sub);
   const uint32_t art = song_art(app);
-  const uint16_t *cover = cover_of(app, art);
+  const uint16_t *cover = cover_of(app, g_ask, art, cover_want());
   const bool unknown = !is_live(app) && !app.has_track && app.pb.track_id;  // the player has not told its words yet
   const bool words_same = !strcmp(title, s.title) && !strcmp(sub, s.sub);
   const bool art_same = art == s.art && !unknown;
@@ -366,13 +411,10 @@ void sync_song(Ui2App &app) {
   if (!words_same) {
     memcpy(s.title, title, sizeof title);
     memcpy(s.sub, sub, sizeof sub);
-    damage_box(12, 354, kWordsW, 50);
+    if (idle_cover()) damage_box(12, 406, kWordsW, 54);
+    else damage_box(12, 354, kWordsW, 50);
   }
-  if (art != s.art || cover != s.cover) {
-    s.art = art;
-    s.cover = cover;
-    halo_damage(0, 0, kW - 1, kGroundH - 1);  // the colours behind come from the cover
-  }
+  set_cover(app, art, cover);
   if (!unknown) s.waiting = false;
 }
 
@@ -380,34 +422,35 @@ void sync_line(Ui2App &app) {
   Shown &s = g_shown;
   if (s.waiting) return;  // the line belongs to the words
   const int px = line_px(app);
-  const bool dim = !is_live(app) && app.pb.state != HUI_ENG_PLAYING && app.pb.state != HUI_ENG_LOADING;
+  const bool dim = !is_live(app) && !is_playing(app);
+  const int x = idle_cover() ? 0 : kLineX, y = idle_cover() ? kIdleLineY : kLineY;
   if (dim != s.line_dim || (px < 0) != (s.line < 0)) {
-    damage_box(kLineX, kLineY, kLineW, kLineH);
+    damage_box(x, y, idle_cover() ? kW : kLineW, kLineH);
   } else {
     // A new song or a jump back shows at once, all else at most once a second.
     if (px == s.line || (px >= s.line - 1 && halo_ms() - s.line_ms < kLineEveryMs)) return;
-    halo_damage(kLineX + imin(px, s.line), kLineY, kLineX + imax(px, s.line) - 1, kLineY + kLineH - 1);
+    halo_damage(x + imin(px, s.line), y, x + imax(px, s.line) - 1, y + kLineH - 1);
   }
   s.line = px;
   s.line_dim = dim;
   s.line_ms = halo_ms();
 }
 
-void sync_clock(bool lock) {
+void sync_clock() {
   Shown &s = g_shown;
-  int64_t local = 0;
-  const int64_t minute = clock_minute(&local);
+  const int64_t now = ui3_clock_now(), minute = now < 0 ? -1 : now / 60;
   if (minute == s.minute) return;
   char date[sizeof s.date];
   memcpy(date, s.date, sizeof date);
   s.minute = minute;
-  clock_words(s, minute);
-  if (!lock) return halo_damage_all();
+  ui3_clock_words(minute, s.time, s.date, s.half);
+  if (idle_cover()) return damage_box(60, 6, 240, 28);
+  if (s.picture != PIC_LOCK) return halo_damage_all();
   damage_box(30, 24, 300, 64);
   if (strcmp(date, s.date)) damage_box(30, 88, 300, 24);
 }
 
-void sync_battery(const Ui2App &app, bool lock) {
+void sync_battery(const Ui2App &app) {
   Shown &s = g_shown;
   const bool bolt = (app.diag.battery_charging_ok && app.diag.battery_charging) || app.services.charging != 0;
   const int percent = app.diag.battery_percent_ok ? app.diag.battery_percent : app.services.battery;
@@ -416,9 +459,25 @@ void sync_battery(const Ui2App &app, bool lock) {
   s.bucket = app.battery_bucket;
   s.bolt = bolt;
   s.percent = percent;
-  if (lock ? sign : number) {
-    if (lock) damage_box(UI2_BAR_SIGN_X0, UI2_BAR_ICON_Y, kW - UI2_BAR_SIGN_X0, 16);
-    else halo_damage_all();
+  if (s.picture == PIC_LOCK || s.picture == PIC_COVER) {
+    if (sign) damage_box(UI2_BAR_SIGN_X0, idle_cover() ? kIdleSignY : UI2_BAR_ICON_Y, kW - UI2_BAR_SIGN_X0, 16);
+  } else if (s.picture == PIC_PLAIN && number) {
+    halo_damage_all();
+  }
+}
+
+// The line under a clock face. Only real words: an unknown level or song leaves it empty.
+void face_foot(const Ui2App &app, char (&out)[HUI_TEXT]) {
+  out[0] = 0;
+  if (g_sm.state == UI3_SHADE_CLOCK) {
+    snprintf(out, sizeof out, "swipe to open");
+  } else if (g_sm.charge) {
+    const int percent = app.diag.battery_percent_ok ? app.diag.battery_percent : app.services.battery;
+    if (percent >= 0) snprintf(out, sizeof out, "%d %%", percent);
+  } else {
+    char title[HUI_TEXT], sub[sizeof g_shown.sub];
+    song_words(app, title, sub);
+    snprintf(out, sizeof out, "%.*s", (int)sizeof out - 1, title[0] ? title : sub);
   }
 }
 
@@ -439,14 +498,15 @@ void knob_home() {
   g_shown.motion = KNOB_REST;
 }
 
-void lock_enter(Ui2App &app) {
+// Lock page and idle cover.
+void song_enter(Ui2App &app) {
   Shown &s = g_shown;
   knob_home();
   // The words of now at once, with the record if the cover is late.
   song_words(app, s.title, s.sub);
-  s.art = song_art(app);
-  g_ask.art = 0;  // look again, also after a cover that failed
-  s.cover = cover_of(app, s.art);
+  g_ask.art = g_ask_small.art = 0;  // look again, also after a cover that failed
+  const uint32_t art = song_art(app);
+  set_cover(app, art, cover_of(app, g_ask, art, cover_want()));
   s.waiting = false;
   s.line = line_px(app);
   s.line_ms = halo_ms();
@@ -461,20 +521,68 @@ void eat_finger() {
 // These two end by the clock. The idle timer alone would start again with every touch, and cloth in a bag touches.
 uint32_t lit_for_ms(int state) { return state == UI3_SHADE_CHARGING ? 5000 : state == UI3_SHADE_EMPTY ? 4000 : 0; }
 
+// The idle page is as dark as a dimmed screen from its first moment, and keeps to the owner's Screen Off. Never means: as
+// long as the cable is in, on battery five minutes. The clock on the cable stays.
+void idle_timers(bool anew) {
+  uint32_t off = 0;
+  if (!g_sm.charge) {
+    halo_system_get_idle(nullptr, &off, nullptr, nullptr);
+    if (!off && !halo_system_usb_online()) off = kIdleNeverOffMs;
+  }
+  if (!anew && off == g_idle_off_ms) return;
+  g_idle_off_ms = off;
+  halo_system_idle_override(1, off);
+}
+
 void timers_for(int state) {
   switch (state) {
+    case UI3_SHADE_IDLE: return idle_timers(true);
     case UI3_SHADE_LOCK:
     case UI3_SHADE_CLOCK: return halo_system_idle_override(8000, 10000);
-    default: return halo_system_idle_override(0, lit_for_ms(state));  // no dimming on those two
+    case UI3_SHADE_NONE:
+    case UI3_SHADE_PANEL: return halo_system_idle_override(0, 0);
+    // No dimming on those two. ui3_shade_tick ends them on time; this is only for the case that it does not.
+    default: return halo_system_idle_override(0, lit_for_ms(state) + 1000);
   }
 }
 
 void leave(Ui2App &app) {
   eat_finger();
+  ui3_idle_wall_stop();
   ui3_lockctl_reset();
   app.volume_panel_shown = false;
   app.volume_panel_anim = 0.0f;
   app.dirty = true;
+}
+
+// The wallpaper pages hold pictures of their own. Together with the wall of covers that is too much memory.
+bool wall_grid_open(const Ui2App &app) {
+  for (int i = 0; i <= app.depth; i++)
+    if (app.pages[i].screen == UI2_SCR_WALLPAPER || app.pages[i].screen == UI2_SCR_WALL_PREVIEW) return true;
+  return false;
+}
+
+int picture_of(int state) {
+  switch (state) {
+    case UI3_SHADE_LOCK: return PIC_LOCK;
+    case UI3_SHADE_CLOCK: return PIC_FACE;
+    case UI3_SHADE_IDLE:  // a clock that was never set: the cover instead
+      return g_sm.charge || (g_idle_screen == IDLE_CLOCK && halo_system_clock_valid()) ? PIC_FACE : PIC_COVER;
+    default: return PIC_PLAIN;
+  }
+}
+
+void enter(Ui2App &app, int state) {
+  Shown &s = g_shown;
+  s.picture = picture_of(state);
+  s.minute = -2;  // write time and date anew, the 12 or 24 hour choice may have changed
+  g_hand_ms = (uint32_t)halo_system_monotonic_ms();
+  if (s.picture == PIC_COVER && g_idle_screen == IDLE_WALL && !wall_grid_open(app)) ui3_idle_wall_start();
+  if (s.picture == PIC_LOCK || s.picture == PIC_COVER) song_enter(app);
+  if (s.picture != PIC_FACE) return;
+  char foot[HUI_TEXT];
+  face_foot(app, foot);
+  ui3_clock_show(s.clock, ui3_clock_choice(), state == UI3_SHADE_CLOCK, foot);  // the second hand only after waking
 }
 
 void feed(int event) {
@@ -487,11 +595,19 @@ void feed(int event) {
     if (was != UI3_SHADE_NONE) leave(app);
     else ui2_nav_finish_transition();  // a page on its way would stop under us and go on afterwards
     timers_for(now);
-    g_shown.minute = -2;  // write time and date anew, the 12 or 24 hour choice may have changed
     halo_system_keys_keep_dim(now == UI3_SHADE_IDLE);
-    if (now == UI3_SHADE_LOCK) lock_enter(app);
+    enter(app, now);
   }
+  if (now == UI3_SHADE_NONE) ui3_wallpage_finish();  // the page below shows again
   if (now != was || event == UI3_SHADE_EV_WAKE) halo_damage_all();
+}
+
+// May the idle page or the charging clock come over this page now, with the light already low?
+bool may_rest(const Ui2App &app) {
+  if (app.trans_mode != UI2_TRANS_NONE || app.push_wait || app.test_sheet_amount > 0.0f) return false;
+  if (facts().charge) return true;
+  const Ui2Page *top = ui2_nav_top();
+  return g_idle_screen != IDLE_OFF && top && top->screen == UI2_SCR_NOW_PLAYING && is_playing(app);
 }
 
 void on_dark(int) {
@@ -569,16 +685,11 @@ void lock_ground() {
   if (band_hits_y(0, kGroundH - 1)) ui2_gradient_v(0, 0, kW - 1, kGroundH - 1, 0x26282B, 0x0A0A0B);
 }
 
-void draw_cover(const uint16_t *px) {
-  const int y0 = imax(kCoverY, hb.y), y1 = imin(kCoverY + kCoverSize, hb.y + hb.rows) - 1;
-  const int x0 = imax(kCoverX, hb.x0), x1 = imin(kCoverX + kCoverSize - 1, hb.x1);
-  if (y0 > y1 || x0 > x1) return;
-  if (!px) {
-    ui2_crop_draw("cover_312", 36, 36, kCoverSize, kCoverSize, kCoverX, kCoverY);  // the record, its middle
-    return;
-  }
-  for (int y = y0; y <= y1; y++)
-    ui2_copy_px(halo_row(y) + x0, px + (y - kCoverY) * kCoverSize + x0 - kCoverX, x1 - x0 + 1);
+void draw_cover(const uint16_t *px, int size, int x, int y) {
+  const int y0 = imax(y, hb.y), y1 = imin(y + size, hb.y + hb.rows) - 1;
+  const int x0 = imax(x, hb.x0), x1 = imin(x + size - 1, hb.x1);
+  if (x0 > x1) return;
+  for (int yy = y0; yy <= y1; yy++) ui2_copy_px(halo_row(yy) + x0, px + (yy - y) * size + x0 - x, x1 - x0 + 1);
 }
 
 void draw_foot() {
@@ -605,7 +716,8 @@ void draw_lock() {
   if (s.time[0] && band_hits_y(kTimeBase - 76, kTimeBase + 20))
     ui2_text_style(UI2_TS_CLOCK, s.time, kW / 2, kTimeBase, 1, 300);
   plain_words(s.date, kW / 2, kDateBase, 0xD0D2D6, 1, 0.7f);
-  draw_cover(s.cover);
+  if (s.cover) draw_cover(s.cover, kCoverSize, kCoverX, kCoverY);
+  else ui2_crop_draw("cover_312", 36, 36, kCoverSize, kCoverSize, kCoverX, kCoverY);  // the record, its middle
   ui3_lockctl_draw();
   if (band_hits_y(kTitleBase - 24, kSubBase + 10)) {
     ui2_text_fade(UI2_TS_NP_TITLE, s.title, kW / 2, kTitleBase, 1, kWordsW);
@@ -616,6 +728,33 @@ void draw_lock() {
     ui2_fill_alpha(kLineX, kLineY, kLineX + s.line - 1, kLineY + kLineH - 1, 0xFFFFFF, s.line_dim ? 103 : 230);
   }
   draw_foot();
+}
+
+// Idle page "Cover" (spec 6.2): the song, large, on black.
+void draw_idle_cover() {
+  const Shown &s = g_shown;
+  const bool large = s.cover && s.cover_size == kW;
+  ui2_fill(0, 0, kW - 1, (large ? kIdleCoverY : kH) - 1, 0x000000);
+  if (large) ui2_fill(0, kIdleCoverY + kW, kW - 1, kH - 1, 0x000000);
+  if (band_hits_y(0, kIdleCoverY - 1)) {
+    char time[sizeof s.time + sizeof s.half];
+    snprintf(time, sizeof time, "%s%s%s", s.time, s.half[0] ? " " : "", s.half);
+    ui2_text_style(UI2_TS_BAR_DARK, time, kW / 2, kIdleTimeBase, 1, 200);
+    if (s.bucket >= 0) ui2_battery_draw_bucket(UI2_BAR_BATTERY_X, kIdleSignY, true, s.bucket);
+    if (s.bolt) ui2_pic_draw_name("stat_bolt_dark", UI2_BAR_SIGN_X0, kIdleSignY);
+  }
+  const int small = (kW - kIdleSmall) / 2;
+  if (large) draw_cover(s.cover, kW, 0, kIdleCoverY);
+  else if (s.cover) draw_cover(s.cover, kIdleSmall, small, kIdleCoverY + small);
+  else if (band_hits_y(kIdleCoverY, kIdleCoverY + kW - 1)) ui2_pic_draw_name("cover_312", small, kIdleCoverY + small);
+  if (band_hits_y(kIdleTitleBase - 24, kIdleSubBase + 10)) {
+    ui2_text_fade(UI2_TS_NP_TITLE, s.title, kW / 2, kIdleTitleBase, 1, kWordsW);
+    ui2_text_fade(UI2_TS_NP_SUB, s.sub, kW / 2, kIdleSubBase, 1, kWordsW);
+  }
+  if (s.line >= 0) {
+    ui2_fill(0, kIdleLineY, kW - 1, kIdleLineY + kLineH - 1, 0x2A2A2A);
+    if (s.line > 0) ui2_fill(0, kIdleLineY, s.line - 1, kIdleLineY + kLineH - 1, 0xBEBEBE);
+  }
 }
 
 // Every state whose own page comes in a later round: black, real facts only, always a way out.
@@ -634,7 +773,6 @@ void draw_plain(int state) {
   } else {
     if (band_hits_y(160, 270)) ui2_text_style(UI2_TS_CLOCK, s.time, kW / 2, 240, 1, 300);
     plain_words(s.date, kW / 2, 270, 0xD0D2D6, 1, 0.7f);
-    if (state == UI3_SHADE_CLOCK) plain_words("swipe to open", kW / 2, 476, 0x8A8D92, 0, 0.0f, UI2_TS_NP_TIME);
   }
   if (band_hits_y(360, 430)) {
     ui2_text_style(UI2_TS_NP_TITLE, title, kW / 2, 392, 1, 348);
@@ -660,6 +798,9 @@ void ui3_shade_init(Ui2App &) {
   knob_home();
   make_signs();
   read_prefs();
+  read_idle_prefs();
+  ui3_clock_load();
+  g_dimmed = false;
   halo_hiby_set_dark_hook(on_dark);
   halo_hiby_set_wake_hook(on_wake);
   halo_hiby_set_power_hook(on_power);
@@ -670,23 +811,64 @@ void ui3_shade_tick(Ui2App &app, float dt) {
   halo_system_cable_wake(!has_music(app));  // the charging page is for a player that plays nothing
   // The cover for the next wake. Only in the dark: with light it would make Now Playing wait for its own.
   if (g_lock_on && !halo_display_is_on() && !(g_ask.done && g_ask.art == song_art(app)) && has_music(app))
-    cover_of(app, song_art(app));
+    cover_of(app, g_ask, song_art(app), kCoverSize);
   // A toast or "10 % battery left" that comes now waits: its time starts when somebody can see it.
   if (state != UI3_SHADE_NONE || !halo_display_is_on()) {
     if (app.toast_showing) app.toast_until_ms = halo_ms() + 2000u;
     if (app.battery_low_open) app.battery_low_until_ms = halo_ms() + 8000u;
   }
-  if (state == UI3_SHADE_NONE) return;
+  const int light = halo_system_power_state();
+  const bool was_dimmed = g_dimmed;
+  g_dimmed = light == HALO_SYSTEM_DIMMED;
+  if (state == UI3_SHADE_NONE) {
+    if (!g_dimmed) return;
+    if (!was_dimmed) read_idle_prefs();
+    if (may_rest(app)) feed(UI3_SHADE_EV_REST);
+    return;
+  }
+  if (state == UI3_SHADE_IDLE) {
+    // A touch on a low screen brings the light back and is eaten before we see it (halo_hiby.cpp). A key leaves it low.
+    if (was_dimmed && light == HALO_SYSTEM_ACTIVE) {
+      feed(UI3_SHADE_EV_CLOSE);
+      if (g_sm.state == UI3_SHADE_NONE) return;
+    }
+    if (g_sm.charge && !halo_system_usb_online()) return halo_display_on(false);
+    idle_timers(false);
+  }
   const uint32_t lit = lit_for_ms(state);
   const bool over = lit && (uint32_t)halo_system_monotonic_ms() - g_since_ms >= lit;
-  if (halo_display_is_on() && (over || (state == UI3_SHADE_CHARGING && !halo_system_usb_online())))
-    return halo_display_on(false);
+  if (halo_display_is_on()) {
+    if (state == UI3_SHADE_CHARGING && !halo_system_usb_online()) return halo_display_on(false);
+    if (over) {
+      if (state == UI3_SHADE_CHARGING) {
+        read_idle_prefs();
+        feed(UI3_SHADE_EV_STAY);
+      }
+      if (g_sm.state != UI3_SHADE_IDLE) return halo_display_on(false);
+    }
+  }
 
-  const bool lock = state == UI3_SHADE_LOCK;
-  sync_clock(lock);
-  sync_battery(app, lock);
+  Shown &s = g_shown;
   sync_volume(app);
-  if (!lock) return;
+  if (s.picture == PIC_COVER || s.picture == PIC_WALL) {
+    const int percent = app.diag.battery_percent_ok ? app.diag.battery_percent : app.services.battery;
+    const bool quiet = (uint32_t)halo_system_monotonic_ms() - g_hand_ms >= kWallStopsMs;
+    ui3_idle_wall_tick(dt, !quiet && (percent < 0 || percent >= 20));
+    if (s.picture == PIC_COVER && ui3_idle_wall_ready()) {
+      s.picture = PIC_WALL;
+      halo_damage_all();
+    }
+    if (s.picture == PIC_WALL) return;
+  }
+  if (s.picture == PIC_FACE) {
+    char foot[HUI_TEXT];
+    face_foot(app, foot);
+    ui3_clock_foot(s.clock, foot);
+    return ui3_clock_tick(s.clock);
+  }
+  sync_clock();
+  sync_battery(app);
+  if (s.picture == PIC_PLAIN) return;
   sync_song(app);
   sync_line(app);
   ui3_lockctl_tick(app, dt);
@@ -712,6 +894,7 @@ bool ui3_shade_touch(Ui2App &) {
 bool ui3_shade_key(Ui2App &app, uint8_t mask) {
   if (!ui3_shade_active()) return false;
   if (g_sm.state == UI3_SHADE_EMPTY) return true;
+  g_hand_ms = (uint32_t)halo_system_monotonic_ms();
   if (mask & HALO_HIBY_KEY_PLAYPAUSE) ui2_do_toggle_play(app);
   if (mask & HALO_HIBY_KEY_NEXT) ui2_do_next(app);
   if (mask & HALO_HIBY_KEY_PREV) ui2_do_prev(app);
@@ -729,6 +912,12 @@ bool ui3_shade_key(Ui2App &app, uint8_t mask) {
 }
 
 void ui3_shade_draw(Ui2App &) {
-  if (g_sm.state == UI3_SHADE_LOCK) draw_lock();
-  else if (g_sm.state != UI3_SHADE_NONE) draw_plain(g_sm.state);
+  if (g_sm.state == UI3_SHADE_NONE) return;
+  switch (g_shown.picture) {
+    case PIC_LOCK: return draw_lock();
+    case PIC_COVER: return draw_idle_cover();
+    case PIC_FACE: return ui3_clock_draw(g_shown.clock);
+    case PIC_WALL: return ui3_idle_wall_draw();
+    default: return draw_plain(g_sm.state);
+  }
 }

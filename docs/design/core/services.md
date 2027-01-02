@@ -61,6 +61,7 @@ These files must exist before the call works. Without them it returns `CORE_ERR_
 |---|---|---|
 | `allow_usb` | `svc_usb_set_mode` (development build; going back to charging is always allowed) | U2, C2 |
 | `allow_suspend` | `svc_suspend` | P1 |
+| `/ui_data/real_sleep` (not in that folder) | sleep by itself after 60 s, see [SLEEP.md](../SLEEP.md) | P1, P2 |
 | `allow_recovery` | `svc_start_updater` | R1 |
 
 ## Numbers we chose
@@ -96,7 +97,9 @@ The guard looks for `r3pro.upt`, then `update.upt`, on `/mnt/sd_0`, in the same 
   is ignored. `SVC_EV_RESUMED` follows every request, also one that failed.
 - There is no "cancel" for a power off that has begun. If recovery does not start, an error follows and calls work again.
 - `svc_http_open` keeps its 5 s limit, but the name lookup comes on top of it.
-- `svc_suspend` refuses while Bluetooth, Wi-Fi or a USB mode is on.
+- `svc_suspend` refuses while Bluetooth, Wi-Fi or a USB mode is on, with a cable or a USB DAC in, and while a sleep timer runs.
+  A cable that cannot be read counts as one. The kernel's EBUSY is a failure unless we see a key, a cable or music.
+- After every real sleep line out is off: the plug may have been changed, and sleep hides that.
 - `CFG_CHARGE_SLOW` does nothing: we do not write charger registers (P3).
 
 ## Limits

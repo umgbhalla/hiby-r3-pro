@@ -341,12 +341,15 @@ static void on_service(void *ctx, const svc_event *ev)
     }
     if ((quiet && cfg_get(CFG_UNPLUG_PAUSE)) || ev->type == SVC_EV_POWER_OFF) eng_pause(G.eng);
     if (ev->type == SVC_EV_RELEASE_AUDIO || ev->type == SVC_EV_RESUMED) {
-        lock(); G.lent = ev->type == SVC_EV_RELEASE_AUDIO; unlock();
+        lock(); G.lent = ev->type == SVC_EV_RELEASE_AUDIO ? 1 : 2; unlock();
     }
     if (ev->type == SVC_EV_BT_LIST) { pl_event_out(PL_EV_BT_LIST, 0, 0, NULL); return; }
     if (ev->type == SVC_EV_WIFI_LIST) { pl_event_out(PL_EV_WIFI_LIST, 0, 0, NULL); return; }
     if (ev->type == SVC_EV_ERROR) { pl_event_out(PL_EV_NOTICE, 0, ev->value, ev->text); return; }
-    if (msg(MSG_SVC, 0, ev) < 0) eng_pause(G.eng);   /* cannot happen in practice; then rather silent */
+    if (msg(MSG_SVC, 0, ev) < 0) {                   /* cannot happen in practice; then rather silent */
+        eng_pause(G.eng);
+        if (ev->type == SVC_EV_RESUMED) pl_todo(DO_RESUMED);    /* lent stays: no sound before the port is written again */
+    }
 }
 
 /* ======== control thread ======== */
@@ -374,6 +377,21 @@ static int is_playing(void)
     eng_status s;
     eng_get_status(G.eng, &s);
     return s.state == ENG_PLAYING || s.state == ENG_LOADING;
+}
+
+/* The services ask before they let the device sleep, and once more when everything is released. So "lent" does
+ * not count, and a scan that was asked for meanwhile does. Not before pl_init is through: G.dark is 0 until then. */
+static int on_busy(void *ctx)
+{
+    eng_status s;
+    int b;
+    (void)ctx;
+    lock();
+    b = !G.dark || G.scanning || G.scan_held || G.live_busy || G.out_st.state == PL_OUT_WORKING;
+    unlock();
+    if (b) return 1;
+    eng_get_status(G.eng, &s);
+    return s.state == ENG_PLAYING || s.state == ENG_LOADING || s.live != LIVE_NONE;
 }
 
 static void ctl_volume(const ctl *c)
@@ -755,7 +773,8 @@ static void ctl_service(ctl *c, const svc_event *ev, uint32_t asked)
         break;
     case SVC_EV_RESUMED: {
         int scan;
-        ctl_route(1);
+        ctl_route(1);       /* also after a sleep with the same port: writing it starts the audio clock */
+        lock(); if (G.lent == 2) G.lent = 0; unlock();    /* 1: asked for again already */
         if (c->held != LIVE_NONE) ctl_live(c, c->held, c->held_asked);
         lock(); scan = G.scan_held; G.scan_held = 0; unlock();
         if (scan) pl_scan_start(0);
@@ -811,12 +830,14 @@ static void *control(void *arg)
         uint32_t todo;
         int have;
         lock();
-        todo = G.todo;
-        G.todo = 0;
         have = G.msg_n > 0;
+        todo = have ? G.todo & ~(uint32_t)DO_RESUMED : G.todo;    /* that one is younger than every message that waits */
+        G.todo &= ~todo;
+        if ((todo & DO_RESUMED) && G.lent != 2) todo &= ~(uint32_t)DO_RESUMED;    /* asked for again already */
         if (have) { m = G.msg[G.msg_at]; G.msg_at = (G.msg_at + 1) % PL_MSGS; G.msg_n--; }
         unlock();
         if ((todo & DO_UNFADE) && c.fade) { ctl_fade_end(&c, 0); todo &= ~(uint32_t)DO_VOLUME; }
+        if (todo & DO_RESUMED) { const svc_event back = { .type = SVC_EV_RESUMED }; ctl_service(&c, &back, 0); }
         if (todo & DO_ROUTE) ctl_route(0);
         if (todo & DO_LIVE) ctl_live_open(&c);
         if (todo & DO_VOLUME) ctl_volume(&c);
@@ -891,7 +912,7 @@ int pl_init(const pl_config *c)
     const char *dir = c && c->data_dir ? c->data_dir : "/data/hibyui/core";
     eng_hooks eh = { NULL, on_resolve, on_engine };
     lib_hooks lh = { NULL, on_scan };
-    svc_hooks sh = { NULL, on_service };
+    svc_hooks sh = { NULL, on_service, on_busy };
     svc_status s;
     int r, ok_dir;
     if (G.up) return CORE_ERR_STATE;
@@ -1424,6 +1445,8 @@ int pl_screen(int on)
 {
     if (!G.up) return CORE_ERR_STATE;
     eng_set_screen(G.eng, on != 0);
+    lock(); G.dark = !on; unlock();
+    if (on && !G.no_svc) svc_activity();    /* also when it was lit only for a moment */
     return CORE_OK;
 }
 

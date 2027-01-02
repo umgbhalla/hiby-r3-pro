@@ -43,6 +43,12 @@ typedef struct fake {
     int     ev_n;
     int     auto_release;        /* answer SVC_EV_RELEASE_AUDIO at once */
     int     steps;
+    /* sleep */
+    int     busy;                /* what the player says */
+    int     slept, sleep_rc;     /* how often "mem" was written; what that gives */
+    int     sleep_ms;            /* how long a sleep lasts */
+    void  (*in_sync)(void);      /* happens while the worker syncs, the last moment before the last look */
+    void  (*in_sleep)(void);     /* happens while the device sleeps, or what makes the kernel refuse */
 } fake;
 
 extern fake F;

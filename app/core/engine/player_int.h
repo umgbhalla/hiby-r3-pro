@@ -49,7 +49,8 @@ typedef struct pl_msg { pl_msg_type type; int a; uint32_t no; svc_event ev; } pl
 enum {  /* pl_state.todo: things where only the last state counts */
     DO_VOLUME = 1, DO_FILTER = 2, DO_ROUTE = 4, DO_TRACK = 8, DO_STATE = 16, DO_SAVE = 32, DO_UNFADE = 64,
     DO_LIVE = 128,           /* the helper thread is done opening an outside source */
-    DO_OUTPUT = 256          /* the engine has carried out a route that pl_output asked for, or failed after it */
+    DO_OUTPUT = 256,         /* the engine has carried out a route that pl_output asked for, or failed after it */
+    DO_RESUMED = 512         /* SVC_EV_RESUMED found the message queue full */
 };
 
 enum { ART_FREE = 0, ART_WANTED, ART_LOADING, ART_READY, ART_BAD };
@@ -102,7 +103,9 @@ typedef struct pl_state {
     lib_scan_status scan;
     int        scanning, scan_joinable, scan_again, scan_force, scan_held;
     int        scan_forced;  /* the scan that runs reads every file again */
-    int        lent;         /* between SVC_EV_RELEASE_AUDIO and SVC_EV_RESUMED: open nothing */
+    int        lent;         /* open nothing. 1 from SVC_EV_RELEASE_AUDIO on, 2 from SVC_EV_RESUMED on, 0 when the
+                              * engine has the order to write the output port again: a play waits behind it */
+    int        dark;         /* pl_screen(0) was the last word */
 
     core_port  port, forced; /* port: where the sound goes, or is on its way to */
     core_port  port_told;    /* what the UI sees: the old one until a pl_output is done */

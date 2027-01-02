@@ -257,7 +257,7 @@ Output choice when nothing is forced: Bluetooth if connected, then USB DAC, 2.5 
 
 Power:
 
-- Suspend is **not used** until P1 passes: after a resume the FPGA may stay off. Until then "sleep" is screen off and everything stopped.
+- Suspend is **off** until P1 passes: the kernel leaves the audio clock off after a resume, and we turn it on by writing the output port again (read in code, not tried). Only with the file `/ui_data/real_sleep` does the player sleep by itself: [SLEEP.md](SLEEP.md). Else "sleep" is screen off and everything stopped.
 - We do not write charger registers. The slow-charge setting does nothing until P3.
 - Power off: quiet, close audio, save, `sync`, `poweroff`. Updates go only through the stock recovery, started by `svc_start_updater`. There is no update over the network.
 
