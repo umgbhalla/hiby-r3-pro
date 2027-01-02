@@ -67,6 +67,8 @@ struct RowSpec {
   bool selected = false;
   bool pressed = false;
   bool blue = false;
+  // Return-row fade (UI3 7.3 #1): >=0 is the blue amount left (1 -> 0); -1 none.
+  float sel_fade = -1.0f;
   int title_x = 20;
   int align = 0;
   int max_w = 0;
@@ -162,6 +164,14 @@ struct SState {
   uint32_t press_ms = 0;
   bool long_fired = false;
 
+  // Return-row blue fade (UI3 7.3 #1). ret_row is recorded only when a row tap
+  // pushes a child page; when this page is top again the blue fades out over
+  // 300 ms (quad-out) and then stops dirtying.
+  int ret_row = -1;
+  int fade_row = -1;
+  float fade_t = 0.0f;
+  bool fade_active = false;
+
   // Horizontal slider / brightness slider.
   Ui2SliderDrag sdrag{};
   bool slider_held = false;
@@ -238,6 +248,17 @@ int page_slot(Ui2Page &p) {
 SState &state_of(Ui2Page &p) { return g_states[page_slot(p)]; }
 ViewSnap &snap_of(Ui2Page &p) { return g_snaps[page_slot(p)]; }
 
+const float kReturnFadeSec = 0.300f;
+
+// UI3 7.3 #1 / NANO7 9.4: blue amount left, quad-out over 300 ms (1 -> 0).
+float return_fade_amount(const SState &st) {
+  float u = st.fade_t / kReturnFadeSec;
+  if (u < 0.0f) u = 0.0f;
+  if (u > 1.0f) u = 1.0f;
+  const float inv = 1.0f - u;
+  return inv * inv;
+}
+
 void row_init(RowSnap &r, const char *title) {
   r.title[0] = 0;
   if (title) copy_str(r.title, sizeof(r.title), title);
@@ -256,7 +277,8 @@ void row_flag(RowSnap &r, uint8_t f, bool on) {
   else r.flags &= (uint8_t)~f;
 }
 
-void row_to_spec(const RowSnap &c, RowSpec &r, bool pressed) {
+void row_to_spec(const RowSnap &c, RowSpec &r, bool pressed, const SState *st = nullptr,
+                 int row = -1) {
   r.title = c.title[0] ? c.title : nullptr;
   r.sub = c.sub[0] ? c.sub : nullptr;
   r.end = c.end;
@@ -265,12 +287,67 @@ void row_to_spec(const RowSnap &c, RowSpec &r, bool pressed) {
   r.selected = (c.flags & RF_SEL) != 0;
   r.pressed = pressed;
   r.blue = (c.flags & RF_BLUE) != 0;
+  r.sel_fade = (st && row >= 0 && st->fade_active && st->fade_row == row)
+                   ? return_fade_amount(*st)
+                   : -1.0f;
   r.title_x = c.title_x;
   r.align = c.align;
   r.max_w = c.max_w;
   r.title_dy = c.title_dy;
   r.lock = (c.flags & RF_LOCK) ? "sign_lock" : nullptr;
   r.wifi = c.bars ? kBarNames[c.bars - 1] : nullptr;
+}
+
+// Advance the return-row fade for a page that is top. The first top frame holds
+// full blue (the row's words are already normal styles); the next frames fade
+// quad-out over 300 ms. A new finger down stops the fade at once. Only frames
+// whose blue changed mark the app dirty, so idle is clean after 300 ms.
+void return_fade_update(Ui2App &app, SState &st, const HaloFinger &f, float dt) {
+  if (st.ret_row >= 0) {
+    const int row = st.ret_row;
+    st.ret_row = -1;
+    st.fade_active = false;
+    st.fade_row = -1;
+    st.fade_t = 0.0f;
+    if (!f.down && !f.pressed) {
+      st.fade_row = row;
+      st.fade_active = true;
+      ui2_app_dirty(app);
+      return;  // hold full blue for this first top frame
+    }
+  }
+  if (!st.fade_active) return;
+  if (f.pressed || f.down) {
+    st.fade_active = false;
+    st.fade_row = -1;
+    st.fade_t = 0.0f;
+    ui2_app_dirty(app);
+    return;
+  }
+  if (dt > 0.0f) {
+    st.fade_t += dt;
+    if (st.fade_t >= kReturnFadeSec) {
+      st.fade_t = kReturnFadeSec;
+      st.fade_active = false;
+      st.fade_row = -1;
+    }
+    ui2_app_dirty(app);
+  }
+}
+
+// A row tap that pushes a child page records its row for the return fade.
+// Failed pushes and non-navigation actions (toggles/switches/dialogs) record
+// nothing. The record is consumed only when this page is top again.
+bool nav_row_push(Ui2Page &page, int row, int screen, const Ui2Launch *launch = nullptr,
+                  bool animate = true) {
+  const int rc = ui2_nav_push(screen, launch, animate);
+  if (rc != 0) return false;
+  SState &st = state_of(page);
+  st.ret_row = row;
+  st.fade_active = false;
+  st.fade_row = -1;
+  st.fade_t = 0.0f;
+  return true;
 }
 
 // Bluetooth / Wi-Fi list caches (single UI thread; one page uses them at a time).
@@ -455,10 +532,13 @@ void draw_row_content(int yy, const RowSpec &r) {
   const int max_w = end_max_w(r.end, r.max_w);
   const int ty = yy + (r.title_dy ? r.title_dy : (has_sub ? 27 : 40));
   const bool pressed = r.pressed && !r.disabled;
+  const bool ret_fade = r.sel_fade >= 0.0f && !r.disabled;
+  if (ret_fade && band_touches(yy, UI2_ROW_H)) ui2_row_selected(yy, r.sel_fade, false);
   if (r.title && r.title[0] && band_text(ty)) {
     Ui2TextStyle ts = UI2_TS_ROW;
     if (r.disabled) ts = UI2_TS_ROW_OFF;
     else if (pressed) ts = UI2_TS_ROW_SEL;
+    else if (ret_fade) ts = UI2_TS_ROW;      // words black at once
     else if (r.blue || r.selected) ts = UI2_TS_ROW_BLUE;
     ui2_text_style(ts, r.title, r.title_x, ty, r.align, max_w);
   }
@@ -517,7 +597,7 @@ void card_group(int y, int n, F fill) {
   }
 }
 
-void draw_fixed_list_card(const ViewSnap &v, int n, int top, int pressed_row) {
+void draw_fixed_list_card(const ViewSnap &v, int n, int top, int pressed_row, const SState &st) {
   if (band_touches(kListCardY, kListCardH))
     ui2_nine("card_white", kListCardX, kListCardY, kListCardW, kListCardH);
   int visible = n < kListRows ? n : kListRows;
@@ -532,7 +612,7 @@ void draw_fixed_list_card(const ViewSnap &v, int n, int top, int pressed_row) {
     const int actual = top + i;
     if (actual < 0 || 1 + actual >= (int)v.rows_n) continue;
     RowSpec r;
-    row_to_spec(v.rows[1 + actual], r, pressed_row == 10 + actual);
+    row_to_spec(v.rows[1 + actual], r, pressed_row == 10 + actual, &st, 10 + actual);
     if (r.pressed && !r.disabled) ui2_card_selected_rect(4, yy - 4, 352, 72);
     draw_row_content(yy, r);
   }
@@ -972,17 +1052,17 @@ void draw_settings_top(Ui2App &app, Ui2Page &page) {
 
   // Card 1: Bluetooth, Wi-Fi.
   card_group(40 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
 
   // Card 2: Sound, Screen and Sleep, Library, General.
   card_group(179 - s, 4, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i);
+    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i, &st, 2 + i);
   });
 
   // Card 3: Switch Off (single row; no second line centres at +40).
   card_group(446 - s, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[6], r, st.pressed_row == 6);
+    row_to_spec(v.rows[6], r, st.pressed_row == 6, &st, 6);
     if (app.power_err_rc != 0) {
       r.disabled = true;
       r.sub = "Unavailable";
@@ -1029,13 +1109,13 @@ void update_settings_top(Ui2App &app, Ui2Page &page, float dt) {
         if (!ui2_setting_force_disabled(app, HUI_SET_BT_ON) && app.caps.bt) {
           Ui2Launch l;
           l.title[0] = 0;
-          ui2_nav_push(UI2_SCR_BT, &l, true);
+          nav_row_push(page, row, UI2_SCR_BT, &l, true);
         }
       } else if (row == 1) {
         if (!ui2_setting_force_disabled(app, HUI_SET_WIFI_ON) && app.caps.wifi) {
           Ui2Launch l;
           l.title[0] = 0;
-          ui2_nav_push(UI2_SCR_WIFI, &l, true);
+          nav_row_push(page, row, UI2_SCR_WIFI, &l, true);
         }
       } else if (row >= 2 && row <= 5) {
         Ui2Launch l;
@@ -1052,7 +1132,7 @@ void update_settings_top(Ui2App &app, Ui2Page &page, float dt) {
           l.mode = SM_GENERAL;
           copy_str(l.title, sizeof(l.title), "General");
         }
-        ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        nav_row_push(page, row, UI2_SCR_SETTINGS, &l, true);
       } else if (row == 6) {
         if (app.power_err_rc == 0) ui2_confirm_open(app, UI2_CONFIRM_POWER_OFF);
       }
@@ -1289,7 +1369,7 @@ void draw_sound_page(Ui2App &app, Ui2Page &page) {
     if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
     card_group(y, gn[g], [&](int j, RowSpec &r) {
       int i = gbase[g] + j;
-      row_to_spec(v.rows[i], r, st.pressed_row == i);
+      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
     });
   }
 }
@@ -1348,45 +1428,45 @@ void update_sound_page(Ui2App &app, Ui2Page &page, float dt) {
       }
       if (!disabled) {
         if (action == ACT_EQ) {
-          ui2_nav_push(UI2_SCR_EQ, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_EQ, nullptr, true);
         } else if (action == ACT_FILTER) {
-          ui2_nav_push(UI2_SCR_FILTER, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_FILTER, nullptr, true);
         } else if (action == ACT_GAIN) {
-          ui2_nav_push(UI2_SCR_GAIN, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_GAIN, nullptr, true);
         } else if (action == ACT_VOLMAX) {
-          ui2_nav_push(UI2_SCR_VOLUME_MAX, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_VOLUME_MAX, nullptr, true);
         } else if (action == ACT_BALANCE) {
-          ui2_nav_push(UI2_SCR_BALANCE, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_BALANCE, nullptr, true);
         } else if (action == ACT_GAPLESS) {
           int32_t cur = hui_setting_get(HUI_SET_GAPLESS);
           ui2_apply_setting(app, HUI_SET_GAPLESS, cur ? 0 : 1);
         } else if (action == ACT_REPLAYGAIN) {
-          ui2_nav_push(UI2_SCR_REPLAYGAIN, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_REPLAYGAIN, nullptr, true);
         } else if (action == ACT_DSD) {
-          ui2_nav_push(UI2_SCR_DSD, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_DSD, nullptr, true);
         } else if (action == ACT_WIDTH) {
           Ui2Launch l;
           l.mode = SM_SLIDER;
           l.arg = HUI_SET_WIDTH;
           copy_str(l.title, sizeof(l.title), "Stereo Width");
-          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
         } else if (action == ACT_TONE) {
           Ui2Launch l;
           l.mode = SM_TONE;
           copy_str(l.title, sizeof(l.title), "Listening Sliders");
-          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
         } else if (action == ACT_SPEED) {
           Ui2Launch l;
           l.mode = SM_SLIDER;
           l.arg = HUI_SET_SPEED;
           copy_str(l.title, sizeof(l.title), "Speed");
-          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
         } else if (action == ACT_FADE) {
           Ui2Launch l;
           l.mode = SM_SLIDER;
           l.arg = HUI_SET_FADE_MS;
           copy_str(l.title, sizeof(l.title), "Fade on Skip");
-          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
         }
       }
       ui2_app_dirty(app);
@@ -1499,10 +1579,10 @@ void draw_screen_sleep_page(Ui2App &app, Ui2Page &page) {
   if (band_text(166)) ui2_text_style(UI2_TS_HEAD, "When nobody touches it", 16, 166, 0, 300);
   const int s = sscroll(st);
   card_group(177 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
   card_group(316 - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i);
+    row_to_spec(v.rows[2 + i], r, st.pressed_row == 2 + i, &st, 2 + i);
   });
 }
 
@@ -1602,17 +1682,17 @@ void update_screen_sleep_page(Ui2App &app, Ui2Page &page, float dt) {
         Ui2Launch l;
         l.mode = SM_SCREEN_OFF;
         copy_str(l.title, sizeof(l.title), "Screen Off");
-        ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        nav_row_push(page, row, UI2_SCR_SETTINGS, &l, true);
       } else if (row == 1) {
         if (!ui2_setting_force_disabled(app, HUI_SET_IDLE_OFF_MIN)) {
           Ui2Launch l;
           l.mode = SM_PLAYER_OFF;
           copy_str(l.title, sizeof(l.title), "Player Off");
-          ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+          nav_row_push(page, row, UI2_SCR_SETTINGS, &l, true);
         }
       } else if (row == 2) {
         if (!ui2_setting_force_disabled(app, HUI_SET_SLEEP_TIMER))
-          ui2_nav_push(UI2_SCR_SLEEP, nullptr, true);
+          nav_row_push(page, row, UI2_SCR_SLEEP, nullptr, true);
       } else if (row == 3) {
         if (!ui2_setting_force_disabled(app, HUI_SET_LED)) {
           int32_t cur = hui_setting_get(HUI_SET_LED);
@@ -1648,7 +1728,7 @@ void draw_local_choice(Ui2App &app, Ui2Page &page) {
   const int s = sscroll(st);
   const int row_y = 40 - s;
   card_group(row_y, v.rows_n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
 }
 
@@ -1840,7 +1920,7 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
   const bool storage_page = (v.flags & VF_STORAGE_ONLY) != 0;
   if (storage_page && (v.flags & VF_UNAVAIL)) {
     card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, st.pressed_row == 0);
+      row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, -1);
     });
     return;
   }
@@ -1860,12 +1940,12 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
   }
   if (band_touches(cy + 64, 64)) {
     RowSpec r1;
-    row_to_spec(v.rows[0], r1, false);
+    row_to_spec(v.rows[0], r1, false, &st, -1);
     draw_row_content(cy + 64, r1);
   }
   if (band_touches(cy + 128, 64)) {
     RowSpec r2;
-    row_to_spec(v.rows[1], r2, false);
+    row_to_spec(v.rows[1], r2, false, &st, -1);
     draw_row_content(cy + 128, r2);
   }
   const int after_card = 73 + 3 * 64 + 4;
@@ -1874,7 +1954,7 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
     // Automatic Scan switch row.
     const int ay = 276 - s;
     card_group(ay, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[2], r, st.pressed_row == 0);
+      row_to_spec(v.rows[2], r, st.pressed_row == 0, &st, 0);
     });
     // Buttons Scan Now / Eject Card.
     const int by = 352 - s;
@@ -1897,7 +1977,7 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
     if (band_text(cursor + 28 - s)) ui2_text_style(UI2_TS_HEAD, "USB disk", 16, cursor + 28 - s, 0, 300);
     const int uy = cursor + 38 - s;
     card_group(uy, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[3], r, false);
+      row_to_spec(v.rows[3], r, false, &st, -1);
     });
     cursor = cursor + 38 + 64 + 4;
     // Internal storage section.
@@ -1905,7 +1985,7 @@ void draw_library_info(Ui2App &app, Ui2Page &page, bool storage_only) {
       ui2_text_style(UI2_TS_HEAD, "Internal storage", 16, cursor + 28 - s, 0, 300);
     const int iy = cursor + 38 - s;
     card_group(iy, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[4], r, false);
+      row_to_spec(v.rows[4], r, false, &st, -1);
     });
     cursor = cursor + 38 + 64 + 4;
     if (v.l2[0] && band_text(cursor + 24 - s))
@@ -2096,7 +2176,7 @@ void draw_general_page(Ui2App &app, Ui2Page &page) {
     if (!band_touches(y - 4, gn[g] * 64 + 8)) continue;
     card_group(y, gn[g], [&](int j, RowSpec &r) {
       int i = gb[g] + j;
-      row_to_spec(v.rows[i], r, st.pressed_row == i);
+      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
       if (i == 10) {
         if (app.reset_err_rc != 0) {
           r.disabled = true;
@@ -2155,9 +2235,9 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
       bool disabled = i < 0 || i >= v.rows_n || (v.rows[i].flags & RF_DIS) != 0;
       if (!disabled) {
         if (i == 0) {
-          ui2_nav_push(UI2_SCR_USB, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_USB, nullptr, true);
         } else if (i == 1) {
-          ui2_nav_push(UI2_SCR_LANGUAGE, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_LANGUAGE, nullptr, true);
         } else if (i >= 2 && i <= 5) {
           static const uint8_t toggle_ids[4] = {HUI_SET_KEYS_SCREEN_OFF, HUI_SET_HEADSET_KEYS,
                                                 HUI_SET_UNPLUG_PAUSE, HUI_SET_FOLDER_SKIP};
@@ -2170,16 +2250,16 @@ void update_general_page(Ui2App &app, Ui2Page &page, float dt) {
             Ui2Launch l;
             l.mode = SM_RESUME;
             copy_str(l.title, sizeof(l.title), "Resume");
-            ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+            nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
           }
         } else if (i == 7) {
           Ui2Launch l;
           copy_str(l.title, sizeof(l.title), "Time");
-          ui2_nav_push(UI2_SCR_TIME, &l, true);
+          nav_row_push(page, i, UI2_SCR_TIME, &l, true);
         } else if (i == 8) {
-          ui2_nav_push(UI2_SCR_ABOUT, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_ABOUT, nullptr, true);
         } else if (i == 9) {
-          ui2_nav_push(UI2_SCR_DIAG, nullptr, true);
+          nav_row_push(page, i, UI2_SCR_DIAG, nullptr, true);
         } else if (i == 10) {
           ui2_confirm_open(app, UI2_CONFIRM_RESET_SETTINGS);
         } else if (i == 11) {
@@ -2281,13 +2361,13 @@ void draw_choice_page(Ui2App &app, Ui2Page &page) {
   const int s = sscroll(st);
   if (v.flags & VF_UNAVAIL) {
     card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     return;
   }
   if (v.flags & VF_DIS) {
     card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     if (v.foot_lines > 0) draw_foot(v.l1, v.l2, (40 + 64 + 4) + 24 - s);
     return;
@@ -2295,7 +2375,7 @@ void draw_choice_page(Ui2App &app, Ui2Page &page) {
   const int rows = v.rows_n > 0 ? v.rows_n : 1;
   card_group(40 - s, rows, [&](int i, RowSpec &r) {
     if (i >= rows) return;
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
   if (v.foot_lines > 0) {
     const int foot_base = (40 + rows * 64 + 4) + 24 - s;
@@ -2377,7 +2457,7 @@ void draw_toggle_page(Ui2App &app, Ui2Page &page, uint8_t setting) {
   const ViewSnap &v = snap_of(page);
   page_stripes_bg();
   card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
   });
   if (v.foot_lines > 0) draw_foot(v.l1, v.l2, 40 + 64 + 4 + 24);
 }
@@ -2798,7 +2878,7 @@ void draw_tone_page(Ui2App &app, Ui2Page &page) {
   const int s = sscroll(st);
   const int n = v.rows_n > 0 ? v.rows_n : 1;
   card_group(40 - s, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
 }
 
@@ -2840,7 +2920,7 @@ void update_tone_page(Ui2App &app, Ui2Page &page, float dt) {
             l.arg = id;
             const hui_setting_def *d = hui_get_setting_def(id);
             copy_str(l.title, sizeof(l.title), d && d->label ? d->label : "Listening Sliders");
-            ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+            nav_row_push(page, i, UI2_SCR_SETTINGS, &l, true);
           }
         }
       }
@@ -3166,7 +3246,7 @@ void draw_confirm_choice(Ui2App &app, Ui2Page &page) {
   const int row_y = 121;
   const int n = v.rows_n;
   card_group(row_y, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, false);
+    row_to_spec(v.rows[i], r, false, &st, i);
     if (!(v.flags & VF_CF_WHOLE_DIS)) {
       r.selected = st.sel == i && !r.disabled;
       r.blue = r.selected;
@@ -3383,29 +3463,29 @@ void draw_bt_screen(Ui2App &app, Ui2Page &page) {
   const bool is_detail = (v.flags & VF_BT_DETAIL) != 0;
   if (!is_detail && !(v.flags & VF_BT_AVAIL)) {
     card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     return;
   }
   if (is_detail) {
     card_group(40, 3, [&](int i, RowSpec &r) {
-      row_to_spec(v.rows[i], r, st.pressed_row == i);
+      row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
     });
     return;
   }
 
   card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
   });
   if (!(v.flags & VF_BT_ON)) return;  // radio off: header/switch only
   if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Devices", 16, 132, 0, 200);
   if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 84, 115);
   const int dev_n = v.list_n > 0 ? v.list_n : 1;
   const int top = list_top_for(st, dev_n);
-  draw_fixed_list_card(v, dev_n, top, st.pressed_row);
+  draw_fixed_list_card(v, dev_n, top, st.pressed_row, st);
   // Fixed Sound Quality card 4,342 352x72 (row y 346) and footer baseline 434.
   card_group(kBottomCardRowY, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[1 + dev_n], r, st.pressed_row == 5);
+    row_to_spec(v.rows[1 + dev_n], r, st.pressed_row == 5, &st, 5);
   });
   if (band_text(434)) ui2_text_style(UI2_TS_NOTE, "Visible as HiBy R3 Pro", 180, 434, 1, 336);
 }
@@ -3471,7 +3551,7 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
             Ui2Launch l;
             l.mode = 2;
             copy_str(l.title, sizeof(l.title), "Sound Quality");
-            ui2_nav_push(UI2_SCR_BT, &l, true);
+            nav_row_push(page, h, UI2_SCR_BT, &l, true);
           }
         }
       } else {
@@ -3540,7 +3620,7 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
           Ui2Launch l;
           l.mode = 2;
           copy_str(l.title, sizeof(l.title), "Sound Quality");
-          ui2_nav_push(UI2_SCR_BT, &l, true);
+          nav_row_push(page, row, UI2_SCR_BT, &l, true);
         }
       } else if (row >= 10 && bt_on && g_bt_n > 0) {
         int di = row - 10;
@@ -3552,7 +3632,7 @@ void update_bt_screen(Ui2App &app, Ui2Page &page, float dt) {
             Ui2Launch l;
             l.mode = 1;
             copy_str(l.title, sizeof(l.title), g_bt[di].name[0] ? g_bt[di].name : g_bt[di].addr);
-            ui2_nav_push(UI2_SCR_BT, &l, true);
+            nav_row_push(page, row, UI2_SCR_BT, &l, true);
           } else if (g_bt[di].audio) {
             const hui_bt_device &dv = g_bt[di];
             int rc = HUI_OK;
@@ -3698,23 +3778,23 @@ void draw_wifi_screen(Ui2App &app, Ui2Page &page) {
   page_stripes_bg();
   if (!(v.flags & VF_WIFI_AVAIL)) {
     card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     return;
   }
   card_group(40, 1, [&](int, RowSpec &r) {
-    row_to_spec(v.rows[0], r, st.pressed_row == 0);
+    row_to_spec(v.rows[0], r, st.pressed_row == 0, &st, 0);
   });
   if (!(v.flags & VF_WIFI_ON)) return;  // radio off: header/switch only
   if (band_text(132)) ui2_text_style(UI2_TS_HEAD, "Networks", 16, 132, 0, 220);
   if (v.busy[0] && band_touches(115, 24)) ui2_pic_draw_name(v.busy, 92, 115);
   const int net_n = v.list_n > 0 ? v.list_n : 1;
   const int top = list_top_for(st, net_n);
-  draw_fixed_list_card(v, net_n, top, st.pressed_row);
+  draw_fixed_list_card(v, net_n, top, st.pressed_row, st);
   // Fixed AirPlay / DLNA card 4,342 352x136 (rows y=346 and y=410).
   const int sw_base = 1 + net_n;
   card_group(kBottomCardRowY, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[sw_base + i], r, st.pressed_row == 5 + i);
+    row_to_spec(v.rows[sw_base + i], r, st.pressed_row == 5 + i, &st, 5 + i);
   });
 }
 
@@ -3914,11 +3994,11 @@ void draw_rescan(Ui2App &app, Ui2Page &page) {
   if (band_text(62 - s)) ui2_text_style(UI2_TS_HEAD, "Library", 16, 62 - s, 0, 300);
   const int g1y = 73 - s;
   card_group(g1y, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
   const int g2y = g1y + 2 * 64 + 11;
   card_group(g2y, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[2 + i], r, false);
+    row_to_spec(v.rows[2 + i], r, false, &st, 2 + i);
   });
   const int by = g2y + 2 * 64 + 8;
   const bool eject_ok = (v.flags & VF_EJECT_OK) != 0;
@@ -4063,13 +4143,13 @@ void draw_about(Ui2App &app, Ui2Page &page) {
   const int s = sscroll(st);
   if (!(v.flags & VF_ABOUT_AVAIL)) {
     card_group(40 - s, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     return;
   }
   const int n = v.rows_n;
   card_group(40 - s, n, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, false);
+    row_to_spec(v.rows[i], r, false, &st, i);
   });
   if ((v.flags & VF_ABOUT_SYN) && band_text(40 + n * 64 + 4 + 28 - s))
     ui2_text_style(UI2_TS_NOTE, "Preview data (fake provider)", 180,
@@ -4368,7 +4448,7 @@ void draw_diagnostics(Ui2App &app, Ui2Page &page) {
   page_stripes_bg();
   if (!(v.flags & VF_DIAG_AVAIL)) {
     card_group(40, 1, [&](int, RowSpec &r) {
-      row_to_spec(v.rows[0], r, false);
+      row_to_spec(v.rows[0], r, false, &st, 0);
     });
     return;
   }
@@ -4381,7 +4461,7 @@ void draw_diagnostics(Ui2App &app, Ui2Page &page) {
     const int cy = dl.card_y[sec] - s;
     card_group(cy, dl.rows[sec], [&](int j, RowSpec &r) {
       int gi = dl.first[sec] + j;
-      row_to_spec(v.rows[gi], r, st.pressed_row == gi);
+      row_to_spec(v.rows[gi], r, st.pressed_row == gi, &st, gi);
       r.pressed = r.pressed && !r.disabled;
       if (r.disabled) r.end = END_NONE;
     });
@@ -4783,7 +4863,7 @@ void draw_time_page(Ui2App &app, Ui2Page &page) {
   // 24-Hour Time switch and Time Zone rows.
   const int s = 0;
   card_group(kTimeCardY - s, 2, [&](int i, RowSpec &r) {
-    row_to_spec(v.rows[i], r, st.pressed_row == i);
+    row_to_spec(v.rows[i], r, st.pressed_row == i, &st, i);
   });
   // Cancel / Save.
   draw_btn(UI2_BTN_SLATE, 8, kTimeBtnY, 168, kTimeBtnH, "Cancel", st.pressed_btn == 0, true);
@@ -4928,7 +5008,7 @@ void update_time_page(Ui2App &app, Ui2Page &page, float dt) {
         Ui2Launch l;
         l.mode = SM_TIMEZONE;
         copy_str(l.title, sizeof(l.title), "Time Zone");
-        ui2_nav_push(UI2_SCR_SETTINGS, &l, true);
+        nav_row_push(page, r, UI2_SCR_SETTINGS, &l, true);
       }
     }
     st.pressed_row = -1;
@@ -5097,6 +5177,7 @@ void state_enter(Ui2App &app, Ui2Page &page) {
 void ops_update(Ui2App &app, Ui2Page &page, float dt) {
   const int screen = page.screen;
   g_dt = dt;
+  return_fade_update(app, state_of(page), halo_finger, dt);
   if (screen == UI2_SCR_SETTINGS) {
     load_local_prefs();
     const int mode = page.launch.mode;
@@ -5362,6 +5443,22 @@ void ui2_group_settings_tick(Ui2App &app, float dt) {
     SState &st = state_of(*p);
     if (st.wifi_kb_active) wifi_kb_restore(app, *p);
   }
+}
+
+// Host test hook for the return-row blue fade. Returns 1 while a fade is active
+// on the top settings-group page and writes the row id and blue amount (0..1);
+// 0 otherwise. Not drawn and not a touch control.
+extern "C" int ui2_settings_test_fade(int *row, float *fade) {
+  Ui2Page *top = ui2_nav_top();
+  if (!top) return 0;
+  const int screen = top->screen;
+  if (!((screen >= UI2_SCR_SETTINGS && screen <= UI2_SCR_DIAG) || screen == UI2_SCR_TIME))
+    return 0;
+  SState &st = state_of(*top);
+  if (!st.fade_active) return 0;
+  if (row) *row = st.fade_row;
+  if (fade) *fade = return_fade_amount(st);
+  return 1;
 }
 
 int ui2_group_settings_test_state(Ui2App &app, const char *name) {

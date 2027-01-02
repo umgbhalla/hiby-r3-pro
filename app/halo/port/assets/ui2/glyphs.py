@@ -484,6 +484,68 @@ def magnifier():
             + arc(42, 41, 15.5, 190, 262, 4.5))
 
 
+# --- UI3 round 1/2 signs on the 0..100 field (same shapes as the UI3 scratch recipe) ----------------
+def hp():
+    """Headphones: head band and two ear cups."""
+    return arc(50, 56, 34, -180, 0, 9, "butt") + rr(10, 54, 20, 34, 7) + rr(70, 54, 20, 34, 7)
+
+
+def home():
+    """House: roof, walls with a door cut, chimney-less."""
+    return '<path d="M50 10 L94 50 H82 V88 Q82 91 79 91 H60 V62 H40 V91 H21 Q18 91 18 88 V50 H6Z"/>'
+
+
+def gain():
+    """Gain dial: arc and pointer."""
+    return arc(50, 54, 34, -215, 35, 9, "round") + line([(50, 54), (70, 32)], 9, "round", "round")
+
+
+def arrow():
+    """Slider knob arrow pointing right."""
+    return '<path d="M8 38 H54 V16 L94 50 L54 84 V62 H8Z"/>'
+
+
+def lock_tile():
+    """Old 0..100 lock used by the lock tile and the 16 px lock sign."""
+    return (rr(20, 44, 60, 46, 7)
+            + '<path d="M31 46 V32 Q31 12 50 12 Q69 12 69 32 V46" fill="none" stroke="#fff" stroke-width="10"/>')
+
+
+def bluetooth_tile():
+    return ('<path d="M26 29 L72 69 L49 90 V10 L72 31 L26 71" fill="none" stroke="#fff" '
+            'stroke-width="8.5" stroke-linejoin="miter" stroke-miterlimit="8" stroke-linecap="butt"/>')
+
+
+def wifi_tile():
+    return circ(50, 80, 8.5) + "".join(arc(50, 80, r, -135, -45, 9.5, "butt") for r in (24, 42, 60))
+
+
+def equalizer_tile():
+    s = ""
+    for x, y in ((15, 62), (38.3, 36), (61.7, 56), (85, 29)):
+        s += cut(rr(x - 2.8, 8, 5.6, 84, 2.8), rr(x - 12, y - 12, 24, 24, 4), "e%d" % x)
+        s += cut(rr(x - 9.8, y - 8.5, 19.6, 17, 3.5), rr(x - 9.8, y - 1.4, 19.6, 2.8, 0), "k%d" % x)
+    return s
+
+
+def sleep_tile():
+    moon = '<path d="M47 9 C22 14 8 36 14 58 C20 81 44 94 66 86 C74 83 81 78 85 71 C62 77 41 63 38.5 41 C37 28 40 17 47 9Z"/>'
+    z1 = '<path d="M58 15 H84 V21.5 L69 41 H84.6 V48.5 H57 V42 L72.4 22.5 H58Z"/>'
+    return moon + z1
+
+
+def usb_tile():
+    shell = cut(rr(32, 4, 36, 33, 2.5), rr(40, 13, 7.5, 10, 1) + rr(52.5, 13, 7.5, 10, 1)
+                + '<rect x="28" y="33.5" width="44" height="3.5"/>', "usb")
+    return (shell + '<path d="M25 41 Q25 37 29 37 H71 Q75 37 75 41 V61 Q75 72 64 74 L60 75 V80 H40 V75 L36 74 Q25 72 25 61Z"/>'
+            + rr(42.5, 83, 15, 5, 1.5) + rr(45.5, 86, 9, 14, 1))
+
+
+TILE_SIGNS = dict(hp=hp, home=home, gain=gain, arrow=arrow, lock=lock_tile,
+                  bluetooth=bluetooth_tile, wifi=wifi_tile, equalizer=equalizer_tile,
+                  sleep=sleep_tile, usb=usb_tile)
+
+
 CONTROLS = dict(play=play, pause=pause, next=next_, previous=previous, shuffle=shuffle, repeat=repeat,
                 repeat_one=repeat_one, heart=favourites, chevron=chevron, check=check, list=list_,
                 lyrics=lyrics, bolt=bolt, bluetooth=bluetooth, wifi=wifi,

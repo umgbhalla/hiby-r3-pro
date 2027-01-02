@@ -5,6 +5,8 @@
 #include "ui2_app.h"
 #include "ui2_fonts.h"
 #include "ui2_widgets.h"
+#include "ui2_soft.h"
+#include "ui2_art2.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,27 +17,28 @@ namespace {
 // ---------------------------------------------------------------------------
 // Layout constants (UI2-SPEC.md v2 tables)
 // ---------------------------------------------------------------------------
-// Round 13 (UI3-SPEC 7.1): three centred title lines in a 66 px glass panel
-// y32..97 (artist/title/album baselines 51, 70, 88), and the 312 x 290 visible
-// cover crop at 24,98 (the 312 cover without its first and last 11 rows).
+// Round 13 (UI3-SPEC 7.1): three centred title lines in neutral glass y32..97
+// (artist/title/album baselines 51, 70, 88), and the 312 x 290 visible cover
+// crop at 24,98 (the 312 cover without its first and last 11 rows).
 const int kCoverX = 24, kCoverY = 98, kCoverSize = 312;
 const int kCoverCrop = 11, kCoverH = 290;  // visible crop rows 11..300 at y98..387
 const int kCoverSrcY0 = kCoverCrop;
-const int kPanelY0 = 32, kPanelY1 = 97, kPanelH = 66;
+const int kPanelY0 = 32, kPanelY1 = 97;
 const int kArtistBase = 51, kNpTitleBase = 70, kNpAlbumBase = 88;
 // Queue / Song Info headers keep their 44 px panel (y32..75) two-line bases.
 const int kTitleBase = 53, kSubBase = 71;
-const int kTransportY0 = 374, kTransportY1 = 436;
+// UI3 7.1: transport touch y 388..436 (120 x 48 each); key signs at y 385.
+const int kTransportY0 = 388, kTransportY1 = 436;
 const int kIconY = 385, kIconSize = 56;
 const int kIconX[3] = {32, 152, 272};
 const int kVolY = 436;
-// Controls sheet over the cover starts below the title panel (y98..221, same
-// 124 px height as before) and lyrics start at y98 (UI3-SPEC 7.1 3.3/7.1).
-const int kControlsY0 = 98, kControlsY1 = 222;
-const int kControlsShiftY = kControlsY0 - 76;  // +22 px from the round 12 layout
+// UI3 7.1: controls sheet y98..205 (108 px) + 6 px shadow at 206; lyrics start
+// at y98. Seek touch y108..154, five signs touch y154..206.
+const int kControlsY0 = 98, kControlsY1 = 206;
 const int kControlsFadeMs = 130;
 const int kControlsHoldMs = 5000;
 const int kOutputSlideMs = 270;
+const int kOutputTimeoutMs = 5000;
 const int kLyricsTopBase = 135, kLyricsLinePitch = 42, kLyricsVisible = 6;
 const int kLyricsAnimFrames = 10;
 const float kLyricsAnimSec = (float)kLyricsAnimFrames / 60.0f;  // 166.7 ms, quad out
@@ -50,8 +53,6 @@ const int kQueueModeSongInfo = 5;
 const int kInfoY0 = 84, kInfoY1 = 423;
 const int kInfoCloseY = 432, kInfoCloseH = 48;
 
-const uint32_t kDefTop = 0x2A2D33u;
-const uint32_t kDefBot = 0x0B0C0Eu;
 const uint32_t kQueueBg = 0x0B0C0Eu;
 const uint32_t kQueueLine = 0x0B0C0Du;
 
@@ -79,20 +80,41 @@ uint32_t rgb_mix(uint32_t a, uint32_t b, float t) {
   int bl = (int)lroundf((float)ab + ((float)bb - (float)ab) * t);
   return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
 }
-inline uint32_t rgb_lighten(uint32_t c, float t) { return rgb_mix(c, 0xFFFFFFu, t); }
-inline uint32_t rgb_darken(uint32_t c, float t) { return rgb_mix(c, 0x000000u, t); }
+// Fixed 4x4 Bayer table (same as ui2_draw.cpp), screen-anchored: the phase
+// always comes from the screen x/y of the pixel, never from panel-local rows.
+const uint8_t kBayer4[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 
-void unpack565(uint16_t c, int &r, int &g, int &b) {
-  int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
-  r = (r5 << 3) | (r5 >> 2);
-  g = (g6 << 2) | (g6 >> 4);
-  b = (b5 << 3) | (b5 >> 2);
-}
-inline uint16_t pack565(int r, int g, int b) {
+// 8-bit colour -> RGB565 with screen-anchored ordered dither (round 14 fix):
+// t = (2*B+1)*255/32; level5 = (v*31+t)/255, level6 = (v*63+t)/255; clamp.
+inline uint16_t pack565_dither(int r, int g, int b, int sx, int sy) {
   r = iclamp(r, 0, 255);
   g = iclamp(g, 0, 255);
   b = iclamp(b, 0, 255);
-  return HALO_PX((uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)));
+  const int B = kBayer4[sy & 3][sx & 3];
+  const int t = ((2 * B + 1) * 255) / 32;
+  int r5 = (r * 31 + t) / 255;
+  int g6 = (g * 63 + t) / 255;
+  int b5 = (b * 31 + t) / 255;
+  if (r5 > 31) r5 = 31;
+  if (g6 > 63) g6 = 63;
+  if (b5 > 31) b5 = 31;
+  return HALO_PX((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+}
+
+// Same 5-bit alpha blend as ui2_draw.h (for the controls-sheet fade rows).
+inline uint16_t blend565_a(uint16_t d, uint16_t s, int A) {
+  if (A <= 0) return d;
+  if (A >= 255) return s;
+  const int a = (A + 4) >> 3;
+  const int dr = (d >> 11) & 31, dg = (d >> 5) & 63, db = d & 31;
+  const int sr = (s >> 11) & 31, sg = (s >> 5) & 63, sb = s & 31;
+  int r = dr + (((sr - dr) * a + 16) >> 5);
+  int g = dg + (((sg - dg) * a + 16) >> 5);
+  int b = db + (((sb - db) * a + 16) >> 5);
+  if (r < 0) r = 0; else if (r > 31) r = 31;
+  if (g < 0) g = 0; else if (g > 63) g = 63;
+  if (b < 0) b = 0; else if (b > 31) b = 31;
+  return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 // ---------------------------------------------------------------------------
@@ -126,13 +148,14 @@ struct NowState {
 
   bool output_open = false;
   float output_anim = 0.0f;
-  int out_arm = 0;             // 0 none, 1..5 row, 20 cancel, 21 above
-  bool out_waiting = false;
+  int out_arm = 0;             // 0 none, 1..6 row, 20 cancel/footer, 21 above
+  bool out_working = false;    // a hui_output switch is in flight
   uint32_t out_wait_until_ms = 0;
-  int out_row_pending = -1;
-  int out_selected = 0;
+  int out_port_pending = 0;    // hui_port being switched to
+  int out_selected = 0;        // current option index when opened
   float out_spin_t = 0.0f;
   int out_spin_idx = 0;
+  char out_msg[64] = {0};      // failure reason words shown in the sheet header
 
   bool scrubbing = false;
   bool scrub_fine = false;
@@ -215,44 +238,32 @@ NowState &now_state(Ui2Page &page) {
 }
 
 // ---------------------------------------------------------------------------
-// 312 px exact-size Now Playing cover cache + per-song backdrop panels
+// 312 px exact-size Now Playing cover cache + per-song backdrop (UI3 7.1)
 // ---------------------------------------------------------------------------
 // Built once per song/art in update/enter/event, never in draw. Draw only blits
-// these cached RGB565 arrays band-clipped.
+// these cached RGB565 arrays band-clipped. The title glass, controls sheet and
+// key panel are neutral gradients drawn directly (no cover colour, no per-song
+// arrays). The shared 45 x 60 blur field lives in ui2_soft.* (16,200 B there).
 //
-// Static memory (bytes), round 13 layout:
+// Static memory (bytes), round 14 layout:
 //   g_np_px        312*312*2  = 194,688  sharp cover, exact size, 1:1 (drawn cropped)
-//   g_np_title_px  360*66*2   =  47,520  np_title      (y 32..97, 66 px panel)
-//   g_np_ctrl_px   360*92*2   =  66,240  np_controls   (y 388..479)
 //   g_np_side_px   2*24*290*2 =  27,840  sides + cover shadow (y 98..387)
-//   g_np_big_px    360*290*2  = 208,800  np_overlay (y 98..221) or np_cover_dark (y 98..387)
-//   g_np_soft/tmp  2*45*60*3  =  16,200  low-res mirrored blur field + scratch
-// Total module arrays 561,288 B; app kept pages + cover cache 1,819,392 B ->
-// 2,380,680 B = 2.271 MiB (< 2.5 MiB). The crop saves 2,112 B net vs round 12.
-const int kLowW = 45, kLowH = 60;
-
+//   g_np_big_px    360*290*2  = 208,800  lyrics dark (y 98..387) only
+// Total module arrays 431,328 B (was 561,288 B; title/ctrl 113,760 B gone).
 uint16_t g_np_px[kCoverSize * kCoverSize];
-uint16_t g_np_title_px[360 * kPanelH];
-uint16_t g_np_ctrl_px[360 * 92];
 uint16_t g_np_side_px[2][24 * kCoverH];
 uint16_t g_np_big_px[360 * kCoverH];
-uint8_t g_np_soft[kLowW * kLowH * 3];
-uint8_t g_np_soft_tmp[kLowW * kLowH * 3];
-uint8_t g_pow_lut[256];
-bool g_pow_lut_ready = false;
 
 bool g_np_valid = false;
 bool g_np_show_cover = false;
 uint32_t g_np_art = 0;
 int g_np_src_px = 0;
-uint32_t g_np_bg_top = kDefTop;
-uint32_t g_np_bg_bot = kDefBot;
 
-bool g_np_base_valid = false;
-bool g_np_panel_valid = false;
-bool g_np_panel_default = false;
-uint32_t g_np_panel_art = 0;
-int g_np_big_kind = 0;  // 0 none, 1 np_overlay rows 0..123, 2 np_cover_dark rows 0..289
+// Media (sides + lyrics dark) state built together with the shared soft field.
+bool g_np_media_valid = false;
+bool g_np_media_default = false;
+uint32_t g_np_media_art = 0;
+int g_np_big_kind = 0;  // 0 none, 2 lyrics dark (y 98..387)
 bool g_np_probe = true;
 
 // Round 11 cover request state. g_np_art is the desired art for the current
@@ -372,255 +383,10 @@ void np_wait_clear(uint8_t bits) {
   if (g_np_wait_mask == 0) g_np_wait_art = 0;
 }
 
-void compute_np_bg() {
-  uint64_t sr = 0, sg = 0, sb = 0;
-  int n = 0;
-  for (int y = kCoverSrcY0; y < kCoverSrcY0 + kCoverH; y += 8) {
-    for (int x = 0; x < kCoverSize; x += 8) {
-      int r, g, b;
-      unpack565(g_np_px[y * kCoverSize + x], r, g, b);
-      sr += (uint64_t)r;
-      sg += (uint64_t)g;
-      sb += (uint64_t)b;
-      n++;
-    }
-  }
-  if (n <= 0) {
-    g_np_bg_top = kDefTop;
-    g_np_bg_bot = kDefBot;
-    return;
-  }
-  int ar = (int)(sr / (uint64_t)n), ag = (int)(sg / (uint64_t)n), ab = (int)(sb / (uint64_t)n);
-  int tr = iclamp((int)((float)ar * 0.36f) + 14, 10, 108);
-  int tg = iclamp((int)((float)ag * 0.36f) + 14, 10, 108);
-  int tb = iclamp((int)((float)ab * 0.36f) + 14, 10, 108);
-  g_np_bg_top = ((uint32_t)tr << 16) | ((uint32_t)tg << 8) | (uint32_t)tb;
-  g_np_bg_bot = rgb_darken(g_np_bg_top, 0.58f);
-}
-
-void ensure_pow_lut() {
-  if (g_pow_lut_ready) return;
-  for (int i = 0; i < 256; i++) {
-    const float v = (float)i / 255.0f;
-    g_pow_lut[i] = (uint8_t)iclamp((int)lroundf(powf(v, 1.45f) * 255.0f), 0, 255);
-  }
-  g_pow_lut_ready = true;
-}
-
-// numpy "symmetric" mirror pad over the visible cover box at (24,98) inside 360x480.
-inline int mirror_idx(int v, int pad_lo, int n) {
-  if (v < pad_lo) return pad_lo - 1 - v;
-  const int u = v - pad_lo;
-  if (u < n) return u;
-  return n - 1 - (u - n);
-}
-
-inline int curve_byte(float v) {
-  v = fclampf(v, 0.0f, 1.0f);
-  const int idx = iclamp((int)lroundf(v * 255.0f), 0, 255);
-  return g_pow_lut[idx];
-}
-
-// Mirrored cover -> 45x60 average -> separable blur (sigma 15/8 = 1.875) ->
-// grey/mix ^1.45 curve -> scale so the 92nd percentile max lands <= 0.26.
-void build_soft_from_cover(const uint16_t *cover) {
-  static const int off[4] = {1, 3, 5, 7};
-  for (int ly = 0; ly < kLowH; ly++) {
-    for (int lx = 0; lx < kLowW; lx++) {
-      int sr = 0, sg = 0, sb = 0;
-      for (int oy = 0; oy < 4; oy++) {
-        // Mirror the visible 312 x 290 crop (screen y 98..387 = cover rows
-        // 11..300) around its box; the padded field is screen aligned.
-        const int cy = mirror_idx(ly * 8 + off[oy], kCoverY, kCoverH);
-        for (int ox = 0; ox < 4; ox++) {
-          const int cx = mirror_idx(lx * 8 + off[ox], kCoverX, kCoverSize);
-          const uint16_t c = cover[(kCoverSrcY0 + cy) * kCoverSize + cx];
-          const int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
-          sr += (r5 << 3) | (r5 >> 2);
-          sg += (g6 << 2) | (g6 >> 4);
-          sb += (b5 << 3) | (b5 >> 2);
-        }
-      }
-      uint8_t *p = g_np_soft + (ly * kLowW + lx) * 3;
-      p[0] = (uint8_t)((sr + 8) / 16);
-      p[1] = (uint8_t)((sg + 8) / 16);
-      p[2] = (uint8_t)((sb + 8) / 16);
-    }
-  }
-  static const int kw[13] = {5, 25, 90, 242, 494, 756, 872, 756, 494, 242, 90, 25, 5};
-  for (int ly = 0; ly < kLowH; ly++) {
-    for (int lx = 0; lx < kLowW; lx++) {
-      int ar = 0, ag = 0, ab = 0;
-      for (int k = -6; k <= 6; k++) {
-        const int xx = iclamp(lx + k, 0, kLowW - 1);
-        const uint8_t *s = g_np_soft + (ly * kLowW + xx) * 3;
-        const int w = kw[k + 6];
-        ar += (int)s[0] * w;
-        ag += (int)s[1] * w;
-        ab += (int)s[2] * w;
-      }
-      uint8_t *d = g_np_soft_tmp + (ly * kLowW + lx) * 3;
-      d[0] = (uint8_t)((ar + 2048) >> 12);
-      d[1] = (uint8_t)((ag + 2048) >> 12);
-      d[2] = (uint8_t)((ab + 2048) >> 12);
-    }
-  }
-  for (int ly = 0; ly < kLowH; ly++) {
-    for (int lx = 0; lx < kLowW; lx++) {
-      int ar = 0, ag = 0, ab = 0;
-      for (int k = -6; k <= 6; k++) {
-        const int yy = iclamp(ly + k, 0, kLowH - 1);
-        const uint8_t *s = g_np_soft_tmp + (yy * kLowW + lx) * 3;
-        const int w = kw[k + 6];
-        ar += (int)s[0] * w;
-        ag += (int)s[1] * w;
-        ab += (int)s[2] * w;
-      }
-      uint8_t *d = g_np_soft + (ly * kLowW + lx) * 3;
-      d[0] = (uint8_t)((ar + 2048) >> 12);
-      d[1] = (uint8_t)((ag + 2048) >> 12);
-      d[2] = (uint8_t)((ab + 2048) >> 12);
-    }
-  }
-  ensure_pow_lut();
-  int hist[256];
-  memset(hist, 0, sizeof(hist));
-  const int n = kLowW * kLowH;
-  for (int i = 0; i < n; i++) {
-    const float r = (float)g_np_soft[i * 3] / 255.0f;
-    const float g = (float)g_np_soft[i * 3 + 1] / 255.0f;
-    const float b = (float)g_np_soft[i * 3 + 2] / 255.0f;
-    const float grey = (r + g + b) * (1.0f / 3.0f);
-    const int rb = curve_byte(grey + (r - grey) * 1.1f);
-    const int gb = curve_byte(grey + (g - grey) * 1.1f);
-    const int bb = curve_byte(grey + (b - grey) * 1.1f);
-    g_np_soft_tmp[i * 3] = (uint8_t)rb;
-    g_np_soft_tmp[i * 3 + 1] = (uint8_t)gb;
-    g_np_soft_tmp[i * 3 + 2] = (uint8_t)bb;
-    int mx = rb > gb ? rb : gb;
-    if (bb > mx) mx = bb;
-    hist[mx]++;
-  }
-  const int rank = (int)(0.92f * (float)(n - 1));
-  int cum = 0, pv = 0;
-  for (int v = 0; v < 256; v++) {
-    cum += hist[v];
-    if (cum > rank) { pv = v; break; }
-  }
-  const float p92 = (float)pv / 255.0f;
-  const float scale = 0.26f / fmaxf(0.26f, p92 * 0.74f);
-  for (int i = 0; i < n * 3; i++) {
-    int v = (int)lroundf((float)g_np_soft_tmp[i] * scale);
-    g_np_soft[i] = (uint8_t)iclamp(v, 0, 255);
-  }
-}
-
-// Bilinear expansion of the 45x60 soft field (cell centres 8 px apart) to one
-// screen row 0..359. Only called while building cached panels, never in draw.
-void soft_row(int y, int *rr, int *gg, int *bb) {
-  const int fy = 32 * y - 112;
-  int y0, y1, wy;
-  if (fy <= 0) {
-    y0 = y1 = 0;
-    wy = 0;
-  } else {
-    y0 = fy >> 8;
-    if (y0 >= kLowH - 1) {
-      y0 = y1 = kLowH - 1;
-      wy = 0;
-    } else {
-      y1 = y0 + 1;
-      wy = fy & 255;
-    }
-  }
-  int tr[kLowW], tg[kLowW], tb[kLowW];
-  const uint8_t *p0 = g_np_soft + y0 * kLowW * 3;
-  const uint8_t *p1 = g_np_soft + y1 * kLowW * 3;
-  for (int lx = 0; lx < kLowW; lx++) {
-    const int r0 = p0[lx * 3], g0 = p0[lx * 3 + 1], b0 = p0[lx * 3 + 2];
-    const int r1 = p1[lx * 3], g1 = p1[lx * 3 + 1], b1 = p1[lx * 3 + 2];
-    tr[lx] = r0 + (((r1 - r0) * wy + 128) >> 8);
-    tg[lx] = g0 + (((g1 - g0) * wy + 128) >> 8);
-    tb[lx] = b0 + (((b1 - b0) * wy + 128) >> 8);
-  }
-  for (int x = 0; x < 360; x++) {
-    const int fx = 32 * x - 112;
-    int x0, x1, wx;
-    if (fx <= 0) {
-      x0 = x1 = 0;
-      wx = 0;
-    } else {
-      x0 = fx >> 8;
-      if (x0 >= kLowW - 1) {
-        x0 = x1 = kLowW - 1;
-        wx = 0;
-      } else {
-        x1 = x0 + 1;
-        wx = fx & 255;
-      }
-    }
-    const int r0 = tr[x0], g0 = tg[x0], b0 = tb[x0];
-    rr[x] = r0 + (((tr[x1] - r0) * wx + 128) >> 8);
-    gg[x] = g0 + (((tg[x1] - g0) * wx + 128) >> 8);
-    bb[x] = b0 + (((tb[x1] - b0) * wx + 128) >> 8);
-  }
-}
-
-void build_title_panel() {
-  int rr[360], gg[360], bb[360];
-  for (int y = kPanelY0; y <= kPanelY1; y++) {
-    soft_row(y, rr, gg, bb);
-    int aq;
-    if (y == kPanelY0) {
-      aq = 75;  // 0.16 top + 0.16 line = 0.2944 white
-    } else {
-      // Same 0.16 top veil as before, spread over the 66 px panel.
-      float a = 0.16f * (1.0f - (float)(y - kPanelY0) / (0.6f * (float)kPanelH));
-      if (a < 0.0f) a = 0.0f;
-      aq = (int)lroundf(a * 256.0f);
-    }
-    uint16_t *d = g_np_title_px + (y - kPanelY0) * 360;
-    for (int x = 0; x < 360; x++) {
-      int r = rr[x], g = gg[x], b = bb[x];
-      r += ((255 - r) * aq + 128) >> 8;
-      g += ((255 - g) * aq + 128) >> 8;
-      b += ((255 - b) * aq + 128) >> 8;
-      d[x] = pack565(r, g, b);
-    }
-  }
-}
-
-void build_ctrl_panel() {
-  int rr[360], gg[360], bb[360];
-  for (int y = 388; y < 480; y++) {
-    soft_row(y, rr, gg, bb);
-    int ds, aq = 0;
-    if (y == 388) {
-      ds = 115;  // 0.45 (55% black line)
-    } else {
-      const float t = (float)(y - 388) / 92.0f;
-      const float sm = t * t * (3.0f - 2.0f * t);
-      ds = (int)lroundf((1.0f - 0.22f * sm) * 256.0f);
-      float a = 0.15f * (1.0f - (float)(y - 389) / 54.6f);
-      if (a < 0.0f) a = 0.0f;
-      float lit = a;
-      if (y == 389) lit = 1.0f - (1.0f - a) * (1.0f - 0.20f);
-      aq = (int)lroundf(lit * 256.0f);
-    }
-    uint16_t *d = g_np_ctrl_px + (y - 388) * 360;
-    for (int x = 0; x < 360; x++) {
-      int r = (rr[x] * ds + 128) >> 8;
-      int g = (gg[x] * ds + 128) >> 8;
-      int b = (bb[x] * ds + 128) >> 8;
-      r += ((255 - r) * aq + 128) >> 8;
-      g += ((255 - g) * aq + 128) >> 8;
-      b += ((255 - b) * aq + 128) >> 8;
-      d[x] = pack565(r, g, b);
-    }
-  }
-}
-
+// Side strips (x0..23 and x336..359, y98..387) from the shared soft field with
+// the soft cover shadow (same falloff as before). Built once per song/art.
 void build_side_panels() {
+  const uint8_t *fld = ui2_soft_current_field();
   int fac[25];
   for (int d = 1; d <= 24; d++) {
     const float a = 0.62f * expf(-(float)d / 5.5f);
@@ -629,64 +395,48 @@ void build_side_panels() {
   }
   int rr[360], gg[360], bb[360];
   for (int y = kCoverY; y < kCoverY + kCoverH; y++) {
-    soft_row(y, rr, gg, bb);
+    ui2_soft_row(fld, y, rr, gg, bb);
     const int dy = (y - kCoverY) * 24;
     for (int ix = 0; ix < 24; ix++) {
       const int fl = fac[24 - ix];
       int r = (rr[ix] * fl + 128) >> 8;
       int g = (gg[ix] * fl + 128) >> 8;
       int b = (bb[ix] * fl + 128) >> 8;
-      g_np_side_px[0][dy + ix] = pack565(r, g, b);
+      g_np_side_px[0][dy + ix] = pack565_dither(r, g, b, ix, y);
       const int fr = fac[ix + 1];
       r = (rr[336 + ix] * fr + 128) >> 8;
       g = (gg[336 + ix] * fr + 128) >> 8;
       b = (bb[336 + ix] * fr + 128) >> 8;
-      g_np_side_px[1][dy + ix] = pack565(r, g, b);
+      g_np_side_px[1][dy + ix] = pack565_dither(r, g, b, 336 + ix, y);
     }
   }
 }
 
-void build_overlay_panel() {
-  int rr[360], gg[360], bb[360];
-  for (int y = kControlsY0; y < kControlsY1; y++) {
-    soft_row(y, rr, gg, bb);
-    int aq;
-    if (y == kControlsY1 - 1) {
-      aq = 61;  // 0.24 white foot line
-    } else {
-      float a = 0.10f * (1.0f - (float)(y - kControlsY0) / 74.4f);
-      if (a < 0.0f) a = 0.0f;
-      aq = (int)lroundf(a * 256.0f);
-    }
-    uint16_t *d = g_np_big_px + (y - kControlsY0) * 360;
-    for (int x = 0; x < 360; x++) {
-      int r = (rr[x] + 1) >> 1, g = (gg[x] + 1) >> 1, b = (bb[x] + 1) >> 1;
-      r += ((255 - r) * aq + 128) >> 8;
-      g += ((255 - g) * aq + 128) >> 8;
-      b += ((255 - b) * aq + 128) >> 8;
-      d[x] = pack565(r, g, b);
-    }
-  }
-}
-
+// Lyrics dark: shared soft field * 0.62 over the whole cover region.
 void build_dark_panel() {
+  const uint8_t *fld = ui2_soft_current_field();
   int rr[360], gg[360], bb[360];
   for (int y = kCoverY; y < kCoverY + kCoverH; y++) {
-    soft_row(y, rr, gg, bb);
+    ui2_soft_row(fld, y, rr, gg, bb);
     uint16_t *d = g_np_big_px + (y - kCoverY) * 360;
     for (int x = 0; x < 360; x++) {
-      d[x] = pack565((rr[x] * 158 + 127) / 255, (gg[x] * 158 + 127) / 255,
-                     (bb[x] * 158 + 127) / 255);
+      d[x] = pack565_dither((rr[x] * 158 + 127) / 255, (gg[x] * 158 + 127) / 255,
+                            (bb[x] * 158 + 127) / 255, x, y);
     }
   }
 }
 
-void build_base_panels(const uint16_t *cover) {
-  build_soft_from_cover(cover);
-  build_title_panel();
-  build_ctrl_panel();
+// Build the shared soft field from a full square cover (312 here) and the side
+// strips that depend on it. Default record media is stored under art 0 so the
+// lock page never sees the default colours as the song's own field.
+bool build_np_media(uint32_t art, bool is_default, const uint16_t *cover, int px) {
+  if (!ui2_soft_build(is_default ? 0u : art, cover, px)) return false;
   build_side_panels();
   g_np_big_kind = 0;
+  g_np_media_valid = true;
+  g_np_media_default = is_default;
+  g_np_media_art = art;
+  return true;
 }
 
 bool decode_default_cover() {
@@ -710,48 +460,40 @@ bool decode_default_cover() {
   return true;
 }
 
-bool ensure_default_panels(uint32_t art_key) {
-  if (g_np_base_valid && g_np_panel_default && g_np_panel_art == art_key) return false;
+// Default record placeholder media (art key tracks which song waits on it).
+// The shared soft field is built under art 0 so the lock page never mistakes
+// the default record for the song's own cover.
+bool ensure_default_media(uint32_t art_key) {
+  if (g_np_media_valid && g_np_media_default && g_np_media_art == art_key) return false;
   if (!decode_default_cover()) {
-    g_np_base_valid = false;
-    g_np_panel_valid = false;
-    g_np_panel_default = false;
+    g_np_media_valid = false;
+    g_np_media_default = false;
     g_np_big_kind = 0;
     return false;
   }
-  compute_np_bg();
-  build_base_panels(g_np_px);
-  g_np_base_valid = true;
-  g_np_panel_valid = true;
-  g_np_panel_default = true;
-  g_np_panel_art = art_key;
+  build_np_media(art_key, true, g_np_px, kCoverSize);
   return true;
 }
 
-bool ensure_np_big(int want) {
-  if (!g_np_base_valid) return false;
-  if (g_np_big_kind == want) return false;
-  if (want == 1) build_overlay_panel();
-  else if (want == 2) build_dark_panel();
-  else return false;
-  g_np_big_kind = want;
+// Lyrics dark panel built once per media/art from the shared soft field.
+bool ensure_np_dark() {
+  if (!g_np_media_valid) return false;
+  if (g_np_big_kind == 2) return false;
+  if (!ui2_soft_current_field()) return false;
+  build_dark_panel();
+  g_np_big_kind = 2;
   return true;
 }
 
-// Store a fetched cover (312 exact, or 240/360 stretched once) and rebuild its
-// backdrop panels. 312 always replaces 240/360; lower sizes never downgrade an
-// already displayed cover for the same art.
+// Store a fetched cover (312 exact, or 240/360 stretched once) and rebuild the
+// shared field and side strips. 312 always replaces 240/360; lower sizes never
+// downgrade an already displayed cover for the same art.
 void np_store_cover(uint32_t art, int kind, const uint16_t *src, bool &changed) {
   np_clear_fail(art, 0);
   if (g_np_valid && g_np_show_cover && g_np_disp_art == art) {
     if (g_np_src_px == 312 || kind != 312) {
-      if (!(g_np_base_valid && !g_np_panel_default && g_np_panel_art == art)) {
-        build_base_panels(g_np_px);
-        g_np_base_valid = true;
-        g_np_panel_valid = true;
-        g_np_panel_default = false;
-        g_np_panel_art = art;
-        changed = true;
+      if (!(g_np_media_valid && !g_np_media_default && g_np_media_art == art)) {
+        if (build_np_media(art, false, g_np_px, kCoverSize)) changed = true;
       }
       return;
     }
@@ -773,17 +515,12 @@ void np_store_cover(uint32_t art, int kind, const uint16_t *src, bool &changed) 
   g_np_valid = true;
   g_np_show_cover = true;
   g_np_disp_art = art;
-  compute_np_bg();
-  build_base_panels(g_np_px);
-  g_np_base_valid = true;
-  g_np_panel_valid = true;
-  g_np_panel_default = false;
-  g_np_panel_art = art;
+  build_np_media(art, false, g_np_px, kCoverSize);
   changed = true;
 }
 
 // Still waiting for art: keep a displayed old cover up if there is one,
-// otherwise show the default-record placeholder panels.
+// otherwise show the default-record placeholder media.
 void np_wait_placeholder(uint32_t art, bool old_cover_up, bool &changed) {
   if (old_cover_up) return;
   const bool had = g_np_valid || g_np_show_cover || g_np_disp_art != 0;
@@ -791,7 +528,7 @@ void np_wait_placeholder(uint32_t art, bool old_cover_up, bool &changed) {
   g_np_show_cover = false;
   g_np_disp_art = 0;
   if (had) changed = true;
-  if (ensure_default_panels(art)) changed = true;
+  if (ensure_default_media(art)) changed = true;
 }
 
 // No size available any more: drop a stale cover and use the default record.
@@ -801,7 +538,7 @@ void np_fail_to_default(uint32_t art, bool &changed) {
   g_np_show_cover = false;
   g_np_disp_art = 0;
   if (had) changed = true;
-  if (ensure_default_panels(art)) changed = true;
+  if (ensure_default_media(art)) changed = true;
 }
 
 // Build the 312 x 312 cover and its backdrop panels once per song/art from the
@@ -819,22 +556,20 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   // build the default-record panels (now_playing_no_cover) instead of clearing.
   if (!app.has_track && !no_cover_forced) {
     const bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
-                     g_np_base_valid || g_np_panel_valid || g_np_big_kind != 0 ||
-                     g_np_bg_top != kDefTop || g_np_bg_bot != kDefBot || g_np_wait_mask != 0;
+                     g_np_media_valid || g_np_big_kind != 0 || g_np_wait_mask != 0 ||
+                     ui2_soft_art() != 0;
     g_np_valid = false;
     g_np_show_cover = false;
     g_np_art = 0;
     g_np_disp_art = 0;
     g_np_src_px = 0;
-    g_np_base_valid = false;
-    g_np_panel_valid = false;
-    g_np_panel_default = false;
-    g_np_panel_art = 0;
+    g_np_media_valid = false;
+    g_np_media_default = false;
+    g_np_media_art = 0;
     g_np_big_kind = 0;
-    g_np_bg_top = kDefTop;
-    g_np_bg_bot = kDefBot;
     g_np_wait_art = 0;
     g_np_wait_mask = 0;
+    ui2_soft_clear();
     np_clear_all_ready();
     g_np_probe = true;
     return had;
@@ -842,7 +577,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   const uint32_t art = (no_cover_forced || !app.has_track) ? 0 : app.tr.art;
   if (art == 0) {
     bool had = g_np_valid || g_np_show_cover || g_np_art != 0 || g_np_disp_art != 0 ||
-               (g_np_base_valid && !g_np_panel_default) || g_np_wait_mask != 0;
+               (g_np_media_valid && !g_np_media_default) || g_np_wait_mask != 0;
     g_np_valid = false;
     g_np_show_cover = false;
     g_np_art = 0;
@@ -851,7 +586,7 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
     g_np_wait_art = 0;
     g_np_wait_mask = 0;
     np_clear_all_ready();
-    if (ensure_default_panels(0)) had = true;
+    if (ensure_default_media(0)) had = true;
     g_np_probe = false;
     return had;
   }
@@ -893,11 +628,11 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
     }
   }
   if (!g_np_probe) {
-    if (g_np_valid && g_np_show_cover && g_np_disp_art == art && g_np_base_valid &&
-        !g_np_panel_default && g_np_panel_art == art)
+    if (g_np_valid && g_np_show_cover && g_np_disp_art == art && g_np_media_valid &&
+        !g_np_media_default && g_np_media_art == art)
       return changed;
-    if (!g_np_valid && !g_np_show_cover && g_np_base_valid && g_np_panel_default &&
-        g_np_panel_art == art)
+    if (!g_np_valid && !g_np_show_cover && g_np_media_valid && g_np_media_default &&
+        g_np_media_art == art)
       return changed;
     g_np_probe = true;
   }
@@ -1038,15 +773,6 @@ bool ensure_np_cover(Ui2App &app, bool no_cover_forced) {
   return changed;
 }
 
-inline uint16_t blend565_mix(uint16_t d, uint16_t s, int A) {
-  const uint32_t a = (uint32_t)(A + 4) >> 3;
-  const uint32_t M = 0x07E0F81Fu;
-  uint32_t dd = ((uint32_t)d | ((uint32_t)d << 16)) & M;
-  const uint32_t ss = ((uint32_t)s | ((uint32_t)s << 16)) & M;
-  const uint32_t t = (((dd << 5) + (ss - dd) * a + 0x02008010u) >> 5) & M;
-  return (uint16_t)(t | (t >> 16));
-}
-
 // Band-clipped raw RGB565 copy (native host order; HALO_PX is identity).
 void blit565_band(const uint16_t *src, int sw, int sh, int dx, int dy, int clip_y0, int clip_y1) {
   if (!src || sw <= 0 || sh <= 0) return;
@@ -1059,27 +785,6 @@ void blit565_band(const uint16_t *src, int sw, int sh, int dx, int dy, int clip_
     const uint16_t *srow = src + (size_t)(y - dy) * sw + (x0 - dx);
     uint16_t *drow = halo_row(y);
     for (int x = x0; x <= x1; x++) drow[x] = srow[x - x0];
-  }
-}
-
-// Same, with a global opacity 0..255 for the controls-overlay fade.
-void blit565_band_a(const uint16_t *src, int sw, int sh, int dx, int dy, int clip_y0, int clip_y1,
-                    int alpha) {
-  if (alpha <= 0) return;
-  if (alpha >= 255) {
-    blit565_band(src, sw, sh, dx, dy, clip_y0, clip_y1);
-    return;
-  }
-  if (!src || sw <= 0 || sh <= 0) return;
-  const int y0 = imax(hb.y, imax(clip_y0, dy));
-  const int y1 = imin(hb.y + hb.rows - 1, imin(clip_y1, dy + sh - 1));
-  const int x0 = imax(hb.x0, imax(0, dx));
-  const int x1 = imin(hb.x1, imin(HALO_W - 1, dx + sw - 1));
-  if (y0 > y1 || x0 > x1) return;
-  for (int y = y0; y <= y1; y++) {
-    const uint16_t *srow = src + (size_t)(y - dy) * sw + (x0 - dx);
-    uint16_t *drow = halo_row(y);
-    for (int x = x0; x <= x1; x++) drow[x] = blend565_mix(drow[x], srow[x - x0], alpha);
   }
 }
 
@@ -1287,29 +992,78 @@ void np_sync_marquee(const Ui2App &app, NowState &st, bool finger_down, float dt
 // ---------------------------------------------------------------------------
 // Shared drawing helpers
 // ---------------------------------------------------------------------------
-void draw_title_panel_colors(bool with_cover, int y0 = kPanelY0, int y1 = kPanelY1) {
-  const uint32_t top = with_cover ? g_np_bg_top : kDefTop;
-  ui2_gradient_v(0, y0, 359, y1, rgb_lighten(top, 0.16f), top);
-  ui2_fill_alpha(0, y0, 359, y0, 0xFFFFFF, 41);
+struct VStop {
+  int y;
+  uint32_t rgb;
+};
+
+// Piecewise-linear vertical colour stops (UI3 7.1 exact scratch numbers), one
+// whole screen row at a time, clipped to the current Halo band. alpha < 255
+// blends the row over what is already there (controls sheet fade).
+void draw_vstops_a(int x0, int x1, int y0, int y1, const VStop *stops, int n, int alpha) {
+  if (!stops || n <= 0 || alpha <= 0) return;
+  const int by0 = imax(hb.y, imax(y0, 0));
+  const int by1 = imin(hb.y + hb.rows - 1, imin(y1, HALO_H - 1));
+  const int bx0 = imax(hb.x0, imax(x0, 0));
+  const int bx1 = imin(hb.x1, imin(x1, HALO_W - 1));
+  if (by0 > by1 || bx0 > bx1) return;
+  for (int y = by0; y <= by1; y++) {
+    uint32_t rgb;
+    if (y <= stops[0].y) {
+      rgb = stops[0].rgb;
+    } else if (y >= stops[n - 1].y) {
+      rgb = stops[n - 1].rgb;
+    } else {
+      rgb = stops[n - 1].rgb;
+      for (int i = 0; i + 1 < n; i++) {
+        if (y >= stops[i].y && y <= stops[i + 1].y) {
+          if (stops[i + 1].y == stops[i].y) {
+            rgb = stops[i].rgb;
+          } else {
+            const float t = (float)(y - stops[i].y) / (float)(stops[i + 1].y - stops[i].y);
+            rgb = rgb_mix(stops[i].rgb, stops[i + 1].rgb, t);
+          }
+          break;
+        }
+      }
+    }
+    const int r = (int)((rgb >> 16) & 255u);
+    const int g = (int)((rgb >> 8) & 255u);
+    const int b = (int)(rgb & 255u);
+    // Ordered dither repeats every 4 screen columns; phase comes from screen x.
+    uint16_t col[4];
+    for (int i = 0; i < 4; i++) col[i] = pack565_dither(r, g, b, i, y);
+    uint16_t *row = halo_row(y);
+    if (alpha >= 255) {
+      for (int x = bx0; x <= bx1; x++) row[x] = col[x & 3];
+    } else {
+      for (int x = bx0; x <= bx1; x++) row[x] = blend565_a(row[x], col[x & 3], alpha);
+    }
+  }
 }
 
-void draw_np_mid_colors(bool with_cover) {
-  const uint32_t top = with_cover ? g_np_bg_top : kDefTop;
-  const uint32_t bot = with_cover ? g_np_bg_bot : kDefBot;
-  ui2_gradient_v(0, kCoverY, 359, kCoverY + kCoverH - 1, top, bot);
+// Neutral glass title panel (UI3 7.1): y32 line 3F3F3F, y33..97 343434 -> 2A2A2A.
+// Queue / Song Info headers use the same stops clipped to y32..75.
+const VStop kTitleStops[3] = {{32, 0x3F3F3Fu}, {33, 0x343434u}, {97, 0x2A2A2Au}};
+void draw_np_title_glass(int y0 = 32, int y1 = 97) {
+  draw_vstops_a(0, 359, y0, y1, kTitleStops, 3, 255);
 }
 
-void draw_np_bottom_colors(bool with_cover) {
-  const uint32_t bot = with_cover ? g_np_bg_bot : kDefBot;
-  ui2_fill(0, 388, 359, 388, rgb_darken(bot, 0.55f));
-  ui2_fill_alpha(0, 389, 359, 389, 0xFFFFFF, 51);
-  ui2_gradient_v(0, 390, 359, 479, rgb_lighten(bot, 0.15f), bot);
+// Neutral key panel (UI3 7.1): 388 4B4B4B, 389 3F3F3F -> 408 333333 ->
+// 439 2C2C2C, 440..479 flat 272727, plus grooves at x119 and x240 y392..436.
+const VStop kKeyStops[6] = {{388, 0x4B4B4Bu}, {389, 0x3F3F3Fu}, {408, 0x333333u},
+                            {439, 0x2C2C2Cu}, {440, 0x272727u}, {479, 0x272727u}};
+void draw_np_key_panel() {
+  draw_vstops_a(0, 359, 388, 479, kKeyStops, 6, 255);
+  if (!band_hits(392, 436)) return;
+  static const int kGrooves[2] = {119, 240};
+  for (int i = 0; i < 2; i++) {
+    const int gx = kGrooves[i];
+    ui2_fill(gx, 392, gx, 436, 0x171717u);
+    ui2_fill(gx + 1, 392, gx + 1, 436, 0x3A3A3Au);
+  }
 }
 
-void draw_cover_shadow_legacy() {
-  ui2_fill_alpha(19, kCoverY + 2, 23, kCoverY + kCoverH - 3, 0x000000, 90);
-  ui2_fill_alpha(336, kCoverY + 2, 340, kCoverY + kCoverH - 3, 0x000000, 90);
-}
 // Draw the 312 cover cropped to its visible 312 x 290 rows (11..300) at 24,98.
 void draw_np_cover(Ui2App &app, bool with_cover) {
   (void)app;
@@ -1341,12 +1095,7 @@ void draw_cover64(Ui2App &app, uint32_t art, int x, int y) {
 
 void draw_scrubber_alpha(float frac, int alpha) {
   if (alpha <= 0) return;
-  Ui2Slider s = ui2_slider_scrub();
-  s.y += kControlsShiftY;  // controls sheet starts at y98, not y76
-  const Ui2SliderGeom g = ui2_slider_geom(s, frac);
-  if (s.track) ui2_nine_a(s.track, s.x, s.y, s.w, s.h, alpha);
-  if (s.fill && g.fill_w > 0) ui2_nine_a(s.fill, s.x, s.y, g.fill_w, s.h, alpha);
-  if (s.knob_w > 0) ui2_pic_draw_name_a(s.knob_w >= 38 ? "knob" : "knob_small", g.knob_x, g.knob_y, alpha);
+  ui2_slider_draw_a(ui2_slider_scrub(), frac, alpha);
 }
 
 bool make_time_strings(const Ui2App &app, const NowState &st, char *elapsed, size_t ne,
@@ -1369,40 +1118,59 @@ bool make_time_strings(const Ui2App &app, const NowState &st, char *elapsed, siz
 }
 
 // ---------------------------------------------------------------------------
-// Output sheet options
+// Output sheet options (UI3 7.2): built from the app snapshot only
 // ---------------------------------------------------------------------------
 struct OutOption {
   char label[40];
-  bool available;
+  hui_port port;      // port switched to (unless nav_bt)
+  bool nav_bt;        // Bluetooth on/not connected: opens the Bluetooth page
+  bool current;       // tick: the output in use (app.pb.port)
 };
 
-int output_options(const Ui2App &app, OutOption out[5]) {
-  copy_str_local(out[0].label, sizeof(out[0].label), "Headphones");
-  out[0].available = true;
-  copy_str_local(out[1].label, sizeof(out[1].label), "Balanced 2.5 mm");
-  out[1].available = app.caps.balanced || (app.services.jacks & HUI_JACK_BALANCED) != 0;
-  copy_str_local(out[2].label, sizeof(out[2].label), "Line Out");
-  out[2].available = app.caps.lineout || (app.services.jacks & HUI_JACK_LINEOUT) != 0;
-  copy_str_local(out[3].label, sizeof(out[3].label), "USB DAC");
-  out[3].available = app.caps.usb_dac || (app.services.jacks & HUI_JACK_USB_DAC) != 0;
-  if (app.services.bt_name[0])
-    copy_str_local(out[4].label, sizeof(out[4].label), app.services.bt_name);
-  else
-    copy_str_local(out[4].label, sizeof(out[4].label), "Night Drive");
-  out[4].available = app.caps.bt != 0;
-  return 5;
+bool out_bt_on(const Ui2App &app) {
+  return app.bt_setting_on ||
+         (app.services.bt != HUI_LINK_OFF && app.services.bt != HUI_LINK_UNAVAILABLE);
 }
 
-int port_to_option(hui_port p) {
-  switch (p) {
-    case HUI_PORT_BALANCED: return 1;
-    case HUI_PORT_LINEOUT: return 2;
-    case HUI_PORT_USB_DAC: return 3;
-    case HUI_PORT_BLUETOOTH: return 4;
-    case HUI_PORT_HEADPHONE:
-    default: return 0;
+int out_build_options(const Ui2App &app, OutOption out[6]) {
+  int n = 0;
+  auto add = [&](const char *label, hui_port port, bool nav, bool cur) {
+    if (n >= 6) return;
+    copy_str_local(out[n].label, sizeof(out[n].label), label);
+    out[n].port = port;
+    out[n].nav_bt = nav;
+    out[n].current = cur;
+    n++;
+  };
+  const hui_port cur = app.pb.port;
+  add("Headphones", HUI_PORT_HEADPHONE, false,
+      cur == HUI_PORT_HEADPHONE || cur == HUI_PORT_OFF);
+  const uint8_t jacks = app.services.jacks;
+  if (jacks & HUI_JACK_BALANCED) add("Balanced 2.5 mm", HUI_PORT_BALANCED, false, cur == HUI_PORT_BALANCED);
+  if (jacks & HUI_JACK_LINEOUT) add("Line Out", HUI_PORT_LINEOUT, false, cur == HUI_PORT_LINEOUT);
+  if (jacks & HUI_JACK_SPDIF) add("S/PDIF", HUI_PORT_SPDIF, false, cur == HUI_PORT_SPDIF);
+  if (jacks & HUI_JACK_USB_DAC) add("USB DAC", HUI_PORT_USB_DAC, false, cur == HUI_PORT_USB_DAC);
+  const bool bt_connected = app.services.bt == HUI_LINK_CONNECTED;
+  if (bt_connected) {
+    const char *nm = app.services.bt_name[0] ? app.services.bt_name : "Bluetooth";
+    add(nm, HUI_PORT_BLUETOOTH, false, cur == HUI_PORT_BLUETOOTH);
+  } else if (out_bt_on(app)) {
+    add("Bluetooth", HUI_PORT_BLUETOOTH, true, false);
   }
+  return n;
 }
+
+int out_current_index(const Ui2App &app, const OutOption *opts, int n) {
+  for (int i = 0; i < n; i++)
+    if (opts[i].current) return i;
+  (void)app;
+  return 0;
+}
+
+// Output sheet layout shared by draw and touch: round 13 sheets rows (44 px
+// header, 56 px per row, 64 px footer with Cancel), dynamic row count.
+int out_sheet_height(int n) { return 44 + 56 * n + 64; }
+int out_sheet_y0(int n) { return 480 - out_sheet_height(n); }
 
 // ---------------------------------------------------------------------------
 // Queue summary and list sync
@@ -1502,12 +1270,7 @@ void draw_queue_toolbar(const NowState &st) {
 }
 
 void draw_queue_header(const NowState &st) {
-  if (g_np_base_valid) {
-    // Queue header keeps its 44 px panel (rows 32..75 of the 66 px NP glass).
-    blit565_band(g_np_title_px, 360, kPanelH, 0, 32, 32, 75);
-  } else {
-    draw_title_panel_colors(false, 32, 75);
-  }
+  draw_np_title_glass(32, 75);
   if (band_hits(28, 65))
     ui2_text_style(UI2_TS_NP_TITLE, "Queue", 180, kTitleBase, 1, 348);
   if (band_hits(49, 83)) {
@@ -1843,7 +1606,7 @@ void draw_info_page(const Ui2App &app, Ui2Page &page, NowState &st) {
     else
       ui2_text_style(UI2_TS_ROW_DARK, l.text, 16, by, 0, 328);
   }
-  if (band_hits(32, 75)) draw_title_panel_colors(false, 32, 75);
+  if (band_hits(32, 75)) draw_np_title_glass(32, 75);
   if (band_hits(28, 65))
     ui2_text_style(UI2_TS_NP_TITLE, "Song Info", 180, kTitleBase, 1, 348);
   if (band_hits(49, 83)) {
@@ -2008,33 +1771,26 @@ void draw_lyrics_text(Ui2App &app, NowState &st) {
 void draw_controls_overlay(const Ui2App &app, NowState &st) {
   const float a = fclampf(st.controls_anim, 0.0f, 1.0f);
   if (a <= 0.0f) return;
-  const int alpha = fclampf(a, 0.0f, 1.0f) >= 1.0f ? 255 : (int)lroundf(a * 255.0f);
-  // np_overlay: blurred cover x0.50 + glass, now y98..221 (below the 66 px
-  // title panel, same 124 px height as the round 12 y76..199 sheet).
-  if (band_hits(kControlsY0, kControlsY1 - 1)) {
-    if (g_np_base_valid && g_np_big_kind == 1) {
-      blit565_band_a(g_np_big_px, 360, kControlsY1 - kControlsY0, 0, kControlsY0, kControlsY0,
-                     kControlsY1 - 1, alpha);
-    } else {
-      ui2_fill_alpha(0, kControlsY0, 359, kControlsY1 - 1, 0x0A0C0E, (int)lroundf(158.0f * a));
-      ui2_fill_alpha(0, kControlsY0, 359, kControlsY0 + 18, 0xFFFFFF, (int)lroundf(26.0f * a));
-      ui2_fill_alpha(0, kControlsY1 - 1, 359, kControlsY1 - 1, 0xFFFFFF, (int)lroundf(61.0f * a));
-    }
-  }
+  const int alpha = a >= 1.0f ? 255 : (int)lroundf(a * 255.0f);
+  // Neutral sheet over the cover (UI3 7.1): y98..205 gradient 2A2A2A,
+  // 232323 at y158, 1C1C1C at y205; no cover colour or blur.
+  static const VStop kCtrlStops[4] = {{98, 0x2A2A2Au}, {99, 0x2A2A2Au}, {158, 0x232323u},
+                                      {205, 0x1C1C1Cu}};
+  if (band_hits(kControlsY0, kControlsY1 - 1))
+    draw_vstops_a(0, 359, kControlsY0, kControlsY1 - 1, kCtrlStops, 4, alpha);
   if (band_hits(kControlsY1, kControlsY1 + 5))
     ui2_tile_pic("bar_shadow", 0, kControlsY1, 360, 6);
 
   const bool live = np_live_on(app);
-  const int top_base = kControlsY0 + 20;   // 118
-  const int time_base = kControlsY0 + 52;  // 150
-  if (band_hits(kControlsY0 + 2, kControlsY0 + 32)) {
+  const int time_base = 118;
+  if (band_hits(100, 122)) {
     if (live) {
       char line[80];
       if (app.live.kind != HUI_LIVE_NONE && app.live.format[0])
         copy_str_local(line, sizeof(line), app.live.format);
       else
         copy_str_local(line, sizeof(line), np_live_playing(app) ? "Playing" : "Paused");
-      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, top_base, 1, 348, a);
+      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, time_base, 1, 320, a);
     } else {
       char line[32];
       int idx = app.pb.index >= 0 ? app.pb.index + 1 : 0;
@@ -2042,12 +1798,12 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
       if (count > 0 && idx < 1) idx = 1;
       if (idx > count) idx = count;
       snprintf(line, sizeof(line), "%d of %d", idx, count);
-      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, top_base, 1, 348, a);
+      ui2_text_style_a(UI2_TS_NP_TIME, line, 180, time_base, 1, 160, a);
     }
   }
 
-  const bool time_hit = band_hits(kControlsY0 + 34, kControlsY0 + 64);
-  const bool scrub_hit = band_hits(kControlsY0 + 29, kControlsY0 + 69);
+  const bool time_hit = band_hits(100, 122);
+  const bool scrub_hit = band_hits(120, 148);
   if (live) {
     // External source: time only when the source provides position/duration;
     // scrubber only when can_seek and a duration is known.
@@ -2065,13 +1821,13 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
       if (time_hit && have_pos) {
         char elapsed[16], remaining[16];
         ui2_fmt_time(elapsed, (int)(pos_ms / 1000), false);
-        ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 58, time_base, 2, 58, a);
+        ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 15, time_base, 0, 60, a);
         if (have_dur) {
           int esec = (int)(pos_ms / 1000);
           int dsec = (int)(dur_ms / 1000);
           if (esec > dsec) esec = dsec;
           ui2_fmt_time(remaining, dsec - esec, true);
-          ui2_text_style_a(UI2_TS_NP_TIME, remaining, 302, time_base, 0, 58, a);
+          ui2_text_style_a(UI2_TS_NP_TIME, remaining, 345, time_base, 2, 60, a);
         }
       }
       if (scrub_hit && can_seek) draw_scrubber_alpha(frac, alpha);
@@ -2081,14 +1837,14 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
     float frac = 0.0f;
     make_time_strings(app, st, elapsed, sizeof(elapsed), remaining, sizeof(remaining), &frac);
     if (time_hit) {
-      ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 58, time_base, 2, 58, a);
-      ui2_text_style_a(UI2_TS_NP_TIME, remaining, 302, time_base, 0, 58, a);
+      ui2_text_style_a(UI2_TS_NP_TIME, elapsed, 15, time_base, 0, 60, a);
+      ui2_text_style_a(UI2_TS_NP_TIME, remaining, 345, time_base, 2, 60, a);
     }
     if (scrub_hit) draw_scrubber_alpha(frac, alpha);
   }
 
-  // Repeat/shuffle/favourite/lyrics/queue do not apply to an external source.
-  if (!live && band_hits(kControlsY0 + 72, kControlsY0 + 120)) {
+  // Five signs: centres 36 + 72 i, y 178, 40 x 40 pictures at (16 + 72 i, 158).
+  if (!live && band_hits(154, 205)) {
     const bool one_repeat = app.pb.repeat == HUI_REPEAT_ONE;
     const char *icon = "sym_repeat";
     if (one_repeat)
@@ -2103,9 +1859,9 @@ void draw_controls_overlay(const Ui2App &app, NowState &st) {
     icons[4] = "sym_list";
     for (int i = 0; i < 5; i++) {
       const int x = 16 + 72 * i;
-      const int cx = x + 20, cy = kControlsY0 + 76 + 20;
+      const int cx = 36 + 72 * i, cy = 178;
       if (st.controls_arm == i + 1) halo_circle((float)cx, (float)cy, 24.0f, 0xFFFFFF, 0.14f * a);
-      ui2_pic_draw_name_a(icons[i], x, kControlsY0 + 76, alpha);
+      ui2_pic_draw_name_a(icons[i], x, 158, alpha);
     }
   }
 }
@@ -2129,33 +1885,39 @@ void draw_transport(const Ui2App &app, const NowState &st) {
 
 void draw_volume_row(Ui2App &app, NowState &st) {
   const bool fixed = app.pb.volume_fixed != 0;
-  const int spk_alpha = fixed ? 120 : 255;
+  // UI3 7.1: Output sign 32 x 32 at 320,442 (blue when Bluetooth is the
+  // output); no left speaker sign. Fixed volume keeps the sign.
   if (band_hits(442, 473)) {
-    ui2_pic_draw_name_a("sym_speaker_0", 8, 442, spk_alpha);
-    ui2_pic_draw_name_a("sym_speaker_3", 320, 442, spk_alpha);
+    if (app.pb.port == HUI_PORT_BLUETOOTH) {
+      if (!ui2_pic_draw_name("sym_speaker_3_blue", 320, 442)) {
+        const Ui2Pic *p = ui2_pic("sym_speaker_3");
+        if (p && !ui2_pic_empty(*p)) ui2_pic_draw_tint(*p, 320, 442, 0x236CC4u, 256, 255);
+        else ui2_pic_draw_name("sym_speaker_3", 320, 442);
+      }
+    } else {
+      ui2_pic_draw_name("sym_speaker_3", 320, 442);
+    }
   }
   if (st.arm_speaker == 2 && halo_finger.down && !halo_finger.dragging && band_hits(438, 478))
     halo_circle(336.0f, 458.0f, 20.0f, 0xFFFFFF, 0.16f);
-  if (fixed) {
-    if (band_hits(444, 478))
-      ui2_text_style(UI2_TS_NP_SUB, "Fixed volume", 180, 465, 1, 240);
-    return;
-  }
   if (!band_hits(440, 478)) return;
   float frac = app.pb.volume / 100.0f;
-  if (st.vol_drag) frac = st.vol_frac;
+  if (!fixed && st.vol_drag) frac = st.vol_frac;
   frac = fclampf(frac, 0.0f, 1.0f);
-  ui2_slider_draw(ui2_slider_volume(), frac);
+  if (fixed) {
+    // Fixed volume (Line Out): line at 40 % strength, does not react, no words.
+    ui2_slider_draw_a(ui2_slider_volume(), frac, 102);
+  } else {
+    ui2_slider_draw(ui2_slider_volume(), frac);
+  }
 }
 
 void draw_output_sheet(Ui2App &app, NowState &st) {
   const float a = fclampf(st.output_anim, 0.0f, 1.0f);
   if (a <= 0.0f) return;
-  // Darkened page behind the sheet (top strip visible above y=92).
-  if (band_hits(32, 479)) {
-    const uint32_t base = g_np_show_cover ? g_np_bg_top : kDefTop;
-    ui2_gradient_v(0, 32, 359, 479, rgb_darken(base, 0.45f), rgb_darken(base, 0.72f));
-  }
+  // Neutral darkened page behind the sheet (no cover colour).
+  if (band_hits(32, 479))
+    ui2_gradient_v(0, 32, 359, 479, 0x1B1D20u, 0x0A0B0Du);
   if (np_live_on(app) || app.has_track) {
     char l1[128], l2[128], l3[320];
     np_build_lines(app, l1, sizeof(l1), l2, sizeof(l2), l3, sizeof(l3));
@@ -2166,39 +1928,48 @@ void draw_output_sheet(Ui2App &app, NowState &st) {
     if (l3[0] && band_hits(64, 100))
       ui2_text_style_a(UI2_TS_NP_SUB, l3, 180, kNpAlbumBase, 1, 328, 0.45f);
   }
-  const int off = (int)lroundf((1.0f - quad_out(a)) * 388.0f);
-  const int y0 = 92 + off;
+  OutOption opts[6];
+  const int n = out_build_options(app, opts);
+  const int total = out_sheet_height(n);
+  const int y0_open = out_sheet_y0(n);
+  const int off = (int)lroundf((1.0f - quad_out(a)) * (float)total);
+  const int y0 = y0_open + off;
+  int pending_idx = -1;
+  if (st.out_working) {
+    for (int i = 0; i < n; i++)
+      if (!opts[i].nav_bt && (int)opts[i].port == st.out_port_pending) pending_idx = i;
+  }
   if (band_hits(y0, y0 + 43)) {
     ui2_gradient_v(0, y0, 359, y0 + 43, 0x4A4D52u, 0x26282Bu);
     if (band_hits(y0, y0)) ui2_fill_alpha(0, y0, 359, y0, 0xFFFFFF, 77);
-    if (band_hits(y0 + 7, y0 + 41))
-      ui2_text_style(UI2_TS_BUTTON, "Play On", 180, y0 + 28, 1, 320);
+    if (band_hits(y0 + 7, y0 + 41)) {
+      const char *head = st.out_working ? "Switching..." : (st.out_msg[0] ? st.out_msg : "Output");
+      ui2_text_style(UI2_TS_BUTTON, head, 180, y0 + 28, 1, 320);
+    }
   }
-  if (band_hits(y0 + 44, y0 + 323)) {
-    OutOption opts[5];
-    output_options(app, opts);
-    if (st.out_selected < 0 || st.out_selected > 4) st.out_selected = 0;
-    for (int i = 0; i < 5; i++) {
-      const int y = y0 + 44 + 56 * i;
+  const int rows_y0 = y0 + 44;
+  const int fy = rows_y0 + 56 * n;
+  if (band_hits(rows_y0, fy - 1)) {
+    for (int i = 0; i < n; i++) {
+      const int y = rows_y0 + 56 * i;
       if (y > 479 || !band_hits(y, y + 55)) continue;
       ui2_tile_pic("sheet_row", 0, y, 360, 56);
-      const bool sel = i == st.out_selected;
       if (band_hits(y + 11, y + 48)) {
-        Ui2TextStyle ts = !opts[i].available ? UI2_TS_ROW_OFF : (sel ? UI2_TS_ROW_BLUE : UI2_TS_ROW);
+        const Ui2TextStyle ts = opts[i].current ? UI2_TS_ROW_BLUE : UI2_TS_ROW;
         ui2_text_style(ts, opts[i].label, 20, y + 35, 0, 270);
       }
-      if (sel && !st.out_waiting) {
-        if (band_hits(y + 12, y + 47)) ui2_pic_draw_name("check_blue", 322, y + 16);
-      } else if (st.out_waiting && i == st.out_row_pending) {
-        if (band_hits(y + 12, y + 47)) {
+      if (band_hits(y + 12, y + 47)) {
+        if (st.out_working && i == pending_idx) {
           char bname[24];
           snprintf(bname, sizeof(bname), "busy_%d", iclamp(st.out_spin_idx, 0, 11));
-          ui2_pic_draw_name(bname, 322, y + 16);
+          ui2_pic_draw_name(bname, 300, y + 12);
+        } else if (opts[i].current) {
+          if (!ui2_pic_draw_name("check_black", 300, y + 12))
+            ui2_pic_draw_name("check_blue", 300, y + 12);
         }
       }
     }
   }
-  const int fy = y0 + 324;
   if (band_hits(fy, fy + 63)) {
     ui2_gradient_v(0, fy, 359, fy + 63, 0x2C2E31u, 0x0E0F10u);
     if (band_hits(fy + 8, fy + 55))
@@ -2215,53 +1986,34 @@ void draw_now_playing(Ui2App &app, Ui2Page &page, NowState &st) {
   const bool live = np_live_on(app);
   const bool with_cover = !live && app.has_track && !st.no_cover_forced && g_np_show_cover && g_np_valid;
   const bool lyrics = st.lyrics_open;
-  const bool panels = g_np_base_valid;
-  // Title panel y 32..97 (66 px, cached np_title; queue header uses its top 44 rows).
-  if (band_hits(kPanelY0, kPanelY1)) {
-    if (panels) blit565_band(g_np_title_px, 360, kPanelH, 0, kPanelY0, kPanelY0, kPanelY1);
-    else draw_title_panel_colors(with_cover, kPanelY0, kPanelY1);
-  }
-  // Cover region y 98..387 (312 x 290 cropped cover + blurred side panels).
+  // Neutral title glass y32..97 (no cover colour in any panel).
+  if (band_hits(kPanelY0, kPanelY1)) draw_np_title_glass(kPanelY0, kPanelY1);
+  // Cover region y 98..387 (312 x 290 cropped cover + soft side strips).
   if (band_hits(kCoverY, kCoverY + kCoverH - 1)) {
     if (lyrics) {
-      if (panels && g_np_big_kind == 2) {
+      if (g_np_media_valid && g_np_big_kind == 2) {
         blit565_band(g_np_big_px, 360, kCoverH, 0, kCoverY, kCoverY, kCoverY + kCoverH - 1);
       } else {
-        draw_np_mid_colors(with_cover);
-        draw_cover_shadow_legacy();
-        if (with_cover) {
-          blit565_band(g_np_px + kCoverSrcY0 * kCoverSize, kCoverSize, kCoverH, kCoverX, kCoverY,
-                       kCoverY, kCoverY + kCoverH - 1);
-        } else if (!ui2_crop_draw("cover_312", 0, kCoverSrcY0, kCoverSize, kCoverH, kCoverX,
-                                  kCoverY)) {
-          ui2_gradient_v(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverH - 1,
-                         0x3A3E45, 0x111316);
-        }
-        ui2_fill_alpha(kCoverX, kCoverY, kCoverX + kCoverSize - 1, kCoverY + kCoverH - 1,
-                       0x000000, 97);
+        ui2_gradient_v(0, kCoverY, 359, kCoverY + kCoverH - 1, 0x16181Bu, 0x0A0B0Du);
       }
     } else {
-      const bool skip_mid = panels && g_np_big_kind == 1 && st.controls_anim >= 1.0f &&
-                            hb.y >= kControlsY0 && hb.y + hb.rows - 1 <= kControlsY1 - 1;
+      const bool skip_mid = st.controls_anim >= 1.0f && hb.y >= kControlsY0 &&
+                            hb.y + hb.rows - 1 <= kControlsY1 - 1;
       if (!skip_mid) {
-        if (panels) {
+        if (g_np_media_valid) {
           blit565_band(g_np_side_px[0], 24, kCoverH, 0, kCoverY, kCoverY,
                        kCoverY + kCoverH - 1);
           blit565_band(g_np_side_px[1], 24, kCoverH, 336, kCoverY, kCoverY,
                        kCoverY + kCoverH - 1);
         } else {
-          draw_np_mid_colors(with_cover);
-          draw_cover_shadow_legacy();
+          ui2_gradient_v(0, kCoverY, 359, kCoverY + kCoverH - 1, 0x222428u, 0x0D0E10u);
         }
         draw_np_cover(app, with_cover);
       }
     }
   }
-  // Control panel y 388..479 (cached np_controls).
-  if (band_hits(388, 479)) {
-    if (panels) blit565_band(g_np_ctrl_px, 360, 92, 0, 388, 388, 479);
-    else draw_np_bottom_colors(with_cover);
-  }
+  // Neutral key panel y 388..479 with two grooves at x119 and x240.
+  if (band_hits(388, 479)) draw_np_key_panel();
   if (band_hits(kPanelY0, kPanelY1)) draw_np_titles(app, st);
   if (lyrics) draw_lyrics_text(app, st);
   if (st.controls_anim > 0.001f && !lyrics) draw_controls_overlay(app, st);
@@ -2317,7 +2069,8 @@ void np_scrub_update(Ui2App &app, NowState &st, const HaloFinger &f) {
   const float dur = dur_ms > 0 ? (float)dur_ms : 0.0f;
   const Ui2Slider s = ui2_slider_scrub();
   if (f.down) {
-    const float travel = 228.0f;
+    const int travel_px = s.w - 2 * s.margin;
+    const float travel = travel_px > 0 ? (float)travel_px : 1.0f;
     const float coarse = ui2_slider_drag_move(&st.scrub_drag, s, (int)lroundf(f.x));
     if (!st.scrub_fine && f.y - f.y0 > 40.0f) {
       st.scrub_fine = true;
@@ -2434,39 +2187,116 @@ void np_transport_hold_update(Ui2App &app, NowState &st, const HaloFinger &f) {
   }
 }
 
+// Close the sheet and forget its transient state (idle clean when closed).
+void out_reset_transient(NowState &st) {
+  st.out_arm = 0;
+  st.out_working = false;
+  st.out_port_pending = 0;
+  st.out_spin_t = 0.0f;
+  st.out_spin_idx = 0;
+  st.out_msg[0] = 0;
+}
+
+void out_finish_done(Ui2App &app, NowState &st) {
+  ui2_refresh_playback(app);
+  OutOption opts[6];
+  const int n = out_build_options(app, opts);
+  st.out_selected = out_current_index(app, opts, n);
+  out_reset_transient(st);
+  st.output_open = false;
+  app.dirty = true;
+}
+
+void out_fail(Ui2App &app, NowState &st, const char *reason) {
+  st.out_working = false;
+  st.out_port_pending = 0;
+  st.out_spin_t = 0.0f;
+  st.out_spin_idx = 0;
+  const char *msg = (reason && reason[0]) ? reason : ui2_err_label(HUI_ERR_STATE);
+  copy_str_local(st.out_msg, sizeof(st.out_msg), msg);
+  ui2_toast_push(app, st.out_msg);
+  app.dirty = true;
+}
+
+void out_sheet_open(Ui2App &app, NowState &st) {
+  st.output_open = true;
+  st.output_anim = 0.0f;
+  out_reset_transient(st);
+  OutOption opts[6];
+  const int n = out_build_options(app, opts);
+  st.out_selected = out_current_index(app, opts, n);
+  st.controls_open = false;
+  st.controls_arm = 0;
+  st.lyrics_open = false;
+  st.lyrics_drag = false;
+  st.lyrics_scroll = 0.0f;
+  st.lyrics_anim_px = 0.0f;
+  st.lyrics_anim_dir = 0;
+  st.lyrics_anim_u = 0.0f;
+  app.test_sheet_amount = 0.0f;
+  app.dirty = true;
+}
+
 void np_output_touch(Ui2App &app, NowState &st, const HaloFinger &f) {
   HaloFinger &fm = halo_finger;
   if (fm.pressed && !fm.owner) {
     if (halo_finger_claim(&st)) {
       st.out_arm = 0;
-      if (fm.y0 >= 416.0f) {
-        st.out_arm = 20;
-      } else if (fm.y0 >= 136.0f && fm.y0 < 416.0f) {
-        st.out_arm = 1 + (int)((fm.y0 - 136.0f) / 56.0f);
+      OutOption opts[6];
+      const int n = out_build_options(app, opts);
+      const int rows_y0 = out_sheet_y0(n) + 44;
+      const int fy = rows_y0 + 56 * n;
+      if (fm.y0 < (float)rows_y0) {
+        st.out_arm = 21;  // above the card / header
+      } else if (fm.y0 < (float)fy) {
+        const int idx = (int)((fm.y0 - (float)rows_y0) / 56.0f);
+        st.out_arm = (idx >= 0 && idx < n) ? idx + 1 : 21;
       } else {
-        st.out_arm = 21;
+        st.out_arm = 20;  // footer / Cancel
       }
     }
   }
   if (fm.released && fm.owner == &st) {
     if (fm.tap && st.out_arm != 0) {
-      int arm = st.out_arm;
+      const int arm = st.out_arm;
       st.out_arm = 0;
       if (arm == 20 || arm == 21) {
+        // Cancel / outside closes; allowed while working.
+        out_reset_transient(st);
         st.output_open = false;
-      } else if (arm >= 1 && arm <= 5 && !st.out_waiting) {
-        OutOption opts[5];
-        output_options(app, opts);
-        int row = arm - 1;
-        if (opts[row].available) {
-          if (row == st.out_selected) {
+        app.dirty = true;
+      } else if (!st.out_working) {
+        OutOption opts[6];
+        const int n = out_build_options(app, opts);
+        const int row = arm - 1;
+        if (row >= 0 && row < n) {
+          if (opts[row].nav_bt) {
+            // Bluetooth on but not connected: close the sheet and open the
+            // Bluetooth page (UI3 7.2).
+            out_reset_transient(st);
             st.output_open = false;
+            Ui2Launch l;
+            l.title[0] = 0;
+            ui2_nav_push(UI2_SCR_BT, &l, true);
+            app.dirty = true;
+          } else if (opts[row].current) {
+            out_reset_transient(st);
+            st.output_open = false;
+            app.dirty = true;
           } else {
-            st.out_waiting = true;
-            st.out_row_pending = row;
-            st.out_wait_until_ms = halo_ms() + 600u;
-            st.out_spin_t = 0.0f;
-            st.out_spin_idx = 0;
+            const int rc = hui_output(opts[row].port);
+            if (rc < 0) {
+              out_fail(app, st, ui2_err_label(rc));
+            } else {
+              st.out_working = true;
+              st.out_port_pending = (int)opts[row].port;
+              st.out_wait_until_ms = halo_ms() + (uint32_t)kOutputTimeoutMs;
+              st.out_spin_t = 0.0f;
+              st.out_spin_idx = 0;
+              st.out_msg[0] = 0;
+              st.out_selected = row;
+              app.dirty = true;
+            }
           }
         }
       }
@@ -2492,10 +2322,11 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
     st.arm_cover = 0;
     st.controls_arm = 0;
     st.lyrics_tap_armed = false;
-    // The right speaker sign sits inside the volume line: a tap opens the
-    // output sheet, a drag still turns the volume (never jumps).
-    const bool speaker_hit = f.x0 >= 312.0f && f.x0 < 360.0f && f.y0 >= 438.0f &&
-                             f.y0 < 478.0f;
+    // UI3 7.1: volume touch x 0..300 y 436..480; Output touch x 300..360
+    // y 436..480. A drag starting in Output still turns the volume; only a
+    // tap opens the output sheet.
+    const bool speaker_hit = f.x0 >= 300.0f && f.x0 < 360.0f && f.y0 >= 436.0f &&
+                             f.y0 < 480.0f;
     if (f.y0 >= (float)kVolY && f.y0 < 480.0f) {
       if (speaker_hit) st.arm_speaker = 2;
       if (!app.pb.volume_fixed) {
@@ -2509,20 +2340,20 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
       if (f.y0 >= (float)kCoverY && f.y0 < 388.0f) st.lyrics_tap_armed = true;
     } else if (st.controls_open || st.controls_anim > 0.5f) {
       const bool live = np_live_on(app);
-      if (f.y0 >= 102.0f + kControlsShiftY && f.y0 < 148.0f + kControlsShiftY) {
+      if (f.y0 >= 108.0f && f.y0 < 154.0f) {
         const bool can_scrub = live ? (app.live.can_seek && app.live.duration_ms > 0)
                                     : true;
         if (can_scrub) {
           if (halo_finger_claim(&st)) np_scrub_begin(app, st, f);
         }
-      } else if (f.y0 >= 148.0f + kControlsShiftY && f.y0 < 200.0f + kControlsShiftY) {
+      } else if (f.y0 >= 154.0f && f.y0 < 206.0f) {
         if (!live) {
           int idx = (int)(f.x0 / 72.0f);
           if (idx >= 0 && idx < 5) st.controls_arm = idx + 1;
         }
         st.controls_until_ms = halo_ms() + (uint32_t)kControlsHoldMs;
-      } else if (f.y0 >= (float)kCoverY && f.y0 < 388.0f) {
-        st.arm_cover = 2;  // tap cover hides controls
+      } else if (f.y0 >= (float)kControlsY1 && f.y0 < 388.0f) {
+        st.arm_cover = 2;  // tap cover below the sheet hides controls
       }
     } else {
       if (f.y0 >= (float)kCoverY && f.y0 < 388.0f) st.arm_cover = 1;
@@ -2558,15 +2389,7 @@ void np_touch_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
 
   if (f.released) {
     if (st.arm_speaker == 2 && f.tap && (!f.owner || f.owner == &st)) {
-      st.output_open = true;
-      st.output_anim = 0.0f;
-      st.out_selected = port_to_option(app.pb.port);
-      st.out_arm = 0;
-      st.out_waiting = false;
-      st.controls_open = false;
-      st.controls_arm = 0;
-      app.test_sheet_amount = 0.0f;
-      app.dirty = true;
+      out_sheet_open(app, st);
     } else if (st.arm_cover && f.tap && !f.owner) {
       if (st.lyrics_open) {
         st.lyrics_open = false;
@@ -2776,34 +2599,31 @@ void np_update(Ui2App &app, Ui2Page &page, NowState &st, float dt) {
     }
   }
   if (st.output_anim != old_oa) dirty = true;
-  if (st.out_waiting) {
+  // Working spinner (busy_0..11, dirty only while a switch is in flight) and
+  // 5 s timeout -> failed old tick + reason words.
+  if (st.out_working) {
     st.out_spin_t += dt;
-    int idx = (int)(st.out_spin_t / 0.083f) % 12;
+    const int idx = (int)(st.out_spin_t / 0.083f) % 12;
     if (idx != st.out_spin_idx) {
       st.out_spin_idx = idx;
       dirty = true;
     }
     if ((int32_t)(halo_ms() - st.out_wait_until_ms) >= 0) {
-      st.out_waiting = false;
-      if (st.out_row_pending >= 0) st.out_selected = st.out_row_pending;
-      st.out_row_pending = -1;
-      st.output_open = false;
-      OutOption opts[5];
-      output_options(app, opts);
-      char msg[64];
-      snprintf(msg, sizeof(msg), "Output: %s", opts[st.out_selected].label);
-      ui2_toast_push(app, msg);
+      out_fail(app, st, ui2_err_label(HUI_ERR_TIMEOUT));
       dirty = true;
     }
+  }
+  if (!st.output_open && st.output_anim <= 0.0f) {
+    // Idle clean when closed: no spinner, message or arm state left over.
+    if (st.out_working || st.out_port_pending || st.out_spin_idx || st.out_arm || st.out_msg[0])
+      out_reset_transient(st);
   }
 
   np_touch_update(app, page, st, dt);
 
-  // Build the per-song overlay/dark panels once per mode change (never in draw).
+  // Lyrics dark panel built once per media/art from the shared soft field.
   if (st.lyrics_open) {
-    if (ensure_np_big(2)) dirty = true;
-  } else if (st.controls_anim > 0.001f) {
-    if (ensure_np_big(1)) dirty = true;
+    if (ensure_np_dark()) dirty = true;
   }
 
   // Motion / geometry hooks for host tests.
@@ -3244,7 +3064,7 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     if (mode != UI2_NP_MODE_QUEUE && (arg & 2)) {
       st.output_open = true;
       st.output_anim = 1.0f;
-      st.out_selected = port_to_option(app.pb.port);
+      out_reset_transient(st);
     }
     if (mode == UI2_NP_MODE_CONTROLS) {
       st.controls_open = true;
@@ -3261,7 +3081,11 @@ void now_enter(Ui2App &app, Ui2Page &page) {
       st.edit_mode = false;
       queue_sync_list(app, page, st, true);
     }
-    st.out_selected = port_to_option(app.pb.port);
+    {
+      OutOption oo[6];
+      const int on = out_build_options(app, oo);
+      st.out_selected = out_current_index(app, oo, on);
+    }
     st.vol_frac = app.pb.volume / 100.0f;
     g_np_probe = true;
     if (app.tr.art) np_clear_fail(app.tr.art, 0);
@@ -3271,11 +3095,7 @@ void now_enter(Ui2App &app, Ui2Page &page) {
     bool marq_dirty = false;
     np_sync_marquee(app, st, false, 0.0f, marq_dirty);
     if (marq_dirty) app.dirty = true;
-    if (st.lyrics_open) {
-      ensure_np_big(2);
-    } else if (!st.output_open && st.controls_anim > 0.001f) {
-      ensure_np_big(1);
-    }
+    if (st.lyrics_open) ensure_np_dark();
     const int64_t dur = np_duration_ms(app);
     const int64_t pos = np_position_ms(app);
     const float frac = dur > 0 ? fclampf((float)pos / (float)dur, 0.0f, 1.0f) : 0.0f;
@@ -3375,6 +3195,32 @@ void now_event(Ui2App &app, Ui2Page &page, const hui_event &ev) {
       st.menu_pl_ready = true;
       queue_pl_cache(st);
       app.dirty = true;
+    }
+  } else if (ev.type == HUI_EV_PORT) {
+    // Output port changed: refresh the snapshot (tick also does) and finish a
+    // working switch: tick moves to the new port and the sheet shuts.
+    ui2_refresh_playback(app);
+    if (st.out_working && st.output_open) {
+      out_finish_done(app, st);
+    } else {
+      OutOption oo[6];
+      const int on = out_build_options(app, oo);
+      st.out_selected = out_current_index(app, oo, on);
+      app.dirty = true;
+    }
+  } else if (ev.type == HUI_EV_OUTPUT) {
+    // Answers to hui_output(): id = port asked, value = HUI_OUT_WORKING,
+    // HUI_OUT_DONE or negative error; text = reason on failure.
+    const bool matches = st.out_working && (int)ev.id == st.out_port_pending;
+    if (ev.value == HUI_OUT_WORKING) {
+      if (st.out_working && matches) app.dirty = true;
+    } else if (ev.value == HUI_OUT_DONE) {
+      if (st.out_working && (matches || st.output_open)) out_finish_done(app, st);
+      else ui2_refresh_playback(app);
+    } else if (ev.value < 0) {
+      if (matches) {
+        out_fail(app, st, ev.text[0] ? ev.text : ui2_err_label(ev.value));
+      }
     }
   } else if (ev.type == HUI_EV_LIVE) {
     app.dirty = true;
@@ -3771,4 +3617,24 @@ void ui2_group_nowplaying_tick(Ui2App &app, float dt) { now_tick(app, dt); }
 
 int ui2_group_nowplaying_test_state(Ui2App &app, const char *name) {
   return now_test_state(app, name);
+}
+
+// Round 14 hook: open the output sheet from the Now Playing module (Team A
+// panel/settings call this in round 2).
+void ui2_now_output_sheet_open(Ui2App &app) {
+  Ui2Page *top = ui2_nav_top();
+  if (top && top->screen == UI2_SCR_NOW_PLAYING) {
+    if (top->launch.mode == UI2_NP_MODE_QUEUE) {
+      top->launch.mode = UI2_NP_MODE_NORMAL;
+      top->launch.arg = 0;
+    }
+    NowState &st = now_state(*top);
+    out_sheet_open(app, st);
+    return;
+  }
+  Ui2Launch l;
+  l.mode = UI2_NP_MODE_NORMAL;
+  l.arg = 2;
+  l.title[0] = 0;
+  ui2_nav_push(UI2_SCR_NOW_PLAYING, &l, true);
 }

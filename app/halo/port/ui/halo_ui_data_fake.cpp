@@ -202,6 +202,20 @@ struct FakeLive {
   int64_t position_ms, duration_ms;
 };
 
+// Round 14 fake output.  g_out_jacks/g_out_result/g_out_delay_ms are test
+// configuration and persist across hui_init(); g_out_port and the status
+// machine are runtime state and are reset by hui_init()/hui_shutdown().
+const int kOutputDelayDefaultMs = 400;
+const char kFakeOutputBtAddr[] = "24:0A:C4:00:00:99";
+uint8_t g_out_jacks;
+int g_out_result;
+int g_out_delay_ms = kOutputDelayDefaultMs;
+uint8_t g_out_port = HUI_PORT_HEADPHONE;
+uint8_t g_out_state = HUI_OUT_IDLE;
+uint8_t g_out_wanted = HUI_PORT_OFF;
+int32_t g_out_error;
+uint64_t g_out_due_ms;
+
 struct FakeBtState {
   char addr[18], name[64];
   uint8_t paired, connected, audio;
@@ -1195,6 +1209,114 @@ void services_tick(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Round 14 fake output switching
+// ---------------------------------------------------------------------------
+void output_reset_runtime(void) {
+  g_out_port = HUI_PORT_HEADPHONE;
+  g_out_state = HUI_OUT_IDLE;
+  g_out_wanted = HUI_PORT_OFF;
+  g_out_error = 0;
+  g_out_due_ms = 0;
+}
+
+bool bt_output_ready(void) {
+  return g_bt_supported && g_bt_link == HUI_LINK_CONNECTED && g_bt_conn_addr[0] != 0;
+}
+
+// Same preference order as the core choose_port(): a connected Bluetooth
+// device, then USB DAC, Balanced, headphones/line out jack (Line Out itself is
+// never chosen by plug), then S/PDIF, else headphones.
+uint8_t output_choose_by_plug(void) {
+  if (bt_output_ready()) return HUI_PORT_BLUETOOTH;
+  if ((g_out_jacks & HUI_JACK_USB_DAC) || g_live.kind == HUI_LIVE_USB) return HUI_PORT_USB_DAC;
+  if (g_out_jacks & HUI_JACK_BALANCED) return HUI_PORT_BALANCED;
+  if (g_out_jacks & (HUI_JACK_HEADSET | HUI_JACK_LINEOUT)) return HUI_PORT_HEADPHONE;
+  if (g_out_jacks & HUI_JACK_SPDIF) return HUI_PORT_SPDIF;
+  return HUI_PORT_HEADPHONE;
+}
+
+void complete_output_request(void) {
+  if (g_out_state != HUI_OUT_WORKING) return;
+  if (g_uptime_ms < g_out_due_ms) return;
+  const uint8_t asked = g_out_wanted;
+  uint8_t target = asked;
+  int rc = 0;
+  const char *why = "";
+  if (g_out_result < 0) {
+    rc = g_out_result;
+    why = rc == HUI_ERR_NOENT ? "Not connected" : "Output unavailable";
+  } else if (asked == HUI_PORT_OFF) {
+    target = output_choose_by_plug();
+  } else {
+    switch (asked) {
+      case HUI_PORT_HEADPHONE:
+        break;
+      case HUI_PORT_LINEOUT:
+        if (!(g_out_jacks & HUI_JACK_LINEOUT)) {
+          rc = HUI_ERR_STATE;
+          why = "Not connected";
+        }
+        break;
+      case HUI_PORT_BALANCED:
+        if (!(g_out_jacks & HUI_JACK_BALANCED)) {
+          rc = HUI_ERR_NOENT;
+          why = "Not connected";
+        }
+        break;
+      case HUI_PORT_SPDIF:
+        if (!(g_out_jacks & HUI_JACK_SPDIF)) {
+          rc = HUI_ERR_NOENT;
+          why = "Not connected";
+        }
+        break;
+      case HUI_PORT_USB_DAC:
+        if (!(g_out_jacks & HUI_JACK_USB_DAC) && g_live.kind != HUI_LIVE_USB) {
+          rc = HUI_ERR_NOENT;
+          why = "Not connected";
+        }
+        break;
+      case HUI_PORT_BLUETOOTH:
+        if (!g_bt_supported) {
+          rc = HUI_ERR_UNSUPP;
+          why = "Output unavailable";
+        } else if (!bt_output_ready()) {
+          rc = HUI_ERR_NOENT;
+          why = "Not connected";
+        }
+        break;
+      default:
+        rc = HUI_ERR_ARG;
+        why = "Output unavailable";
+        break;
+    }
+  }
+  if (rc < 0) {
+    g_out_state = HUI_OUT_FAILED;
+    g_out_error = rc;
+    push_event(HUI_EV_OUTPUT, (uint32_t)asked, rc, why);
+    return;
+  }
+  const uint8_t old = g_out_port;
+  // Moving into Line Out never resumes playback by itself (core ctl_route:
+  // resume = false when want == PORT_LINEOUT && old != PORT_LINEOUT; engine
+  // c_route keeps STOPPED stopped and turns PLAYING/LOADING into PAUSED).
+  if (target == HUI_PORT_LINEOUT && old != HUI_PORT_LINEOUT) {
+    bool was_active = g_state == HUI_ENG_PLAYING || g_state == HUI_ENG_LOADING;
+    if (g_live.kind != HUI_LIVE_NONE && g_live.playing) was_active = true;
+    if (was_active) {
+      if (g_state == HUI_ENG_PLAYING || g_state == HUI_ENG_LOADING)
+        g_state = HUI_ENG_PAUSED;
+      if (g_live.kind != HUI_LIVE_NONE) g_live.playing = 0;
+    }
+  }
+  g_out_port = target;
+  g_out_state = HUI_OUT_DONE;
+  g_out_error = 0;
+  if (target != old) push_event(HUI_EV_PORT, 0, (int32_t)target, "");
+  push_event(HUI_EV_OUTPUT, (uint32_t)asked, HUI_OUT_DONE, "");
+}
+
+// ---------------------------------------------------------------------------
 // Row building
 // ---------------------------------------------------------------------------
 void row_for_track(int ti, hui_row *out) {
@@ -1724,6 +1846,7 @@ void reset_all(void) {
   g_track_info_pending = 0;
   g_track_info_id = 0;
   memset(&g_live, 0, sizeof(g_live));
+  output_reset_runtime();
   reset_art_cache();
   g_art_requests = 0;
 }
@@ -1916,6 +2039,8 @@ void process_due(void) {
   }
 
   if (g_track_info_pending && frame_due(g_track_info_due)) g_track_info_pending = 0;
+
+  complete_output_request();
 }
 
 }  // namespace
@@ -1947,6 +2072,7 @@ void hui_shutdown(void) {
   bt_clear_conn();
   wifi_clear_conn();
   memset(&g_live, 0, sizeof(g_live));
+  output_reset_runtime();
   reset_art_cache();
 }
 
@@ -2034,7 +2160,7 @@ void hui_get_playback(hui_playback *out) {
   out->volume_fixed = 0;
   out->shuffle = (uint8_t)(g_setting[HUI_SET_SHUFFLE] != 0);
   out->repeat = (hui_repeat)g_setting[HUI_SET_REPEAT];
-  out->port = HUI_PORT_HEADPHONE;
+  out->port = (hui_port)g_out_port;
   out->track_id = (g_queue_index >= 0 && g_queue_index < g_queue_n) ? g_queue[g_queue_index] : 0;
   if (g_live.kind != HUI_LIVE_NONE) {
     out->live = g_live.kind;
@@ -2233,6 +2359,26 @@ int hui_set_repeat(hui_repeat r) {
   g_setting[HUI_SET_REPEAT] = (int32_t)r;
   push_event(HUI_EV_SETTING, 0, HUI_SET_REPEAT, "");
   return HUI_OK;
+}
+
+// ---- output ---------------------------------------------------------------
+int hui_output(hui_port port) {
+  if ((int)port < 0 || (int)port >= (int)HUI_PORT_COUNT) return HUI_ERR_ARG;
+  g_out_state = HUI_OUT_WORKING;
+  g_out_wanted = (uint8_t)port;
+  g_out_error = 0;
+  g_out_due_ms = g_uptime_ms + (uint64_t)(g_out_delay_ms > 0 ? g_out_delay_ms : 0);
+  push_event(HUI_EV_OUTPUT, (uint32_t)port, HUI_OUT_WORKING, "");
+  return HUI_OK;
+}
+
+void hui_get_output(hui_output_status *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->state = g_out_state;
+  out->wanted = g_out_wanted;
+  out->port = g_out_port;
+  out->error = g_out_error;
 }
 
 // ---- library play and queue ----------------------------------------------
@@ -2699,13 +2845,13 @@ void hui_get_caps(hui_caps *out) {
   out->airplay = (uint8_t)(g_wifi_supported ? 1 : 0);
   out->dlna = (uint8_t)(g_wifi_supported ? 1 : 0);
   out->usb_storage = 0;
-  out->usb_dac = (uint8_t)(g_live.kind == HUI_LIVE_USB ? 1 : 0);
+  out->usb_dac = (uint8_t)((g_out_jacks & HUI_JACK_USB_DAC) || g_live.kind == HUI_LIVE_USB ? 1 : 0);
   out->usb_charge = 0;
   out->dsd_dop = 0;
   out->dsd_native = 0;
-  out->lineout = 0;
-  out->balanced = 0;
-  out->spdif = 0;
+  out->lineout = (uint8_t)((g_out_jacks & HUI_JACK_LINEOUT) ? 1 : 0);
+  out->balanced = (uint8_t)((g_out_jacks & HUI_JACK_BALANCED) ? 1 : 0);
+  out->spdif = (uint8_t)((g_out_jacks & HUI_JACK_SPDIF) ? 1 : 0);
   out->card_sd = 1;      // synthetic storage preview only
   out->card_udisk = 0;
   out->storage_info = 1;
@@ -2722,7 +2868,7 @@ void hui_get_services(hui_services *out) {
   out->battery = -1;
   out->charging = 0;
   out->usb_power = 0;
-  out->jacks = 0;
+  out->jacks = g_out_jacks;
   out->cards = 0;
   out->usb_connected = 0;
   out->usb_mode = HUI_USB_STORAGE;
@@ -3037,6 +3183,50 @@ void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_pr
 }
 
 void hui_fake_clear_live(void) { memset(&g_live, 0, sizeof(g_live)); }
+
+void hui_fake_set_output_jacks(uint8_t jack_bits) { g_out_jacks = jack_bits; }
+
+void hui_fake_set_output_result(int rc) { g_out_result = rc; }
+
+void hui_fake_set_output_delay_ms(int ms) {
+  g_out_delay_ms = ms > 0 ? ms : 0;
+}
+
+void hui_fake_set_output_bt(int connected, const char *name) {
+  g_bt_scanning = 0;
+  g_bt_scan_due_ms = 0;
+  for (int i = 0; i < g_bt_n; i++) g_bt_dev[i].connected = 0;
+  if (!g_bt_supported) {
+    g_bt_link = HUI_LINK_UNAVAILABLE;
+    bt_clear_conn();
+    return;
+  }
+  g_setting[HUI_SET_BT_ON] = 1;
+  if (!connected) {
+    g_bt_link = HUI_LINK_IDLE;  // on but not connected
+    bt_clear_conn();
+    return;
+  }
+  int idx = bt_find(kFakeOutputBtAddr);
+  if (idx < 0) {
+    if (g_bt_n >= kMaxBtDevices) {
+      idx = g_bt_n - 1;
+    } else {
+      idx = g_bt_n++;
+    }
+    memset(&g_bt_dev[idx], 0, sizeof(g_bt_dev[idx]));
+    copy_str(g_bt_dev[idx].addr, sizeof(g_bt_dev[idx].addr), kFakeOutputBtAddr);
+  }
+  copy_str(g_bt_dev[idx].name, sizeof(g_bt_dev[idx].name),
+           (name && name[0]) ? name : "Bluetooth Device");
+  g_bt_dev[idx].paired = 1;
+  g_bt_dev[idx].connected = 1;
+  g_bt_dev[idx].audio = 1;
+  g_bt_link = HUI_LINK_CONNECTED;
+  copy_str(g_bt_conn_addr, sizeof(g_bt_conn_addr), g_bt_dev[idx].addr);
+  copy_str(g_bt_conn_name, sizeof(g_bt_conn_name), g_bt_dev[idx].name);
+  copy_str(g_bt_conn_codec, sizeof(g_bt_conn_codec), bt_codec_label());
+}
 
 void hui_fake_set_large_library(int albums, int songs) {
   if (albums == -1 && songs == 0) {

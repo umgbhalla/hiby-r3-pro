@@ -174,7 +174,11 @@ typedef enum hui_event_type {
   HUI_EV_LIVE,           /* value: hui_live, 0 ended */
   HUI_EV_SLEEP_DUE,
   HUI_EV_POWER_OFF,      /* value: 1 low battery */
-  HUI_EV_NOTICE          /* text: short message, value: error or 0 */
+  HUI_EV_NOTICE,         /* text: short message, value: error or 0 */
+  HUI_EV_OUTPUT          /* answer to hui_output; id: port asked (hui_port), value:
+                          * HUI_OUT_WORKING (1), HUI_OUT_DONE (2) or a negative HUI_ERR_*;
+                          * text: reason when failed. A done that moved the output is
+                          * preceded by HUI_EV_PORT with the new port (value) */
 } hui_event_type;
 
 typedef struct hui_event {
@@ -440,6 +444,46 @@ int  hui_set_volume(int percent);              /* pl_set_volume */
 int  hui_set_shuffle(int on);                  /* pl_set_shuffle */
 int  hui_set_repeat(hui_repeat r);             /* pl_set_repeat */
 
+/* ---- output ------------------------------------------------------------- */
+/* hui_output() asks for another output port.  HUI_PORT_OFF chooses by what is
+ * plugged in (Line Out is never chosen by plug; it is picked by hand).  Return
+ * HUI_OK when accepted, or a negative HUI_ERR_* (HUI_ERR_ARG for a bad enum,
+ * HUI_ERR_STATE when the core is not up, HUI_ERR_BUSY when the core cannot
+ * queue the request: card or USB busy, or its message queue is full).  On
+ * acceptance HUI_EV_OUTPUT (id = port asked, value = HUI_OUT_WORKING, text "")
+ * arrives at once.  Later one more HUI_EV_OUTPUT arrives for that request:
+ * value HUI_OUT_DONE with text "" on success, or value = negative HUI_ERR_*
+ * with the reason in text on failure.
+ * A done that actually moved the output sends HUI_EV_PORT (id 0, value = new
+ * hui_port) immediately before the done event; when the port did not change no
+ * HUI_EV_PORT is sent.  A failure leaves the old port in use (and its tick),
+ * sets error, and the request is not retried.  A successful switch that moves
+ * into Line Out never resumes playback: a playing/loading stream becomes
+ * HUI_ENG_PAUSED and the listener must press play; a stream that was stopped
+ * stays stopped (a paused one stays paused).  The switch order stop, switch,
+ * set volume, play belongs to the core, and its volume may reset: the UI never
+ * re-orders it.  Asking again
+ * while a request is working replaces it: only the last request is answered
+ * (working events are still sent for each accepted call).  The core's switch
+ * order is stop, switch, set volume, play, and the volume may reset: the core
+ * owns that order; the UI never re-orders it. */
+typedef enum hui_output_state {
+  HUI_OUT_IDLE = 0,       /* no request since start/reset */
+  HUI_OUT_WORKING,        /* request accepted, output not switched yet */
+  HUI_OUT_DONE,           /* the last request succeeded */
+  HUI_OUT_FAILED          /* the last request failed; error says why */
+} hui_output_state;
+
+typedef struct hui_output_status {
+  uint8_t state;          /* hui_output_state */
+  uint8_t wanted;         /* hui_port asked for (HUI_PORT_OFF = by plug) */
+  uint8_t port;           /* hui_port in use now; the old port while working */
+  int32_t error;          /* FAILED: negative HUI_ERR_*; else 0 */
+} hui_output_status;
+
+int  hui_output(hui_port port);              /* pl_output */
+void hui_get_output(hui_output_status *out); /* cheap snapshot: state/wanted/port/error */
+
 /* ---- library play and queue --------------------------------------------- */
 int  hui_play_list(uint32_t list, int row, int shuffle); /* pl_play_list */
 int  hui_play_item(hui_lib_kind kind, uint32_t id, int shuffle); /* pl_play_item */
@@ -590,6 +634,29 @@ void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_pr
                             const char *artist, const char *format,
                             int64_t position_ms, int64_t duration_ms);
 void hui_fake_clear_live(void);
+/* Round 14 fake output controls (no-ops in the core adapter).  The three
+ * configuration hooks persist across hui_init()/hui_shutdown(); output state
+ * itself (current port, status, pending request, events) resets to Headphones,
+ * IDLE, error 0 on hui_init() and hui_shutdown(). */
+/* Jack bits (HUI_JACK_*; default 0, so only Headphones is available as before).
+ * hui_get_services().jacks and hui_get_caps().lineout/balanced/spdif/usb_dac
+ * reflect these bits (plus the live USB DAC bit while a USB live source is
+ * set).  Silent: no events are pushed. */
+void hui_fake_set_output_jacks(uint8_t jack_bits);
+/* Forced result of the next output completions, sticky until changed (0 =
+ * normal success; negative HUI_ERR_* = fail with that error; text is "Not
+ * connected" for HUI_ERR_NOENT, else "Output unavailable").  Default 0. */
+void hui_fake_set_output_result(int rc);
+/* Completion delay in ms of hui_tick() time; default 400, 0 completes on the
+ * next hui_tick(); negative is treated as 0.  While WORKING, the current port
+ * stays the old one until the due tick. */
+void hui_fake_set_output_delay_ms(int ms);
+/* Direct Bluetooth service state for sheet row tests: connected=1 sets the BT
+ * link CONNECTED with bt_name = name (NULL/"" becomes "Bluetooth Device") and
+ * a deterministic address; connected=0 makes it on-but-not-connected
+ * (HUI_LINK_IDLE, bt_name empty) when BT is supported.  No events; reset by
+ * hui_init()/hui_shutdown() like the rest of the fake radio state. */
+void hui_fake_set_output_bt(int connected, const char *name);
 
 #ifdef __cplusplus
 }

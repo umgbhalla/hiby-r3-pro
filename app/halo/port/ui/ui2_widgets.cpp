@@ -194,6 +194,7 @@ static const struct {
     {"vtrack_dark", 12, 0, 10, 10},       {"vtrack_fill", 12, 0, 10, 10},
     {"track_dark", 10, 10, 12, 0},        {"track_light", 10, 10, 12, 0},
     {"track_fill", 10, 10, 12, 0},        {"track_fill_white", 10, 10, 12, 0},
+    {"silver_track", 7, 7, 14, 0},        {"silver_fill", 7, 7, 14, 0},
     {"toast", 38, 38, 80, 0},             {"meter", 10, 10, 16, 0},
     {"meter_fill", 10, 10, 16, 0},        {"btn_slate", 18, 18, 48, 0},
     {"btn_blue", 18, 18, 48, 0},          {"btn_red", 18, 18, 48, 0},
@@ -727,7 +728,8 @@ void ui2_bar_draw(const Ui2BarSpec &s) {
     }
     x -= UI2_BAR_SIGN_STEP;
   }
-  if (s.show_battery && s.battery_pct >= 0)
+  // Round 14 UI3 7.3 item 3: an unknown bucket (-1) or empty (0) draws no battery.
+  if (s.show_battery && s.battery_pct > 0)
     ui2_battery_draw_bucket_state(UI2_BAR_BATTERY_X, UI2_BAR_ICON_Y, dark, s.battery_pct, s.show_charge);
   if (s.show_back) {
     snprintf(nm, sizeof nm, "bar_back_%s", sfx);
@@ -970,18 +972,25 @@ Ui2Slider ui2_slider_page() {
 
 Ui2Slider ui2_slider_volume() {
   Ui2Slider s;
-  s.x = 48; s.y = 452; s.w = 264; s.h = 12;
-  s.knob_w = 38; s.knob_dy = -12; s.margin = 15;
-  s.track = "track_dark"; s.fill = "track_fill_white"; s.fill_extra = 4;
+  // UI3 7.1: line x 15 to 290 (276 x 14), knob 30 centre travel x 30..276
+  // (ends at x 291), silver line, no left speaker sign.
+  s.x = 15; s.y = 452; s.w = 276; s.h = 14;
+  s.knob_w = 30; s.knob_dy = -8; s.margin = 15;
+  s.track = "silver_track"; s.fill = "silver_fill"; s.fill_extra = 0;
   s.round_center = true;
+  s.knob = "metal_knob_big";
+  s.crop = true;
   return s;
 }
 
 Ui2Slider ui2_slider_scrub() {
   Ui2Slider s;
-  s.x = 66; s.y = 117; s.w = 228; s.h = 12;
-  s.knob_w = 26; s.knob_dy = -7; s.margin = 0;
-  s.track = "track_dark"; s.fill = "track_fill"; s.fill_extra = 4;
+  // UI3 7.1: seek line x 15 y 128, 330 x 14, knob 26 on y 135, silver line.
+  s.x = 15; s.y = 128; s.w = 330; s.h = 14;
+  s.knob_w = 26; s.knob_dy = -6; s.margin = 0;
+  s.track = "silver_track"; s.fill = "silver_fill"; s.fill_extra = 0;
+  s.knob = "metal_knob";
+  s.crop = true;
   return s;
 }
 
@@ -997,7 +1006,11 @@ Ui2SliderGeom ui2_slider_geom(const Ui2Slider &s, float value) {
   return g;
 }
 
-void ui2_slider_draw(const Ui2Slider &s, float value) {
+void ui2_slider_draw(const Ui2Slider &s, float value) { ui2_slider_draw_a(s, value, 255); }
+
+void ui2_slider_draw_a(const Ui2Slider &s, float value, int alpha) {
+  if (alpha <= 0) return;
+  const int ga = iclamp(alpha, 0, 255);
   const Ui2SliderGeom g = ui2_slider_geom(s, value);
   int y0 = s.y, y1 = s.y + s.h - 1;
   if (s.knob_w > 0) {
@@ -1005,11 +1018,19 @@ void ui2_slider_draw(const Ui2Slider &s, float value) {
     if (g.knob_y + s.knob_w - 1 > y1) y1 = g.knob_y + s.knob_w - 1;
   }
   if (!band_hits_y(y0, y1)) return;
-  if (s.track) ui2_nine(s.track, s.x, s.y, s.w, s.h);
-  if (s.fill && g.fill_w > 0) ui2_nine(s.fill, s.x, s.y, g.fill_w, s.h);
+  if (s.crop) {
+    // Silver 330x14 pictures: 9-slice with r7 caps (UI3 7.1); a 330 line is
+    // drawn 1:1, the 276 volume line and the fill keep rounded caps.
+    if (s.track) ui2_nine_a(s.track, s.x, s.y, s.w, s.h, ga);
+    if (s.fill && g.fill_w > 0) ui2_nine_a(s.fill, s.x, s.y, g.fill_w, s.h, ga);
+  } else {
+    if (s.track) ui2_nine_a(s.track, s.x, s.y, s.w, s.h, ga);
+    if (s.fill && g.fill_w > 0) ui2_nine_a(s.fill, s.x, s.y, g.fill_w, s.h, ga);
+  }
   if (s.knob_w > 0) {
-    const char *kn = s.knob_w >= 38 ? "knob" : "knob_small";
-    ui2_pic_draw_name(kn, g.knob_x, g.knob_y);
+    const char *kn = s.knob ? s.knob : (s.knob_w >= 38 ? "knob" : "knob_small");
+    if (ga >= 255) ui2_pic_draw_name(kn, g.knob_x, g.knob_y);
+    else ui2_pic_draw_name_a(kn, g.knob_x, g.knob_y, ga);
   }
 }
 

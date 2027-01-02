@@ -67,6 +67,24 @@ static_assert(offsetof(UiLiveInfoAbi, format) == offsetof(pl_live_info, format),
 static_assert(offsetof(UiLiveInfoAbi, position_ms) == offsetof(pl_live_info, position_ms), "pl pos");
 static_assert(offsetof(UiLiveInfoAbi, duration_ms) == offsetof(pl_live_info, duration_ms), "pl dur");
 
+// ABI used by the weak pl_get_output call: matches pl_output_status in the
+// core's player_api.h (state/wanted/port are 4-byte enums, error int32_t; no
+// padding, size 16). Older player_api.h copies do not name pl_output_status
+// yet, so the local struct is pinned field-by-field below; it stays exact with
+// the declared core type.
+struct UiOutputStatusAbi {
+  int state;
+  int wanted;
+  int port;
+  int32_t error;
+};
+static_assert(sizeof(UiOutputStatusAbi) == 16, "pl_output_status size");
+static_assert(alignof(UiOutputStatusAbi) == 4, "pl_output_status align");
+static_assert(offsetof(UiOutputStatusAbi, state) == 0, "pl_out state");
+static_assert(offsetof(UiOutputStatusAbi, wanted) == 4, "pl_out wanted");
+static_assert(offsetof(UiOutputStatusAbi, port) == 8, "pl_out port");
+static_assert(offsetof(UiOutputStatusAbi, error) == 12, "pl_out error");
+
 OpenList g_lists[8];
 PendingArt g_pending_art[64];
 int g_language;
@@ -323,11 +341,15 @@ int sleep_choice_for_minutes(int minutes) {
 // Mach-O adds a leading underscore to C symbols; ELF (the device) does not.
 #if defined(__APPLE__)
 #define UI_PL_GET_LIVE_INFO_ASM "_pl_get_live_info"
+#define UI_PL_GET_OUTPUT_ASM "_pl_get_output"
 #else
 #define UI_PL_GET_LIVE_INFO_ASM "pl_get_live_info"
+#define UI_PL_GET_OUTPUT_ASM "pl_get_output"
 #endif
 extern "C" void ui_pl_get_live_info(UiLiveInfoAbi *out)
     __asm__(UI_PL_GET_LIVE_INFO_ASM) __attribute__((weak));
+extern "C" void ui_pl_get_output(UiOutputStatusAbi *out)
+    __asm__(UI_PL_GET_OUTPUT_ASM) __attribute__((weak));
 
 static int g_cap;   // volume limit in percent while sound is being tested, 0: none
 
@@ -442,7 +464,14 @@ int hui_poll_event(hui_event *out) {
     pending_art_clear(pe.id, pe.value);
   }
   memset(out, 0, sizeof(*out));
-  out->type = (hui_event_type)pe.type;
+  // PL_EV_OUTPUT sits right after PL_EV_NOTICE in the core (numeric value 21).
+  // Older player_api.h copies may not name it yet, so match the number; this
+  // also maps to HUI_EV_OUTPUT when PL_EV_OUTPUT is declared.
+  enum { kPlEvOutput = 21 };
+  if ((int)pe.type == kPlEvOutput)
+    out->type = HUI_EV_OUTPUT;
+  else
+    out->type = (hui_event_type)pe.type;
   out->id = pe.id;
   out->value = pe.value;
   copy_str(out->text, sizeof(out->text), pe.text);
@@ -539,6 +568,33 @@ int hui_seek(int64_t ms) { return pl_seek(ms); }
 int hui_set_volume(int percent) { return pl_set_volume(percent); }
 int hui_set_shuffle(int on) { return pl_set_shuffle(on); }
 int hui_set_repeat(hui_repeat r) { return pl_set_repeat((eng_repeat)r); }
+
+// ---- output ---------------------------------------------------------------
+int hui_output(hui_port port) { return pl_output((core_port)port); }
+
+void hui_get_output(hui_output_status *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  if (ui_pl_get_output) {
+    UiOutputStatusAbi a;
+    memset(&a, 0, sizeof(a));
+    ui_pl_get_output(&a);
+    out->state = (uint8_t)a.state;
+    out->wanted = (uint8_t)a.wanted;
+    out->port = (uint8_t)a.port;
+    out->error = a.error;
+    return;
+  }
+  // Core predates pl_get_output: no request tracking. Report IDLE with the
+  // current playback port, no error.
+  pl_status st;
+  memset(&st, 0, sizeof(st));
+  pl_get_status(&st);
+  out->state = HUI_OUT_IDLE;
+  out->wanted = (uint8_t)st.port;
+  out->port = (uint8_t)st.port;
+  out->error = 0;
+}
 
 int hui_play_list(uint32_t list, int row, int shuffle) {
   if (list == 0) return HUI_ERR_ARG;
@@ -975,6 +1031,12 @@ void hui_fake_set_live_info(uint8_t kind, int playing, int can_pause, int can_pr
   (void)position_ms; (void)duration_ms;
 }
 void hui_fake_clear_live(void) {}
+void hui_fake_set_output_jacks(uint8_t jack_bits) { (void)jack_bits; }
+void hui_fake_set_output_result(int rc) { (void)rc; }
+void hui_fake_set_output_delay_ms(int ms) { (void)ms; }
+void hui_fake_set_output_bt(int connected, const char *name) {
+  (void)connected; (void)name;
+}
 
 }  // extern "C"
 

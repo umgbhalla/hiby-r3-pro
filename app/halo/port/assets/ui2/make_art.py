@@ -40,6 +40,30 @@ SS = 4
 F = np.float32
 BAYER = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], F)  # Halo's table
 
+# Screen-anchored dither origins for UI3 round 1/2 gradient sprites: (screen_x, screen_y) of the
+# sprite's top-left pixel, so local pixel (x, y) uses BAYER[(x+ox)%4, (y+oy)%4]. Old sprites have no
+# entry and keep the old sprite-local pattern byte-for-byte. UI3-SPEC placement:
+#   lock_well 24,418; lock_knob 28,422 (rest x=28); lock_sign 172,8 (no gradient);
+#   silver_track/fill 15,128 scrubber; volume draws the same sprite at 15,452, and 452-128=324 is a
+#     multiple of 4, so the same origin matches both fixed placements;
+#   metal_knob seek knob top-left y=122 (centre 135; x frame 15); metal_knob_big volume top-left
+#     y=444 (centre 459; x frame 15);
+#   tile_off/tile_on picture at 9+90i,38+92j: y=38 is fixed for every slot (pitch 92 mod 4 = 0),
+#     x=9 matches column 0; columns 1/3 differ by 2 (pitch 90 mod 4 = 2) and still cover all 16
+#     Bayer thresholds across the 64 px interior. Precomposed q_* reference pictures use the same
+#     (9,38) tile phase; q_lock_0 / q_lock use lock slot 12,278. Sign sprites are white/alpha only.
+#   bar_dark is old and unchanged (8 px strip at x=0,y=0: local index == screen index).
+DITHER_ORIGINS = {
+    "lock_well": (24, 418), "lock_knob": (28, 422), "lock_sign": (172, 8),
+    "silver_track": (15, 128), "silver_fill": (15, 128),
+    "metal_knob": (15, 122), "metal_knob_big": (15, 444),
+    "tile_off": (9, 38), "tile_on": (9, 38),
+    "q_lock_0": (12, 278),
+}
+for _n in ("bt", "wifi", "out", "gain", "eq", "sleep", "usb", "home"):
+    for _k in (0, 1):
+        DITHER_ORIGINS["q_%s_%d" % (_n, _k)] = (9, 38)
+
 
 # --- colour and sampling ---------------------------------------------------------------------------
 def hexrgb(h):
@@ -230,11 +254,29 @@ def r_mask(name, size, w, h, cx, cy, table=None, grow=0.):
 LEV = np.array([31, 63, 31], F)
 
 
-def q565(rgb, dither=True):
-    """0..1 colour to 5/6/5 levels with Halo's pattern (or plain rounding)."""
+def q565(rgb, dither=True, origin=None):
+    """0..1 colour to 5/6/5 levels with Halo's pattern (or plain rounding).
+
+    origin=None keeps the old sprite-local pattern (old sprites byte-identical). With an
+    (ox, oy) origin the dither is screen-anchored: B is BAYER[screen_x%4, screen_y%4], and
+    level = floor((v*31 + t)/255) with v=round(255*c), t=(2*B+1)*255/32 (and 63 for green),
+    the rule of ui2_draw.cpp:279.
+    """
     h, w = rgb.shape[:2]
-    t = (BAYER[np.arange(h)[:, None] % 4, np.arange(w)[None] % 4] + .5) / 16 if dither else np.full((h, w), .5, F)
-    return np.clip(np.floor(np.clip(rgb, 0, 1) * LEV + t[..., None]), 0, LEV).astype(np.int32)
+    if not dither:
+        t = np.full((h, w), .5, F)
+        return np.clip(np.floor(np.clip(rgb, 0, 1) * LEV + t[..., None]), 0, LEV).astype(np.int32)
+    if origin is None:
+        t = (BAYER[np.arange(h)[:, None] % 4, np.arange(w)[None] % 4] + .5) / 16
+        return np.clip(np.floor(np.clip(rgb, 0, 1) * LEV + t[..., None]), 0, LEV).astype(np.int32)
+    ox, oy = int(origin[0]), int(origin[1])
+    B = BAYER[(np.arange(h)[:, None] + oy) % 4, (np.arange(w)[None] + ox) % 4]
+    t = (2 * B + 1) * (255.0 / 32.0)
+    v = np.clip(rgb, 0, 1) * 255.0
+    r = np.floor((v[..., 0] * 31 + t) / 255.0)
+    g = np.floor((v[..., 1] * 63 + t) / 255.0)
+    b = np.floor((v[..., 2] * 31 + t) / 255.0)
+    return np.clip(np.stack([r, g, b], -1), 0, LEV).astype(np.int32)
 
 
 def e565(q):
@@ -498,7 +540,7 @@ def strip(h, stops, w=8):
 def bars():
     o = {}
     o["bar_light"] = strip(32, [(0, "FAFBFB"), (1, "FAFBFB"), (1, "F0F1F2"), (16, "D9DBDD"), (30, "B6B9BC"), (31, "B0B3B6"), (31, "515356"), (32, "515356")])
-    o["bar_dark"] = strip(32, [(0, "5E6165"), (1, "5E6165"), (1, "45484C"), (15, "26282B"), (15, "111214"), (31, "08090A"), (31, "000000"), (32, "000000")])
+    o["bar_dark"] = strip(32, [(0, "3B3B3B"), (31, "2E2E2E")])
     o["bar_shadow"] = shadow_strip(6, .38)
     o["strip_blue"] = strip(48, [(0, "D2DAE6"), (1, "D2DAE6"), (1, "B0BED2"), (23, "8D9FBA"), (23, "8294B1"), (47, "6A80A2"), (47, "2C3644"), (48, "2C3644")])
     o["section_bar"] = strip(24, [(0, "A6B1BD"), (1, "A6B1BD"), (1, "93A0AE"), (23, "B3BDC8"), (23, "8C98A5"), (24, "8C98A5")])
@@ -773,7 +815,8 @@ def inked(m, size, style):
               red=[(-1, "FFC0B4"), (0, "FF6E62"), (0, "EE3A34"), (1, "FF7464")],
               grey=[(-1, "6A7078"), (1, "868C94")], sel=[(-1, "FFFFFF"), (1, "FFFFFF")],
               check=[(-1, "2C62BC"), (1, "3C84E4")], stat=[(-1, "464B53"), (1, "4E535B")],
-              press=[(-1, "C7D0DB"), (1, "B2BDCA")], mark=[(-1, "1E1E1E"), (1, "262626")])[style]
+              press=[(-1, "C7D0DB"), (1, "B2BDCA")], mark=[(-1, "1E1E1E"), (1, "262626")],
+              black=[(-1, "000000"), (1, "000000")])[style]
     c = vgrad(v, st)
     z = np.zeros_like(c)
 
@@ -901,6 +944,7 @@ def symbols():
     o["chevron_sel"] = symbol("chevron", 15, 16, "sel", 20)
     o["check_blue"] = symbol("check", 17, 24, "check")
     o["check_sel"] = symbol("check", 17, 24, "sel")
+    o["check_black"] = symbol("check", 17, 24, "black")
     # title-bar status: blue glass play/pause on silver, white on dark, two Bluetooth states
     for n in ("play", "pause"):
         o["stat_%s_light" % n] = status_sign(n, "stat_blue")
@@ -963,6 +1007,107 @@ def list_symbols():
         m = r_mask(n, 50., 36, 36, 18, 18, table=tbl)
         o["list_" + n] = small_mask(m, "list")
         o["list_%s_sel" % n] = small_mask(m, "sel")
+    return o
+
+
+# --- UI3 round 1 and round 2 art: lock page, silver lines, metal knobs, quick panel tiles ----------------
+UI3_SIGNS = glyphs.TILE_SIGNS
+
+
+def ui3_solid(w, h, fill, r, line=None):
+    """Solid rounded box with vertical gradient and optional 1 px edge (UI3 scratch solid())."""
+    x, y = grid(w, h)
+    d = sdbox(x, y, 0, 0, w, h, r)
+    c = vgrad(y, fill)
+    if line:
+        c = lerp(c, hexrgb(line), 1 - cov(sdbox(x, y, 1, 1, w - 1, h - 1, max(0, r - 1))))
+    return down(c, cov(d))
+
+
+def ui3_put_sign(p, name, size, rgb, cx=None, cy=None):
+    """Compose a 0..100 glyph sign in colour onto picture p (UI3 scratch put_sign())."""
+    h, w = p.shape[:2]
+    cx = w / 2 if cx is None else cx
+    cy = h / 2 if cy is None else cy
+    a = down(np.ones((h * 4, w * 4, 3), F) * hexrgb(rgb), glyph(name, size, w, h, cx, cy, table=UI3_SIGNS))
+    k = a[..., 3:]
+    o = p.copy()
+    al = p[..., 3:]
+    o[..., :3] = p[..., :3] * (1 - k) + a[..., :3] * k
+    o[..., 3:] = al * (1 - k) + k
+    return o
+
+
+def ui3_tile_base(on, size=64, pad=4):
+    """Quick panel tile picture without its sign: glass gradient, hard step, top light, shadow."""
+    w = size + 2 * pad
+    x, y = grid(w, w)
+    if on:
+        st = [(0, "7FA2EC"), (size * .47, "3970E0"), (size * .47, "2562DD"), (size, "3F7BEA")]
+    else:
+        st = [(0, "6A6E75"), (size * .47, "3E4147"), (size * .47, "26282C"), (size, "34373C")]
+    c = vgrad(y - pad, st)
+    d = sdbox(x, y, pad, pad, pad + size, pad + size, 12)
+    di = sdbox(x, y, pad + 1, pad + 1, pad + size - 1, pad + size - 1, 11)
+    up = sdbox(x, y - 1, pad + 1, pad + 1, pad + size - 1, pad + size - 1, 11)
+    c = lerp(c, (1, 1, 1), .38 * cov(di) * (1 - cov(up)) * (y < pad + size / 2))
+    c = lerp(c, hexrgb("0E1013" if not on else "10285C"), 1 - cov(di))
+    sh = blur(cov(sdbox(x, y - 2, pad, pad, pad + size, pad + size, 12)), 8) * .55
+    return down(*over(c, cov(d), np.zeros_like(c), sh.astype(F)))
+
+
+def ui3_tile(name, on, size=64, pad=4, gl=36):
+    """Precomposed quick panel tile (generator manifest only; 72 x 72, or 64 x 64 lock)."""
+    return ui3_put_sign(ui3_tile_base(on, size, pad), name, gl, "FFFFFF")
+
+
+def ui3_sign_sprite(name, size, canvas=None, rgb="FFFFFF"):
+    """Straight-alpha white sign on a transparent square canvas, centred (glyph size in px)."""
+    canvas = size if canvas is None else canvas
+    m = glyph(name, size, canvas, canvas, canvas / 2, canvas / 2, table=UI3_SIGNS)
+    a = down(np.ones((canvas * SS, canvas * SS, 3), F) * hexrgb(rgb), m)
+    o = np.zeros((canvas, canvas, 4), F)
+    o[..., :3] = hexrgb(rgb)
+    o[..., 3] = a[..., 3]
+    return o
+
+
+def ui3_metal(D):
+    """Turned metal knob (UI3 scratch metal()): radial wedges and a dark rim 3A3A3A."""
+    x, y = grid(D, D)
+    c = D / 2
+    r = np.hypot(x - c, y - c)
+    t = np.arctan2(y - c, x - c)
+    v = .80 + .17 * np.cos(2 * t * 2 - .8) * np.clip(r / (c * .5), 0, 1)
+    q = np.stack([v] * 3, -1).astype(F)
+    q = lerp(q, hexrgb("3A3A3A"), 1 - cov(r - (c - 1.6)))
+    return down(q, cov(r - (c - .6)))
+
+
+def ui3_art():
+    o = {}
+    o["lock_well"] = ui3_solid(312, 56, [(0, "0E0E0E"), (20, "1E1E1E"), (56, "343434")], 12, "0A0A0A")
+    o["lock_knob"] = ui3_put_sign(
+        ui3_solid(64, 48, [(0, "FFFFFF"), (23, "E9E9E9"), (23, "C9C9C9"), (48, "A5A5A5")], 9, "6E6E6E"),
+        "arrow", 30, "5A5F66")
+    o["lock_sign"] = ui3_put_sign(np.zeros((16, 16, 4), F), "lock", 16, "FFFFFF")
+    o["silver_track"] = ui3_solid(330, 14, [(0, "0A0A0A"), (14, "2C2C2C")], 7, "000000")
+    o["silver_fill"] = ui3_solid(330, 14, [(0, "787878"), (1.5, "FFFFFF"), (7, "CCCCCC"), (14, "ADADAD")], 7, "5A5A5A")
+    o["metal_knob"] = ui3_metal(26)
+    o["metal_knob_big"] = ui3_metal(30)
+    # UI3 quick panel: rounded tile backs and separate signs (packed), plus the older
+    # precomposed q_* pictures kept in the manifest for proofs/reference.
+    o["tile_off"] = ui3_tile_base(0)
+    o["tile_on"] = ui3_tile_base(1)
+    for nm, g in dict(bluetooth="bluetooth", wifi="wifi", headphones="hp", gain="gain",
+                      equalizer="equalizer", sleep="sleep", usb="usb", home="home").items():
+        o["qsign_" + nm] = ui3_sign_sprite(g, 36)
+    o["qsign_lock"] = ui3_sign_sprite("lock", 30)
+    for n, g in dict(bt="bluetooth", wifi="wifi", out="hp", gain="gain",
+                     eq="equalizer", sleep="sleep", usb="usb", home="home").items():
+        for k in (0, 1):
+            o["q_%s_%d" % (n, k)] = ui3_tile(g, k)
+    o["q_lock_0"] = ui3_tile("lock", 0, 56, 4, 30)
     return o
 
 
@@ -1051,6 +1196,8 @@ def build(only=None):
         import parts
         for k, (v, m) in parts.pictures().items():
             add({k: v}, kind="part", **m)
+    if want("ui3"):
+        add(ui3_art(), kind="part")
     return o, meta
 
 
@@ -1061,7 +1208,7 @@ def save(o, meta, out):
         a = np.round(np.clip(v[..., 3], 0, 1) * 255).astype(np.uint8)
         clear = (a == 0)[..., None]
         c8 = np.where(clear, 0, np.round(np.clip(v[..., :3], 0, 1) * 255)).astype(np.uint8)
-        c5 = np.where(clear, 0, e565(q565(v[..., :3])))
+        c5 = np.where(clear, 0, e565(q565(v[..., :3], origin=DITHER_ORIGINS.get(k))))
         for d, c in (("png", c8), ("png565", c5.astype(np.uint8))):
             im = Image.fromarray(np.dstack([c, a]), "RGBA") if (a < 255).any() else Image.fromarray(c)
             im.save(os.path.join(out, d, k + ".png"))

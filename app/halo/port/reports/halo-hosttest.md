@@ -2760,3 +2760,334 @@ Total app + NP                                          2,380,680 B = 2.271 MiB 
 - No OCR/image comparison is performed; layout/text is verified by
   rendered ink boxes/widths against shipped font metrics, exact cover/sprite
   pixel checks, and state interactions.
+
+## R14. Round 14 hosttest coverage, exact final runs and gaps
+
+Role `ui3-r14-hosttest` (ROUND 14 TEAM B, UI3 round 1). Tree base `6d9f13f`
+(Team A lock page + core output API on main) + round-14 Team B working edits.
+Owned and edited files only:
+
+- `app/halo/port/hosttest/hosttest.cpp` (+1,982/-117 lines)
+- `app/halo/port/reports/halo-hosttest.md` (this section)
+
+No edits to UI/data/art/core/vendor/build.sh/docs, no commit/push, no
+device/adb/emulator, no Apple art/fonts/screenshots, no GPL/LGPL, no private
+data. Host only; `HIBY_CORE=1` was built and linked only (hosttest uses the
+fake provider through its own `hosttest/build.sh`). Scratch refs consulted:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/ui3-final/out/heros/`
+(15 files, 360x480 except layout.json) and `.../ui3/NEW-SCREENS.png` (2244x996);
+the harness verifies pixels/formulas, not OCR/image equality against them.
+
+### R14.1 What the harness now covers
+
+**Shared soft field (`ui2_soft`, UI3 2.2/9 item 13).** `UI2_SOFT_W/H` 45x60;
+field/scratch byte constants 8,100 + 8,100 = 16,200 B; art-keyed field and
+`ui2_soft_art`; `ui2_soft_field(0)` NULL and never returns the art-0 default
+record; immediate 240 build, delayed/pending 240 (NULL while pending, zero
+`hui_art` calls per frame, one fetch after pending clears via `hui_tick`),
+unavailable art remembered (no retry), other art never returns the stale field;
+`ui2_soft_build` 312 accepted without a `hui_art` call, NULL/0 px rejected
+without changing the stored field; field differs by art; `ui2_soft_row` fills
+360 ints and NULL writes zeros; `ui2_soft_clear` resets art/field (NULL on next
+lookup); lock usage API (`ui2_soft_field`/`ui2_soft_row` with lock state render,
+damage clean, then clear).
+
+**Now Playing 7.1 (neutral glass, silver, Output sign, dither).** Exact
+screen-anchored Bayer 565 formula on:
+- title glass: y32 line 3F3F3F, y33..97 343434 -> 2A2A2A (all x on clear rows;
+  47 distinct row means, max same run 10);
+- key panel y388..479 stops 4B4B4B/3F3F3F/333333/2C2C2C/272727, flat 272727
+  dither varies over 4 px; grooves x119=171717, x120=3A3A3A, x240=171717,
+  x241=3A3A3A exactly y392..436 and not outside; title/key identical with and
+  without cover (old cached title/control panels gone);
+- controls sheet y98..205 stops 2A2A2A/232323/1C1C1C + `bar_shadow` y206..211
+  (exact alpha tile over the base cover), lower cover/key panel unchanged;
+- times base 118: elapsed x15, centre "N of M" x180, remaining x345 right
+  (ink widths/positions); seek x15 y128 330x14, metal_knob 26 at y122,
+  progress centre = `ui2_slider_geom(scrub, frac).center_x`;
+- five signs at pictures (16+72i,158) / centres (36+72i,178), icon taps at
+  y178; transport sprites at x32/152/272 y385 and touches y410;
+- volume line x15 y452 276x14 + metal_knob_big 30 y444 (v=0/0.25/1 geometry
+  centre 30/92/276), no left speaker, Output `sym_speaker_3` at 320,442
+  (solid 96/96) and blue tint 236CC4 on Bluetooth (245 blue px, 0 white);
+- cover 312x290 at 24,98 bit-exact 1:1 source rows 11..300 (interior + crop
+  edges + samples; no redither/rescale);
+- fixed volume rendered via paused full redraw with `app.pb.volume_fixed=1`:
+  4,141 px changed inside slider box only, 0 outside (no words), mean luma
+  85 -> 50 (40% alpha 102);
+- touch geometry: volume edge x299 no sheet, drag from Output x330->260 turns
+  volume and no sheet, Output boundary (300,436) opens, Cancel closes, seek
+  y130 starts/releases scrub, cover tap opens / lower cover hides controls;
+- side strips and lyrics dark panel: exact Bayer formula on every pixel, side
+  mean pixel error 2.707 / row mean error 1.030, dark 2.786 / 1.101 (no
+  banding);
+- lyrics/controls/queue/live/312/marquee regressions all 0 failures in the
+  full suite (existing r1-13 + r11 312 + r12 live/marquee + r13 checks).
+
+**Output sheet real switching.** Uses `hui_output`/`hui_get_output`/
+`HUI_EV_OUTPUT`/`HUI_EV_PORT` and fake hooks with 17 ms `hui_tick` frames:
+- default jacks 0: 1 row Headphones y0=316, row 360..415, footer 416..479,
+  `check_black` tick at (300,y+12), Cancel; tapping current row closes with
+  status IDLE (no `hui_output`);
+- jacks BALANCED|LINEOUT|SPDIF|USB_DAC + connected BT "Desk Speaker": 6 rows
+  y0=36 rows 80..415, exact order/labels Headphones, Balanced 2.5 mm, Line Out,
+  S/PDIF, USB DAC, Desk Speaker (no Night Drive); 5-row jacks-only order; BT
+  on/not connected row "Bluetooth" navigates to screen 30 without calling
+  `hui_output` and returns to NP with sheet closed after settle;
+- switch Balanced with fake delay 900 ms: status WORKING/wanted
+  BALANCED/port HEADPHONE, header "Switching...", old tick retained, busy
+  spinner animates (5 slot changes, dirty frames 6/25 only on spinner ticks);
+  at 40 frames (>600 ms) still WORKING/open with no toast (no fake 600 ms
+  timer); completion DONE/port BALANCED closes, playback port/tick move to
+  row 1, reopen shows tick on Balanced; idle clean when closed;
+- failure: forced `HUI_ERR_NOENT`, delay 100 ms -> FAILED error -6, old port
+  HEADPHONE, sheet stays open, old tick, header "Not connected", toast
+  "Not connected"; forced `HUI_ERR_UNSUPP` with delay 0 -> FAILED, header
+  "Output unavailable"; Cancel closes, idle clean after toast reset;
+- 5 s timeout (fake delay 600000): fired after 299 frames (~5 s), sheet open,
+  old tick, header/toast "Timed out", pending row blank, spinner stopped (0
+  slot changes over 12 frames), status still WORKING in fake;
+- Cancel and outside tap both close while WORKING; late completion does not
+  reopen the sheet; idle clean after; 900 ms switch idle clean;
+- Line Out from PLAYING: completion pauses playback (HUI_ENG_PAUSED), stays
+  paused 60 frames (no auto-resume/`hui_play`), then transport Play resumes on
+  Line Out (HUI_ENG_PLAYING, port LINEOUT);
+- invalid `hui_output(99)` returns HUI_ERR_ARG synchronously and leaves output
+  status/port unchanged.
+
+**Blue return-row fade (library + settings).** Both hooks read-only
+(`ui2_settings_test_fade`, `ui2_group_library_test_selected_fade`):
+- Settings top row 2 Sound -> tap (180,211) -> back pop: first top frame row 2
+  fade 1.0, blue px 22,649 (>5000), dark core ink 151, 0 white text px; curve
+  (1-i/18)^2 matches within 0.004 for 18 active frames, final 0.0031 then
+  hook 0; blue -> 0; final page == base; damage clean; 12 idle frames clean;
+- Settings finger down mid-fade (bar/title area): hook 0 same frame, row band
+  diff 0 vs base, blue 0, no restart after lift, damage + idle clean; paused
+  full-redraw parity mid-fade diff 0;
+- Settings non-nav Gapless toggle: no fade/hook, depth unchanged, idle clean;
+  following pop fades row 2 (original navigation) and returns to base;
+- Library Music Menu row 1 Playlists -> back pop: fade row 1 = 1.0, frame0
+  blue px 22,393 (>5000), dark ink 266, 0 white text px; formula
+  `(1-elapsed/300)^2` checked every frame (17 curve frames, 18 active, last
+  0.0032), blue -> 0, final page == base, damage + idle clean;
+- Library finger down mid-fade (bar area): hook -1, row band diff 0, blue 0,
+  no restart, page == base, damage/idle clean;
+- Library disabled row 0 tap: no nav, no fade, pixels unchanged;
+- Library push-wait cancelled by pop (delay 20 pending): parent restored
+  pixel-equal, hook -1, no fade in 30 frames, damage + idle clean; delayed
+  push (delay 5) resolving then pop fades row 1 and returns to base;
+- Library transitions-off return still fades row 1 and returns to base.
+
+**Bar/widgets/art.**
+- `ui2_bar_draw` battery hidden for bucket 0 and -1 exact against no-battery
+  reference; bucket 10..100 and charging exact; direct `ui2_battery_draw(0)`
+  still draws bucket 0 and -1 hides (existing exact tests); app Home/screens
+  battery area has 0 diff with unknown bucket; pause/connected BT/charging
+  sprites still verified in r13 checks;
+- slider widgets updated: volume/scrub new geometry, `metal_knob`/
+  `metal_knob_big`, crop flag, fill_extra 0; `ui2_slider_draw_a` exact at
+  alpha 102/128/255/0 for volume/scrub and page; page slider unchanged and
+  exact; scrub/volume drag tests use new travel 330/246 and geometry;
+- art: 214 sprites, packed 2,036,314 B, module 2,051,176 B <= 2,097,152
+  (headroom 45,976), old 194 names preserved + 20 new names, precomposed
+  `q_bt_*`/`q_wifi_*` etc absent; new sprite sizes/opaque counts validated,
+  silver 9-slice insets 7/7/14/0; `bar_dark` 8x32 opaque neutral (row mean
+  57.3 -> 46.7, max channel diff 7, max row step 3.33, no inner line);
+- art dither: exact samples lock_well(100,20)=3/7/3, tile_on(30,40)=5/25/27,
+  silver_track(100,7)=3/7/3, metal_knob_big(10,10)=22/44/22; every interior
+  row of lock_well/silver_track/silver_fill/tile_off/tile_on/q_lock_0 passes
+  the screen-anchored threshold interval with 0 bad rows and fails when the
+  origin is ignored (sprite-local phase fails 37/48, 18/10, 21/10, 65/36,
+  67/36, 20/24 row/channels); rows mixing 565 levels 40/48, 8/10, 10/10,
+  30/36, 33/36, 22/24; max identical-row run <=2.
+
+### R14.2 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
+
+Hosttest build (final scratch work dir
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r14-final/ht`,
+remote mirror `/Users/umang/hyp-build/scratch/ui3/r14-final/ht`):
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_HOSTTEST_WORK=/private/tmp/.../ui3/r14-final/ht/work \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r14-final/ht/build \
+    ./app/halo/port/hosttest/build.sh
+  patches 0001..0005; only pre-existing vendor Halo_draw.cpp HALO_INLINE warning
+build.sh: compiled 31 sources for host
+build.sh: compile-only: .../r14-final/ht/build/host/obj
+build.sh: linked .../r14-final/ht/work/halo-hosttest
+rc=0
+```
+
+10 same-directory cycles + 3 fresh directories (script `final_run.sh`;
+`OUT` mirror copied PNGs/logs back to local
+`.../scratchpad/claude/hibybuild-r14-htout`, then copied to
+`.../ui3/r14-final/ht/{out,cycles}`):
+
+```text
+cycle1..10 rc=0 states_rendered=221 pngs=246
+  damage: checks=2296 total_shadow_mismatch=0 total_fb_mismatch=0
+  idle: frames=15604 static_states=255 static_dirty=0 live_states=34
+        live_dirty=19 live_presents=707
+  frames=65979 checks=11351 fails=0
+fresh1..3 rc=0 (same counts/summaries)
+out:   pngs=246 bad=0 min_size=518983 max_size=518983 manifest_lines=246 manifest_missing=0
+fresh1..3: pngs=246 bad=0 min_size=518983 max_size=518983 manifest_lines=246 manifest_missing=0
+cycle_unique_log_sha=1
+fresh_unique_log_sha=3   (fresh logs differ only in embedded png= paths)
+all_unique_log_sha=4
+```
+
+PNG validation checked signature, 360x480, depth 8, colour type 2, stored
+zlib inflate length 480*(1+360*3), filter byte 0, CRC32. Local copies of the
+246 `out/*.png` files were re-validated locally: 246 bad=0, all 518,983 B
+(`out/pngs.txt` has 246 lines; paths inside the manifest are the remote
+scratch mirror). New r14 PNGs in `out/`: `r14_np_plain.png`,
+`r14_np_controls.png`, `r14_np_fixed.png`, `r14_np_bt_output.png`,
+`r14_output_6rows.png`, `r14_output_working.png`, `r14_output_failed.png`,
+`r14_output_timeout.png`, `r14_settings_fade_f0.png`,
+`r14_library_fade_f0.png`.
+
+Key measured r14 log lines (cycle 10, identical cycles):
+
+```text
+// r14 bar_dark neutral: top=57.3 bottom=46.7 max_step=3.33 max_ch_diff=7 nonopaque=0
+// r14 art dither lock_well rows=48 origin_bad=0 local_enabled_bad=37 mix=40/48 max_run=2
+// r14 art dither silver_track rows=10 origin_bad=0 local_enabled_bad=18 mix=8/10 max_run=1
+// r14 art dither silver_fill rows=10 origin_bad=0 local_enabled_bad=21 mix=10/10 max_run=1
+// r14 art dither tile_off rows=36 origin_bad=0 local_enabled_bad=65 mix=30/36 max_run=2
+// r14 art dither tile_on rows=36 origin_bad=0 local_enabled_bad=67 mix=33/36 max_run=1
+// r14 art dither q_lock_0 rows=24 origin_bad=0 local_enabled_bad=20 mix=22/24 max_run=1
+// r14 title glass rows distinct=47 max_same_run=10 vals=57..49
+// r14 NP volume volume=60 centre=178 knob=163 match=613/624
+// r14 NP Output normal solid=96/96
+// r14 NP fixed volume: inside_changed=4141 outside_changed=0 luma 85 -> 50
+// r14 NP side dither: bad=0 mean_px_err=2.707 row_mean_err=1.030
+// r14 NP dark panel dither: bad=0 mean_px_err=2.786 row_mean_err=1.101
+// r14 NP BT Output sign blue=245 white=0
+// r14 output working: slot_changes=5 dirty_frames=6/25 (delay 900ms)
+// r14 output timeout fired after 299 frames (expect ~300 for 5 s)
+// r14 settings fade frame0 blue=22649 dark=151 white=0
+// r14 settings fade active_frames=18 last_fade=0.0031
+// r14 library fade frame0 blue=22393 dark=266 white=0
+// r14 library fade active_frames=18 curve_frames=17 last_fade=0.0032
+UI-FINDING: ui2_app_test_volume_x fallback still 185 (old 48+264*f); new geom centre 158 (ui2_app.cpp not owned by ui3-r14-hosttest)
+UI-FINDING: ui2_bar_draw expects Ui2BarSpec::battery_pct as a bucket value (unknown 0 or -1 hides; 10..100 drawn); app passes app.battery_bucket
+UI-FINDING: ui2_dim_page_buf ignores nonzero x0/y0 (writes at 0,0; app only calls 0,0 full-screen)
+```
+
+### R14.3 Strict compiles and required builds (Hyperion, nice -n10)
+
+Strict host and strict MIPS compile of `hosttest.cpp` (`-std=gnu++17 -O2 -g
+-pthread -DHALO_BOARD_HIBY -DHALO_R3PRO -Wall -Wextra -Wpedantic
+-Wno-unknown-pragmas -Wno-ignored-pragmas`; staged Halo):
+
+```text
+host_rc=0 host_warnings=0 hosttest_host.o=4,748,752 B
+mips_rc=0 mips_warnings=0 hosttest_mips.o=5,180,232 B
+git diff --check: clean
+```
+
+Default build (fresh scratch output, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r14-final/default \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 31 sources for host
+build.sh: linked .../ui3/r14-final/default/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 31 sources for mips
+build.sh: linked .../ui3/r14-final/default/mips/hibyui
+default_rc=0
+```
+
+Core build (fresh scratch outputs, Hyperion, nice -n10):
+
+```text
+$ third_party/remote/run nice -n10 env HIBY_CORE=1 HIBY_CORE_BUILD=1 \
+    CORE_OUT=/private/tmp/.../ui3/r14-final/core \
+    HIBY_BUILD_DIR=/private/tmp/.../ui3/r14-final/corebuild \
+    ./app/halo/port/build.sh all
+  patches 0001..0005; only pre-existing vendor HALO_INLINE warning
+build.sh: compiled 30 sources for host
+build.sh: building app/core plain -> .../ui3/r14-final/core/plain/libcore.a
+== plain: 262 objects, 8 programs
+build.sh: linked .../ui3/r14-final/corebuild/host/halo_host
+build.sh: mips display source: app/halo/port/hiby_display.c
+build.sh: compiled 30 sources for mips
+build.sh: building app/core mips -> .../ui3/r14-final/core/mips/libcore.a
+== mips: 262 objects, 8 programs
+build.sh: linked .../ui3/r14-final/corebuild/mips/hibyui
+core_rc=0
+```
+
+Binary sizes before (round-13 final scratch artifacts) -> after (round-14
+final builds, bytes):
+
+| Binary | Before (r13) | After (r14) | Delta |
+|---|---:|---:|---:|
+| default `host/halo_host` | 3,896,904 | 4,078,264 | +181,360 |
+| default `mips/hibyui` | 9,706,528 | 9,975,908 | +269,380 |
+| core `host/halo_host` | 5,838,184 | 6,019,656 | +181,472 |
+| core `mips/hibyui` | 16,715,108 | 17,012,188 | +297,080 |
+
+Core archives (current): `core/plain/libcore.a` 2,863,960 B,
+`core/mips/libcore.a` 13,697,020 B.
+
+Final RAM constants (measured; runtime `ui2_kept_memory_bytes()` check +
+`nm -S` on round-14 MIPS objects `ui2_screens_now.cpp.o` / `ui2_soft.cpp.o`):
+
+```text
+app kept pages + cover cache (ui2_kept_memory_bytes)   1,819,392 B
+NP g_np_px (312*312*2)                                   194,688 B
+NP g_np_side_px (2*24*290*2)                              27,840 B
+NP g_np_big_px (360*290*2)                               208,800 B
+NP module arrays total                                   431,328 B (was 561,288)
+NP g_np_title_px / g_np_ctrl_px                          absent (old 47,520 + 66,240 = 113,760 B gone)
+ui2_soft g_field (45*60*3)                                 8,100 B
+ui2_soft g_tmp (45*60*3)                                   8,100 B
+ui2_soft field + scratch                                16,200 B
+ui2_soft g_pow_lut                                           256 B
+app + NP arrays + soft field+scratch                   2,266,920 B = 2.162 MiB
+  (was 2,380,680 B in r13; -113,760 B)
+```
+
+### R14.4 Limits / gaps
+
+- Host-only, same as previous rounds: no device/adb/touch/audio/panel
+  timing; `HIBY_CORE=1` built/linked only, not run under hosttest (hosttest
+  links the fake provider). No commit/push.
+- Synchronous negative `hui_output` return from the sheet path cannot be
+  injected through the fake provider (its only synchronous negative is an
+  invalid enum). Verified directly: `hui_output(99)` -> `HUI_ERR_ARG` with
+  output status unchanged. The sheet's failure path is covered by forced
+  completion results `HUI_ERR_NOENT` / `HUI_ERR_UNSUPP`, including delay 0
+  (fails on the next tick), keeping sheet/old tick/reason/toast.
+- Fixed-volume rendering is drawn through a paused full redraw with
+  `app.pb.volume_fixed` forced to 1 because the fake always reports
+  `volume_fixed=0`; the no-reaction touch branch and fixed-volume `hui_get_playback`
+  path are observed in source, not exercised on the fake.
+- Line Out switch "never auto-resumes" is verified against the fake's
+  completion behaviour (PLAYING -> PAUSED, stays paused 60 frames, UI does not
+  call `hui_play`; listener Play resumes). Real core/audio order/volume reset
+  on hardware was not run; headphones-out rule applies before any device
+  listening.
+- BT-nav row closes the sheet state and pushes screen 30; on returning to Now
+  Playing the state leaves `output_anim` at 1, so the sheet can fade out over
+  200 ms before settling (observed in source; return test waits for settle and
+  asserts closed/idle clean). Not added as a failing check in this round.
+- Settings push-wait cancellation does not occur (settings pages do not use
+  library pending rows); push-wait cancel/no-fade is tested on Music Menu.
+- `ui2_app_test_volume_x()` fallback when not dragging still returns the old
+  `48 + 264*f` formula (ui2_app.cpp, Team A file); the drag path and
+  `ui2_slider_geom` use the new 15/276/30 geometry. Logged as UI-FINDING; the
+  motion test uses `ui2_slider_geom` and logs the old fallback value.
+- Scratch reference images were used as layout references; no screenshot/OCR
+  image-equality test against the scratch refs is performed. All r14 pixel
+  checks are exact formulas/tiles/sprite matches derived from the UI3 spec and
+  reports.
+- Existing findings unchanged: Song Info translucent shadow y76..83 (309 px
+  at scroll=626) and `ui2_dim_page_buf` ignoring nonzero x0/y0; `ui2_bar_draw`
+  now hides bucket <= 0 (UI-FINDING updated accordingly).

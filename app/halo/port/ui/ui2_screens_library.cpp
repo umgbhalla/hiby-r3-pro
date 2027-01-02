@@ -90,6 +90,7 @@ struct __attribute__((packed)) LibPriv {
   uint8_t menu_open;          // 1 row menu, 2 playlist chooser
   uint8_t menu_hold_release;
   uint8_t menu_fav;
+  int menu_v;                 // source row of the open row menu (-1 none)
   int menu_sel;
   int menu_arm;               // 0 none, 1..n item, 100 cancel
   int menu_item_kind;
@@ -139,9 +140,48 @@ struct __attribute__((packed)) LibPriv {
   uint8_t view_data_ok;
   uint8_t loading_stage;   // 0 answered/idle, 1 white rows (<300 ms), 2 Loading text (>=300 ms)
   uint8_t test_loading;    // test_state forced stage (0 none, 1 rows, 2 text)
+
+  // Return-row blue fade (UI3 7.3 #1 / UI2-SPEC 8 / NANO7-SPEC 9.4):
+  // 300 ms quad-out, text black at once. Written only by navigation pushes;
+  // started only when this page is back on top; stopped at once by a finger.
+  // Draw reads only the cached ret_fade (no halo_ms/hui calls in draw).
+  int ret_row;             // virtual row index, -1 none
+  uint32_t ret_start_ms;   // halo_ms when the fade actually started (page top)
+  float ret_fade;          // 1.0 full blue .. 0.0 white
+  uint8_t ret_pending;     // navigation pushed from a row; waiting to return
+  uint8_t ret_shown;       // child was really shown (not a cancelled push wait)
+  uint8_t ret_active;      // fade running
 };
 
 static_assert(sizeof(LibPriv) <= 1024, "LibPriv must fit Ui2Page::priv[1024]");
+
+static const uint32_t kRowFadeMs = 300u;
+
+static void ret_reset(LibPriv &pv) {
+  pv.ret_row = -1;
+  pv.ret_start_ms = 0;
+  pv.ret_fade = 0.0f;
+  pv.ret_pending = 0;
+  pv.ret_shown = 0;
+  pv.ret_active = 0;
+}
+
+// Record a navigation push from a row of this page. The fade does not start
+// until the page is back on top (and the child was actually shown).
+static void ret_record_nav(LibPriv &pv, int v) {
+  if (v < 0) return;
+  pv.ret_pending = 1;
+  pv.ret_shown = 0;
+  pv.ret_active = 0;
+  pv.ret_row = v;
+  pv.ret_start_ms = 0;
+  pv.ret_fade = 0.0f;
+}
+
+static inline float row_fade_for(const LibPriv &pv, int v) {
+  if (!pv.ret_active || pv.ret_row != v) return 0.0f;
+  return pv.ret_fade;
+}
 
 // ---------------------------------------------------------------------------
 // Raw RGB565 cover drawing (64/120 px from the visible-only app cache)
@@ -509,6 +549,8 @@ static void open_screen_list(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   pv.menu_sel = -1;
   pv.menu_arm = 0;
   pv.menu_item_kind = HUI_LIB_SONGS;
+  pv.menu_v = -1;
+  ret_reset(pv);
 
   if (screen == UI2_SCR_MUSIC_MENU) {
     // Menu rows are generated locally; it never owns a query list handle.
@@ -928,6 +970,7 @@ static void open_row_menu(Ui2App &app, Ui2Page &page, LibPriv &pv, int v, const 
   pv.menu_item_kind = (int)hr.kind;
   pv.menu_item_id = hr.id;
   pv.menu_item_data_idx = data_idx;
+  pv.menu_v = v;
   copy_str(pv.menu_title, sizeof(pv.menu_title), hr.title[0] ? hr.title : "Item");
   pv.menu_fav = 0;
   if (hr.kind == HUI_LIB_SONGS) {
@@ -948,9 +991,10 @@ static void menu_close(LibPriv &pv) {
   pv.menu_arm = 0;
 }
 
-static void menu_push_now_playing(Ui2App &app) {
+static void menu_push_now_playing(Ui2App &app, Ui2Page &page, LibPriv &pv) {
   (void)app;
   ui2_nav_push(UI2_SCR_NOW_PLAYING, nullptr, true);
+  if (ui2_nav_top() != &page) ret_record_nav(pv, pv.menu_v);
 }
 
 static void menu_activate(Ui2App &app, Ui2Page &page, LibPriv &pv, int idx) {
@@ -1021,6 +1065,7 @@ static void menu_activate(Ui2App &app, Ui2Page &page, LibPriv &pv, int idx) {
         if (id && hui_get_track(id, &t) == HUI_OK && t.album_id) {
           const char *ar = t.album_artist[0] ? t.album_artist : t.artist;
           open_album_page(t.album_id, t.art, t.album, ar, true);
+          if (ui2_nav_top() != &page) ret_record_nav(pv, pv.menu_v);
         } else {
           ui2_toast_push(app, "No album");
           ui2_app_dirty(app);
@@ -1052,7 +1097,7 @@ static void menu_activate(Ui2App &app, Ui2Page &page, LibPriv &pv, int idx) {
         menu_close(pv);
         if (id) ui2_do_play_item(app, HUI_LIB_PLAYLISTS, id, idx == 1 ? 1 : 0);
         ui2_app_dirty(app);
-        if (app.pb.count > 0) menu_push_now_playing(app);
+        if (app.pb.count > 0) menu_push_now_playing(app, page, pv);
         return;
       }
       case 2: {  // Rename
@@ -1092,7 +1137,7 @@ static void menu_activate(Ui2App &app, Ui2Page &page, LibPriv &pv, int idx) {
         menu_close(pv);
         if (id) ui2_do_play_item(app, kind, id, idx == 1 ? 1 : 0);
         ui2_app_dirty(app);
-        if (app.pb.count > 0) menu_push_now_playing(app);
+        if (app.pb.count > 0) menu_push_now_playing(app, page, pv);
         return;
       }
       case 2: {  // Play Next
@@ -1200,7 +1245,7 @@ static bool music_menu_live_playing(const Ui2App &app, uint8_t kind) {
   return app.pb.state == HUI_ENG_PLAYING || app.pb.state == HUI_ENG_LOADING;
 }
 
-static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
+static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel, float fade) {
   static const char *const kIcons[11] = {
       "list_now_playing", "list_playlists", "list_artists", "list_albums",
       "list_songs",       "list_genres",    "list_folders", "list_album_artists",
@@ -1209,6 +1254,7 @@ static void draw_music_menu_row(Ui2App &app, int v, int y, bool sel) {
       "Now Playing", "Playlists", "Artists", "Albums", "Songs", "Genres",
       "Folders", "Album Artists", "Favourites", "Recently Played", "Recently Added"};
   if (sel) ui2_row_selected(y, 1.0f, false);
+  else if (fade > 0.0f) ui2_row_selected(y, fade, false);
   else ui2_row_white(y, false);
 
   // Round 13 r-icons: the Now Playing row has no sign at the left; its text
@@ -1315,10 +1361,11 @@ static void draw_search_sub(const hui_row &hr, char *out, size_t n) {
 }
 
 static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int screen, int v,
-                              int y, bool sel, bool strip) {
+                              int y, bool sel, bool strip, float fade) {
   const int extra = extra_rows(screen);
   if (screen == UI2_SCR_ALBUMS && v == 0) {
     if (sel) ui2_row_selected(y, 1.0f, strip);
+    else if (fade > 0.0f) ui2_row_selected(y, fade, strip);
     else ui2_row_white(y, strip);
     ui2_pic_draw_name(sel ? "list_songs_sel" : "list_songs", 14, y + 14);
     ui2_text_fade(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "All Songs", 76, y + 27, 0, 240);
@@ -1334,6 +1381,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   }
   if ((screen == UI2_SCR_SONGS || screen == UI2_SCR_FAVOURITES) && v == 0) {
     if (sel) ui2_row_selected(y, 1.0f, strip);
+    else if (fade > 0.0f) ui2_row_selected(y, fade, strip);
     else ui2_row_white(y, strip);
     ui2_text_style(sel ? UI2_TS_ROW_SEL : UI2_TS_ROW, "Shuffle", 16, y + 40, 0, 250);
     ui2_pic_draw_name(sel ? "list_shuffle_sel" : "list_shuffle", 292, y + 14);
@@ -1341,7 +1389,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
   }
 
   if (screen == UI2_SCR_MUSIC_MENU) {
-    draw_music_menu_row(app, v, y, sel);
+    draw_music_menu_row(app, v, y, sel, fade);
     return;
   }
 
@@ -1364,6 +1412,7 @@ static void draw_standard_row(Ui2App &app, Ui2Page &page, LibPriv &pv, int scree
        screen == UI2_SCR_SEARCH_RESULTS || screen == UI2_SCR_SEARCH);
 
   if (sel) ui2_row_selected(y, 1.0f, strip && cover_layout);
+  else if (fade > 0.0f) ui2_row_selected(y, fade, strip && cover_layout);
   else ui2_row_white(y, strip && cover_layout);
 
   if (cover_layout) {
@@ -1479,12 +1528,18 @@ static void row_cached(Ui2App &app, Ui2Page &page, int v, int y, int look, Draw 
 }
 
 static void draw_standard_row_kept(Ui2App &app, Ui2Page &page, LibPriv &pv, int screen, int v, int y, bool sel,
-                                   bool strip) {
+                                   bool strip, float fade) {
+  if (!sel && fade > 0.0f) {
+    // Return-row fade frames bypass RowPic: the cached normal/pressed row
+    // must not be reused while the blue amount changes every frame.
+    draw_standard_row(app, page, pv, screen, v, y, false, strip, fade);
+    return;
+  }
   const int first = v == 0 ? pv.aux_ready << 3 | pv.aux_count << 4 : 0;  // "All Songs" has the number of songs in it
   row_cached(app, page, v, y, sel | strip << 1 | first, [&](int at) {
     hui_row hr;
     if (screen != UI2_SCR_MUSIC_MENU && v >= extra_rows(screen) && !get_row(page, screen, v, &hr, nullptr)) return false;
-    draw_standard_row(app, page, pv, screen, v, at, sel, strip);
+    draw_standard_row(app, page, pv, screen, v, at, sel, strip, 0.0f);
     return true;
   });
 }
@@ -1535,13 +1590,14 @@ static void draw_playlist_pick_row(Ui2App &app, Ui2Page &page, int v, int y) {
   (void)data_idx;
 }
 
-static void draw_album_song_row(Ui2App &app, Ui2Page &page, int data_idx, int y, bool sel) {
+static void draw_album_song_row(Ui2App &app, Ui2Page &page, int data_idx, int y, bool sel, float fade) {
   hui_row hr;
   memset(&hr, 0, sizeof(hr));
   if (!ui2_list_row(page.list, data_idx, &hr)) return;
   const bool missing = row_missing(hr);
   const bool playing = app.has_track && hr.id && hr.id == app.track_id;
   if (sel) ui2_row_selected(y, 1.0f, false);
+  else if (fade > 0.0f) ui2_row_selected(y, fade, false);
   else ui2_row_white(y, false);
   char num[16];
   int tn = hr.track_no > 0 ? (int)hr.track_no : data_idx + 1;
@@ -1747,7 +1803,8 @@ static void draw_music_menu_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
     int y = (int)lroundf(sc) + v * 64;
     if (y >= HALO_H) break;
     if (!row_in_band(y)) continue;
-    draw_standard_row_kept(app, page, pv, page.screen, v, y, page.pressed_row == v, false);
+    draw_standard_row_kept(app, page, pv, page.screen, v, y, page.pressed_row == v, false,
+                           row_fade_for(pv, v));
   }
   draw_scroll_thumb(page.list.list, pv, page.screen, false);
 }
@@ -1806,12 +1863,18 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
       int y = (int)lroundf(sc) + i * 64;
       if (y >= HALO_H) break;
       if (!row_in_band(y)) continue;
-      row_cached(app, page, i, y, (page.pressed_row == i) | 4, [&](int at) {
-        hui_row hr;
-        if (!ui2_list_row(page.list, i, &hr)) return false;
-        draw_album_song_row(app, page, i, at, page.pressed_row == i);
-        return true;
-      });
+      const bool row_sel = page.pressed_row == i;
+      const float row_fade = row_fade_for(pv, i);
+      if (!row_sel && row_fade > 0.0f) {
+        draw_album_song_row(app, page, i, y, false, row_fade);
+      } else {
+        row_cached(app, page, i, y, row_sel | 4, [&](int at) {
+          hui_row hr;
+          if (!ui2_list_row(page.list, i, &hr)) return false;
+          draw_album_song_row(app, page, i, at, row_sel, 0.0f);
+          return true;
+        });
+      }
     }
     draw_scroll_thumb(page.list.list, pv, screen, false);
     return;
@@ -1863,7 +1926,8 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
       int y = (int)lroundf(sc) + v * 64;
       if (y >= HALO_H) break;
       if (!row_in_band(y)) continue;
-      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, false);
+      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, false,
+                             row_fade_for(pv, v));
     }
     return;
   }
@@ -1916,7 +1980,8 @@ static void draw_query_page(Ui2App &app, Ui2Page &page, LibPriv &pv) {
       draw_playlist_pick_row(app, page, v, y);
     } else {
       // Layout for playlists toolbar items start at 84.
-      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, strip);
+      draw_standard_row_kept(app, page, pv, screen, v, y, page.pressed_row == v, strip,
+                             row_fade_for(pv, v));
     }
   }
   if (strip) {
@@ -2389,6 +2454,54 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
   LibPriv &pv = *ui2_priv<LibPriv>(page);
   const int screen = page.screen;
 
+  // ---- return-row blue fade (UI3 7.3 #1 / NANO7-SPEC 9.4) ----
+  // Text already draws normal black/grey while fading; only the blue row
+  // background fades 1 -> 0 on a 300 ms quad-out curve. A new finger stops it
+  // at once (row returns to normal white), and the fade only starts once this
+  // page is really back on top (not hidden under a child or during a slide).
+  if (f.down || f.pressed) {
+    if (pv.ret_active || pv.ret_pending) {
+      const bool was_active = pv.ret_active != 0;
+      ret_reset(pv);
+      if (was_active) ui2_app_dirty(app);
+    }
+  } else {
+    if (pv.ret_pending && ui2_nav_top() == &page && !app.push_wait &&
+        app.trans_mode == UI2_TRANS_NONE) {
+      if (pv.ret_shown && pv.ret_row >= 0) {
+        pv.ret_pending = 0;
+        pv.ret_active = 1;
+        pv.ret_start_ms = halo_ms();
+        pv.ret_fade = 1.0f;
+        ui2_app_dirty(app);
+      } else {
+        // Push wait cancelled by pop (or row gone): no fade, no damage.
+        pv.ret_pending = 0;
+        pv.ret_shown = 0;
+        pv.ret_row = -1;
+        pv.ret_fade = 0.0f;
+      }
+    }
+    if (pv.ret_active) {
+      const uint32_t elapsed = (uint32_t)(halo_ms() - pv.ret_start_ms);
+      if (elapsed >= kRowFadeMs) {
+        pv.ret_active = 0;
+        pv.ret_shown = 0;
+        pv.ret_row = -1;
+        pv.ret_fade = 0.0f;
+        ui2_app_dirty(app);
+      } else {
+        const float u = (float)elapsed / (float)kRowFadeMs;
+        const float q = 1.0f - u;
+        const float nf = q * q;  // 1 - quad_out(u)
+        if (nf != pv.ret_fade) {
+          pv.ret_fade = nf;
+          ui2_app_dirty(app);
+        }
+      }
+    }
+  }
+
   if (pv.menu_open) {
     // Late art can arrive while the menu dims the list underneath; refresh the
     // cover references so the rows behind the sheet show the real cover too.
@@ -2626,7 +2739,10 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
         // The app may hold the page slide up to 80 ms until the new list has its
         // rows; keep the tapped row blue for the parent draw and the kept slide.
         // The app clears pressed_row when the push finishes (or is cancelled).
-        if (v >= 0) page.pressed_row = v;
+        if (v >= 0) {
+          ret_record_nav(pv, v);
+          page.pressed_row = v;
+        }
         pv.press_nav = 1;
         ui2_app_dirty(app);
         return;
@@ -2637,6 +2753,7 @@ static void library_update_impl(Ui2App &app, Ui2Page &page, float dt) {
       bool nav = false;
       activate_virtual_row(app, page, pv, v, nav);
       if (nav && ui2_nav_top() != &page) {
+        ret_record_nav(pv, v);
         page.pressed_row = v;
         pv.press_nav = 1;
         ui2_app_dirty(app);
@@ -2694,6 +2811,7 @@ static void lib_leave(Ui2App &app, Ui2Page &page) {
   LibPriv &pv = *ui2_priv<LibPriv>(page);
   aux_close(pv);
   menu_pl_close(pv);
+  ret_reset(pv);
   if (page.screen == UI2_SCR_SEARCH && app.kb_open) ui2_keyboard_close(app);
   page.rail_active = false;
 }
@@ -2823,9 +2941,51 @@ const Ui2ScreenOps *ui2_group_library_ops(int screen) {
   return nullptr;
 }
 
+static void library_pending_mark(Ui2App &app) {
+  Ui2Page *top = ui2_nav_top();
+  for (int i = 0; i <= app.depth; i++) {
+    Ui2Page &p = app.pages[i];
+    if (!p.priv_used || !ui2_group_library_ops(p.screen)) continue;
+    LibPriv &pv = *reinterpret_cast<LibPriv *>(p.priv);
+    if (!pv.ret_pending || pv.ret_active || pv.ret_shown) continue;
+    if (top == &p) continue;
+    if (!app.push_wait && app.trans_mode == UI2_TRANS_NONE) {
+      // Child is resting on top: the push really happened.
+      pv.ret_shown = 1;
+      continue;
+    }
+    if (app.trans_mode == UI2_TRANS_PUSH) {
+      // The push slide started on the tick the parent recorded the push.
+      pv.ret_shown = 1;
+      continue;
+    }
+    if (app.push_wait && top) {
+      // The push wait resolves this tick (rows ready or 80 ms deadline) unless
+      // a pop cancels it first; only then was the child really shown.
+      const bool child_pending = top->group == UI2_GROUP_LIBRARY && top->list.open &&
+                                 top->list.handle && !top->list.answered;
+      const uint32_t elapsed = (uint32_t)(halo_ms() - app.push_wait_t0_ms);
+      if (!child_pending || elapsed >= 80u) pv.ret_shown = 1;
+    }
+  }
+}
+
 void ui2_group_library_tick(Ui2App &app, float dt) {
-  (void)app;
   (void)dt;
+  library_pending_mark(app);
+}
+
+// Hidden test hook (read-only): returns the fading row v of the top library
+// page, or -1 when no return-row fade is active; *fade gets 1..0. Added for
+// host harness/hosttest timing checks without exposing LibPriv in a header.
+extern "C" int ui2_group_library_test_selected_fade(float *fade) {
+  if (fade) *fade = 0.0f;
+  Ui2Page *top = ui2_nav_top();
+  if (!top || !top->priv_used || !ui2_group_library_ops(top->screen)) return -1;
+  const LibPriv &pv = *reinterpret_cast<const LibPriv *>(top->priv);
+  if (!pv.ret_active) return -1;
+  if (fade) *fade = pv.ret_fade;
+  return pv.ret_row;
 }
 
 int ui2_group_library_test_state(Ui2App &app, const char *name) {

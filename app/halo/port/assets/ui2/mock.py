@@ -39,8 +39,12 @@ NARROW = ("Band", "Letter", "Key", "Shift", "Delete", "Back sign", "Title bar", 
 GROUPED = ("Row", "Band", "Arrow", "Key", "Minus", "Grip")
 # pictures no mockup shows, but its rules ask for
 STATES = (r"battery_(dark|light)_(charge_)?\d+|stat_(play|pause|bluetooth|bolt)_\w+|sym_\w+|big_speaker_\w+|switch_\w+|busy_\d+|btn_(black|navy|red|slate|small)(_down)?|"
-          r"tool_\w+|key_\w+|card_selected|sign_\w+|cover_\d+|check_sel|mark_playing_sel|row_arrow_sel|bar_back_\w+|press_\w+|"
+          r"tool_\w+|key_\w+|card_selected|sign_\w+|cover_\d+|check_(sel|black)|mark_playing_sel|row_arrow_sel|bar_back_\w+|press_\w+|"
+          r"lock_(well|knob|sign)|silver_(track|fill)|metal_knob(_big)?|"
+          r"tile_(off|on)|qsign_[a-z]+|q_lock_0|"
           r"list_(now_playing|playlists|artists|albums|songs|genres|folders|album_artists|favourites|recently|settings)(_sel)?")
+# Round 2 quick panel: tile backs tile_off/tile_on + separate qsign_* signs are shipped;
+# the old precomposed 72x72 q_* pictures stay in the generator manifest only (budget).
 NOT_SHIPPED = r"sym_(list_on|speaker_(mute|1|2))$|stat_wifi_|np_|cover_shadow$"
 BIG = r"wall_|cover_(312|120)$|charge_"                       # stored compressed, unpacked when needed
 

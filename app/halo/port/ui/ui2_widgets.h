@@ -183,7 +183,8 @@ struct Ui2BatteryTracker {
 void ui2_battery_tracker_reset(Ui2BatteryTracker *t, int pct = 0);
 int ui2_battery_tracker_update(Ui2BatteryTracker *t, int pct);
 // Draws battery picture at (x,y): dark=false uses battery_light_*, dark=true
-// uses battery_dark_*. pct < 0 draws nothing.
+// uses battery_dark_*. pct < 0 draws nothing (0 draws bucket 0; direct callers
+// keep raw percent behaviour).
 void ui2_battery_draw(int x, int y, bool dark, int pct);
 void ui2_battery_draw_bucket(int x, int y, bool dark, int bucket);
 // Round 13 r-icons: charging draws battery_<light|dark>_charge_<bucket>
@@ -209,7 +210,7 @@ struct Ui2BarSpec {
   bool bt_connected = false; // stat_bluetooth_connected_* when connected
   bool show_charge = false;  // charging battery (bolt inside) instead of stat_bolt_*
   bool show_battery = true;
-  int battery_pct = 100;     // -1 hides; known bucket drawn at 324,8
+  int battery_pct = 100;     // known bucket 10..100 drawn at 324,8; <= 0 / unknown draws nothing
 };
 // Signs sit at x 304, 286, 268 (y 8), order from the right: play/pause,
 // bluetooth; a missing sign leaves no gap. Charging is drawn inside the
@@ -324,7 +325,7 @@ void ui2_busy_draw(int x, int y, int frame); // 24x24, band early-out
 // ---------------------------------------------------------------------------
 // Sliders (horizontal) and vertical EQ bands
 // ---------------------------------------------------------------------------
-// A horizontal slider is a track rect, optional knob (0/38/26 px), groove and
+// A horizontal slider is a track rect, optional knob (0/38/26/30 px), groove and
 // fill picture names. The knob's middle is the value. A touch anywhere in the
 // slider area grabs the knob and moves it by finger delta: it NEVER jumps to
 // the finger (volume safety). value is clamped 0..1; the max-volume cap
@@ -338,10 +339,16 @@ struct Ui2Slider {
   const char *fill = "track_fill";
   int fill_extra = 4;        // fill runs to centre + fill_extra px
   bool round_center = false; // np volume rounds centre; page/scrubber truncate (matches mock)
+  const char *knob = nullptr; // picture name; nullptr = "knob" (>=38 px) / "knob_small"
+  bool crop = false;          // true: scale-1 crop pictures to w (no 9-slice)
 };
 Ui2Slider ui2_slider_page();    // screen brightness: 56,99 248x12, knob 38
-Ui2Slider ui2_slider_volume();  // Now Playing volume: 48,452 264x12, knob 38
-Ui2Slider ui2_slider_scrub();   // controls scrubber: 66,117 228x12, knob_small 26
+// Round 14 UI3 7.1: 15,452 276x14 silver line, knob metal_knob_big 30, margin 15
+// (centre 30..276, ends at x 291), fill_extra 0, cropped.
+Ui2Slider ui2_slider_volume();
+// Round 14 UI3 7.1: 15,128 330x14 silver line, knob metal_knob 26, margin 0
+// (centre 15..345), fill_extra 0, cropped; knob top y 122 (centre y 135).
+Ui2Slider ui2_slider_scrub();
 struct Ui2SliderGeom {
   int center_x = 0;  // knob middle = value position
   int knob_x = 0, knob_y = 0;
@@ -349,6 +356,9 @@ struct Ui2SliderGeom {
 };
 Ui2SliderGeom ui2_slider_geom(const Ui2Slider &s, float value);
 void ui2_slider_draw(const Ui2Slider &s, float value);
+// Same draw with a global opacity 0..255 (Now Playing fixed-volume line at 40 %
+// strength and the controls-sheet fade).
+void ui2_slider_draw_a(const Ui2Slider &s, float value, int alpha);
 struct Ui2SliderDrag {
   int active = 0;
   int start_x = 0;
@@ -447,3 +457,12 @@ void ui2_scroll_thumb_draw(int y, int h);
 // ui2_pic_draw using its premade cover picture, stored at exact size).
 void ui2_cover_shadow_light_draw(int x, int y, int size);
 void ui2_cover_shadow_draw(int x, int y, int size);
+
+// ---------------------------------------------------------------------------
+// Round 14 hooks (now playing output sheet)
+// ---------------------------------------------------------------------------
+struct Ui2App;
+// Open the output sheet on Now Playing (pushes Now Playing with the sheet open
+// when it is not the top page). Team A panel/settings can call this in round 2;
+// round 1 has the sheet living on the Now Playing page.
+void ui2_now_output_sheet_open(Ui2App &app);
