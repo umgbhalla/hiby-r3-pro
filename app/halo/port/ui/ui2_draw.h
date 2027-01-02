@@ -188,8 +188,10 @@ void ui2_cover_begin(Ui2Cover &c);
 void ui2_cover_add_pic(Ui2Cover &c, const Ui2Pic &p, int x, int y);
 void ui2_cover_add_rect(Ui2Cover &c, int x0, int y0, int x1, int y1);
 void ui2_wall_draw(const Ui2Wall &w, const Ui2Cover &c);
-// A solid picture (one opaque run per row, as wide as the picture) drawn only where nothing in c will hide it.
-void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Cover &c);
+// A solid picture (one opaque run per row, as wide as the picture), left out where a solid run of the pictures in top will
+// hide it. top is ordered from left to right and its pictures do not overlap; draw them afterwards.
+struct Ui2Placed { const Ui2Pic *pic; int x, y; };
+void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Placed *top, int n);
 
 // ---------------------------------------------------------------------------
 // Pixel-touched counters (for the #663 item 2 report and host tests)

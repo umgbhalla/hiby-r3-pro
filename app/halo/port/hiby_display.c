@@ -98,7 +98,22 @@ void hiby_display_band(int y, int rows, int x0, int x1, const uint16_t *px, int 
     uint16_t *row = shadow + (y + r) * HIBY_W;
     const int even = !((uintptr_t)px & 2);                      /* row is always 4-byte aligned: 360 is even */
     uint64_t m = 0;
-    for (int g = x0 >> 3; g <= x1 >> 3; g++) {
+    if (even && x0 == 0 && x1 == HIBY_W - 1) {                  /* whole rows, as in any motion: marks gathered in 32-bit halves */
+      pair *d = (pair *)row; const pair *s = (const pair *)px;
+      uint32_t half[2] = {0, 0};
+      for (int h = 0; h < 2; h++) {
+        uint32_t k = 0;
+        for (int g = h ? 22 : 23; g > 0; g--, d += 4, s += 4) {
+          const uint32_t p = s[0], q = s[1], t = s[2], u = s[3];
+          k <<= 1;
+          if (!((d[0] ^ p) | (d[1] ^ q) | (d[2] ^ t) | (d[3] ^ u))) continue;
+          d[0] = p; d[1] = q; d[2] = t; d[3] = u;
+          k |= 1;
+        }
+        half[h] = k;
+      }
+      m = (uint64_t)half[0] << 22 | half[1];                    /* group g at bit 44 - g, as below */
+    } else for (int g = x0 >> 3; g <= x1 >> 3; g++) {
       const int a = g * 8 < x0 ? x0 : g * 8, b = g * 8 + 7 > x1 ? x1 : g * 8 + 7;
       if (even && b - a == 7) {
         pair *d = (pair *)(row + a); const pair *s = (const pair *)(px + a);

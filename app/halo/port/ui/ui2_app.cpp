@@ -2926,8 +2926,9 @@ extern "C" void ui2_app_tick(float dt) {
   ensure_kept_dark(app);
 
   // Finger activity changes pressed visuals; damage each active touch frame.
-  // (f.dragging stays set after release until the next press in Halo.)
-  if (f.down || f.pressed || f.released) changed = true;
+  // (f.dragging stays set after release until the next press in Halo.) Home says itself what a finger changed.
+  const bool home_only = ui2_app_covers() && !app.kb_open && !ui2_confirm_is_open(app) && !ui2_battery_low_is_open(app);
+  if ((f.down || f.pressed || f.released) && !home_only) changed = true;
   if (app.dirty) changed = true;
   if (changed) {
     halo_damage_all();

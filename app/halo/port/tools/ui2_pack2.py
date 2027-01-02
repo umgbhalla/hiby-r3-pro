@@ -186,6 +186,11 @@ def main():
             die("bad sprite name %r" % name)
         path = paths[name]
         w, h, rgba = A.read_png(path)
+        # ui2_draw.cpp blends in 32 steps: alpha below 4 changes nothing and from 252 on hides what is below.
+        rgba = bytearray(rgba)
+        for i in range(3, len(rgba), 4):
+            rgba[i] = 0 if rgba[i] < 4 else 255 if rgba[i] >= 252 else rgba[i]
+        rgba = bytes(rgba)
         # Verify PNG565 input: every visible RGB triple is exactly an expanded 565 level.
         for i in range(0, len(rgba), 4):
             if rgba[i + 3] == 0:

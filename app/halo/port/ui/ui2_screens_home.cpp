@@ -186,6 +186,40 @@ void draw_fallback_icon(int icon, int x, int y, bool pressed) {
 
 inline bool in_band(int y0, int y1) { return y1 >= hb.y && y0 < hb.y + hb.rows; }
 
+// The twelve labels with their shadow as pictures, made once: laying the letters out in every band of every frame took
+// 1.35 ms. Drawn over black and over white, the difference is the cover and what shows on black is the colour.
+const int kLabelW = 160, kLabelH = 32, kLabelUp = 23;
+const Ui2Pic *label_pic(int icon) {
+  static Ui2Pic pics[kIconN];
+  static bool made;
+  if (made) return ui2_pic_empty(pics[icon]) ? nullptr : &pics[icon];
+  made = true;
+  static uint32_t row_off[kIconN * (kLabelH + 1)];
+  static Ui2Run runs[kIconN * 400];
+  static uint16_t px[kIconN * 2600];
+  static uint8_t cover[kIconN * 2600];
+  static uint16_t on[2][kLabelW * kLabelH], col[kLabelW * kLabelH];
+  static uint8_t a[kLabelW * kLabelH];
+  Ui2Arena ar = {row_off, kIconN * (kLabelH + 1), 0, runs, kIconN * 400, 0, px, kIconN * 2600, 0, cover, kIconN * 2600, 0};
+  const HaloBand saved = hb;
+  for (int k = 0; k < kIconN; k++) {
+    for (int w = 0; w < 2; w++) {
+      memset(on[w], w ? 255 : 0, sizeof on[w]);
+      hb = {on[w], 0, kLabelH, 0, kLabelW - 1, 0, kLabelW};
+      ui2_text_style(UI2_TS_LABEL, kIcons[k].label, kLabelW / 2, kLabelUp, 1, 156);
+    }
+    for (int i = 0; i < kLabelW * kLabelH; i++) {
+      const int lo = on[0][i] >> 5 & 63, hi = on[1][i] >> 5 & 63, c = 63 - (hi - lo);
+      a[i] = (uint8_t)(c * 255 / 63);
+      const int g = c > 0 ? (lo >= c ? 63 : lo * 63 / c) : 0;
+      col[i] = (uint16_t)(g >> 1 << 11 | g << 5 | g >> 1);
+    }
+    ui2_pic_build(pics[k], kLabelW, kLabelH, col, a, ar);
+  }
+  hb = saved;
+  return label_pic(icon);
+}
+
 void draw_icon(int icon, int dx, bool pressed) {
   const HomeIconDef &d = kIcons[icon];
   int col = icon & 1;
@@ -198,8 +232,10 @@ void draw_icon(int icon, int dx, bool pressed) {
   }
   const int cx = kLabelX[col] + page * HALO_W - dx;
   const int base_y = kLabelBaseY[row];
-  if (cx > -160 && cx < HALO_W + 160 && in_band(base_y - 20, base_y + 8)) {
-    ui2_text_style(UI2_TS_LABEL, d.label, cx, base_y, 1, 156);
+  if (cx > -160 && cx < HALO_W + 160 && in_band(base_y - kLabelUp, base_y - kLabelUp + kLabelH - 1)) {
+    const Ui2Pic *lp = label_pic(icon);
+    if (lp) ui2_pic_draw(*lp, cx - kLabelW / 2, base_y - kLabelUp);
+    else ui2_text_style(UI2_TS_LABEL, d.label, cx, base_y, 1, 156);
   }
 }
 
@@ -245,9 +281,11 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
   }
   if (f.pressed) app.test_home_pressed = -1;
   const float prev_off = page.pager.off.x;
-  const bool prev_drag = page.pager.drag;
+  const int prev_page = page.pager.page;
   home_pager_update(page, dt);
-  if (page.pager.off.x != prev_off || page.pager.drag != prev_drag) app.dirty = true;
+  // A slide moves only the icons and labels, rows 32 to 457: the bar and the dots stand still.
+  if (page.pager.off.x != prev_off) halo_damage(0, UI2_BAR_H, HALO_W - 1, kLabelBaseY[2] - kLabelUp + kLabelH);
+  if (page.pager.page != prev_page) app.dirty = true;
 
   // Pressed icon under a still finger (never while the pager is dragged).
   int pressed = -1;
@@ -257,6 +295,7 @@ void home_update(Ui2App &app, Ui2Page &page, float dt) {
     if (rel >= 0 && f.y >= 44.0f) pressed = pg * kPerPage + rel;
   }
   if (!f.down && app.test_home_pressed >= 0) pressed = app.test_home_pressed;
+  if (pressed != page.pressed_row) app.dirty = true;
   page.pressed_row = pressed;
 
   if (f.released && f.tap && !f.owner && !page.pager.drag) {
@@ -279,15 +318,14 @@ void home_draw(Ui2App &app, Ui2Page &page) {
   if (!wall) {
     ui2_gradient_v(0, 0, HALO_W - 1, HALO_H - 1, 0x525252, 0x1E1E1E);
   } else {
-    Ui2Cover cover;
-    ui2_cover_begin(cover);
+    Ui2Placed top[kIconN];
+    int n = 0;
     const int shift = page_shift_px(page.pager.off.x);
-    for (int i = 0; i < kIconN && !fly; i++) {
+    for (int i = 0; i < kIconN && !fly; i++) {  // on any one line of the screen they come left to right
       const int x = kPicX[i & 1] + i / kPerPage * HALO_W - shift, y = kPicY[i / 2 % 3];
-      if (pics[i] && x < HALO_W && x + kPictureSize > 0 && in_band(y, y + kPictureSize - 1))
-        ui2_cover_add_pic(cover, *pics[i], x, y);
+      if (pics[i] && x < HALO_W && x + kPictureSize > 0 && in_band(y, y + kPictureSize - 1)) top[n++] = {pics[i], x, y};
     }
-    ui2_pic_draw_under(*wall, 0, 0, cover);
+    ui2_pic_draw_under(*wall, 0, 0, top, n);
   }
 
   float s = 1.0f;

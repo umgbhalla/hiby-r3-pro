@@ -106,24 +106,14 @@ static void copy_words(uint16_t *d, const uint16_t *s, int n) {
     if (n & 1) *(uint16_t *)w = *(const uint16_t *)v;
     return;
   }
-  while (pairs >= 8) {
-    w[0] = (uint32_t)s[0] | ((uint32_t)s[1] << 16);
-    w[1] = (uint32_t)s[2] | ((uint32_t)s[3] << 16);
-    w[2] = (uint32_t)s[4] | ((uint32_t)s[5] << 16);
-    w[3] = (uint32_t)s[6] | ((uint32_t)s[7] << 16);
-    w[4] = (uint32_t)s[8] | ((uint32_t)s[9] << 16);
-    w[5] = (uint32_t)s[10] | ((uint32_t)s[11] << 16);
-    w[6] = (uint32_t)s[12] | ((uint32_t)s[13] << 16);
-    w[7] = (uint32_t)s[14] | ((uint32_t)s[15] << 16);
-    w += 8;
-    s += 16;
-    pairs -= 8;
+  struct __attribute__((packed, may_alias)) Loose { uint32_t v; };  // the chip reads a word off its boundary in two steps
+  const Loose *v = (const Loose *)s;
+  for (; pairs >= 8; pairs -= 8, w += 8, v += 8) {
+    const uint32_t a = v[0].v, b = v[1].v, c = v[2].v, e = v[3].v, f = v[4].v, g = v[5].v, h = v[6].v, i = v[7].v;
+    w[0] = a; w[1] = b; w[2] = c; w[3] = e; w[4] = f; w[5] = g; w[6] = h; w[7] = i;
   }
-  while (pairs > 0) {
-    *w++ = (uint32_t)s[0] | ((uint32_t)s[1] << 16);
-    s += 2;
-    pairs--;
-  }
+  for (; pairs > 0; pairs--) *w++ = (v++)->v;
+  s = (const uint16_t *)v;
   if (n & 1) *(uint16_t *)w = *s;
 }
 
@@ -635,11 +625,11 @@ void ui2_cover_add_pic(Ui2Cover &c, const Ui2Pic &p, int x, int y) {
   }
 }
 
-void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Cover &c) {
+void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Placed *top, int n) {
   const int ya = imax(y, band_y0()), yb = imin(y + p.h - 1, band_y1());
   const int xa = imax(x, band_x0()), xb = imin(x + p.w - 1, band_x1());
   if (ui2_pic_empty(p) || xa > xb || ya > yb) return;
-  if (c.y0 != hb.y || c.overflow || p.row_off[p.h] != (uint32_t)p.h) {  // not one run per row: the plain way
+  if (p.row_off[p.h] != (uint32_t)p.h) {  // not one run per row: the plain way
     ui2_pic_draw(p, x, y);
     return;
   }
@@ -648,14 +638,18 @@ void ui2_pic_draw_under(const Ui2Pic &p, int x, int y, const Ui2Cover &c) {
     const Ui2Run &ru = p.runs[yy - y];
     const uint16_t *s = p.px + ru.px - x - ru.x;  // s[screen x]
     uint16_t *row = halo_row(yy);
-    const int k = yy - c.y0;
     int at = xa;
-    for (int i = 0; i < c.n[k] && at <= xb; i++) {
-      const int a = c.x0[k][i], b = c.x1[k][i];
-      if (b < at) continue;
-      const int e = imin(a - 1, xb);
-      if (e >= at) { copy_words(row + at, s + at, e - at + 1); g_st.px_written += (uint32_t)(e - at + 1); }
-      at = b + 1;
+    for (int i = 0; i < n && at <= xb; i++) {
+      const int r = yy - top[i].y;
+      if (r < 0 || r >= top[i].pic->h) continue;
+      const Ui2Run *q = top[i].pic->runs + top[i].pic->row_off[r], *end = top[i].pic->runs + top[i].pic->row_off[r + 1];
+      for (; q < end && at <= xb; q++) {
+        const int a = top[i].x + q->x, b = a + q->len - 1;
+        if (q->a != UI2_A_OPAQUE || q->len < 8 || b < at) continue;  // short solid bits are not worth a cut
+        const int e = imin(a - 1, xb);
+        if (e >= at) { copy_words(row + at, s + at, e - at + 1); g_st.px_written += (uint32_t)(e - at + 1); }
+        at = b + 1;
+      }
     }
     if (at <= xb) { copy_words(row + at, s + at, xb - at + 1); g_st.px_written += (uint32_t)(xb - at + 1); }
   }
