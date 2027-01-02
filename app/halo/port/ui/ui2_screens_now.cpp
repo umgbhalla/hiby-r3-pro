@@ -1851,6 +1851,7 @@ void lyric_draw_clipped(Ui2TextStyle ts, const char *s, int baseline) {
   const int y0 = imax(hb.y, kCoverY);
   const int y1 = imin(hb.y + hb.rows - 1, kCoverY + kCoverH - 1);
   if (y0 > y1) return;
+  hb.buf += (size_t)(y0 - hb.y) * (size_t)hb.w;
   hb.y = y0;
   hb.rows = y1 - y0 + 1;
   ui2_text_fade(ts, s, 180, baseline, 1, 328);
@@ -2379,9 +2380,10 @@ void np_output_touch(Ui2App &app, NowState &st, const HaloFinger &f) {
     }
   }
   if (fm.released && fm.owner == &st) {
-    if (fm.tap && st.out_arm != 0) {
-      const int arm = st.out_arm;
-      st.out_arm = 0;
+    const int arm = st.out_arm;
+    st.out_arm = 0;
+    if (!fm.tap && arm != 0) app.dirty = true;
+    if (fm.tap && arm != 0) {
       if (arm == 20 || arm == 21) {
         // Cancel / outside closes; allowed while working.
         out_reset_transient(st);
@@ -2900,8 +2902,10 @@ void queue_menu_touch(Ui2App &app, Ui2Page &page, NowState &st, const HaloFinger
     }
   }
   if (fm.released && fm.owner == &st) {
-    if (fm.tap && st.menu_arm != 0) {
-      int arm = st.menu_arm;
+    const int arm = st.menu_arm;
+    st.menu_arm = 0;
+    if (!fm.tap && arm != 0) app.dirty = true;
+    if (fm.tap && arm != 0) {
       if (arm == 20 || arm == 21 || arm == 22) {
         queue_pl_close(st);
         st.menu_row = -1;

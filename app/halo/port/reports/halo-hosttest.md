@@ -3500,15 +3500,16 @@ tests stay green without pixel expectation changes.
 
 ### R15B.2 UI finding (not edited; reported to main)
 
-`app/halo/port/ui/ui2_screens_now.cpp:1848-1857` `lyric_draw_clipped` saves
-`hb`, sets `hb.y = y0` (clamped to 98) and `hb.rows` without adjusting
+`app/halo/port/ui/ui2_screens_now.cpp:1848-1857` `lyric_draw_clipped` used to
+save `hb`, set `hb.y = y0` (clamped to 98) and `hb.rows` without adjusting
 `hb.buf`. `halo_row(y)` indexes `hb.buf + (y - hb.y) * hb.w`, so in the
-y96..111 band the clipped rows are drawn 2 px too high. Measured on the
-scrolled lyrics test: **32 pixels** of lyric ink leaked into title panel rows
-96..97 (x=160..221) with expected clip y98..387. Hosttest logs this as
-`UI-FINDING: ui2_screens_now.cpp:1848-1857 ...` and asserts the unaffected
-clip boundaries (y32..95 and y388..479); it does not fail the suite on this
-known UI bug so the tree stays green until the owner fixes UI.
+y96..111 band the clipped rows were drawn 2 px too high. Found in round 15:
+**32 pixels** of lyric ink leaked into title panel rows 96..97 (x=160..221)
+with expected clip y98..387. **FIXED** in the owner's working tree: line
+1854 now shifts `hb.buf += (size_t)(y0 - hb.y) * (size_t)hb.w` before
+changing `hb.y/hb.rows`. The hosttest UI-FINDING log was removed and the
+strict check (no diff in y32..97 including 96..97 and y388..479 for normal,
+wrapped, non-current and scrolled wrapped lyrics) now passes; see R15C.
 
 ### R15B.3 Exact final commands and outputs (Hyperion via `third_party/remote/run`, nice -n10)
 
@@ -3631,3 +3632,269 @@ scratch only).
 - Not run: device/adb/touch/audio/panel timing, `HIBY_CORE=1` hosttest
   execution (only core build/link), on-device idle/sleep timing, mips
   hosttest execution (hosttest links host only). No commit/push.
+
+## R15C. Follow-up: 70721a5 press rule join, lyric clip fix, final current-tree runs
+
+Role `ui3-r15-hosttest` (opencode), same owned files only (`hosttest.cpp` +
+this report). Current tree: `dff4322` ("UI3 round 15 ...") on top of `70721a5`
+("Nothing lights up under a finger that swipes or scrolls") + `26d34c7`, plus
+the owner's working-tree fixes in `ui2_screens_now.cpp` (`hb.buf` clip shift)
+and `ui2_widgets.cpp` (inset-sheet blue label gated by `ui2_press_shown`).
+No UI/art/data/core/vendor/docs edits by this role; no commit/push/device.
+
+### R15C.1 70721a5 press-rule join and `check_press_look()`
+
+- Joined Claude's press rule: `ui2_press_tick()` / `ui2_press_shown()` in
+  `ui2_widgets.cpp`, called from `ui2_app_tick()`; `ui2_button_draw` /
+  `ui2_tool_button_draw` obey it; library pressed row visual now requires
+  `ui2_press_shown()`; now-playing controls circle and queue pressed row
+  wash require it; settings `row_to_spec()` sets
+  `r.pressed = pressed && ui2_press_shown()`; owner's working-tree fix gates
+  `ui2_inset_sheet_draw` blue label on `ui2_press_shown()`.
+- `check_press_look()` existing `at[]` list kept and extended with round-2
+  pages/points:
+  `output_sheet (180,378)`, `queue_menu (180,118)`, `row_menu (180,118)`,
+  `settings_screen (180,210)`, `playlists_toolbar (90,58)`,
+  `time (90,440)`.
+  For every state and each of rest/scroll/swipe: first 4 touch frames change
+  nothing (0 changed frames), resting 100 ms shows a pressed look (changed
+  pixels >200 on all states incl new ones), and scroll/swipe never sets
+  `ui2_press_shown()` (lit count 0 across 25 move frames). All existing and
+  new entries pass.
+- Round-2 tests previously expecting an immediate pressed look were updated
+  for 70721a5: Songs/queue menu pressed-blue checks now verify **not blue**
+  before 100 ms, then blue after 6 more rest frames; playlist-toolbar press
+  checks verify normal `New/Edit` toolbar early, exact `_down` sprite after
+  100 ms rest, and gap/outside unchanged; actions/toasts unchanged.
+- Direct inset-sheet pressed-row check on `output_sheet`:
+  - first 4 frames: 0 changed pixels, 0 blue, `ui2_press_shown()==false`;
+  - after 6 more rest frames: `ui2_press_shown()==true`, **1202 blue px** on
+    the row, >80 changed pixels;
+  - tap/up on the current row closes the sheet and leaves 0 blue;
+  - a drag starting before the threshold stays black (0 blue) through the
+    moves;
+  - moving after the 100 ms rest and non-tap drag releases were the three
+    findings in R15C.3; the owner fixed all three and R15D replaces the
+    temporary logs with direct passing checks.
+
+### R15C.2 Lyric clip fix verification
+
+- Owner fix in `app/halo/port/ui/ui2_screens_now.cpp` `lyric_draw_clipped`:
+  adds `hb.buf += (size_t)(y0 - hb.y) * (size_t)hb.w;` before setting
+  `hb.y = y0; hb.rows = ...` (keeps `halo_row` aligned with the clipped
+  band). The old UI-FINDING log was removed from hosttest and the report
+  entry is marked fixed.
+- Strict checks now pass: scrolled lyrics changed only inside y98..387;
+  title panel **y32..97** (including rows 96..97) and key panel y388..479
+  are byte-identical to the unscrolled page for normal, wrapped current,
+  non-current wrapped, and scrolled wrapped/unbroken lyrics. All other
+  round-15 lyric wrap/ellipsis/scroll/anim tests and Claude's wall, clock,
+  idle and sleep tests stay green.
+
+### R15C.3 UI findings from R15C (all fixed in R15D)
+
+Status: all three are fixed by owner working-tree edits; see R15D.2. The
+temporary non-fatal `UI-FINDING` logs are removed from hosttest.
+
+1. `app/halo/port/ui/ui2_widgets.cpp:947-962` `ui2_press_tick()` only clears
+   `g_press_shown` when it is already false (`!was ... delta > 4`). After a
+   100 ms rest has made it true, moving the finger >4 px leaves it true and
+   the pressed look stays lit. Measured: inset output row still appears blue
+   (1202 px) after a post-rest move. Expected `(proposed)` clear on move
+   away. Hosttest logs `UI-FINDING: ui2_widgets.cpp:947-962 ...`.
+2. `app/halo/port/ui/ui2_screens_now.cpp:2382-2394` (`np_output_touch`) only
+   clears `out_arm` when `fm.tap`; a non-tap drag release that leaves the
+   output sheet open leaves `out_arm` set, so with only `ui2_press_shown()`
+   true again after lift the pressed row label stays blue (**1202 px** at
+   draw use line 2099). Expected clear on release/drag. Logged as
+   `UI-FINDING: output sheet drag release leaves pressed row blue ...`.
+3. `app/halo/port/ui/ui2_screens_now.cpp:2903-2918` (`queue_menu_touch`) only
+   clears `menu_arm` on a tap; a non-tap drag release that leaves the queue
+   row menu open leaves the action row pressed blue (**881 px** via line
+   1434) after lift. Expected clear on release/drag. Logged as `UI-FINDING:
+   queue row menu drag release leaves pressed action row blue ...`.
+These issues did not affect the new rule's primary case (a swipe/scroll that
+starts on a touch never lights up); they occurred only after a 100 ms rest
+or on a non-tap drag release. In R15C hosttest logged them non-fatally so
+the suite stayed green until the UI owner fixed them. R15D verifies the
+fixes and found no regression or remaining mismatch.
+
+### R15C.4 Final current-tree commands/results (Hyperion, `nice -n10`)
+
+Hosttest build: patches 0001..0005, only pre-existing vendor `HALO_INLINE`
+warning, `compiled 36 sources for host`, `hosttest_build_rc=0`.
+
+10 same-directory cycles + 3 fresh dirs all `rc=0`; every run:
+
+```text
+states_rendered=226 pngs=340
+damage: checks=2363 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=16194 static_states=283 static_dirty=0 live_states=37 live_dirty=21 live_presents=709
+frames=81418 checks=13210 fails=0
+```
+
+Cycle/fresh log SHA: `cycle_unique_log_sha=1` (10 identical same-dir logs),
+`fresh_unique_log_sha=3`, `all_unique_log_sha=4`. PNG validation on final
+out: **340 PNGs, 0 bad, all 360x480, all 518,983 B**, `pngs.txt` 340 lines,
+0 local basename missing. Counts vs prior R15B run: frames 74227 -> 81418
+(+7191), checks 12992 -> 13210 (+218), states 226, PNGs 340, damage checks
+2363, idle frames/states/live unchanged. Final PNG dir (same path):
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-final/ht/out`
+(refreshed; `r15_lyrics_scrolled.png` now shows no rows 96..97 leak).
+Side-by-side refreshed and re-viewed:
+`/private/tmp/claude-501/s/856056528683/scratchpad/claude/ui3/r15-final/side_by_side.png`
+(2,958,106 B) — static contents visually unchanged; helper preview
+`side_by_side_small.png` viewed.
+
+Strict hosttest compiles (same flags/include setup as R15B):
+
+```text
+host_rc=0 host_warnings=0 hosttest_host.o=5,910,008 B
+mips_rc=0 mips_warnings=0 hosttest_mips.o=6,411,732 B
+git diff --check: clean
+```
+
+Default `build.sh all` (fresh scratch, patches 0001..0005, vendor warning
+only): `compiled 36 sources for host/mips`, `default_rc=0`;
+host `4,236,424 B`, MIPS `10,409,108 B`.
+
+Core `HIBY_CORE=1 HIBY_CORE_BUILD=1` fresh scratch build:
+`compiled 35 sources for host/mips`, 263 core objects / 8 programs,
+`core_rc=0`; host `6,178,408 B`, MIPS `17,475,584 B`, plain `libcore.a`
+`2,876,112 B`, MIPS `libcore.a` `13,754,384 B`.
+
+Memory/module accounting unchanged: art module `2,069,639 B` (223 sprites,
+packed `2,054,130 B`, headroom `27,513 B`), album 64->120 fallback
+`28,800 B` + 11 B bookkeeping, NP `g_np_px` 194,688 B / sides 27,840 B /
+big 208,800 B, soft field 8,100 B (2 buffers 16,200 B), 3 kept pages
+1,036,800 B.
+
+### R15C.5 Hooks / not run (unchanged)
+
+- App-side hooks still not applied: volume-limit dialog bar dim call
+  (`ui2_group_settings_bar_dimmed` unit-tested 1/0 only),
+  7.3 #5 error toast sign/text, #6 toast on Home y, #11 key balloon.
+  Hosttest tests only widget/art support and keeps existing app semantics.
+- `Ui2InsetSheet::cancel_pressed` remains ignored by the widget.
+- Not run: device/adb/touch/audio/panel timing, `HIBY_CORE=1` hosttest
+  execution (core build/link only), mips hosttest execution. No commit/push.
+
+## R15D. Follow-up: owner fixes for press clear and drag release; final checks
+
+Role `ui3-r15-hosttest` (opencode), same owned files only (`hosttest.cpp` +
+this report). Current tree: `dff4322` plus owner's working-tree fixes in
+`ui2_widgets.cpp` and `ui2_screens_now.cpp`; no UI/art/data/core/vendor/docs
+edits by this role, no commit/push/device.
+
+### R15D.1 Changes to hosttest
+
+- `check_press_look()` kept all existing and new-round states:
+  `output_sheet`, `queue_menu`, `row_menu`, `settings_screen`,
+  `playlists_toolbar`, `time` all still pass early/rest/scroll/swipe rules.
+- Direct checks for the owner's fixes (all pass):
+  - **Rest / move clear / stop / release** on inset output row, queue
+    action row, and toolbar button. 4 early frames change nothing; 6 more
+    rest frames show pressed (`output_sheet`: 1202 blue px; `queue_menu`:
+    881 blue px; toolbar: >200 changed px).
+  - Halo input eases the first jump from a rested finger over the first two
+    reports, so the test drives a continuous drag and asserts on the first
+    frame where the measured finger is >4 px from rest: output row clears at
+    step 2 x=189.14 (`shown=0 blue=0`), queue action row clears at step 2
+    x=189.14 (`shown=0 blue=0`), toolbar button clears at step 2 x=80.86
+    (baseline restored). Following moving frames never relight; 10 stopped
+    frames (>100 ms) while `halo_finger.dragging` is true stay off; release
+    restores baseline.
+  - **Output sheet** drag release over the action row and release outside
+    the card both leave the sheet open (`sheet_amount>0.99`, screen 17),
+    row blue 0, snapshot equal to baseline, damage clean and idle 10f clean
+    (0 bands/dirty/presents). Cancel still closes (`amount<0.01`).
+  - **Queue row menu** drag release over an action row and release outside
+    the card both leave the menu open (screen 16), action row blue 0,
+    snapshot equal to baseline, damage clean and idle 10f clean. Head row
+    and Cancel still close to the Queue page snapshot.
+  - **Playlists toolbar** left button rest -> move clears -> more moves
+    stay off -> stop while dragging stays off -> drag release over the same
+    button restores baseline without activating New (screen 10, no toast).
+    The drag moves leftward so it does not start the rightward back-swipe.
+- The lyric clip checks from R15C.2 stay strict and green.
+
+### R15D.2 UI fixes verified (working tree, not edited by me)
+
+1. `ui2_widgets.cpp` `ui2_press_tick()` (`947-962`): removed the `!was`
+   guard on `>4 px` movement, so a post-rest move clears `g_press_shown`
+   and resets the rest timer/position; pressed look only returns after
+   another 100 ms rest while not dragging. Measured: early frames 0 changed,
+   rest 1202/881 blue px, first >4 px moved frame `shown=0 blue=0`.
+2. `ui2_screens_now.cpp` `np_output_touch()` (`2382-2394`): any release
+   captures then clears `out_arm` and dirties when non-tap with an armed
+   row. Non-tap drag release over the row or outside leaves the sheet open
+   with 0 blue px and baseline pixels.
+3. `ui2_screens_now.cpp` `queue_menu_touch()` (`2903-2918`): any release
+   captures then clears `menu_arm` and dirties when non-tap with an armed
+   row. Non-tap drag release over an action row or outside leaves the menu
+   open with 0 blue px and baseline pixels.
+All three prior `UI-FINDING` logs are removed; no new UI mismatch/regression
+was found.
+
+### R15D.3 Final current-tree commands/results (Hyperion, `nice -n10`)
+
+Hosttest build (fresh scratch, patches 0001..0005, vendor `HALO_INLINE`
+warning only): `compiled 36 sources for host`, `hosttest_build_rc=0`.
+
+10 same-directory cycles + 3 fresh cycles all `rc=0`; every run:
+
+```text
+states_rendered=226 pngs=340
+damage: checks=2368 total_shadow_mismatch=0 total_fb_mismatch=0
+idle: frames=16244 static_states=288 static_dirty=0 live_states=37 live_dirty=21 live_presents=709
+frames=81093 checks=13292 fails=0
+```
+
+Delta vs R15C (previous follow-up run): checks 13210 -> 13292 (+82),
+damage checks 2363 -> 2368 (+5), idle frames 16194 -> 16244 (+50),
+static states 283 -> 288 (+5), frames 81418 -> 81093 (-325); states/PNGs
+unchanged (226/340). Same-directory log SHA `unique=2` only because the
+diagnostics SD free-space line changed `177.1 / 994.7 GB` -> `177.2 /
+994.7 GB` after cycle 7; all counters/checks/fails identical (fails=0).
+Fresh log SHA `unique=3` because selected output paths are logged; all
+counts/checks final lines identical, fails=0.
+
+PNG validation on refreshed final out (`.../ui3/r15-final/ht/out`):
+**340 PNGs, 0 bad, all 360x480, all 518,983 B**, `pngs.txt` 340 lines,
+0 manifest basenames missing, 0 extra PNGs. New logs/artifact dirs:
+`.../ui3/r15-final/ht/hyperion_hosttest_r15fix.log`,
+`.../ui3/r15-final/ht/strict_hyperion_r15fix.log`,
+`.../ui3/r15-final/ht/builds_hyperion_r15fix.log`,
+`.../ui3/r15-final/ht/cycles_summary_r15fix.txt`, and
+`.../hibybuild-r15fix/` (mirrored cycles/fresh logs).
+
+Strict hosttest compiles (same flags/include setup as R15B/R15C):
+
+```text
+host_rc=0 host_warnings=0 hosttest_host.o=6,076,248 B
+mips_rc=0 mips_warnings=0 hosttest_mips.o=6,567,624 B
+git diff --check: clean
+```
+
+Default `build.sh all` (fresh scratch, vendor warning only):
+`compiled 36 sources for host/mips`, `default_rc=0`; host `4,236,248 B`,
+MIPS `10,409,296 B`.
+
+Core `HIBY_CORE=1 HIBY_CORE_BUILD=1` fresh scratch build:
+`compiled 35 sources for host/mips`, 263 core objects / 8 programs,
+`core_rc=0`; host `6,161,720 B`, MIPS `17,475,784 B`, plain `libcore.a`
+`2,876,112 B`, MIPS `libcore.a` `13,754,384 B`.
+
+Memory/module accounting unchanged (no art/data/core edits): art module
+`2,069,639 B` (223 sprites, packed `2,054,130 B`, headroom `27,513 B`),
+album 64->120 fallback `28,800 B` + 11 B bookkeeping, NP `g_np_px`
+194,688 B / sides 27,840 B / big 208,800 B, soft field 8,100 B (2 buffers
+16,200 B), 3 kept pages 1,036,800 B.
+
+### R15D.4 Hooks / not run (unchanged)
+
+- App-side hooks still not applied: volume-limit dialog bar dim call
+  (`ui2_group_settings_bar_dimmed` unit-tested 1/0 only), 7.3 #5 error toast
+  sign/text, #6 toast on Home y, #11 key balloon. `Ui2InsetSheet::cancel_pressed` remains ignored by the widget.
+- Not run: device/adb/touch/audio/panel timing, `HIBY_CORE=1` hosttest
+  execution (core build/link only), MIPS hosttest execution. No commit/push.

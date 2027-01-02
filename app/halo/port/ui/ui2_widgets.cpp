@@ -951,7 +951,7 @@ void ui2_press_tick(void) {
   const bool was = g_press_shown;
   if (!f.down) {
     g_press_shown = true;
-  } else if (f.pressed || (!was && (fabsf(f.x - x) > 4.0f || fabsf(f.y - y) > 4.0f))) {
+  } else if (f.pressed || fabsf(f.x - x) > 4.0f || fabsf(f.y - y) > 4.0f) {
     g_press_shown = false;
     x = f.x;
     y = f.y;
@@ -1489,7 +1489,7 @@ void ui2_inset_sheet_draw(const Ui2InsetSheet &s) {
     if (r.label && r.label[0]) {
       Ui2TextStyle ts = UI2_TS_ROW;
       if (r.grey) ts = UI2_TS_ROW_OFF;
-      else if (r.blue || s.pressed_row == i) ts = UI2_TS_ROW_BLUE;
+      else if ((r.blue || s.pressed_row == i) && ui2_press_shown()) ts = UI2_TS_ROW_BLUE;
       ui2_text_style(ts, r.label, 180, y + 33, 1, 230);
     }
     if (r.busy_frame >= 0) {

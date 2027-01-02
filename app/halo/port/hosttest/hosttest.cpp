@@ -15640,9 +15640,14 @@ static void check_round15_library_round2(void) {
     state_ok("row_menu");
     touch_down_xy(180, 40 + 52 * 3 + 26);
     frame_once();
+    Snap early = take_snap();
+    check(blue_in_rect(early, 30, 40 + 52 * 3 + 8, 298, 40 + 52 * 3 + 44) == 0,
+          "pressed Songs menu row blue before 100ms");
+    for (int i = 0; i < 6; i++) frame_once();
     Snap held = take_snap();
-    check(blue_in_rect(held, 30, 40 + 52 * 3 + 8, 298, 40 + 52 * 3 + 44) > 20,
-          "pressed Songs menu row not blue");
+    check(ui2_press_shown() &&
+              blue_in_rect(held, 30, 40 + 52 * 3 + 8, 298, 40 + 52 * 3 + 44) > 10,
+          "pressed Songs menu row not blue after 100ms rest");
     touch_move_xy(10, 430);
     frame_once();
     touch_up_xy(10, 430);
@@ -15872,6 +15877,11 @@ static void check_round15_library_round2(void) {
     Snap base = take_snap();
     touch_down_xy(tx, ty);
     frame_once();
+    Snap early = take_snap();
+    check_toolbar_ref("New", "Edit", true, false, false, early, what);
+    check(diff_region(base.fb.data(), early.fb.data(), 0, 38, W, 84) == 0,
+          "%s: target lit before 100ms", what);
+    for (int i = 0; i < 6; i++) frame_once();
     Snap down = take_snap();
     if (want_left) check_toolbar_ref("New", "Edit", true, true, false, down, what);
     else if (want_right) check_toolbar_ref("New", "Edit", true, false, true, down, what);
@@ -15930,12 +15940,17 @@ static void check_round15_library_round2(void) {
     memset(&qr, 0, sizeof qr);
     check(hui_queue_rows(0, 1, &qr) == 1, "queue row0 missing");
     r15_check_inset_label("Queue menu head", s, UI2_TS_ROW_OFF, qr.title, 40 + 33);
-    // Pressed action blue on queue menu too.
+    // Pressed action blue on queue menu too (after 100 ms rest).
     touch_down_xy(180, 40 + 52 * 2 + 26);
     frame_once();
+    Snap early = take_snap();
+    check(blue_in_rect(early, 30, 40 + 52 * 2 + 8, 298, 40 + 52 * 2 + 44) == 0,
+          "pressed Queue menu row blue before 100ms");
+    for (int i = 0; i < 6; i++) frame_once();
     Snap held = take_snap();
-    check(blue_in_rect(held, 30, 40 + 52 * 2 + 8, 298, 40 + 52 * 2 + 44) > 20,
-          "pressed Queue menu row not blue");
+    check(ui2_press_shown() &&
+              blue_in_rect(held, 30, 40 + 52 * 2 + 8, 298, 40 + 52 * 2 + 44) > 10,
+          "pressed Queue menu row not blue after 100ms rest");
     touch_move_xy(10, 430);
     frame_once();
     touch_up_xy(10, 430);
@@ -17235,22 +17250,8 @@ static void check_round15_lyrics_wrap(void) {
        (double)ui2_app_test_sheet_amount());
   check(snap_diff_region(base, scrolled, 0, 98, W, 388) > 200,
         "lyrics drag from y360 did not scroll lyrics");
-  check(snap_diff_region(base, scrolled, 0, 32, W, 96) == 0,
-        "lyrics scroll changed title panel y32..95");
-  {
-    const uint64_t leak = snap_diff_region(base, scrolled, 0, 96, W, 98);
-    if (leak > 0) {
-      int lx0 = W, lx1 = -1;
-      for (int y = 96; y < 98; y++)
-        for (int x = 0; x < W; x++)
-          if (base.fb[y * W + x] != scrolled.fb[y * W + x]) {
-            if (x < lx0) lx0 = x;
-            if (x > lx1) lx1 = x;
-          }
-      logf("UI-FINDING: ui2_screens_now.cpp:1848-1857 lyric_draw_clipped changes hb.y/rows without hb.buf, so the y96..111 band redraws row 98..111 two rows high: scrolled lyrics leaked %llu px into title panel rows 96..97 (x=%d..%d); expected clip y98..387\n",
-           (unsigned long long)leak, lx0, lx1);
-    }
-  }
+  check(snap_diff_region(base, scrolled, 0, 32, W, 98) == 0,
+        "lyrics scroll leaked into title panel y32..97 (including rows 96..97)");
   check(snap_diff_region(base, scrolled, 0, 388, W, 479) == 0,
         "lyrics scroll drew outside clip into key panel y388..479");
   check_damage_clean("lyrics scroll clip");
@@ -17278,6 +17279,14 @@ static void check_round15_lyrics_wrap(void) {
   settle();
   Snap wr = take_snap();
   save_png(g_out + "/r15_lyrics_wrap.png", wr.fb);
+  {
+    Snap normal = base;
+    check(snap_diff_region(normal, wr, 0, 32, W, 98) == 0,
+          "wrapped lyrics changed title panel y32..97 (%llu px)",
+          (unsigned long long)snap_diff_region(normal, wr, 0, 32, W, 98));
+    check(snap_diff_region(normal, wr, 0, 388, W, 479) == 0,
+          "wrapped lyrics leaked into key panel y388..479");
+  }
   int a = 0, b = 0, c = 0, d = 0, e = 0;
   int nink = r13_luma_bbox(wr, 10, 190, W - 10, 258, 150, 255, &a, &b, &c, &d, &e);
   logf("// r15 lyrics wrap screen: x=%d..%d y=%d..%d ink=%d ref width=%d\n", a, b, c, d, nink,
@@ -17326,6 +17335,10 @@ static void check_round15_lyrics_wrap(void) {
   ui2_app_dirty(app);
   settle();
   Snap nc = take_snap();
+  check(snap_diff_region(base, nc, 0, 32, W, 98) == 0,
+        "non-current wrapped lyrics changed title panel y32..97");
+  check(snap_diff_region(base, nc, 0, 388, W, 479) == 0,
+        "non-current wrapped lyrics leaked into key panel y388..479");
   // Non-current lines use LYRIC grey (~0x9EA3AA luma ~161), never white.
   int off_core_n = 0, on_core_lines = 0;
   for (int y = 150; y < 215; y++)
@@ -17365,6 +17378,16 @@ static void check_round15_lyrics_wrap(void) {
   // Ellipsis at the end of line 2: ink in the right half around line 2 row.
   int dots = bright_count(uw, 180, 154, 330, 170);
   check(dots > 10, "unbroken lyric ellipsis ink missing on line 2 (%d)", dots);
+  // Wrapped lyrics scrolled both ways also stay out of title/key panels.
+  drag(180, 360, 180, 110, 10, true);
+  settle();
+  Snap ws = take_snap();
+  check(snap_diff_region(base, ws, 0, 32, W, 98) == 0,
+        "scrolled wrapped lyrics changed title panel y32..97");
+  check(snap_diff_region(base, ws, 0, 388, W, 479) == 0,
+        "scrolled wrapped lyrics leaked into key panel y388..479");
+  check(snap_diff_region(uw, ws, 0, 98, W, 388) > 100,
+        "scrolled wrapped lyrics did not move text");
 
   // Restore fake fixture state for following checks.
   settings_reset_clean();
@@ -19706,7 +19729,12 @@ static void check_press_look(void) {
   static const struct { const char *state; int x, y; } at[] = {
       {"home", 101, 90}, {"home_2", 101, 90}, {"music_menu", 180, 290}, {"settings", 180, 275}, {"settings_sound", 180, 110}, {"general", 180, 228},
       {"artists", 150, 260}, {"albums", 150, 260}, {"songs", 150, 260}, {"album_page", 150, 290}, {"queue", 180, 300},
-      {"wallpaper", 96, 146}, {"now_playing_controls", 180, 178}, {"wall_preview_2_2", 111, 426}};
+      {"wallpaper", 96, 146}, {"now_playing_controls", 180, 178}, {"wall_preview_2_2", 111, 426},
+      // Round 15 round-2 pages (Claude 70721a5 press rule): inset output card
+      // row, queue/library inset menus, Screen & Sleep row, playlist toolbar
+      // button, Time Cancel button.
+      {"output_sheet", 180, 378}, {"queue_menu", 180, 118}, {"row_menu", 180, 118},
+      {"settings_screen", 180, 210}, {"playlists_toolbar", 90, 58}, {"time", 90, 440}};
   for (const auto &p : at) {
     for (const int way : {0, 1, 2}) {  // rests, scrolls, swipes
       if (!state_ok(p.state)) break;
@@ -19737,6 +19765,365 @@ static void check_press_look(void) {
       touch_up_xy(p.x + (way == 2 ? 150 : 0), p.y - (way == 1 ? 75 : 0));
       settle();
     }
+  }
+  // Direct checks for the 70721a5 press rule + owner's fixes:
+  // (a) rest 100 ms shows pressed, move >4 px clears immediately and does not
+  // relight while moving/dragging; (b) output-sheet drag release (over row or
+  // outside) keeps the sheet open, clears the blue row and is idle/damage
+  // clean; (c) queue row-menu drag release does the same and head/Cancel
+  // still close; plus the toolbar button rest/move/release path.
+  {
+    Ui2App &app = ui2_app();
+    auto blue_rect = [](const Snap &s, int x0, int y0, int x1, int y1) {
+      int n = 0;
+      for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+          uint16_t c = s.fb[y * W + x];
+          if (b8of(c) > r8of(c) + 25 && b8of(c) > g8of(c) + 12) n++;
+        }
+      return n;
+    };
+    auto blue_output_row = [&](const Snap &s) { return blue_rect(s, 40, 360, 290, 402); };
+    auto blue_queue_row = [&](const Snap &s) { return blue_rect(s, 40, 100, 290, 136); };
+    auto clean_idle = [&](const char *what) {
+      IdleRes id = idle_frames(10);
+      g_idle_frames += 10;
+      g_idle_static_states++;
+      if (id.dirty_frames) g_idle_static_dirty++;
+      check(id.bands == 0 && id.dirty_frames == 0 && id.presents == 0 &&
+                id.display_presents == 0,
+            "%s: idle 10f not clean bands=%u dirty=%u p=%u", what, id.bands, id.dirty_frames,
+            id.presents);
+    };
+    auto prep = [&](const char *st) {
+      state_ok(st);
+      hui_pause();
+      ui2_refresh_playback(app);
+      settle();
+    };
+
+    // (a/b) Output sheet inset row: rest -> blue, move clears, stays clear
+    // while moving, release over the row keeps sheet open with no blue.
+    prep("output_sheet");
+    Snap base = take_snap();
+    check(blue_output_row(base) == 0, "output sheet baseline blue=%d", blue_output_row(base));
+    touch_down_xy(180, 378);
+    int early = 0, early_blue = 0, early_shown = 0;
+    for (int i = 0; i < 4; i++) {
+      frame_once();
+      Snap s = take_snap();
+      early += s.fb != base.fb;
+      early_blue += blue_output_row(s);
+      early_shown += ui2_press_shown();
+    }
+    check(early == 0 && early_blue == 0 && early_shown == 0,
+          "inset sheet pressed row lit/blue before 100ms (changed=%d blue=%d shown=%d)", early,
+          early_blue, early_shown);
+    for (int i = 0; i < 6; i++) frame_once();
+    Snap rest = take_snap();
+    const int rest_blue = blue_output_row(rest);
+    const int rest_changed = (int)snap_diff(base, rest);
+    logf("// inset sheet pressed row rest: blue=%d changed=%d press_shown=%d\n", rest_blue,
+         rest_changed, (int)ui2_press_shown());
+    check(ui2_press_shown() && rest_blue >= 20 && rest_changed > 80,
+          "inset sheet resting press did not turn blue (blue=%d changed=%d shown=%d)", rest_blue,
+          rest_changed, (int)ui2_press_shown());
+    // Halo eases the first jump from a rested finger over two reports. Drive a
+    // continuous drag; the first frame where the measured finger is >4 px from
+    // rest must clear the press and restore the baseline.
+    const float rest_ox = halo_finger.x, rest_oy = halo_finger.y;
+    int clear_step = -1;
+    Snap moved = base;
+    for (int i = 1; i <= 5; i++) {
+      touch_move_xy(180 + 10 * i, 378);
+      frame_once();
+      moved = take_snap();
+      if (fabsf(halo_finger.x - rest_ox) > 4.0f ||
+          fabsf(halo_finger.y - rest_oy) > 4.0f) {
+        clear_step = i;
+        check(!ui2_press_shown() && blue_output_row(moved) == 0,
+              "inset sheet did not clear on move (shown=%d blue=%d x=%.2f)",
+              (int)ui2_press_shown(), blue_output_row(moved), (double)halo_finger.x);
+        check(snap_diff(base, moved) == 0,
+              "inset sheet moved frame not back to baseline (%llu)",
+              (unsigned long long)snap_diff(base, moved));
+        logf("// output row cleared on move: step=%d x=%.2f shown=%d blue=%d\n", i,
+             (double)halo_finger.x, (int)ui2_press_shown(), blue_output_row(moved));
+        break;
+      }
+    }
+    check(clear_step > 0, "output sheet move did not exceed 4 px in 5 frames (x=%.2f)",
+          (double)halo_finger.x);
+    int relit = 0, blue_during = 0;
+    for (int i = clear_step + 1; i <= 8; i++) {
+      touch_move_xy(180 + 10 * i, 378);
+      frame_once();
+      relit += ui2_press_shown();
+      blue_during += blue_output_row(take_snap());
+    }
+    check(halo_finger.dragging, "output sheet drag did not enter dragging state");
+    check(relit == 0 && blue_during == 0, "inset sheet relit while moving (%d/%d)", relit,
+          blue_during);
+    // Stop moving >100 ms while dragging: stays off.
+    for (int i = 0; i < 10; i++) frame_once();
+    check(!ui2_press_shown(), "inset sheet relit while dragging after 100ms");
+    check(snap_diff(base, take_snap()) == 0, "inset sheet not baseline while dragging (%llu)",
+          (unsigned long long)snap_diff(base, take_snap()));
+    // Release over the row (non-tap): sheet stays open, row not blue,
+    // baseline restored, idle/damage clean.
+    touch_move_xy(300, 378);
+    frame_once();
+    touch_up_xy(300, 378);
+    frame_once();
+    frame_once();
+    settle();
+    Snap after = take_snap();
+    check(ui2_app_test_sheet_amount() > 0.99f && halo_music_ui_screen_current() == 17,
+          "output sheet closed on drag release over row (amount=%.2f cur=%d)",
+          (double)ui2_app_test_sheet_amount(), halo_music_ui_screen_current());
+    check(ui2_press_shown(), "press_shown false after lift with no finger");
+    check(blue_output_row(after) == 0, "output sheet row stayed blue after drag release (%d)",
+          blue_output_row(after));
+    check(snap_diff(base, after) == 0, "output sheet not back to baseline after drag release (%llu)",
+          (unsigned long long)snap_diff(base, after));
+    check_damage_clean("output sheet drag release over row");
+    clean_idle("output sheet drag release over row");
+    tap(180, 448);  // Cancel closes
+    settle();
+    check(ui2_app_test_sheet_amount() < 0.01f, "output sheet Cancel after drag did not close");
+
+    // Release outside the card after resting + dragging >4 px.
+    prep("output_sheet");
+    base = take_snap();
+    touch_down_xy(180, 378);
+    for (int i = 0; i < 10; i++) frame_once();
+    check(ui2_press_shown() && blue_output_row(take_snap()) >= 20,
+          "output sheet second rest not blue");
+    const float rest_oy2 = halo_finger.y;
+    int outside_seen = 0;
+    for (int i = 1; i <= 15; i++) {
+      touch_move_xy(180, 378 - 12 * i);
+      frame_once();
+      if (fabsf(halo_finger.y - rest_oy2) > 4.0f) {
+        outside_seen++;
+        check(!ui2_press_shown() && blue_output_row(take_snap()) == 0,
+              "output sheet relit moving outside at step %d y=%.2f shown=%d blue=%d", i,
+              (double)halo_finger.y, (int)ui2_press_shown(),
+              blue_output_row(take_snap()));
+      }
+    }
+    check(outside_seen > 0, "output sheet outside drag never exceeded 4 px (y=%.2f)",
+          (double)halo_finger.y);
+    check(halo_finger.dragging && halo_finger.y < 240.0f,
+          "output sheet outside drag not past card/dragging (y=%.2f drag=%d)",
+          (double)halo_finger.y, (int)halo_finger.dragging);
+    touch_up_xy(180, 200);
+    frame_once();
+    frame_once();
+    settle();
+    after = take_snap();
+    check(ui2_app_test_sheet_amount() > 0.99f && blue_output_row(after) == 0,
+          "output sheet outside release closed/blue (amount=%.2f blue=%d)",
+          (double)ui2_app_test_sheet_amount(), blue_output_row(after));
+    check(snap_diff(base, after) == 0, "output sheet not baseline after outside drag (%llu)",
+          (unsigned long long)snap_diff(base, after));
+    check_damage_clean("output sheet drag release outside");
+    clean_idle("output sheet drag release outside");
+    tap(180, 448);
+    settle();
+    check(ui2_app_test_sheet_amount() < 0.01f, "output sheet Cancel after outside drag failed");
+    ui2_nav_back(true);
+    settle();
+
+    // (c) Queue row menu: drag release over an action row and outside both
+    // leave the menu open with no blue row; head/Cancel still close.
+    settings_reset_clean();
+    fake_restore_defaults();
+    prep("queue");
+    Snap qpage = take_snap();
+    settings_reset_clean();
+    fake_restore_defaults();
+    prep("queue_menu");
+    base = take_snap();
+    touch_down_xy(180, 118);
+    early = early_blue = early_shown = 0;
+    for (int i = 0; i < 4; i++) {
+      frame_once();
+      Snap s = take_snap();
+      early += s.fb != base.fb;
+      early_blue += blue_queue_row(s);
+      early_shown += ui2_press_shown();
+    }
+    check(early == 0 && early_blue == 0 && early_shown == 0,
+          "queue menu row lit/blue before 100ms (%d/%d/%d)", early, early_blue, early_shown);
+    for (int i = 0; i < 6; i++) frame_once();
+    rest = take_snap();
+    logf("// queue menu pressed row rest: blue=%d changed=%d shown=%d\n", blue_queue_row(rest),
+         (int)snap_diff(base, rest), (int)ui2_press_shown());
+    check(ui2_press_shown() && blue_queue_row(rest) >= 20 && snap_diff(base, rest) > 80,
+          "queue menu rest not blue (%d/%llu)", blue_queue_row(rest),
+          (unsigned long long)snap_diff(base, rest));
+    const float rest_qx = halo_finger.x, rest_qy = halo_finger.y;
+    clear_step = -1;
+    Snap qmoved = base;
+    for (int i = 1; i <= 5; i++) {
+      touch_move_xy(180 + 10 * i, 118);
+      frame_once();
+      qmoved = take_snap();
+      if (fabsf(halo_finger.x - rest_qx) > 4.0f ||
+          fabsf(halo_finger.y - rest_qy) > 4.0f) {
+        clear_step = i;
+        check(!ui2_press_shown() && blue_queue_row(qmoved) == 0,
+              "queue menu did not clear on move (shown=%d blue=%d x=%.2f)",
+              (int)ui2_press_shown(), blue_queue_row(qmoved), (double)halo_finger.x);
+        check(snap_diff(base, qmoved) == 0, "queue menu moved not baseline (%llu)",
+              (unsigned long long)snap_diff(base, qmoved));
+        logf("// queue action row cleared on move: step=%d x=%.2f shown=%d blue=%d\n", i,
+             (double)halo_finger.x, (int)ui2_press_shown(), blue_queue_row(qmoved));
+        break;
+      }
+    }
+    check(clear_step > 0, "queue menu move did not exceed 4 px in 5 frames (x=%.2f)",
+          (double)halo_finger.x);
+    relit = blue_during = 0;
+    for (int i = clear_step + 1; i <= 8; i++) {
+      touch_move_xy(180 + 10 * i, 118);
+      frame_once();
+      relit += ui2_press_shown();
+      blue_during += blue_queue_row(take_snap());
+    }
+    check(halo_finger.dragging, "queue menu drag did not enter dragging state");
+    check(relit == 0 && blue_during == 0, "queue menu relit while moving (%d/%d)", relit,
+          blue_during);
+    for (int i = 0; i < 10; i++) frame_once();
+    check(!ui2_press_shown(), "queue menu relit while dragging after 100ms");
+    check(snap_diff(base, take_snap()) == 0, "queue menu not baseline while dragging (%llu)",
+          (unsigned long long)snap_diff(base, take_snap()));
+    // Release over the action row (non-tap).
+    touch_move_xy(300, 118);
+    frame_once();
+    touch_up_xy(300, 118);
+    frame_once();
+    frame_once();
+    settle();
+    after = take_snap();
+    check(halo_music_ui_screen_current() == 16 && blue_queue_row(after) == 0,
+          "queue menu drag over row closed/blue (cur=%d blue=%d)",
+          halo_music_ui_screen_current(), blue_queue_row(after));
+    check(snap_diff(base, after) == 0, "queue menu not baseline after drag over row (%llu)",
+          (unsigned long long)snap_diff(base, after));
+    check_damage_clean("queue menu drag release over row");
+    clean_idle("queue menu drag release over row");
+    tap(180, 66);  // head row closes
+    settle();
+    check(halo_music_ui_screen_current() == 16 && snap_diff(take_snap(), qpage) == 0,
+          "queue menu head did not close after drag (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qpage));
+
+    // Release outside the menu card.
+    prep("queue_menu");
+    base = take_snap();
+    touch_down_xy(180, 118);
+    for (int i = 0; i < 10; i++) frame_once();
+    check(ui2_press_shown() && blue_queue_row(take_snap()) >= 20,
+          "queue menu second rest not blue");
+    const float rest_qx2 = halo_finger.x;
+    int outside_q = 0;
+    for (int i = 1; i <= 15; i++) {
+      touch_move_xy(180 - 12 * i, 118);
+      frame_once();
+      if (fabsf(halo_finger.x - rest_qx2) > 4.0f) {
+        outside_q++;
+        check(!ui2_press_shown() && blue_queue_row(take_snap()) == 0,
+              "queue menu relit moving outside step %d x=%.2f shown=%d blue=%d", i,
+              (double)halo_finger.x, (int)ui2_press_shown(),
+              blue_queue_row(take_snap()));
+      }
+    }
+    check(outside_q > 0, "queue menu outside drag never exceeded 4 px (x=%.2f)",
+          (double)halo_finger.x);
+    check(halo_finger.dragging && halo_finger.x < 30.0f,
+          "queue menu outside drag not past card/dragging (x=%.2f drag=%d)",
+          (double)halo_finger.x, (int)halo_finger.dragging);
+    touch_up_xy(10, 118);
+    frame_once();
+    frame_once();
+    settle();
+    after = take_snap();
+    check(halo_music_ui_screen_current() == 16 && blue_queue_row(after) == 0,
+          "queue menu outside release closed/blue (cur=%d blue=%d)",
+          halo_music_ui_screen_current(), blue_queue_row(after));
+    check(snap_diff(base, after) == 0, "queue menu not baseline after outside drag (%llu)",
+          (unsigned long long)snap_diff(base, after));
+    check_damage_clean("queue menu drag release outside");
+    clean_idle("queue menu drag release outside");
+    tap(180, 448);  // Cancel closes
+    settle();
+    check(halo_music_ui_screen_current() == 16 && snap_diff(take_snap(), qpage) == 0,
+          "queue menu Cancel did not close after drag (%llu)",
+          (unsigned long long)snap_diff(take_snap(), qpage));
+
+    // (a) Button: rest shows pressed, move >4 px clears, moving/dragging does
+    // not relight, drag release restores baseline without activating New.
+    settings_reset_clean();
+    fake_restore_defaults();
+    prep("playlists_toolbar");
+    base = take_snap();
+    touch_down_xy(90, 58);
+    early = 0;
+    for (int i = 0; i < 4; i++) {
+      frame_once();
+      early += take_snap().fb != base.fb;
+    }
+    check(early == 0, "toolbar button changed before 100ms (%d frames)", early);
+    for (int i = 0; i < 6; i++) frame_once();
+    Snap brest = take_snap();
+    check(ui2_press_shown() && snap_diff(base, brest) > 200,
+          "toolbar resting button not pressed (shown=%d diff=%llu)", (int)ui2_press_shown(),
+          (unsigned long long)snap_diff(base, brest));
+    const float rest_bx = halo_finger.x, rest_by = halo_finger.y;
+    int bclear_step = -1;
+    Snap bmoved = base;
+    for (int i = 1; i <= 5; i++) {
+      touch_move_xy(90 - 10 * i, 58);  // leftward: no back-swipe gesture
+      frame_once();
+      bmoved = take_snap();
+      if (fabsf(halo_finger.x - rest_bx) > 4.0f ||
+          fabsf(halo_finger.y - rest_by) > 4.0f) {
+        bclear_step = i;
+        check(!ui2_press_shown() && snap_diff(base, bmoved) == 0,
+              "toolbar button did not clear on move (shown=%d diff=%llu x=%.2f)",
+              (int)ui2_press_shown(), (unsigned long long)snap_diff(base, bmoved),
+              (double)halo_finger.x);
+        logf("// toolbar button cleared on move: step=%d x=%.2f shown=%d\n", i,
+             (double)halo_finger.x, (int)ui2_press_shown());
+        break;
+      }
+    }
+    check(bclear_step > 0, "toolbar move did not exceed 4 px in 5 frames (x=%.2f)",
+          (double)halo_finger.x);
+    relit = 0;
+    for (int i = bclear_step + 1; i <= 5; i++) {
+      touch_move_xy(90 - 10 * i, 58);
+      frame_once();
+      relit += ui2_press_shown();
+    }
+    check(halo_finger.dragging, "toolbar drag did not enter dragging state");
+    check(relit == 0, "toolbar button relit while moving (%d)", relit);
+    for (int i = 0; i < 10; i++) frame_once();
+    check(!ui2_press_shown(), "toolbar button relit while dragging after 100ms");
+    touch_up_xy(40, 58);
+    frame_once();
+    frame_once();
+    settle();
+    check(ui2_press_shown(), "press_shown false after toolbar lift");
+    check(halo_music_ui_screen_current() == 10 && !app.toast_showing &&
+              snap_diff(take_snap(), base) == 0,
+          "toolbar drag release acted/changed baseline (cur=%d toast=%d diff=%llu)",
+          halo_music_ui_screen_current(), (int)app.toast_showing,
+          (unsigned long long)snap_diff(take_snap(), base));
+    check_damage_clean("toolbar button drag release");
+    clean_idle("toolbar button drag release");
   }
   state_ok("home");
 }
